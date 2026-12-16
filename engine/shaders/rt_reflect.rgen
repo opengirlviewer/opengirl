@@ -1,0 +1,84 @@
+#version 460
+#extension GL_EXT_ray_tracing : require
+
+// RT Reflection Ray Generation Shader
+// Traces reflection rays from G-buffer surfaces with low roughness.
+// Output: RGBA16F reflection color.
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT topLevelAS;
+layout(set = 0, binding = 1, rgba16f) uniform image2D reflectionImage;
+layout(set = 0, binding = 2) uniform sampler2D gPosition;
+layout(set = 0, binding = 3) uniform sampler2D gNormal;
+layout(set = 0, binding = 4) uniform sampler2D gAlbedo;
+
+layout(push_constant) uniform PushConstants {
+    vec4 cameraPos;         // xyz = pos, w = max reflection distance
+    mat4 invViewProj;
+    uint width;
+    uint height;
+    uint frameIndex;
+    float roughnessThreshold;
+};
+
+layout(location = 0) rayPayloadEXT vec4 hitColor;
+
+void main() {
+    ivec2 pixelCoord = ivec2(gl_LaunchIDEXT.xy);
+    vec2 uv = (vec2(pixelCoord) + 0.5) / vec2(width, height);
+
+    vec4 worldPos = texture(gPosition, uv);
+    vec4 worldNormal = texture(gNormal, uv);
+
+    // Skip sky pixels
+    if (worldPos.w < 0.001) {
+        imageStore(reflectionImage, pixelCoord, vec4(0.0));
+        return;
+    }
+
+    vec3 pos = worldPos.xyz;
+    vec3 normal = normalize(worldNormal.xyz);
+
+    // Roughness stored in normal.w (from G-buffer packing)
+    float roughness = worldNormal.w;
+
+    // Skip rough surfaces (no visible reflections)
+    if (roughness > roughnessThreshold) {
+        imageStore(reflectionImage, pixelCoord, vec4(0.0));
+        return;
+    }
+
+    // Compute reflection direction
+    vec3 viewDir = normalize(pos - cameraPos.xyz);
+    vec3 reflectDir = reflect(viewDir, normal);
+
+    // Normal bias
+    float normalBias = 0.05;
+    vec3 rayOrigin = pos + normal * normalBias;
+
+    float maxDist = cameraPos.w;
+
+    hitColor = vec4(0.0);  // default: no reflection
+
+    traceRayEXT(topLevelAS,
+        gl_RayFlagsOpaqueEXT,
+        0xFF,
+        0,    // SBT offset
+        0,    // SBT stride
+        0,    // miss index
+        rayOrigin,
+        0.001,
+        reflectDir,
+        maxDist,
+        0);   // payload location
+
+    // Attenuate by fresnel (Schlick approximation)
+    float cosTheta = max(dot(-viewDir, normal), 0.0);
+    float f0 = 0.04;  // dielectric default
+    float fresnel = f0 + (1.0 - f0) * pow(1.0 - cosTheta, 5.0);
+
+    // Blend reflection with roughness falloff
+    float reflStrength = fresnel * (1.0 - roughness);
+    vec4 finalColor = hitColor * reflStrength;
+
+    imageStore(reflectionImage, pixelCoord, finalColor);
+}

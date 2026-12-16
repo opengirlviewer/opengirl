@@ -1,0 +1,14 @@
+{
+  "methods": [
+    "initDescriptorPool",
+    "initDescriptorSets",
+    "updateDescriptorSets",
+    "recordSSAOPass",
+    "recordBlurPass",
+    "recreateOnResize",
+    "cleanup"
+  ],
+  "sourceSHA256": "f49420c1b10a6540a57d5b5e54fa90a8c1628fa77e3b1e992d71596569a66dcf",
+  "sliceSHA256": "0bb60c91755ac808a363f7de53e077e3921b62d810c542512aa3f8bd43ac5541",
+  "scope": "exact allocation/update/bind/resize/cleanup methods, real observer, fake Vulkan; resize resource creation modeled"
+}

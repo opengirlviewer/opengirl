@@ -1,0 +1,12 @@
+{
+  "repo": "https://github.com/OWNER/opengirl.git",
+  "tag": "v0.0.0-example",
+  "sha": "0000000000000000000000000000000000000000",
+  "release_base": "https://github.com/OWNER/opengirl/releases/download/v0.0.0-example",
+  "assets": {
+    "opengirl-runtime-v0.0.0-example.zip": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "features": {
+    "record_supported": false
+  }
+}

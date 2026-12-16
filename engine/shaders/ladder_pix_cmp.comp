@@ -1,0 +1,134 @@
+#version 450
+/* ladder_pix_cmp.comp -- [HYB3 item 2, lane-QD 10-17] the decimator pixel screen's COMPARE pass (ladder_gpu MODE 3).
+ * Per sample of a level tile vs the HIGH tile of the same (band, view): resolve both winners (ladder_pix_raster.comp's id
+ * buffer) at the sample centre -- barycentrics in FP32, interpolated normal + uv, the triangle's SL face -- then qd compare()'s
+ * categories (qd.cpp b699ddac L1296, our code) exactly as the desk GPU screen gpx_cmp.comp be30e2fe counted them:
+ *   c[0] covH  c[1] covO  c[2] xr (h != o)  c[3] both  c[4..6] |dLambert| > 0.05 (suns 30 / 60 / 90 deg)  c[7..9] > 0.10
+ *   c[10] same (|zH - zO| <= ztol AND the same face)  c[11] slide samples (HIGH triangle's uv -> screen Jacobian, H2 det guard)
+ *   hist: slide px in 0.025 px bins (qd histBin: bin 0 = exactly zero, k = ((k-1) w, k w], capped at kHist).
+ * One workgroup = one chunk (<= kChunk samples) of one tile, so one counter slot per workgroup: shared reduction, then one
+ * global atomic per counter. */
+layout(local_size_x = 256) in;
+
+/* a = (levelSampleOff, highSampleOff, W, H), b = (slot, idxOffHigh, idxOffLevel, SS), c = (faceOffHigh, faceOffLevel, -, -),
+ * r = (right, ox), u = (up, oy), z = (ss, ztol, -, -) */
+struct CTile { ivec4 a; ivec4 b; ivec4 c; vec4 r; vec4 u; vec4 z; };
+layout(std430, set = 0, binding = 0) readonly buffer PosB { float pos[]; };
+layout(std430, set = 0, binding = 1) readonly buffer NrmB { float nrm[]; };
+layout(std430, set = 0, binding = 2) readonly buffer UvB { float uvs[]; };
+layout(std430, set = 0, binding = 3) readonly buffer IdxB { int idx[]; };
+layout(std430, set = 0, binding = 4) readonly buffer FaceB { uint face[]; };
+layout(std430, set = 0, binding = 5) readonly buffer TileB { CTile tiles[]; };
+layout(std430, set = 0, binding = 6) readonly buffer ChunkB { ivec2 chunks[]; };   /* (tile, first sample) */
+layout(std430, set = 0, binding = 7) readonly buffer SmpB { uvec2 smp[]; };
+layout(std430, set = 0, binding = 8) buffer CntB { uint cnt[]; };                  /* 16 per slot */
+layout(std430, set = 0, binding = 9) buffer HistB { uint hist[]; };                /* kHistSlot per slot */
+layout(push_constant) uniform PC {
+    ivec4 p;      /* nChunks, gridX, -, - */
+    vec4 sun[3];  /* xyz = unit sun direction (qd initSuns: az 30, el 30 / 60 / 90), host double -> float */
+} pc;
+shared uint sc[13];
+const int kHist = 4000;
+const int kHistSlot = kHist + 2;
+const int kChunk = 1024;
+const uint kEmpty = 0xFFFFFFFFu;
+
+float zval(uint k) { return uintBitsToFloat((k & 0x80000000u) != 0u ? (k & 0x7FFFFFFFu) : ~k); }
+vec3 norm3(vec3 a) { const float l = sqrt(dot(a, a)); return l > 0.0 ? a / l : a; }
+
+vec2 projXY(const CTile T, int w) {
+    const vec3 v = vec3(pos[3 * w], pos[3 * w + 1], pos[3 * w + 2]);
+    precise float X = (dot(T.r.xyz, v) - T.r.w) / T.z.x;
+    precise float Y = (dot(T.u.xyz, v) - T.u.w) / T.z.x;
+    return vec2(X, Y);
+}
+float edgeC(vec2 A, vec2 B, vec2 p) {
+    const bool sw = (B.x < A.x) || (B.x == A.x && B.y < A.y);
+    const vec2 a = sw ? B : A, b = sw ? A : B;
+    precise float e = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+    return sw ? -e : e;
+}
+/* the winner's attributes at sample p (the oracle interpolates with b0, b1 and b2 = 1 - b0 - b1) */
+void resolve(const CTile T, int idxOff, int t, vec2 p, out vec3 n, out vec2 uv) {
+    const int o = idxOff + 3 * t;
+    const int w0 = idx[o], w1 = idx[o + 1], w2 = idx[o + 2];
+    const vec2 P0 = projXY(T, w0), P1 = projXY(T, w1), P2 = projXY(T, w2);
+    const float area = (P1.x - P0.x) * (P2.y - P0.y) - (P2.x - P0.x) * (P1.y - P0.y);
+    const float inv = 1.0 / area;
+    const float b0 = edgeC(P1, P2, p) * inv, b1 = edgeC(P2, P0, p) * inv, b2 = 1.0 - b0 - b1;
+    n = b0 * vec3(nrm[3 * w0], nrm[3 * w0 + 1], nrm[3 * w0 + 2]) + b1 * vec3(nrm[3 * w1], nrm[3 * w1 + 1], nrm[3 * w1 + 2])
+      + b2 * vec3(nrm[3 * w2], nrm[3 * w2 + 1], nrm[3 * w2 + 2]);
+    uv = b0 * vec2(uvs[2 * w0], uvs[2 * w0 + 1]) + b1 * vec2(uvs[2 * w1], uvs[2 * w1 + 1]) + b2 * vec2(uvs[2 * w2], uvs[2 * w2 + 1]);
+}
+
+void main() {
+    const uint lid = gl_LocalInvocationID.x;
+    if (lid < 13u) sc[lid] = 0u;
+    barrier();
+    const uint wg = gl_WorkGroupID.y * uint(pc.p.y) + gl_WorkGroupID.x;
+    if (wg < uint(pc.p.x)) {
+        const ivec2 ch = chunks[wg];
+        const CTile T = tiles[ch.x];
+        const int W = T.a.z, NS = W * T.a.w;
+        const int s1 = min(ch.y + kChunk, NS);
+        const float ztol = T.z.y;
+        for (int s = ch.y + int(lid); s < s1; s += 256) {
+            const uvec2 H = smp[T.a.y + s], O = smp[T.a.x + s];
+            const bool h = H.y != kEmpty, o = O.y != kEmpty;
+            if (!h && !o) continue;
+            if (h) atomicAdd(sc[0], 1u);
+            if (o) atomicAdd(sc[1], 1u);
+            if (h != o) { atomicAdd(sc[2], 1u); continue; }
+            atomicAdd(sc[3], 1u);
+            const vec2 p = vec2(float(s % W) + 0.5, float(s / W) + 0.5);
+            const int tH = int(H.y), tO = int(O.y);
+            vec3 nH, nO; vec2 uH, uO;
+            resolve(T, T.b.y, tH, p, nH, uH);
+            resolve(T, T.b.z, tO, p, nO, uO);
+            nH = norm3(nH); nO = norm3(nO);
+            for (int k = 0; k < 3; ++k) {
+                const float lh = max(0.0, dot(nH, pc.sun[k].xyz)), lo = max(0.0, dot(nO, pc.sun[k].xyz));
+                const float d = abs(lh - lo);
+                if (d > 0.05) atomicAdd(sc[4 + k], 1u);
+                if (d > 0.10) atomicAdd(sc[7 + k], 1u);
+            }
+            if (abs(zval(H.x) - zval(O.x)) <= ztol && face[T.c.x + tH] == face[T.c.y + tO]) {
+                atomicAdd(sc[10], 1u);
+                /* HIGH's uv -> screen Jacobian (qd raster(): S = Xm * Um^-1, px units), gpx_cmp.comp's FP32 form + H2 guard */
+                const int o3 = T.b.y + 3 * tH;
+                const int w0 = idx[o3], w1 = idx[o3 + 1], w2 = idx[o3 + 2];
+                const vec2 u0 = vec2(uvs[2 * w0], uvs[2 * w0 + 1]), u1 = vec2(uvs[2 * w1], uvs[2 * w1 + 1]), u2 = vec2(uvs[2 * w2], uvs[2 * w2 + 1]);
+                const float du1 = u1.x - u0.x, dv1 = u1.y - u0.y, du2 = u2.x - u0.x, dv2 = u2.y - u0.y;
+                const float det = du1 * dv2 - du2 * dv1;
+                const float detScale = abs(du1 * dv2) + abs(du2 * dv1);
+                if (abs(det) > 1e-14 && abs(det) > 2.4e-7 * detScale) {
+                    const float SS = float(T.b.w);
+                    const vec2 X0 = projXY(T, w0), X1 = projXY(T, w1), X2 = projXY(T, w2);
+                    const float dx1 = (X1.x - X0.x) / SS, dy1 = (X1.y - X0.y) / SS, dx2 = (X2.x - X0.x) / SS, dy2 = (X2.y - X0.y) / SS;
+                    const float S0 = (dx1 * dv2 - dx2 * dv1) / det, S1 = (-dx1 * du2 + dx2 * du1) / det;
+                    const float S2 = (dy1 * dv2 - dy2 * dv1) / det, S3 = (-dy1 * du2 + dy2 * du1) / det;
+                    const float du = uO.x - uH.x, dv = uO.y - uH.y;
+                    const float qx = S0 * du + S1 * dv, qy = S2 * du + S3 * dv;
+                    const float sl = sqrt(qx * qx + qy * qy);
+                    /* [NANBIN lane-HPFEED 12-07] a NaN sl (e.g. a degenerate level winner's uv: resolve()'s 1 / area) used to
+                     * reach int(min(kHist, NaN)): SPIR-V FMin and float -> int of a NaN are undefined, so the hist index was
+                     * unbounded (no robustBufferAccess). Now: NaN -> bin kHist, the CPU walk's own bin (ladder_pixcpu.cpp
+                     * histBin: std::min<double>(kHist, NaN) = kHist; a NaN slide counts as the worst slide, never a pass),
+                     * tested on the bits so no compiler folds it away; then an int clamp, the hard bound: whatever sl is, the
+                     * write stays inside this slot's [0, kHist]. Test: ladder-pix-nanbin. */
+                    int bin = sl <= 0.0 ? 0 : int(min(float(kHist), 1.0 + floor(sl / 0.025)));
+                    if ((floatBitsToUint(sl) & 0x7FFFFFFFu) > 0x7F800000u) bin = kHist;
+                    bin = clamp(bin, 0, kHist);
+                    atomicAdd(sc[11], 1u);
+                    if (bin == 0) atomicAdd(sc[12], 1u); else atomicAdd(hist[T.b.x * kHistSlot + bin], 1u);
+                }
+            }
+        }
+    }
+    barrier();
+    if (wg < uint(pc.p.x)) {
+        const int slot = tiles[chunks[wg].x].b.x;
+        if (lid < 12u) { if (sc[lid] != 0u) atomicAdd(cnt[slot * 16 + int(lid)], sc[lid]); }
+        else if (lid == 12u) { if (sc[12] != 0u) atomicAdd(hist[slot * kHistSlot], sc[12]); }
+    }
+}

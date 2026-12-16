@@ -1,0 +1,19 @@
+# Per-source sprite backend (seq231), isolated e223 successor
+
+This component routes each general particle source's current published TextureHandle through ResourceManager's generation-checked view lookup to its own set-2/binding-0 descriptor and fixed vertex range. INVALID_TEXTURE, unpublished/replaced/erased handles, absent views/samplers and unwritten sets are unavailable and emit no source draw. A raw handle is never a descriptor index.
+
+Avatar sources explicitly use createCloudSource from syncCloudParticleSources. They retain the existing cloud set/view/sampler and session pin. General sources cannot select it by passing INVALID_TEXTURE or a flags bit. Public C/FFI ParticleSourceParams and create/update/destroy signatures, GPUEmitterParams (128 bytes), GPUParticle (80 bytes) and shaders are unchanged. Renderer_PrepareParticleSprites is an internal C++ frame callback, not a new FFI contract.
+
+## Fixed layout and ownership
+Two existing engine slots x 256 source sets = 512 additional sets/combined-image-sampler descriptors. Total particle pool: 515 sets, 513 sampler descriptors, four storage descriptors. Additional CPU arrays: 4,096 set-handle bytes + 512 readiness bytes = 4,608 bytes. The cloud bool occupies existing ParticleSource padding (compiled size136). Driver-private descriptor allocation bytes are implementation-defined; this is a fixed count, not a claimed byte size. No new particle/staging buffers or per-frame host containers. Up to256 descriptor writes and256 source draws per frame. Current publication lookup scans the existing UUID map for each active generic source; this has no performance acceptance.
+
+Only the current engine frame slot is written, after the existing frame fence wait and texture copy recording (or the existing chunk-submit route), before graph execution/parallel recording. No new wait or scheduling change. TextureManager publication membership excludes handles already erased or replaced but still physically alive in its existing deferred-destroy ring. Prior submissions retain their old descriptors until their slot fence retires. Direct resource destruction retains its existing GPU-idle contract; deferred destruction retains its existing delay contract. This component neither pins general sprites forever nor extends a retiring texture's life by rebinding it.
+
+create/update/destroy retain existing serialized callerMutationBarrier entry points. Every general-source render checks its prepared slot readiness; source ranges are baseIndex*6 and maxParticles*6, matching particle.vert gl_VertexIndex/6. Cleanup retains its existing device idle, destroys the pool once, and clears all cached identities so reinitialization cannot retain freed sets.
+
+## Evidence and scope
+Actual production method slices are exercised with fake Vulkan and resource fixtures; production Vulkan execution is not established. Tests cover distinct views/sets/ranges, cloud independence, current-slot updates, erased/replaced handles, missing view/sampler, readiness recovery, destroy/reuse, invalid frame, upper descriptor slot, exact pool counts and cleanup. Full native compilation is separately bound in the handoff.
+
+The broader packed-particle ingestion bridge is NOT implemented. It awaits the exact retained Haskell library binding and authoritative 86-byte/default-sprite semantics. A UUID absent from captured assets is not automatically a cloud or a proven missing asset.
+
+Existing simulation/fragment behavior is retained, including radial edge attenuation, end-of-life fade, stochastic spawn and source-slot particle simulation semantics. This backend alone does not claim complete SL particle flags, trajectories, source lifetime or local-ID-reuse semantics. No texture UUID is hard-coded. TT225 is unchanged and remains separately approved. No provider load/GPU result.

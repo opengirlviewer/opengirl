@@ -1,0 +1,17 @@
+#version 450
+
+layout(local_size_x = 1) in;
+
+layout(std430, set = 0, binding = 1) buffer PreSkinnedVertexBuffer {
+    uint words[];
+} preSkinnedVertices;
+
+layout(push_constant) uniform PushConstants {
+    uint wordIndex;
+    uint xorMask;
+} pc;
+
+void main() {
+    // Dispatch once before NEGCTL compare and once after it to restore the word.
+    preSkinnedVertices.words[pc.wordIndex] ^= pc.xorMask;
+}

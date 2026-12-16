@@ -1,0 +1,12 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+struct ReflectionSlot {vec4 centerRadius; uvec4 generationFlags;};
+layout(std140,set=0,binding=0) uniform Probe {ReflectionSlot slots[16];} reflectionProbe;
+#include "../shaders/reflection_selector.glsl"
+layout(std430,set=0,binding=1) buffer Output {ivec2 values[];} result;
+layout(local_size_x=64) in;
+void main() {
+ uint i=gl_GlobalInvocationID.x;if(i>=9801)return;
+ vec3 p=vec3(int(i%33)-16,int((i/33)%33)-16,int(i/1089)-4);
+ result.values[i]=ivec2(reflectionProbeIndex(p),reflectionProbeIndexFullScan(p));
+}

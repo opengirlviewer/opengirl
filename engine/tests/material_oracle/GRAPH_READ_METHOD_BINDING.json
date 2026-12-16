@@ -1,0 +1,20 @@
+{
+  "sourceSHA256": "97a74dd8ad62415e966b6674e8c1d1a91c93c2b8d3b5d2ec615876c9bf970cc8",
+  "sliceSHA256": "04d45d1e5f8a5ac9a03d75bd8d94b5096bbdfe1fc1838605267c0c16d89d8172",
+  "oldSource": "d012819a4723b9e61c6bd4e5892d6964a9d02741",
+  "oldSliceSHA256": "5bda211d047fd2f2f121127d655929ef59e46a17612ac9d8efd36e28bb31ceaa",
+  "methods": [
+    "addPass",
+    "PassBuilder::read",
+    "PassBuilder::write",
+    "compile",
+    "topologicalSort",
+    "planReadScopes",
+    "insertBarriers",
+    "execute",
+    "getPassesForParallelExec",
+    "insertBarriersForPass",
+    "reset"
+  ],
+  "scope": "Exact real methods; explicit legal schedule fixture exercises planner/insertion. Fake Vulkan/resolver/imported setup; no scheduling or feedback-legality claim."
+}

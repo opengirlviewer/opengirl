@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://opengirl.invalid/schemas/m31/m31-event-v1.schema.json",
+  "title": "M31 gate event v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "seq",
+    "frame",
+    "virtual_ms",
+    "suite",
+    "step",
+    "kind",
+    "payload",
+    "source"
+  ],
+  "properties": {
+    "schema": { "const": "m31-event/v1" },
+    "seq": { "type": "integer", "minimum": 0 },
+    "frame": {
+      "oneOf": [
+        { "type": "integer", "minimum": 0 },
+        { "type": "null" }
+      ]
+    },
+    "virtual_ms": { "type": "integer", "minimum": 0 },
+    "suite": { "type": "string", "minLength": 1 },
+    "step": { "type": "string", "minLength": 1 },
+    "kind": { "type": "string", "minLength": 1 },
+    "payload": { "type": "object" },
+    "source": {
+      "enum": ["render", "splash-thread", "audio-worker", "runner"]
+    }
+  }
+}

@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://opengirl.invalid/schemas/m31/m31-reduce-input-v1.schema.json",
+  "title": "M31 reducer input v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "mode",
+    "build",
+    "required_checks",
+    "event_streams",
+    "evidence_index"
+  ],
+  "properties": {
+    "schema": { "const": "m31-reduce-input/v1" },
+    "mode": { "enum": ["advisory", "required"] },
+    "build": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "git_sha",
+        "branch",
+        "exe_sha256",
+        "dll_sha256",
+        "fixture_lock_sha256"
+      ],
+      "properties": {
+        "git_sha": { "type": "string", "minLength": 1 },
+        "branch": { "type": "string", "minLength": 1 },
+        "exe_sha256": { "type": "string", "minLength": 1 },
+        "dll_sha256": { "type": "string", "minLength": 1 },
+        "fixture_lock_sha256": { "type": "string", "minLength": 1 }
+      }
+    },
+    "required_checks": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "event_streams": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "evidence_index": { "type": "string", "minLength": 1 }
+  }
+}

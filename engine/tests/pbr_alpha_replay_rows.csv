@@ -1,0 +1,6 @@
+name,alphaMode,alphaCutoff,doubleSided,sampledAlpha,expectedLayer,expectedSurvives
+opaque_low_alpha,0,0.37,0,0.10,0,1
+mask_below,2,0.37,0,0.36,0,0
+mask_equal,2,0.37,1,0.37,0,1
+mask_above,2,0.37,1,0.38,0,1
+blend_low_alpha,1,0.37,1,0.10,1,1

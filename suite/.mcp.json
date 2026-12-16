@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "opensuite": {
+      "command": "cmd",
+      "args": ["/c", "tools\\mcp\\run_suite_mcp.cmd"]
+    }
+  }
+}

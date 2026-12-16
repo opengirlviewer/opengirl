@@ -1,0 +1,168 @@
+#version 450
+// bc7_encode.comp — GPU BC7 *mode 6* encoder with built-in mip downsampling.
+// One invocation encodes one 4x4 block of one mip level.
+//
+// Mirrors engine/bc7_ref.h::encodeMode6 (CPU-validated). Reads RGBA8 texels from a
+// readonly storage buffer (the upload staging buffer: R8G8B8A8, one uint per texel,
+// little-endian R|G<<8|B<<16|A<<24) and writes one 128-bit BC7 block (uvec4,
+// LSB-first) per 4x4 block into an output storage buffer, later copied into a
+// BC7_SRGB_BLOCK image mip level.
+//
+// MIP CHAIN (M1b-2): every mip is encoded directly from the full-res mip-0 RGBA in
+// the staging buffer. For mip level L, footprint = 2^L: each output texel is the
+// box-average of a footprint x footprint region of mip 0, averaged in LINEAR space
+// (sRGB-correct) for RGB, raw for alpha, then re-encoded to sRGB bytes. footprint==1
+// (mip 0) passes raw bytes through unchanged (no sRGB round-trip error). This avoids
+// a separate downsample pass / scratch image (no transient RGBA image, no VRAM
+// spike); per-invocation cost is 16 * footprint^2 texel reads, so the caller caps the
+// mip count to keep that bounded.
+//
+// BC7 *decode* is fixed-function GPU silicon at sample time; only this encode is ours.
+// Mode 6 layout (128 bits, LSB-first):
+//   mode(7: 0x40) | R0(7) R1(7) G0(7) G1(7) B0(7) B1(7) A0(7) A1(7) | P0(1) P1(1)
+//   | idx0(3) idx1..15(4 each)   = 128.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(std430, set = 0, binding = 0) readonly  buffer SrcBuf { uint  srcTexels[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer DstBuf { uvec4 dstBlocks[]; };
+
+layout(push_constant) uniform PC {
+    uint mip0Width;    // full-res source width  (staging addressing)
+    uint mip0Height;   // full-res source height
+    uint mipWidth;     // this mip's width  (output texels)
+    uint mipHeight;    // this mip's height
+    uint footprint;    // 2^mipLevel: source texels averaged per output texel, each dim
+    uint srcOffset;    // texture's mip-0 start in srcTexels (texels)
+    uint dstOffset;    // this mip's block start in dstBlocks (blocks)
+    uint linearData;   // exact numeric averaging for data-role chain
+} pc;
+
+// sRGB <-> linear (component in [0,1]).
+float srgb2lin(float c) { return (c <= 0.04045) ? (c / 12.92) : pow((c + 0.055) / 1.055, 2.4); }
+float lin2srgb(float c) { return (c <= 0.0031308) ? (c * 12.92) : (1.055 * pow(c, 1.0 / 2.4) - 0.055); }
+
+// Append the low n bits of val into a 128-bit accumulator (uvec4) at *pos, LSB-first.
+void putBits(inout uvec4 b, inout uint pos, uint val, uint n) {
+    for (uint i = 0u; i < n; ++i) {
+        uint bit = (val >> i) & 1u;
+        b[pos >> 5u] |= bit << (pos & 31u);
+        ++pos;
+    }
+}
+
+// Quantize one endpoint (4 channels 0..255) -> 7-bit v[4] + a shared p-bit (min sq err).
+uint quantizeEndpoint(ivec4 orig, out ivec4 v) {
+    uint  bestP = 0u;
+    int   bestErr = -1;
+    ivec4 bestV = ivec4(0);
+    for (uint p = 0u; p <= 1u; ++p) {
+        int   err = 0;
+        ivec4 vt;
+        for (int c = 0; c < 4; ++c) {
+            int q = clamp((orig[c] - int(p) + 1) / 2, 0, 127);
+            vt[c] = q;
+            int d = ((q << 1) | int(p)) - orig[c];
+            err += d * d;
+        }
+        if (bestErr < 0 || err < bestErr) { bestErr = err; bestP = p; bestV = vt; }
+    }
+    v = bestV;
+    return bestP;
+}
+
+// Fetch one output texel (mip-space coord) as RGBA bytes 0..255, box-averaging the
+// footprint x footprint mip-0 region in linear space (RGB) for footprint > 1.
+ivec4 fetchTexel(uint mx, uint my) {
+    if (pc.footprint == 1u) {
+        uint px = min(mx, pc.mip0Width  - 1u);
+        uint py = min(my, pc.mip0Height - 1u);
+        uint raw = srcTexels[pc.srcOffset + py * pc.mip0Width + px];
+        return ivec4(int(raw & 0xFFu), int((raw >> 8) & 0xFFu),
+                     int((raw >> 16) & 0xFFu), int((raw >> 24) & 0xFFu));
+    }
+    vec3  linSum = vec3(0.0);
+    float aSum   = 0.0;
+    uint  n      = 0u;
+    uint  baseX  = mx * pc.footprint;
+    uint  baseY  = my * pc.footprint;
+    for (uint fy = 0u; fy < pc.footprint; ++fy) {
+        uint sy = min(baseY + fy, pc.mip0Height - 1u);
+        for (uint fx = 0u; fx < pc.footprint; ++fx) {
+            uint sx = min(baseX + fx, pc.mip0Width - 1u);
+            uint raw = srcTexels[pc.srcOffset + sy * pc.mip0Width + sx];
+            vec3 rgb = vec3(float(raw & 0xFFu), float((raw >> 8) & 0xFFu), float((raw >> 16) & 0xFFu)) / 255.0;
+            linSum += pc.linearData != 0u ? rgb : vec3(srgb2lin(rgb.r), srgb2lin(rgb.g), srgb2lin(rgb.b));
+            aSum   += float((raw >> 24) & 0xFFu) / 255.0;
+            ++n;
+        }
+    }
+    float inv = 1.0 / float(n);
+    vec3  s   = pc.linearData != 0u ? linSum * inv : vec3(lin2srgb(linSum.r * inv), lin2srgb(linSum.g * inv), lin2srgb(linSum.b * inv));
+    return ivec4(int(round(clamp(s.r, 0.0, 1.0) * 255.0)),
+                 int(round(clamp(s.g, 0.0, 1.0) * 255.0)),
+                 int(round(clamp(s.b, 0.0, 1.0) * 255.0)),
+                 int(round(clamp(aSum * inv, 0.0, 1.0) * 255.0)));
+}
+
+void main() {
+    uint bx = gl_GlobalInvocationID.x;
+    uint by = gl_GlobalInvocationID.y;
+    uint blocksX = (pc.mipWidth  + 3u) / 4u;
+    uint blocksY = (pc.mipHeight + 3u) / 4u;
+    if (bx >= blocksX || by >= blocksY) return;
+
+    // Gather the 4x4 block (each texel box-averaged from mip 0); clamp at edges.
+    ivec4 texel[16];
+    ivec4 mn = ivec4(255);
+    ivec4 mx = ivec4(0);
+    for (uint ty = 0u; ty < 4u; ++ty) {
+        for (uint tx = 0u; tx < 4u; ++tx) {
+            uint px = min(bx * 4u + tx, pc.mipWidth  - 1u);
+            uint py = min(by * 4u + ty, pc.mipHeight - 1u);
+            ivec4 c = fetchTexel(px, py);
+            texel[ty * 4u + tx] = c;
+            mn = min(mn, c);
+            mx = max(mx, c);
+        }
+    }
+
+    // Quantize the two bounding-box endpoints.
+    ivec4 v0, v1;
+    uint p0 = quantizeEndpoint(mn, v0);
+    uint p1 = quantizeEndpoint(mx, v1);
+    ivec4 r0 = (v0 << 1) | ivec4(int(p0));
+    ivec4 r1 = (v1 << 1) | ivec4(int(p1));
+
+    // Indices: project each texel onto the r0->r1 line, nearest of 16 levels.
+    vec4  d  = vec4(r1 - r0);
+    float dd = dot(d, d);
+    int idx[16];
+    for (int i = 0; i < 16; ++i) {
+        float t = (dd < 1e-6) ? 0.0 : dot(vec4(texel[i] - r0), d) / dd;
+        idx[i] = int(round(clamp(t, 0.0, 1.0) * 15.0));
+    }
+
+    // Anchor: idx[0] MSB is implicit 0 -> idx[0] must be < 8. If not, swap endpoints
+    // and invert all indices.
+    if (idx[0] >= 8) {
+        ivec4 tv = v0; v0 = v1; v1 = tv;
+        uint  tp = p0; p0 = p1; p1 = tp;
+        for (int i = 0; i < 16; ++i) idx[i] = 15 - idx[i];
+    }
+
+    // Pack LSB-first into the 128-bit block.
+    uvec4 blk = uvec4(0u);
+    uint pos = 0u;
+    putBits(blk, pos, 0x40u, 7u);                 // mode 6 token
+    for (int c = 0; c < 4; ++c) {                 // channel-major; endpoint0 then endpoint1
+        putBits(blk, pos, uint(v0[c]), 7u);
+        putBits(blk, pos, uint(v1[c]), 7u);
+    }
+    putBits(blk, pos, p0, 1u);
+    putBits(blk, pos, p1, 1u);
+    putBits(blk, pos, uint(idx[0]), 3u);          // anchor: 3 bits
+    for (int i = 1; i < 16; ++i) putBits(blk, pos, uint(idx[i]), 4u);
+
+    dstBlocks[pc.dstOffset + by * blocksX + bx] = blk;
+}

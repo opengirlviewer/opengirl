@@ -1,0 +1,4 @@
+// opengirl.exe application icon (owner-approved "B badge", 2026-09-28). Resource ID 1 = the class icon
+// Viewer.Win32.registerClassEx loads for every window, and the icon Explorer shows for the exe.
+// Regenerate opengirl_icon.o with tools/build_icon_res.ps1 after changing opengirl.ico.
+1 ICON "opengirl.ico"

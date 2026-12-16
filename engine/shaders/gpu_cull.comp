@@ -1,0 +1,94 @@
+#version 450
+
+// GPU-driven frustum culling compute shader.
+// Each invocation tests one object's bounding sphere against 6 frustum planes.
+// Culled objects have their indirect draw command's instanceCount set to 0,
+// so they produce zero fragments without needing compaction or readback.
+
+layout(local_size_x = 64) in;
+
+// Per-object bounding data (input)
+struct ObjectData {
+    vec4 center;     // xyz = world center, w = radius
+    vec4 aabbMin;    // xyz = AABB min, w = unused
+    vec4 aabbMax;    // xyz = AABB max, w = unused
+    uint drawIndex;  // index into the indirect draw command buffer
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
+// Culling parameters (uniform)
+layout(set = 0, binding = 1) uniform CullParams {
+    mat4 viewProj;
+    vec4 frustumPlanes[6];   // normal.xyz, distance in w
+    vec4 cameraPos;          // xyz = camera position, w = unused
+    uint objectCount;
+    uint enableHiZ;
+    float hiZWidth;
+    float hiZHeight;
+} params;
+
+// Object data SSBO (input)
+layout(std430, set = 0, binding = 0) readonly buffer ObjectBuffer {
+    ObjectData objects[];
+};
+
+// Visible index output SSBO (compacted list — kept for diagnostic readback)
+layout(std430, set = 0, binding = 2) writeonly buffer VisibleBuffer {
+    uint visibleIndices[];
+};
+
+// Atomic counter SSBO (visible count for diagnostics)
+layout(std430, set = 0, binding = 3) buffer CounterBuffer {
+    uint visibleCount;
+};
+
+// Indirect draw command buffer (read/write — zero instanceCount for culled draws)
+struct IndirectCommand {
+    uint indexCount;
+    uint instanceCount;
+    uint firstIndex;
+    int  vertexOffset;
+    uint firstInstance;
+};
+
+layout(std430, set = 0, binding = 4) buffer IndirectBuffer {
+    IndirectCommand commands[];
+};
+
+// Test bounding sphere against a single frustum plane.
+// Returns true if the sphere is OUTSIDE (culled by) the plane.
+bool isSphereOutsidePlane(vec3 center, float radius, vec4 plane) {
+    float dist = dot(plane.xyz, center) + plane.w;
+    return dist < -radius;
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= params.objectCount) return;
+
+    ObjectData obj = objects[gid];
+    vec3 center = obj.center.xyz;
+    float radius = obj.center.w;
+
+    // Skip degenerate objects (zero radius)
+    if (radius <= 0.0) return;
+
+    // Frustum culling: test against all 6 planes
+    bool culled = false;
+    for (int i = 0; i < 6; i++) {
+        if (isSphereOutsidePlane(center, radius, params.frustumPlanes[i])) {
+            culled = true;
+            break;
+        }
+    }
+
+    if (culled) {
+        // Zero instanceCount — draw produces zero fragments
+        commands[obj.drawIndex].instanceCount = 0;
+    } else {
+        // Visible — count for diagnostics
+        atomicAdd(visibleCount, 1);
+    }
+}

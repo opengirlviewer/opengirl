@@ -1,0 +1,41 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "../shaders/legacy_specular.glsl"
+#include "../shaders/pbr_tangent_frame.glsl"
+layout(local_size_x=1) in;
+layout(std430,binding=0) buffer Result {vec4 rows[16];} result;
+void main() {
+    vec4 tintGloss=vec4(.5,1,.25,128.0/255.0);
+    vec4 normal=vec4(.5,.5,1,.25),spec=vec4(.2,.4,.8,.75);
+    LegacySpecular m=legacySpecularInputs(tintGloss,64.0/255.0,vec3(1,1,1),normal,spec);
+    result.rows[0]=vec4(m.color,m.gloss); // .1,.4,.2,32/255
+    result.rows[1]=vec4(legacyDirectSpecular(m,4,1,1,1),m.environment); // RGB*32/255,48/255
+    result.rows[2]=vec4(legacyEnvironmentSpecular(m,vec3(.7,.2,.1),true),0);
+    result.rows[3]=vec4(legacyEnvironmentSpecular(m,vec3(1),false),0); // no ready environment
+    LegacySpecular pending=legacySpecularInputs(tintGloss,1,vec3(1,1,0),normal,spec);
+    result.rows[4]=vec4(pending.color,pending.gloss); // no fallback white
+    LegacySpecular swapped=legacySpecularInputs(tintGloss,64.0/255.0,vec3(1),spec,normal);
+    result.rows[5]=vec4(swapped.color,swapped.gloss); // deliberate channel/source swap negative
+    LegacySpecular neutral=legacySpecularInputs(tintGloss,1,vec3(1,0,1),normal,spec);
+    result.rows[6]=vec4(neutral.color,neutral.gloss); // missing normal -> scalar gloss
+    m.gloss=0;m.environment=0;
+    result.rows[7]=vec4(legacyDirectSpecular(m,4,1,1,1),0); // exact0
+    result.rows[8]=vec4(legacyEnvironmentSpecular(m,vec3(1),true),0); // exact0
+    vec3 N=vec3(0,0,2),T=vec3(2,0,1),B=vec3(0,-3,1);
+    pbrOrthonormalizeFrame(N,T,B);
+    result.rows[9]=vec4(N,dot(N,T));
+    result.rows[10]=vec4(T,dot(T,B));
+    result.rows[11]=vec4(B,dot(N,B));
+    // Extend the existing oracle: emission mask stays independent of lobe tag.
+    result.rows[12]=vec4(legacyEmissionMask(legacyEmissionTag(.125,0.0)),
+        legacyEmissionMask(legacyEmissionTag(.125,.25)),
+        legacyEmissionMask(legacyEmissionTag(.125,1.0)),
+        legacySpecularMaterial(legacyEmissionTag(.125,.5))?1.0:0.0);
+    result.rows[13]=vec4(legacyEmissionMask(legacyEmissionTag(0.0,0.0)),
+        legacyEmissionMask(legacyEmissionTag(0.0,.25)),
+        legacyEmissionMask(legacyEmissionTag(0.0,1.0)),
+        legacySpecularMaterial(legacyEmissionTag(0.0,.5))?1.0:0.0);
+    result.rows[14]=vec4(legacyEmissionMask(0.0),legacyEmissionMask(.125),
+        legacyEmissionMask(.5),legacyEmissionMask(1.0));
+    result.rows[15]=vec4(legacyEmissionTag(.125,.25),legacyEmissionTag(0.0,.25),0,0);
+}

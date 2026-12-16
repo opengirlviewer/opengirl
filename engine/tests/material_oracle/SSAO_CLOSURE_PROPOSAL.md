@@ -1,0 +1,46 @@
+# SSAO closure: implementation proposal held at fixed-capacity boundary
+
+This is a complete call/input/checker proposal and focused actual-helper capacity evidence. It is NOT an implemented SSAO provider. Native2896, diagnostic6df8, strictdfeb, baseline56 and lighting181 remain intact. No provider build/load/GPU/full retained evaluation was launched.
+
+## Concrete resource boundary
+Retained lighting181 has694 immutable object definitions (max generation694) and619 private prelude records. The fixed limits are1024 and640. All32 streams remain16384,192MiB; resource metadata501656, input242336, pipeline98304, captures268435456.
+
+Straight reuse of the actual helpers gives two independent failures:
+* A named scope spanning initNoiseTexture and initRenderPasses adds27 prelude records:2 scope endpoints,2 memory-type results,1 staging-memory binding,1 map,1 mapped-byte digest/upload,1 unmap,3*(begin+one barrier/copy+end+submit+queue-idle)=15,2*(render-pass dependency header+dependency)=4. 619+27=646. The actual helper verifies this count and rejects beyond640 without overwrite. Embedding the64 actual upload bytes in the upload record's unused payload avoids another entry; that payload extension is proposed, not implemented.
+* objectDescriptors creates a new immutable kind5 definition for EVERY actual write, even byte-identical values, and retires the preceding generation. Two new set allocations plus5writes*87frames need437 slots. Against694 retained definitions that is1131, excluding the two new pipeline definitions (1133 including them). Actual allocation/write helpers with model parent identities accept328 writes after694+2seeded slots, then reject in frame66. Retirement does not reclaim slots.
+
+The projection preserves the reached source path. It is not proof of a future runtime census or proof that every possible lossless encoding is impossible. It establishes that simply wiring existing helpers cannot fit the authorized fixed representation. No observations were dropped, no tables recycled, and no cap changed.
+
+Pipeline snapshots need not add prelude entries here: put the scope around noise+renderpass initialization only, end before pipeline creation. Existing inputCreatePipelines retains both full pipeline states in its128-entry fixed registry and emits them at actual use. Two pipelines add two registry entries and2*6active state rows; they are not recreated by recreateOnResize. Placing their snapshots in the prelude would add another20 entries (10each), not merely12, because these are entirely new pipelines.
+
+## Exact native wiring proposal
+Only ssao_system.cpp and private recorder support/checker changes; no settings/shader/render scheduling edits.
+- Use existing objectBeginPass/objectEndPass at both actual pass calls. Retain actual renderArea, typed clear array, contents and completed pair. Never infer execution from framebuffer creation.
+- inputCreatePipelines/inputDestroyPipeline and vkPipeline preserve pipeline result, creation origin/generation, effective depth/stencil/blend/write/sample/input assembly and shader hashes. Retain pre-Start states through Start. inputDestroyPipeline's existing active gap49 must remain explicit until a separately source-supported lifecycle observation is supplied; don't suppress it.
+- objectAllocateSets/objectDescriptors/vkBind at actual allocation, writes and binds. SSAO has3 sampled descriptors; blur2. Existing set-layout/pipeline-layout/sampler/image/view/renderpass/framebuffer wrappers remain. Hook objectDestroyPool at actual teardown; entry retirement precedes the one void call. No individual free/reset is reached in this source; no invented operations.
+- inputViewport/inputScissor/inputPush/inputDraw at both passes, exactly one original Vulkan call with unchanged arguments. Preserve unclassified set0 Scene markers: unused sceneDescSet is not a UBO binding.
+- Existing createShaderModule path already records actual shader bytes. Require ssao.frag,ssao_blur.frag,lighting.vert baseline artifacts by actual pipeline stage generation.
+- Scope5 proposed around initNoiseTexture+initRenderPasses (new private role, unchanged ABI). Existing VulkanContext wrappers provide memory type/binding, command begin/end, barriers/copy, submission and actual queue-idle result. Map/unmap use existing wrappers. After memcpy, capture mapped64bytes, range and digest before unmap. Upload record can carry length64 in data17 and bytes in data18..25, zero remainder; old roles keep their current zero fields. No regenerated-angle substitute.
+- Noise image is4x4 RGBA8_UNORM, one mip/layer,64bytes, separate from1x1 fallback and16x16BC7. Copy geometry, bufferOffset, full mapped source and image generation must match.
+- Resize preserves both descriptor sets and pipelines, recreates AO images/views/framebuffers. Every subsequent3+2write must bind the new actual generations; same-value writes still need an actual operation identity. Teardown must preserve entry-time retirement and parent invalidation. Failed operations must not fabricate retirement.
+
+## Checker proposal, no admission change yet
+Classify actual compiled shader family before testing positive Scene markers. SSAO/blur do not consume SceneUBO. Keep lighting's actual Scene/Light equality mandatory.
+- Explicit format9: R8_UNORM, one byte/block, COLOR1, identity view; normalized R, G/B absent and A default. No unknown-color fallback. Whole R8 overwrite requires actual R-write bit, shader scalar output, full effective coverage and all input/content/lifetime joins. Typed color clear is float input and only actual indexed/full-area clear can initialize; later draws may overwrite it.
+- Decode SSAO push as <3fI4f (32bytes), blur <4f (16bytes). Check finite relevant floats, positive extents/reciprocals, supported sampleCount4/8/16 and exact shader layout/range; do not reinterpret sampleCount as float. Follow actual shader branches, no inferred defaults.
+- SSAO input set0: binding0 depth,1normal,2noise. Bind actual descriptor type/layout/version, sampler and image aspect/range. Depth and normal must have current executed producers and supported barriers/dependencies. Noise must have actual64bytes, completed copy and transition before sampling.
+- Blur input set0: binding0 exact SSAO output,1depth. Require the actual preceding pass output, synchronization and no intervening discard/overwrite; execution occurrence order, not global recording order.
+- Lighting set1/binding4: preserve actual white initializer path for the real1x1 default only. R8 dynamic branch must join both passes. Propagate validated root sets through all actual inputs; keep root occurrence/geometry/Scene/Light/composite/depth/history gates unchanged.
+- Add exact SSAO shader coverage contracts only after full state/inputs; no blanket3vertices acceptance. Active descriptor writes must be checked at submission/lifetime scope; never reuse a version across a later write without evidence of that operation and value.
+- Early bounded diagnostics name missing pass/pipeline/noise/upload/layout/descriptor generation/capture/root. Missing native records remain unavailable; old lighting181 stays rejected.
+
+## Per-thread/emission proposal
+Active recording adds per reached pair:2completed pass records,2pipeline binds,2descriptor-use+2raw binds+2unclassified Scene uses,8viewport/scissor/push/draw rows, and10descriptor-definition/retirement rows after first frame =28rows/frame. First frame has5fewer retirements; first pipeline use adds12state rows;2new allocation and2pipeline definitions are separate. 87-frame body projection is2443rows before initialization export/other first-use definitions. This is a source projection, not runtime fit; retain actual per-OS-thread high-water/overflow.
+Noise adds3private command generations, taking retained55 to58/64. Scope role/header/checker changes must be versioned explicitly. Current allocation totals are unchanged because the proposal is not installed. Exact compiled helpers still report prelude251944/object249712/resource501656.
+
+## Focused evidence and qualification
+16actual-helper controls pass. The first attempt's model set-layout header used binding0 instead of the real header sentinel~0; it failed before validating descriptor exhaustion. Corrected model matches resourceCreateSetLayout and asserts successful allocations first. Both attempts/source/output preserved. The final helper uses real prelude/immutable-object/allocation/descriptor functions with fake Vulkan and model parents, not the real renderer or content acceptance.
+Full one-call/push/noise/content/lifetime/negative chain controls are specified above but not yet executed because a fitting recorder representation is unresolved.
+
+## Decision needed
+Choose a bounded lossless representation change for repeated descriptor operations and prelude events, or explicitly revise the corresponding resource limits. An encoding change must retain every actual write/command/result/origin and distinguish value identity from operation identity, with no generation resurrection, recycling or filtering. No capacity increase or semantic shortcut has been applied. After that decision, finish the hooks/checker and affected-object provider under the existing build limits; do not release a predictably over-capacity component.

@@ -1,0 +1,75 @@
+#version 450
+
+layout(local_size_x = 64) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer ReferenceVertexBuffer {
+    uint words[];
+} referenceVertices;
+layout(std430, set = 0, binding = 1) readonly buffer PreSkinnedVertexBuffer {
+    uint words[];
+} preSkinnedVertices;
+layout(std430, set = 0, binding = 2) buffer OracleResultBuffer {
+    uint mismatchCount;
+    uint negctlMismatchCount;
+    uint firstClaimed;
+    uint negctlFirstClaimed;
+    uint firstJob;
+    uint firstVertex;
+    uint firstField;
+    uint firstExpectedBits;
+    uint firstActualBits;
+    uint negctlFirstJob;
+    uint negctlFirstVertex;
+    uint negctlFirstField;
+    uint negctlFirstExpectedBits;
+    uint negctlFirstActualBits;
+} result;
+
+layout(push_constant) uniform PushConstants {
+    uint referenceWordBase;
+    uint preSkinnedWordBase;
+    uint vertexCount;
+    uint job;
+    uint negctlActive;
+} pc;
+
+void recordMismatch(uint vertex, uint field, uint expectedBits, uint actualBits) {
+    if (pc.negctlActive == 0u) {
+        atomicAdd(result.mismatchCount, 1u);
+        if (atomicCompSwap(result.firstClaimed, 0u, 1u) == 0u) {
+            result.firstJob = pc.job;
+            result.firstVertex = vertex;
+            result.firstField = field;
+            result.firstExpectedBits = expectedBits;
+            result.firstActualBits = actualBits;
+        }
+    } else {
+        // NEGCTL has its own count and record so the ordinary cumulative result
+        // remains uncontaminated while still proving exactly one mismatch fires.
+        atomicAdd(result.negctlMismatchCount, 1u);
+        if (atomicCompSwap(result.negctlFirstClaimed, 0u, 1u) == 0u) {
+            result.negctlFirstJob = pc.job;
+            result.negctlFirstVertex = vertex;
+            result.negctlFirstField = field;
+            result.negctlFirstExpectedBits = expectedBits;
+            result.negctlFirstActualBits = actualBits;
+        }
+    }
+}
+
+void main() {
+    uint vertex = gl_GlobalInvocationID.x;
+    if (vertex >= pc.vertexCount) {
+        return;
+    }
+
+    uint referenceBase = pc.referenceWordBase + vertex * 13u;
+    uint actualBase = pc.preSkinnedWordBase + vertex * 13u;
+    for (uint field = 0u; field < 13u; ++field) {
+        uint expectedBits = referenceVertices.words[referenceBase + field];
+        uint actualBits = preSkinnedVertices.words[actualBase + field];
+        if (expectedBits != actualBits) {
+            recordMismatch(vertex, field, expectedBits, actualBits);
+        }
+    }
+}

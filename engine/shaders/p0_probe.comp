@@ -1,0 +1,93 @@
+#version 450
+
+// ============================================================================
+// [P0-DISPATCH] synthetic eval+solve headroom probe
+// (morphism-P0, _DEFORMATION_MORPHISM_DESIGN_2026-07-06.md §8 / §3 S2g-ES)
+// ============================================================================
+//
+// Approximates the S1e fused anim eval+solve workload as a GPU compute dispatch
+// to measure whether the GPU can absorb the deformation operator ALONGSIDE raster
+// (§3: "eval+solve as compute"). One invocation per joint; 64 avatars * 159 joints
+// = 10176 invocations. It is a shaped STAND-IN, NOT the real bit-exact solver — the
+// point is to size the ALU + memory-traffic envelope, not to produce a usable pose.
+//
+// Per-invocation workload, mirroring the real operator's shape:
+//   * curve-sample: read 8 synthetic keyframe float4s from an SSBO (the decoded
+//     keyframe blob reads animEvalRotation/animEvalPosition do),
+//   * ~2 nlerp-shaped blend ops (dot -> shortest-path flip -> mix -> normalize),
+//     matching animNlerp (anim_solve.cpp:433),
+//   * a 4-level parent-chain of 4x4 matrix multiplies, approximating the hierarchy
+//     solve DEPTH (animSolveWorldMats' forward parent walk; real depth <= 159 bones
+//     but chain depth ~4-6, and 50-wide avatar parallelism saturates regardless),
+//   * write one 4x4 matrix to an output SSBO (the palette entry Phase C would push).
+//
+// GATE INTERPRETATION (§8 P0): dispatchMs << 1 ms on a dGPU (<< 2 ms on an iGPU)
+// => the GPU absorbs eval+solve next to the raster pass => S2g-ES is viable; the
+// per-frame CPU cost can collapse to feeding playback state instead of solving and
+// transporting palettes. A dispatch that is NOT << the budget refutes S2g-ES on
+// that hardware (keep the S1e C++/threading endpoint; §5 falsifier).
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer KeyframeBuf {
+    vec4 keyframes[];   // 10176 * 8 synthetic keyframe float4s
+};
+layout(std430, binding = 1) writeonly buffer OutBuf {
+    mat4 palette[];     // 10176 mat4 — synthetic palette output
+};
+
+const uint kJoints = 159u;
+const uint kTotal  = 64u * 159u;   // 10176
+
+// quaternion (packed xyzw) -> column-major rotation mat4. Mirrors the quat->matrix
+// expansion in animSolveWorldMats (x2/y2/z2, xx/xy/... products).
+mat4 quatToMat(vec4 q) {
+    float x = q.x, y = q.y, z = q.z, w = q.w;
+    float x2 = x + x, y2 = y + y, z2 = z + z;
+    float xx = x * x2, xy = x * y2, xz = x * z2;
+    float yy = y * y2, yz = y * z2, zz = z * z2;
+    float wx = w * x2, wy = w * y2, wz = w * z2;
+    return mat4(
+        1.0 - yy - zz,  xy + wz,        xz - wy,        0.0,
+        xy - wz,        1.0 - xx - zz,  yz + wx,        0.0,
+        xz + wy,        yz - wx,        1.0 - xx - yy,  0.0,
+        0.0,            0.0,            0.0,            1.0);
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= kTotal) return;
+    uint base = idx * 8u;
+
+    // --- curve-sample: pull 8 keyframe float4s (the SSBO read the solver does) ---
+    vec4 k0 = keyframes[base + 0u];
+    vec4 k1 = keyframes[base + 1u];
+    vec4 k2 = keyframes[base + 2u];
+    vec4 k3 = keyframes[base + 3u];
+    vec4 k4 = keyframes[base + 4u];
+    vec4 k5 = keyframes[base + 5u];
+    vec4 k6 = keyframes[base + 6u];
+    vec4 k7 = keyframes[base + 7u];
+
+    // --- nlerp-shaped blend op #1: k0 -> k1 (dot, shortest-path flip, mix, normalize) ---
+    float d1 = dot(k0, k1);
+    vec4  b1 = mix(k0, (d1 < 0.0 ? -k1 : k1), clamp(k4.x, 0.0, 1.0));
+    b1 = normalize(b1);
+    // --- nlerp-shaped blend op #2: b1 -> k2 ---
+    float d2 = dot(b1, k2);
+    vec4  b2 = mix(b1, (d2 < 0.0 ? -k2 : k2), clamp(k4.y, 0.0, 1.0));
+    b2 = normalize(b2);
+
+    // --- local transform: rotation from the blended quat + translation from k5 ---
+    mat4 local = quatToMat(b2);
+    local[3] = vec4(k5.xyz, 1.0);
+
+    // --- 4-level parent chain: 4 chained 4x4 mults (hierarchy solve depth) ---
+    mat4 p0 = quatToMat(normalize(k3)); p0[3] = vec4(k6.xyz, 1.0);
+    mat4 p1 = quatToMat(normalize(k4)); p1[3] = vec4(k7.xyz, 1.0);
+    mat4 p2 = quatToMat(normalize(k5));
+    mat4 p3 = quatToMat(normalize(k6));
+    mat4 world = p3 * p2 * p1 * p0 * local;
+
+    palette[idx] = world;
+}

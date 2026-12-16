@@ -1,0 +1,114 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://opengirl.invalid/schemas/m31/m31-verdict-v1.schema.json",
+  "title": "M31 gate verdict v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "mode",
+    "result",
+    "failure_class",
+    "build",
+    "checks",
+    "failures",
+    "evidence_index"
+  ],
+  "properties": {
+    "schema": { "const": "m31-verdict/v1" },
+    "mode": { "enum": ["advisory", "required"] },
+    "result": { "enum": ["PASS", "FAIL"] },
+    "failure_class": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "enum": [
+            "BUILD",
+            "HARNESS_PREREQ",
+            "PROVENANCE",
+            "REGISTRY_COVERAGE",
+            "REGISTRY_BEHAVIOR",
+            "PANEL_MANIFEST",
+            "PANEL_ENVIRONMENT",
+            "PANEL_LIFECYCLE",
+            "ATTACH_INVENTORY_STUCK",
+            "ATTACH_NOT_COMMITTED",
+            "HUD_VANISHED",
+            "SELF_PRESENCE_PREREQ",
+            "PRESENCE_TAIL",
+            "TP_SPLASH_ABSENT",
+            "TP_SPLASH_EARLY_CLOSE",
+            "TP_SPLASH_PROGRESS",
+            "TP_SPLASH_STUCK",
+            "AUDIO_CONFIG",
+            "AUDIO_STREAM",
+            "AUDIO_SILENT",
+            "AUDIO_RESPAWN",
+            "OBJECT_ID",
+            "TIMEOUT_OR_CRASH"
+          ]
+        }
+      ]
+    },
+    "build": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "git_sha",
+        "branch",
+        "exe_sha256",
+        "dll_sha256",
+        "fixture_lock_sha256"
+      ],
+      "properties": {
+        "git_sha": { "type": "string", "minLength": 1 },
+        "branch": { "type": "string", "minLength": 1 },
+        "exe_sha256": { "type": "string", "minLength": 1 },
+        "dll_sha256": { "type": "string", "minLength": 1 },
+        "fixture_lock_sha256": { "type": "string", "minLength": 1 }
+      }
+    },
+    "checks": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "result", "reason", "evidence"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "result": { "enum": ["PASS", "FAIL"] },
+          "reason": { "type": "string" },
+          "evidence": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "minLength": 1 }
+          }
+        }
+      }
+    },
+    "failures": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "uniqueItems": true
+    },
+    "evidence_index": { "type": "string", "minLength": 1 }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "result": { "const": "PASS" } } },
+      "then": {
+        "properties": {
+          "failure_class": { "type": "null" },
+          "failures": { "maxItems": 0 }
+        }
+      },
+      "else": {
+        "properties": {
+          "failure_class": { "type": "string" },
+          "failures": { "minItems": 1 }
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,13 @@
+#version 450
+layout(local_size_x = 64) in;
+layout(std430, set=0, binding=0) readonly buffer JointBuffer { mat4 joints[]; } palette;
+layout(std430, set=0, binding=1) readonly buffer InvBindBuffer { mat4 mats[]; } invBind;
+layout(std430, set=0, binding=2) readonly buffer PairBuffer { uvec4 pairs[]; } plan;
+layout(std430, set=0, binding=3) writeonly buffer CombinedBuffer { mat4 mats[]; } combined;
+void main() {
+    uvec4 p = plan.pairs[gl_WorkGroupID.x];
+    for (uint j = gl_LocalInvocationID.x; j < p.w; j += 64u) {
+        mat4 m = palette.joints[p.x+j] * invBind.mats[p.y+j];
+        combined.mats[p.z+j] = m;
+    }
+}

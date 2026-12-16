@@ -1,0 +1,5 @@
+# Explicit irradiance mip selection
+
+The sixteen receiving-volume branches can diverge within a fragment quad. Their irradiance cubes have exactly one mip. Use explicit textureLod(...,0) for all sixteen local choices and sky fallback, rather than depending on implicit derivatives inside those branches. Prefiltered selection already uses explicit roughness LOD. This changes neither the descriptor layout nor authored radiance.
+
+Focused source/compiled controls in reflection977-lod-controls-20260909 compile and validate both actual lighting/forward fragments using the full-build shader flags. Their sampledIrradiance functions each contain seventeen OpImageSampleExplicitLod instructions and no implicit sample; array stride remains32, count16, and no dynamic descriptor-indexing capability is introduced. The current native743b DLL6438c267 is engine-identical for this shader-only successor. Original compiled shaders and native DATA packet remain preserved. Fresh runtime selection must bind these two replacement SPVs plus the unchanged54 full-build shaders. No GPU result is implied by this source-definedness correction.

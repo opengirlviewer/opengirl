@@ -1,0 +1,10 @@
+# Runtime DLLs a source build needs to run. tools/fetch_runtime_dlls.ps1 reads this file.
+# Written by fetch_runtime_dlls.ps1 -MakeList from the release zip; do not edit by hand.
+release_url https://github.com/Yeuph/babygirlviewer.com/releases/download/runtime-dlls-r1/runtime-dlls-r1.zip
+zip_sha256 d79975adc518a388833d3b1f1611b7d5fd0d7e60b303fd04243b657a75093935
+15803c5e538b4f4e04a389ca67269d2391075944eb98ff1d4036fb2e73debb5a  libc++.dll
+12bc032183350643c3d6abfe823ff416ac721463afb48dec71a6e37844a7432a  libgcc_s_seh-1.dll
+f6032ea15cae6e61ff5647f4375dd41ecf9a4a971798ca23b69811cd2ca3a52d  libmpg123-0.dll
+2712bd6d005bf9d930da60da6ae3d42cb10b754d96eda8b4d1fe3582d174392a  libunwind.dll
+0c992065adecc9e0faa0bd9532f822e65ea20a51dd35cc976093a6aa017a94df  libwinpthread-1.dll
+ffc8e6de52ac7256ce01ddf4244367647620adc95952b42da95a3122debd394d  openjp2.dll

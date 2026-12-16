@@ -1,0 +1,620 @@
+{
+  "schema": "babysuite.menu.v1",
+  "title": "OpenSuite",
+  "theme_picker": {
+    "id": "theme",
+    "label": "Theme",
+    "placement": "top_bar_after_title",
+    "default": "pastel",
+    "remember": {
+      "file": "${suiteRoot}/.suite/settings.json",
+      "key": "theme"
+    },
+    "options": [
+      {
+        "id": "pastel",
+        "label": "CaliGirl"
+      },
+      {
+        "id": "cottage",
+        "label": "CottageGirl"
+      },
+      {
+        "id": "goth",
+        "label": "GothGirl"
+      }
+    ],
+    "selected_style": "viewer_tab_selected"
+  },
+  "start_here": {
+    "id": "start_here",
+    "label": "New here? Ask Claude",
+    "line": "Claude welcomes you, asks what you'd like to change or learn, and does it with you, step by step.",
+    "placement": "top_bar_centre",
+    "presses": "claude",
+    "command": "start-here",
+    "press_ms": 180,
+    "when_claude_open": {
+      "focus": "the Claude Code window the Suite opened",
+      "clipboard": "/start-here",
+      "toast": "Claude Code is already open: paste (Ctrl+V) and press Enter to start the welcome."
+    },
+    "after_docked_terminal": "type /start-here + Enter into the running session"
+  },
+  "persona": {
+    "placement": "left_column_top",
+    "art": {
+      "pastel": "art/persona_pastel.jpg",
+      "goth": "art/persona_goth.jpg",
+      "cottage": "art/persona_cottage.jpg"
+    },
+    "caption_lines": [
+      "Record, replay and test OpenGirl,",
+      "with Claude as your pair programmer."
+    ],
+    "caption_bold": [
+      "Claude"
+    ]
+  },
+  "hero": [
+    "record",
+    "replay",
+    "qc",
+    "play_pinned"
+  ],
+  "honest_line": "Dev build, Record, Replay and Run tests run directly. Every other button opens Claude Code in the terminal below and runs a ready-made Suite command you can watch (AGENTS.md says what each one does).",
+  "sections": [
+    {
+      "title": "Terminal",
+      "placement": "under_art",
+      "toggles": [
+        {
+          "id": "remote_control",
+          "label": "Remote Control",
+          "line": "Continue this Claude Code session from the Claude app on your phone or a browser.",
+          "default": true,
+          "row": "claude",
+          "row_note_on": "Remote Control on"
+        }
+      ],
+      "rows": [
+        {
+          "id": "claude",
+          "label": "Open Claude Code",
+          "line": "Your own Claude Code, in this Suite folder, with the Suite tools connected.",
+          "state": "live",
+          "gates": [
+            "claude_on_path"
+          ],
+          "greyed_text": "Install Claude Code first: in PowerShell run  irm https://claude.ai/install.ps1 | iex",
+          "action": {
+            "script": "tools/open_claude_code.ps1",
+            "args": [
+              "-WinRect",
+              "${winRect}",
+              "-ReserveBottom",
+              "${reserveBottom}",
+              "-FromMenu"
+            ],
+            "console": true
+          },
+          "style": "primary_big",
+          "glyph": {
+            "pastel": "chevron+heart",
+            "goth": "chevron+bat",
+            "cottage": "chevron+daisy",
+            "drawing": "glyph_<theme>.svg"
+          },
+          "when_gate_false": {
+            "gate": "claude_on_path",
+            "label": "Install Claude Code",
+            "line": "Runs Anthropic's own installer in a window you can watch, then starts Claude Code. Needs a paid Claude plan or an Anthropic Console account.",
+            "action": {
+              "script": "tools/install_claude_code.ps1",
+              "args": [
+                "-WinRect",
+                "${winRect}",
+                "-ReserveBottom",
+                "${reserveBottom}"
+              ],
+              "console": true
+            }
+          }
+        }
+      ]
+    },
+    {
+      "title": "Development build",
+      "rows": [
+        {
+          "id": "play_pinned",
+          "label": "Run OpenGirl development build",
+          "line": "Dev use only, not for everyday play. To play OpenGirl, get it from opengirlviewer.com.",
+          "button": "Run",
+          "state": "live",
+          "gates": [
+            "runtime_ok"
+          ],
+          "action": {
+            "script": "tools/play.ps1",
+            "args": [
+              "-Which",
+              "pinned",
+                "-FromMenu"
+            ],
+            "console": true
+          },
+          "minimise_while_running": true,
+          "greyed_text": "The pinned OpenGirl isn't downloaded yet: the Suite console says why (the lock file, or the download)."
+        },
+        {
+          "id": "play_workspace",
+          "label": "Run my build",
+          "line": "Start the OpenGirl you built from your own checkout. Dev use only.",
+          "button": "Run my build",
+          "on_card": "play_pinned",
+          "hide_when_greyed": true,
+          "state": "live",
+          "gates": [
+            "workspace_built"
+          ],
+          "greyed_text": "Build your checkout first (Run tests builds it).",
+          "action": {
+            "script": "tools/play.ps1",
+            "args": [
+              "-Which",
+              "workspace",
+              "-FromMenu"
+            ],
+            "console": true
+          },
+          "minimise_while_running": true
+        }
+      ]
+    },
+    {
+      "title": "Capture and replay",
+      "rows": [
+        {
+          "id": "record",
+          "label": "Record a session",
+          "line": "Relaunch OpenGirl with the recorder on; you log in yourself. Privacy filter on.",
+          "state": "live",
+          "gates": [
+            "runtime_ok",
+            "record_platform_ok",
+            "record_supported"
+          ],
+          "greyed_text": "Recording arrives in a coming update (ask Claude for now).",
+          "action": {
+            "script": "tools/record.ps1",
+            "args": [
+              "-Exe",
+              "${runtimeExe}"
+            ],
+            "console": true
+          },
+          "output_dir": "${suiteRoot}/captures",
+          "summary_glob": "*.nrpcap",
+          "minimise_while_running": true,
+          "exit_codes": {
+            "0": "Recording finished.",
+            "3": "Not started (see the window for why).",
+            "5": "Not started: nobody pressed Yes on this PC."
+          },
+          "greyed_text_by_gate": {
+            "record_platform_ok": "Recording isn't supported on Linux yet.",
+            "runtime_ok": "Needs the pinned OpenGirl, which isn't downloaded yet: the Suite console says why."
+          }
+        },
+        {
+          "id": "replay",
+          "label": "Replay a capture",
+          "line": "Play a recording offline: no login, no network; logs and frame timings saved.",
+          "state": "live",
+          "gates": [
+            "runtime_ok"
+          ],
+          "action": {
+            "script": "tools/replay.ps1",
+            "args": [
+              "-Capture",
+              "${picked}",
+              "-Exe",
+              "${runtimeExe}"
+            ],
+            "console": true,
+            "pick": {
+              "kind": "file",
+              "filter": "*.nrpcap",
+              "start_dir": "${suiteRoot}/captures"
+            },
+            "options": [
+              {
+                "label": "Same frame every run",
+                "args": [
+                  "-FrameTarget",
+                  "1500",
+                  "-PauseAtEof",
+                  "-TimeoutSec",
+                  "300"
+                ]
+              }
+            ]
+          },
+          "output_dir": "${suiteRoot}/runs/replay",
+          "summary_glob": "*/replay_summary.txt",
+          "exit_codes": {
+            "0": "reached the end",
+            "1": "stopped early",
+            "2": "VOID: it tried the network",
+            "3": "refused (see the console)"
+          },
+          "minimise_while_running": true,
+          "greyed_text": "Needs the pinned OpenGirl, which isn't downloaded yet: the Suite console says why."
+        },
+        {
+          "id": "inspect",
+          "label": "Inspect a capture",
+          "line": "Claude summarises a recording: messages, sizes, format check.",
+          "state": "live",
+          "kind": "claude",
+          "command": "/inspect-capture",
+          "gates": [
+            "claude_on_path"
+          ],
+          "greyed_text": "Needs Claude Code: press Install Claude Code first.",
+          "action": {
+            "script": "tools/open_claude_code.ps1",
+            "args": [
+              "-WinRect",
+              "${winRect}",
+              "-ReserveBottom",
+              "${reserveBottom}",
+              "-Command",
+              "inspect-capture",
+              "-FromMenu"
+            ],
+            "console": true
+          }
+        },
+        {
+          "id": "decode",
+          "label": "Decode objects in a capture",
+          "line": "Claude lists the objects, texture animations and lights in a recording.",
+          "state": "live",
+          "kind": "claude",
+          "command": "/decode-capture",
+          "gates": [
+            "claude_on_path"
+          ],
+          "greyed_text": "Needs Claude Code: press Install Claude Code first.",
+          "action": {
+            "script": "tools/open_claude_code.ps1",
+            "args": [
+              "-WinRect",
+              "${winRect}",
+              "-ReserveBottom",
+              "${reserveBottom}",
+              "-Command",
+              "decode-capture",
+              "-FromMenu"
+            ],
+            "console": true
+          }
+        },
+        {
+          "id": "avatar_audit",
+          "label": "Avatar delivery audit",
+          "line": "Claude checks which avatars and meshes a recording actually delivered.",
+          "state": "live",
+          "kind": "claude",
+          "command": "/avatar-audit",
+          "gates": [
+            "claude_on_path"
+          ],
+          "greyed_text": "Needs Claude Code: press Install Claude Code first.",
+          "action": {
+            "script": "tools/open_claude_code.ps1",
+            "args": [
+              "-WinRect",
+              "${winRect}",
+              "-ReserveBottom",
+              "${reserveBottom}",
+              "-Command",
+              "avatar-audit",
+              "-FromMenu"
+            ],
+            "console": true
+          }
+        },
+        {
+          "id": "synth",
+          "label": "Make a test capture",
+          "line": "Claude builds a small synthetic recording for testing the readers.",
+          "state": "live",
+          "kind": "claude",
+          "command": "/make-test-capture",
+          "gates": [
+            "claude_on_path"
+          ],
+          "greyed_text": "Needs Claude Code: press Install Claude Code first.",
+          "action": {
+            "script": "tools/open_claude_code.ps1",
+            "args": [
+              "-WinRect",
+              "${winRect}",
+              "-ReserveBottom",
+              "${reserveBottom}",
+              "-Command",
+              "make-test-capture",
+              "-FromMenu"
+            ],
+            "console": true
+          }
+        }
+      ]
+    },
+    {
+      "title": "Test and measure",
+      "rows": [
+        {
+          "id": "qc",
+          "label": "Run tests",
+          "line": "Run the test gate on this machine: ~715 properties. With your own checkout and its toolchain, every suite.",
+          "state": "live",
+          "gates": [
+            "qc_ready"
+          ],
+          "greyed_text": "Install the toolchain first (see AGENTS.md in your OpenGirl checkout).",
+          "action": {
+            "script": "tools/run_tests.ps1",
+            "args": [],
+            "console": true
+          },
+          "output_dir": "${suiteRoot}/runs/tests",
+          "summary_glob": "*/qc_summary.txt",
+          "exit_codes": {
+            "0": "PASS",
+            "1": "FAIL",
+            "2": "INCOMPLETE",
+            "3": "setup problem (see the console)",
+            "4": "another measurement holds this machine"
+          }
+        },
+        {
+          "id": "selftests",
+          "label": "Selftests",
+          "line": "Claude runs every subsystem selftest, each with its must-fail control.",
+          "state": "live",
+          "kind": "claude",
+          "command": "/selftests",
+          "gates": [
+            "claude_on_path"
+          ],
+          "greyed_text": "Needs Claude Code: press Install Claude Code first.",
+          "action": {
+            "script": "tools/open_claude_code.ps1",
+            "args": [
+              "-WinRect",
+              "${winRect}",
+              "-ReserveBottom",
+              "${reserveBottom}",
+              "-Command",
+              "selftests",
+              "-FromMenu"
+            ],
+            "console": true
+          }
+        },
+        {
+          "id": "spikes",
+          "label": "Slow-frame anatomy",
+          "line": "Claude breaks every slow frame of a replay into its phases.",
+          "state": "live",
+          "kind": "claude",
+          "command": "/slow-frames",
+          "gates": [
+            "claude_on_path"
+          ],
+          "greyed_text": "Needs Claude Code: press Install Claude Code first.",
+          "action": {
+            "script": "tools/open_claude_code.ps1",
+            "args": [
+              "-WinRect",
+              "${winRect}",
+              "-ReserveBottom",
+              "${reserveBottom}",
+              "-Command",
+              "slow-frames",
+              "-FromMenu"
+            ],
+            "console": true
+          }
+        },
+        {
+          "id": "renderdoc",
+          "label": "Frame captures (RenderDoc)",
+          "line": "Claude pulls textures and material bytes out of a RenderDoc capture.",
+          "state": "live",
+          "kind": "claude",
+          "command": "/frame-capture",
+          "gates": [
+            "claude_on_path"
+          ],
+          "greyed_text": "Needs Claude Code: press Install Claude Code first.",
+          "action": {
+            "script": "tools/open_claude_code.ps1",
+            "args": [
+              "-WinRect",
+              "${winRect}",
+              "-ReserveBottom",
+              "${reserveBottom}",
+              "-Command",
+              "frame-capture",
+              "-FromMenu"
+            ],
+            "console": true
+          }
+        },
+        {
+          "id": "checkers",
+          "label": "Material and skeleton checkers",
+          "line": "Claude checks material tables and joint traces against their oracles.",
+          "state": "live",
+          "kind": "claude",
+          "command": "/check-materials",
+          "gates": [
+            "claude_on_path"
+          ],
+          "greyed_text": "Needs Claude Code: press Install Claude Code first.",
+          "action": {
+            "script": "tools/open_claude_code.ps1",
+            "args": [
+              "-WinRect",
+              "${winRect}",
+              "-ReserveBottom",
+              "${reserveBottom}",
+              "-Command",
+              "check-materials",
+              "-FromMenu"
+            ],
+            "console": true
+          }
+        }
+      ]
+    },
+    {
+      "title": "Your repo",
+      "rows": [
+        {
+          "id": "connect",
+          "label": "Connect your fork",
+          "line": "Claude points your checkout at your own GitHub fork, with your own login.",
+          "state": "live",
+          "kind": "claude",
+          "command": "/connect-fork",
+          "gates": [
+            "claude_on_path"
+          ],
+          "greyed_text": "Needs Claude Code: press Install Claude Code first.",
+          "action": {
+            "script": "tools/open_claude_code.ps1",
+            "args": [
+              "-WinRect",
+              "${winRect}",
+              "-ReserveBottom",
+              "${reserveBottom}",
+              "-Command",
+              "connect-fork",
+              "-FromMenu"
+            ],
+            "console": true
+          }
+        },
+        {
+          "id": "pull",
+          "label": "Pull",
+          "line": "Claude brings in the latest OpenGirl and tells you what changed.",
+          "state": "live",
+          "kind": "claude",
+          "command": "/pull-latest",
+          "gates": [
+            "claude_on_path"
+          ],
+          "greyed_text": "Needs Claude Code: press Install Claude Code first.",
+          "action": {
+            "script": "tools/open_claude_code.ps1",
+            "args": [
+              "-WinRect",
+              "${winRect}",
+              "-ReserveBottom",
+              "${reserveBottom}",
+              "-Command",
+              "pull-latest",
+              "-FromMenu"
+            ],
+            "console": true
+          }
+        },
+        {
+          "id": "branch",
+          "label": "New branch",
+          "line": "Claude starts a branch for your change.",
+          "state": "live",
+          "kind": "claude",
+          "command": "/new-branch",
+          "gates": [
+            "claude_on_path"
+          ],
+          "greyed_text": "Needs Claude Code: press Install Claude Code first.",
+          "action": {
+            "script": "tools/open_claude_code.ps1",
+            "args": [
+              "-WinRect",
+              "${winRect}",
+              "-ReserveBottom",
+              "${reserveBottom}",
+              "-Command",
+              "new-branch",
+              "-FromMenu"
+            ],
+            "console": true
+          }
+        },
+        {
+          "id": "push_pr",
+          "label": "Push and open a pull request",
+          "line": "Claude sends your branch to your fork and opens a pull request, with your own login.",
+          "state": "live",
+          "kind": "claude",
+          "command": "/push-pr",
+          "gates": [
+            "claude_on_path"
+          ],
+          "greyed_text": "Needs Claude Code: press Install Claude Code first.",
+          "action": {
+            "script": "tools/open_claude_code.ps1",
+            "args": [
+              "-WinRect",
+              "${winRect}",
+              "-ReserveBottom",
+              "${reserveBottom}",
+              "-Command",
+              "push-pr",
+              "-FromMenu"
+            ],
+            "console": true
+          }
+        },
+        {
+          "id": "open_problems",
+          "label": "Open problems and reports",
+          "line": "Claude lists what the project wants help with, or fills in a bug report for you to submit.",
+          "state": "live",
+          "kind": "claude",
+          "command": "/open-problems",
+          "gates": [
+            "claude_on_path"
+          ],
+          "greyed_text": "Needs Claude Code: press Install Claude Code first.",
+          "action": {
+            "script": "tools/open_claude_code.ps1",
+            "args": [
+              "-WinRect",
+              "${winRect}",
+              "-ReserveBottom",
+              "${reserveBottom}",
+              "-Command",
+              "open-problems",
+              "-FromMenu"
+            ],
+            "console": true
+          }
+        }
+      ]
+    }
+  ],
+  "default_greyed_text": "Needs Claude Code: press Install Claude Code first.",
+  "revision": "r23 (12-15): the rows that start a script with no window of its own (Claude rows, Run) now say console true and pass -FromMenu; the script hides that console at once. The menu cannot start a console-less script (it exits 0 and runs nothing). r22 (12-15): the Suite's tool server is renamed to opensuite (the menu schema id stays), no menu change. r21 (12-15): two row texts lose the codename (the dev build's greyed text says 'the lock file', 'Run my build' says 'your own checkout'); Claude Code now runs in the docked terminal in the bottom strip (tools/dock_terminal.ps1), no menu change. r20 (12-14): the pink persona is CaliGirl (Yeuph 22:16Z): theme label 'CaliGirl' (id pastel unchanged); the title is 'OpenSuite' (Suite in the title colour); the viewer is still OpenGirl. r19 (12-14): the product name is OpenGirl: title 'OpenGirl Suite', theme label 'OpenGirl' (id pastel unchanged), row text, players get OpenGirl from opengirlviewer.com; the babygirl folder, babygirl.lock and the schema id stay. r18 (12-13): r16: the Play rows become the development build: 'Run Babygirl development build', dev use only, not for everyday play; players get Babygirl from babygirlviewer.com. Row key 'button' = the card's button word. r17: top-level 'persona' (art per theme + caption) and 'hero' (the 4 cards, in order); play_workspace rides the dev-build card as a second button (on_card), hidden until its gate is true. r18: greyed texts that name the missing pinned build (development build, Record, Replay); Run tests' greyed text names the checkout's AGENTS.md (the checkout may be the clone the Suite sits in); 'Open problems and reports' row under Your repo (/open-problems lists open-problem issues from GitHub's public list and builds a prefilled issue link the person submits; it never posts); the Remote Control line names where it really works (the Claude app on a phone, or a browser). Look unchanged."
+}

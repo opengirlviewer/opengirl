@@ -1,0 +1,27 @@
+<llsd>
+  <map>
+    <key>success</key><boolean>true</boolean>
+    <key>environment</key>
+    <map>
+      <key>parcel_id</key><integer>37</integer>
+      <key>region_id</key><uuid>aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee</uuid>
+      <key>sky</key>
+      <map>
+        <key>name</key><string>Parcel Sky</string>
+        <key>type</key><string>sky</string>
+        <key>sun_rotation</key>
+        <array><real>0</real><real>-0.7071068</real><real>0</real><real>0.7071068</real></array>
+        <key>sun_scale</key><real>6.5</real>
+        <key>moon_scale</key><real>2.25</real>
+        <key>moon_brightness</key><real>1.75</real>
+        <key>sun_id</key><uuid>11111111-aaaa-bbbb-cccc-000000000001</uuid>
+        <key>moon_id</key><uuid>22222222-aaaa-bbbb-cccc-000000000002</uuid>
+        <key>cloud_id</key><uuid>33333333-aaaa-bbbb-cccc-000000000003</uuid>
+        <key>bloom_id</key><uuid>44444444-aaaa-bbbb-cccc-000000000004</uuid>
+        <key>halo_id</key><uuid>55555555-aaaa-bbbb-cccc-000000000005</uuid>
+      </map>
+      <key>water</key>
+      <map><key>name</key><string>Parcel Water</string><key>type</key><string>water</string></map>
+    </map>
+  </map>
+</llsd>

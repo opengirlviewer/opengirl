@@ -1,0 +1,6 @@
+name,direct_r,direct_g,direct_b,ambient_r,ambient_g,ambient_b,emissive_r,emissive_g,emissive_b,expected_r,expected_g,expected_b
+zero_dark,0,0,0,0,0,0,0,0,0,0,0,0
+below_knee,0.1,0.2,0.3,0.05,0.04,0.03,0.2,0.4,0.6,0.35,0.64,0.93
+above_knee,0.1,0.2,0.3,0.05,0.04,0.03,2,1,0.5,1.3054054,0.8177027,0.6188514
+light_a,0.1,0.2,0.3,0.05,0.04,0.03,0.25,0.5,0.125,0.4,0.74,0.455
+light_b,0.7,0.8,0.9,0.05,0.04,0.03,0.25,0.5,0.125,1,1.34,1.055

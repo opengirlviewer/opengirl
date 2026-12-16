@@ -1,0 +1,279 @@
+#version 450
+
+// ============================================================================
+// [S2G-SHADOW] anim eval+solve as a COMPUTE SHADER (morphism P2 / S2g-ES)
+// (_DEFORMATION_MORPHISM_DESIGN_2026-07-06.md §3 "S2g-ES" + §4 oracle factorization)
+// ============================================================================
+//
+// LAYER-2 of the s4 factorization: the CONTINUOUS deformation math on the GPU.
+//   * LAYER-1 (discrete, EXACT, CPU): the C++ eval (anim_solve.cpp animEvalPoses)
+//     already resolved the first-writer-wins winner per joint. It hands us a
+//     per-joint SELECTION table: which anim won, WHERE its keyframes live in the
+//     GPU blob buffer, and at what localTime t. The GPU does NOT re-decide winners
+//     (integer tie-breaks are exact everywhere; the discontinuity is moved out of
+//     the tolerance surface) — it only samples + solves.
+//   * LAYER-2 (continuous, norm-banded, HERE): curve-sample -> nlerp (keyframe
+//     interpolation of the ONE winning anim) -> hierarchy solve (root->joint chain).
+//     f32 math mirroring the C++ ops WITHOUT bit-pinning claims — the CPU shadow
+//     compares Frobenius-relative error against a ~1e-5 band (OPENGIRL_S2G_EPS).
+//
+// PROTOTYPE SHAPE (honest, per the design): one invocation per JOINT, each walking
+// the FULL root-to-joint parent chain and RE-computing every ancestor's local pose
+// (redundant recompute). 159 joints x depth<=~8 = trivial ALU; a production version
+// would level-batch the hierarchy. Chain depth is capped at 32 (SL avatar skeletons
+// are <8 deep incl. collision volumes) — a deeper chain silently truncates (documented).
+//
+// This is a bit-for-bit STRUCTURAL mirror of animSolveWorldMats/animEvalRotation/
+// animNlerp (anim_solve.cpp): same op order, same formulas, f32. Quaternions are
+// carried as vec4 with component mapping (.x=w, .y=x, .z=y, .w=z).
+
+layout(local_size_x = 64) in;
+
+// binding 0 — skeleton (uploaded once from the S0 store via Renderer_SkeletonEcho)
+layout(std430, binding = 0) readonly buffer SkeletonBuf {
+    int   sk_parent[256];    // parent index per bone (-1 = root)
+    float sk_restPos[768];   // 256*3 rest positions (x,y,z per bone)
+    float sk_cvScale[96];    // 32*3 collision-volume base scales
+    float sk_cvRestRot[128]; // Fix R: 32*4 collision-volume rest-rotation quats (w,x,y,z)
+};
+
+// binding 1 — anim keyframe blobs (GPU-resident LRU, uint words; read via uintBitsToFloat)
+layout(std430, binding = 1) readonly buffer BlobBuf {
+    uint blob[];
+};
+
+// binding 2 — per-joint LAYER-1 selection table (absolute word offsets precomputed CPU-side)
+struct GpuSel {
+    int  feedIdx;      // -1 = default pose (identity rot, rest pos)
+    uint rotWordOff;   // absolute word index into blob[] to the winner's rot keys
+    int  numRot;
+    uint posWordOff;   // absolute word index into blob[] to the winner's pos keys
+    int  numPos;
+    uint hasPos;       // 0/1 (winner's numPos>0)
+    float t;           // localTime the winner is sampled at
+    uint _pad;
+};
+layout(std430, binding = 2) readonly buffer SelBuf {
+    GpuSel sel[];
+};
+
+// binding 3 — avatar distortions: adScales[159*3] then adOffsets[159*3] (954 floats)
+layout(std430, binding = 3) readonly buffer DistBuf {
+    float dist[];
+};
+
+// binding 4 — per-joint position override (dense: has + xyz)
+struct Ovr { uint has; float px; float py; float pz; };
+layout(std430, binding = 4) readonly buffer OvrBuf {
+    Ovr ov[];
+};
+
+// binding 5 — output world matrices (159*16 floats, SAME row-major layout as the
+// C++ animSolveWorldMats out[] so the shadow can element-compare directly)
+layout(std430, binding = 5) writeonly buffer OutBuf {
+    float outMats[];
+};
+
+// binding 6 — meta out: [0]=selection-table checksum (transfer assertion)
+layout(std430, binding = 6) buffer MetaBuf {
+    uint metaOut[];
+};
+
+layout(push_constant) uniform Push {
+    uint cvBaseStart;   // 133 canonical
+    uint numCv;         // 26 canonical
+} pc;
+
+const uint kBones   = 159u;
+const uint kOffBase = 477u;   // 159*3 — distortion offsets start here
+
+// nlerp — mirror of animNlerp (anim_solve.cpp:434). quats (.x=w,.y=x,.z=y,.w=z).
+vec4 s2gNlerp(float u, vec4 a, vec4 b) {
+    float d = a.x*b.x + a.y*b.y + a.z*b.z + a.w*b.w;   // left-to-right
+    vec4 bb = (d < 0.0) ? -b : b;                       // shortest path
+    vec4 r = a + u * (bb - a);
+    float mag = sqrt(r.x*r.x + r.y*r.y + r.z*r.z + r.w*r.w);
+    if (mag > 0.0001) return r / mag;
+    return vec4(1.0, 0.0, 0.0, 0.0);
+}
+
+// quatMul(parent, anim) — mirror of the non-root worldRot block (anim_solve.cpp:685).
+vec4 s2gQuatMul(vec4 p, vec4 a) {
+    float pw=p.x, px=p.y, py=p.z, pz=p.w;
+    float aw=a.x, ax=a.y, ay=a.z, az=a.w;
+    return vec4(
+        pw*aw - px*ax - py*ay - pz*az,   // w
+        pw*ax + px*aw + py*az - pz*ay,   // x
+        pw*ay - px*az + py*aw + pz*ax,   // y
+        pw*az + px*ay - py*ax + pz*aw);  // z
+}
+
+// evalRotation — mirror of animEvalRotation (anim_solve.cpp:449). rot key = 5 words
+// [time, qw, qx, qy, qz]. Returns raw key quat except through nlerp (which normalizes).
+vec4 s2gEvalRotation(float t, uint rotWord, int n) {
+    if (n <= 0) return vec4(1.0, 0.0, 0.0, 0.0);
+    for (int i = 0; i + 1 < n; ++i) {
+        uint b0 = rotWord + uint(i) * 5u;
+        uint b1 = rotWord + uint(i + 1) * 5u;
+        float t0 = uintBitsToFloat(blob[b0]);
+        float t1 = uintBitsToFloat(blob[b1]);
+        vec4 q0 = vec4(uintBitsToFloat(blob[b0+1u]), uintBitsToFloat(blob[b0+2u]),
+                       uintBitsToFloat(blob[b0+3u]), uintBitsToFloat(blob[b0+4u]));
+        if (t <= t0) return q0;
+        if (t >= t1) continue;
+        vec4 q1 = vec4(uintBitsToFloat(blob[b1+1u]), uintBitsToFloat(blob[b1+2u]),
+                       uintBitsToFloat(blob[b1+3u]), uintBitsToFloat(blob[b1+4u]));
+        float u = (t - t0) / (t1 - t0);
+        return s2gNlerp(u, q0, q1);
+    }
+    uint bl = rotWord + uint(n - 1) * 5u;
+    return vec4(uintBitsToFloat(blob[bl+1u]), uintBitsToFloat(blob[bl+2u]),
+                uintBitsToFloat(blob[bl+3u]), uintBitsToFloat(blob[bl+4u]));
+}
+
+// evalPosition — mirror of animEvalPosition (anim_solve.cpp:467). pos key = 4 words
+// [time, px, py, pz].
+vec3 s2gEvalPosition(float t, uint posWord, int n) {
+    if (n <= 0) return vec3(0.0);
+    for (int i = 0; i + 1 < n; ++i) {
+        uint b0 = posWord + uint(i) * 4u;
+        uint b1 = posWord + uint(i + 1) * 4u;
+        float t0 = uintBitsToFloat(blob[b0]);
+        float t1 = uintBitsToFloat(blob[b1]);
+        vec3 p0 = vec3(uintBitsToFloat(blob[b0+1u]), uintBitsToFloat(blob[b0+2u]),
+                       uintBitsToFloat(blob[b0+3u]));
+        if (t <= t0) return p0;
+        if (t >= t1) continue;
+        vec3 p1 = vec3(uintBitsToFloat(blob[b1+1u]), uintBitsToFloat(blob[b1+2u]),
+                       uintBitsToFloat(blob[b1+3u]));
+        float u = (t - t0) / (t1 - t0);
+        return p0 + u * (p1 - p0);
+    }
+    uint bl = posWord + uint(n - 1) * 4u;
+    return vec3(uintBitsToFloat(blob[bl+1u]), uintBitsToFloat(blob[bl+2u]),
+                uintBitsToFloat(blob[bl+3u]));
+}
+
+// local pose (rotation quat + local position) for one joint j, applying the same
+// 3-level position precedence as animSolveWorldMats: override > curve(hasPos) > rest+offset.
+void s2gLocalPose(int j, out vec4 aq, out vec3 lp) {
+    aq = vec4(1.0, 0.0, 0.0, 0.0);
+    bool hasPos = false;
+    vec3 curvePos = vec3(0.0);
+    if (sel[j].feedIdx >= 0) {
+        aq = s2gEvalRotation(sel[j].t, sel[j].rotWordOff, sel[j].numRot);
+        hasPos = (sel[j].hasPos != 0u);
+        if (hasPos) curvePos = s2gEvalPosition(sel[j].t, sel[j].posWordOff, sel[j].numPos);
+    }
+    if (ov[j].has != 0u) {
+        lp = vec3(ov[j].px, ov[j].py, ov[j].pz);
+    } else if (hasPos) {
+        lp = curvePos;
+    } else {
+        lp = vec3(sk_restPos[j*3+0] + dist[kOffBase + uint(j)*3u + 0u],
+                  sk_restPos[j*3+1] + dist[kOffBase + uint(j)*3u + 1u],
+                  sk_restPos[j*3+2] + dist[kOffBase + uint(j)*3u + 2u]);
+    }
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+
+    // Selection-table transfer checksum (Layer-1 exactness assertion): invocation 0
+    // folds the discrete fields of all 159 entries with FNV-1a; the CPU compares this
+    // against the checksum of the bytes it uploaded (selChecksumMism must be 0).
+    if (gid == 0u) {
+        uint h = 2166136261u;
+        for (int j = 0; j < int(kBones); ++j) {
+            h = (h ^ uint(sel[j].feedIdx)) * 16777619u;
+            h = (h ^ sel[j].rotWordOff)    * 16777619u;
+            h = (h ^ uint(sel[j].numRot))  * 16777619u;
+            h = (h ^ sel[j].posWordOff)    * 16777619u;
+            h = (h ^ uint(sel[j].numPos))  * 16777619u;
+            h = (h ^ sel[j].hasPos)        * 16777619u;
+            h = (h ^ floatBitsToUint(sel[j].t)) * 16777619u;
+        }
+        metaOut[0] = h;
+    }
+
+    if (gid >= kBones) return;
+    int i = int(gid);
+
+    // Build the root->i parent chain (leaf-to-root walk, then processed root-first).
+    int chain[32];
+    int depth = 0;
+    int c = i;
+    while (c >= 0 && depth < 32) { chain[depth++] = c; c = sk_parent[c]; }
+
+    vec4 wRot = vec4(1.0, 0.0, 0.0, 0.0);
+    vec3 wPos = vec3(0.0);
+    for (int di = depth - 1; di >= 0; --di) {
+        int j = chain[di];
+        vec4 aq; vec3 lp;
+        s2gLocalPose(j, aq, lp);
+
+        if (di == depth - 1) {
+            // root: worldPos = localPos, worldRot = animRot
+            wRot = aq;
+            wPos = lp;
+        } else {
+            int pj = chain[di + 1];   // parent of j
+            // parentScale = 1 + adScales[parent] (distortion-ONLY, NO cvBase)
+            vec3 pscale = vec3(1.0 + dist[uint(pj)*3u+0u],
+                               1.0 + dist[uint(pj)*3u+1u],
+                               1.0 + dist[uint(pj)*3u+2u]);
+            vec3 slp = lp * pscale;
+            vec4 nRot = s2gQuatMul(wRot, aq);
+            // worldPos = parentPos + quatRotate(parentRot, slp)
+            float prw = wRot.x, prx = wRot.y, pry = wRot.z, prz = wRot.w;
+            float txr = 2.0 * (pry*slp.z - prz*slp.y);
+            float tyr = 2.0 * (prz*slp.x - prx*slp.z);
+            float tzr = 2.0 * (prx*slp.y - pry*slp.x);
+            vec3 rot = vec3(slp.x + prw*txr + (pry*tzr - prz*tyr),
+                            slp.y + prw*tyr + (prz*txr - prx*tzr),
+                            slp.z + prw*tzr + (prx*tyr - pry*txr));
+            wPos = wPos + rot;
+            wRot = nRot;
+        }
+    }
+
+    // Output matrix for i: worldRot expanded to 3x3, scaled by i's diagonal scale
+    // (cvBase-INCLUSIVE for CV joints + distortion), translation = worldPos.
+    float dx = dist[uint(i)*3u+0u], dy = dist[uint(i)*3u+1u], dz = dist[uint(i)*3u+2u];
+    float bsx = 1.0, bsy = 1.0, bsz = 1.0;
+    if (uint(i) >= pc.cvBaseStart && (uint(i) - pc.cvBaseStart) < pc.numCv) {
+        uint cc = (uint(i) - pc.cvBaseStart) * 3u;
+        bsx = sk_cvScale[cc]; bsy = sk_cvScale[cc+1u]; bsz = sk_cvScale[cc+2u];
+    }
+    float sx = bsx + dx, sy = bsy + dy, sz = bsz + dz;
+
+    // Fix R (2026-09-15): compose the collision volume's canonical REST rotation
+    // on the RIGHT of the chain rotation, before scale, giving
+    //   T(worldPos) * R(chain) * R(rest) * S(scale).
+    // Mirrors anim_solve.cpp animSolveWorldMats / PaletteEngine.hs op-for-op; the
+    // table is uploaded from the same engine constant, identity when
+    // OPENGIRL_CV_REST_ROT=0, and identity for the 13 unrotated volumes.
+    vec4 mRot = wRot;
+    if (uint(i) >= pc.cvBaseStart && (uint(i) - pc.cvBaseStart) < pc.numCv) {
+        uint rr = (uint(i) - pc.cvBaseStart) * 4u;
+        float crw = sk_cvRestRot[rr], crx = sk_cvRestRot[rr+1u],
+              cry = sk_cvRestRot[rr+2u], crz = sk_cvRestRot[rr+3u];
+        float bw = wRot.x, bx = wRot.y, by = wRot.z, bz = wRot.w;
+        mRot = vec4(bw*crw - bx*crx - by*cry - bz*crz,
+                    bw*crx + bx*crw + by*crz - bz*cry,
+                    bw*cry - bx*crz + by*crw + bz*crx,
+                    bw*crz + bx*cry - by*crx + bz*crw);
+    }
+
+    float qw = mRot.x, qx = mRot.y, qy = mRot.z, qz = mRot.w;
+    float x2 = qx+qx, y2 = qy+qy, z2 = qz+qz;
+    float xx = qx*x2, xy = qx*y2, xz = qx*z2;
+    float yy = qy*y2, yz = qy*z2, zz = qz*z2;
+    float wx = qw*x2, wy = qw*y2, wz = qw*z2;
+
+    uint o = uint(i) * 16u;
+    outMats[o+0u]=(1.0-yy-zz)*sx; outMats[o+1u]=(xy-wz)*sy;      outMats[o+2u]=(xz+wy)*sz;      outMats[o+3u]=wPos.x;
+    outMats[o+4u]=(xy+wz)*sx;     outMats[o+5u]=(1.0-xx-zz)*sy;  outMats[o+6u]=(yz-wx)*sz;      outMats[o+7u]=wPos.y;
+    outMats[o+8u]=(xz-wy)*sx;     outMats[o+9u]=(yz+wx)*sy;      outMats[o+10u]=(1.0-xx-yy)*sz; outMats[o+11u]=wPos.z;
+    outMats[o+12u]=0.0;           outMats[o+13u]=0.0;            outMats[o+14u]=0.0;            outMats[o+15u]=1.0;
+}

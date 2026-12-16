@@ -1,0 +1,31 @@
+name: Feature request
+description: Something OpenGirl or OpenSuite should do.
+labels: ["feature"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Say what you want to do and why, more than how. One idea per request, so each can be picked up on its own.
+  - type: input
+    id: build-id
+    attributes:
+      label: Build id (optional)
+      description: The commit or release you are on, if the idea is about something you saw.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What you want to do
+      description: The situation and what gets in your way today.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: Your idea
+      description: How it could work. Sketches and other viewers' behaviour described in your own words are welcome.
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Can you help build it?
+      options:
+        - label: I'd like to work on this myself

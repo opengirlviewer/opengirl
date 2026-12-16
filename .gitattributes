@@ -1,0 +1,9 @@
+# The teleport deck manifest stays byte-identical to the git blob: autocrlf=true checkouts would
+# otherwise rewrite it to CRLF.
+assets/tp/manifest.json -text
+
+# Git hooks run under sh: a CRLF checkout (autocrlf=true) breaks the shebang and every argument line.
+.githooks/* text eol=lf
+
+# Shell scripts the same way (build_engine.sh fails on a default Git for Windows clone, which checks out CRLF).
+*.sh text eol=lf

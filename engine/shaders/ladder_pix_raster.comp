@@ -1,0 +1,115 @@
+#version 450
+/* ladder_pix_raster.comp -- [HYB3 item 2, lane-QD 10-17] the decimator pixel screen's COMPUTE raster (ladder_gpu MODE 3).
+ * Build ruling 5c5aa187 ADDENDUM 1 (i): the CPU oracle's own rule, not the hardware's snap rules. The oracle is qd raster()
+ * (lane-QD desk qd.cpp b699ddac L1224, our code): an orthographic sample grid, one sample at each (x + 0.5, y + 0.5), back faces
+ * (area <= 0) skipped, inclusive edges, the nearest z wins and on equal z the FIRST triangle. Here, in FP32:
+ *   depth pass  atomicMin(key(z))                        key = order-preserving uint of the float z
+ *   id pass     atomicMin(triangle id) where key(z) == the depth pass's winner  -> min (z, t) = strict z, then first triangle
+ * Edge functions are evaluated from the lexicographically smaller endpoint (projected X, then Y), so the two triangles of a
+ * shared edge compute the SAME float expression and get exactly e and -e: no cracks and no double hits off the edge (the
+ * CPU's b2 = 1 - b0 - b1 is not watertight in FP32). `precise` keeps the driver from contracting / reordering the arithmetic,
+ * so the id pass recomputes z bit-identically to the depth pass (the same code below, one pipeline, mode in the push block).
+ * Modes: 0 depth / 2 id, one thread per (job, triangle), bboxes of more than kSmall samples are appended to the big list (mode 0)
+ * or skipped (mode 2); 1 depth / 3 id: one workgroup per big-list entry, grid-stride over the list (no indirect dispatch: the
+ * service's pix buffers carry no INDIRECT usage). */
+layout(local_size_x = 256) in;
+
+/* One raster job = one arm (HIGH or a level) into one tile of one frame. a = (triPrefix, nTri, idxOff, sampleOff), b = (W, H, -, -),
+ * r = (right, ox), u = (up, oy), f = (fwd, ss); X = (dot(r, p) - ox) / ss, Y likewise, Z = dot(f, p) (qd raster() L1234). */
+struct RJob { ivec4 a; ivec4 b; vec4 r; vec4 u; vec4 f; };
+layout(std430, set = 0, binding = 0) readonly buffer PosB { float pos[]; };
+layout(std430, set = 0, binding = 1) readonly buffer IdxB { int idx[]; };
+layout(std430, set = 0, binding = 2) readonly buffer JobB { RJob jobs[]; };
+layout(std430, set = 0, binding = 3) buffer BigB { uint big[]; };      /* [0] = count, [1 + i] = global triangle index */
+layout(std430, set = 0, binding = 4) buffer SmpB { uvec2 smp[]; };     /* x = depth key, y = triangle id; 0xFFFFFFFF = empty */
+layout(push_constant) uniform PC {
+    ivec4 p;   /* mode, nJobs, totalTris, gridX (workgroups per dispatch row) */
+    ivec4 q;   /* bigCap (entries), -, -, - */
+} pc;
+const int kSmall = 256;
+
+uint zkey(float z) { const uint u = floatBitsToUint(z); return (u & 0x80000000u) != 0u ? ~u : (u | 0x80000000u); }
+
+int findJob(uint g) {   /* the last job whose triPrefix <= g */
+    int lo = 0, hi = pc.p.y - 1;
+    while (lo < hi) { const int mid = (lo + hi + 1) >> 1; if (uint(jobs[mid].a.x) <= g) lo = mid; else hi = mid - 1; }
+    return lo;
+}
+
+vec3 proj(const RJob J, int w) {
+    const vec3 v = vec3(pos[3 * w], pos[3 * w + 1], pos[3 * w + 2]);
+    precise float X = (dot(J.r.xyz, v) - J.r.w) / J.f.w;
+    precise float Y = (dot(J.u.xyz, v) - J.u.w) / J.f.w;
+    precise float Z = dot(J.f.xyz, v);
+    return vec3(X, Y, Z);
+}
+
+float edgeC(vec2 A, vec2 B, vec2 p) {
+    const bool sw = (B.x < A.x) || (B.x == A.x && B.y < A.y);
+    const vec2 a = sw ? B : A, b = sw ? A : B;
+    precise float e = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+    return sw ? -e : e;
+}
+
+/* Triangle setup. Returns false for a back face / an empty bbox. bb = x0, y0, x1, y1 (inclusive, clamped to the tile). */
+bool setupTri(const RJob J, int t, out vec3 P0, out vec3 P1, out vec3 P2, out float inv, out ivec4 bb) {
+    const int o = J.a.z + 3 * t;
+    P0 = proj(J, idx[o]); P1 = proj(J, idx[o + 1]); P2 = proj(J, idx[o + 2]);
+    precise float area = (P1.x - P0.x) * (P2.y - P0.y) - (P2.x - P0.x) * (P1.y - P0.y);
+    inv = 0.0; bb = ivec4(0, 0, -1, -1);
+    if (!(area > 0.0)) return false;
+    inv = 1.0 / area;
+    const float W = float(J.b.x), H = float(J.b.y);
+    /* clamp before the int conversion (a far-off vertex must not overflow it); same floor / ceil as the oracle */
+    const float mnx = clamp(min(P0.x, min(P1.x, P2.x)), -1.0, W + 1.0), mxx = clamp(max(P0.x, max(P1.x, P2.x)), -1.0, W + 1.0);
+    const float mny = clamp(min(P0.y, min(P1.y, P2.y)), -1.0, H + 1.0), mxy = clamp(max(P0.y, max(P1.y, P2.y)), -1.0, H + 1.0);
+    bb = ivec4(max(0, int(floor(mnx))), max(0, int(floor(mny))), min(J.b.x - 1, int(ceil(mxx))), min(J.b.y - 1, int(ceil(mxy))));
+    return bb.x <= bb.z && bb.y <= bb.w;
+}
+
+void shade(const RJob J, int t, bool idPass, vec3 P0, vec3 P1, vec3 P2, float inv, int x, int y) {
+    const vec2 p = vec2(float(x) + 0.5, float(y) + 0.5);
+    const float e0 = edgeC(P1.xy, P2.xy, p), e1 = edgeC(P2.xy, P0.xy, p), e2 = edgeC(P0.xy, P1.xy, p);
+    if (e0 < 0.0 || e1 < 0.0 || e2 < 0.0) return;
+    precise float b0 = e0 * inv;
+    precise float b1 = e1 * inv;
+    precise float z = b0 * P0.z + b1 * P1.z + (1.0 - b0 - b1) * P2.z;   /* the oracle's form: b2 = 1 - b0 - b1 */
+    if (isnan(z) || (isinf(z) && z > 0.0)) return;                       /* the oracle's `z < +inf` never holds for these */
+    const uint s = uint(J.a.w) + uint(y) * uint(J.b.x) + uint(x);
+    const uint k = zkey(z);
+    if (!idPass) atomicMin(smp[s].x, k);
+    else if (smp[s].x == k) atomicMin(smp[s].y, uint(t));
+}
+
+void main() {
+    const int mode = pc.p.x;
+    const bool idPass = mode >= 2;
+    if (mode == 0 || mode == 2) {
+        const uint g = (gl_WorkGroupID.y * uint(pc.p.w) + gl_WorkGroupID.x) * 256u + gl_LocalInvocationID.x;
+        if (g >= uint(pc.p.z)) return;
+        const int j = findJob(g);
+        const RJob J = jobs[j];
+        const int t = int(g - uint(J.a.x));
+        vec3 P0, P1, P2; float inv; ivec4 bb;
+        if (!setupTri(J, t, P0, P1, P2, inv, bb)) return;
+        const int nS = (bb.z - bb.x + 1) * (bb.w - bb.y + 1);
+        if (nS > kSmall) {
+            if (!idPass) { const uint e = atomicAdd(big[0], 1u); if (e < uint(pc.q.x)) big[1u + e] = g; }
+            return;
+        }
+        for (int y = bb.y; y <= bb.w; ++y)
+            for (int x = bb.x; x <= bb.z; ++x) shade(J, t, idPass, P0, P1, P2, inv, x, y);
+    } else {
+        const uint n = min(big[0], uint(pc.q.x));
+        for (uint e = gl_WorkGroupID.x; e < n; e += gl_NumWorkGroups.x) {
+            const uint g = big[1u + e];
+            const int j = findJob(g);
+            const RJob J = jobs[j];
+            const int t = int(g - uint(J.a.x));
+            vec3 P0, P1, P2; float inv; ivec4 bb;
+            if (!setupTri(J, t, P0, P1, P2, inv, bb)) continue;
+            const int bw = bb.z - bb.x + 1, nS = bw * (bb.w - bb.y + 1);
+            for (int i = int(gl_LocalInvocationID.x); i < nS; i += 256) shade(J, t, idPass, P0, P1, P2, inv, bb.x + i % bw, bb.y + i / bw);
+        }
+    }
+}

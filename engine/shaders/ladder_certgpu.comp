@@ -1,0 +1,117 @@
+#version 450
+// ladder_certgpu.comp -- [lane M CERTGPU 10-10; engine kernel since GI2, embedded by ladder_gpu.cpp] the step-5b two-sided lattice certificate (mesh_ladder.cpp
+// `directed`) in float32. Every lattice point of a triangle of A takes its exact distance to surface B (closest-first BVH
+// nearest-triangle search); a job's certificate = max over its points of (distance + the triangle's covering radius rho),
+// reduced with atomicMax on the float bits (non-negative floats order as uints). One dispatch covers every (level, direction)
+// job of a mesh.
+// MODE 0: every point runs the full search. MODE 1: a point stops as soon as it finds a triangle within (running maximum - rho):
+// it cannot raise the maximum, so the result is the same maximum (bitwise: every point that can reach it completes its search;
+// GI2 r3: the threshold carries a 2^-18 shrink so this holds in float too).
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint MODE = 0u;
+
+layout(std430, binding = 0) readonly buffer PosB { float pos[]; };     // 3 nV
+layout(std430, binding = 1) readonly buffer TriB { int tri[]; };       // 3 per triangle, every surface concatenated
+layout(std430, binding = 2) readonly buffer NodeB { vec4 node[]; };    // 2 per node: lo.xyz + bits(first leaf | left child), hi.xyz + bits(count; 0 = inner)
+layout(std430, binding = 3) readonly buffer LeafB { uint leaf[]; };    // global triangle index | degenerate << 31
+layout(std430, binding = 4) readonly buffer JobB { uvec4 job[]; };     // root node, first query tri, query tri end, out slot
+layout(std430, binding = 5) readonly buffer JobPtB { uint jobPt[]; };  // nJobs + 1: the first point of each job
+layout(std430, binding = 6) readonly buffer QTriB { ivec4 qtri[]; };   // a, b, c vertex indices, n (lattice subdivisions)
+layout(std430, binding = 7) readonly buffer QPtB { uint qpt[]; };      // nQT + 1: the first point of each query triangle
+layout(std430, binding = 8) readonly buffer RhoB { float rho[]; };     // per query triangle
+layout(std430, binding = 9) buffer OutB { uint outBits[]; };           // [j] max(d + rho) bits; FLAG_STATS: [nJobs + j] full searches, [2 nJobs + j] early stops
+layout(std430, binding = 10) writeonly buffer DbgB { float dbg[]; };   // FLAG_DBG: per point distance (-1 = stopped early)
+layout(std430, binding = 11) readonly buffer NrmB { vec4 nrm[]; };     // per global triangle: unit normal computed in double on the host
+
+layout(push_constant) uniform PC { uint nPts, base, nJobs, stride; float rhoScale, dScale; uint neg, flags; } pc;
+const uint FLAG_STATS = 1u, FLAG_DBG = 2u;
+
+vec3 P(int i) { return vec3(pos[3 * i], pos[3 * i + 1], pos[3 * i + 2]); }
+float d2of(vec3 p, vec3 q) { vec3 d = p - q; return dot(d, d); }
+float boxD2(vec4 lo, vec4 hi, vec3 p) { vec3 d = max(max(lo.xyz - p, p - hi.xyz), vec3(0.0)); return dot(d, d); }
+
+float segD2(vec3 p, vec3 a, vec3 b) {
+    vec3 ab = b - a; float L = dot(ab, ab);
+    float t = L > 0.0 ? clamp(dot(p - a, ab) / L, 0.0, 1.0) : 0.0;
+    return d2of(p, a + t * ab);
+}
+// Robust point-triangle distance (CERTGPU r2): the plane distance when the projection falls inside, else the nearest edge.
+// The unit normal n comes from the host in double, so thin triangles keep their plane to float precision (a float cross
+// product of two long, nearly parallel edges tilts it by ~eps / sin(angle)); the in-plane edge normals n x e are
+// well conditioned. A misclassified point lies within ~eps x |p - v| of an edge, so either branch is off by at most that.
+// [GI2 r3 lane M 10-10, review F5; lanes/lane-M_GI2_CERTBOUND_2026-10-10.md] an edge test passes only ABOVE its own float error
+// (about 11 u |p - v| |e|; tau = 2^-20 |p - v| |e| = 16 u ...), so a projection that passes is provably inside. The plain
+// test (each edge from one end) let a point just beyond an acute tip take the plane distance: an under-estimate growing like
+// 1 / sin(tip angle), i.e. no bound. Points in the band take the edges, which can only over-estimate. NEG 3 = the plain test.
+bool inE(vec3 p, vec3 v, vec3 e, vec3 n) {
+    const vec3 x = p - v;
+    const float t = dot(x, cross(n, e));
+    return pc.neg == 3u ? t >= 0.0 : t >= 9.5367431640625e-7 * length(x) * length(e);
+}
+float triD2(vec3 p, vec3 a, vec3 b, vec3 c, vec3 n) {
+    const vec3 ab = b - a, bc = c - b, ca = a - c;
+    if (inE(p, a, ab, n) && inE(p, b, bc, n) && inE(p, c, ca, n)) { const float pn = dot(p - a, n); return pn * pn; }
+    return min(segD2(p, a, b), min(segD2(p, b, c), segD2(p, c, a)));
+}
+
+void main() {
+    const uint g = (gl_GlobalInvocationID.x + pc.base) * pc.stride;
+    if (g >= pc.nPts) return;
+    uint lo = 0u, hi = pc.nJobs;   // the job: jobPt[lo] <= g < jobPt[hi]
+    while (hi - lo > 1u) { const uint mid = (lo + hi) >> 1; if (jobPt[mid] <= g) lo = mid; else hi = mid; }
+    const uvec4 jb = job[lo];
+    uint ql = jb.y, qh = jb.z;     // the query triangle: qpt[ql] <= g < qpt[qh]
+    while (qh - ql > 1u) { const uint mid = (ql + qh) >> 1; if (qpt[mid] <= g) ql = mid; else qh = mid; }
+    const ivec4 qt = qtri[ql];
+    int n = qt.w;
+    uint rem = g - qpt[ql];
+    int i = 0;
+    while (rem >= uint(n - i + 1)) { rem -= uint(n - i + 1); ++i; }
+    int j = int(rem);
+    if (pc.neg == 2u && n > 1) {   // NEG: a lattice one subdivision coarser (an enumeration bug); the extra points do nothing
+        n -= 1;
+        if (i > n || j > n - i) return;
+    }
+    const int k = n - i - j;
+    const vec3 A = P(qt.x), B = P(qt.y), C = P(qt.z);
+    const vec3 p = (A * float(i) + B * float(j) + C * float(k)) / float(n);
+    const float r = rho[ql] * pc.rhoScale;
+    float thr2 = -1.0;
+    // [GI2 r3] the stop threshold shrunk by 2^-18: a stopped point's float value is then provably <= the running maximum, so
+    // MODE 1 == MODE 0 bitwise in any order (slices, seed pass) and the stop adds nothing to the error bound
+    if (MODE == 1u) { const float t = uintBitsToFloat(outBits[jb.w]) - r; if (t > 0.0) thr2 = t * t * 0.999996185302734375; }
+    float best = 3.0e38;
+    bool stopped = false;
+    uint stack[64]; int sp = 0; stack[sp++] = jb.x;
+    while (sp > 0) {
+        const uint ni = stack[--sp];
+        const vec4 nlo = node[2u * ni], nhi = node[2u * ni + 1u];
+        if (boxD2(nlo, nhi, p) >= best) continue;
+        const uint first = floatBitsToUint(nlo.w), cnt = floatBitsToUint(nhi.w);
+        if (cnt == 0u) {   // inner: the nearer child is popped first
+            const float d0 = boxD2(node[2u * first], node[2u * first + 1u], p), d1 = boxD2(node[2u * first + 2u], node[2u * first + 3u], p);
+            if (pc.neg == 1u) { stack[sp++] = d0 <= d1 ? first : first + 1u; continue; }   // NEG: greedy descent (a traversal bug)
+            if (sp + 2 > 64) continue;
+            if (d0 <= d1) { if (d1 < best) stack[sp++] = first + 1u; if (d0 < best) stack[sp++] = first; }
+            else { if (d0 < best) stack[sp++] = first; if (d1 < best) stack[sp++] = first + 1u; }
+            continue;
+        }
+        for (uint e = first; e < first + cnt; ++e) {
+            const uint lt = leaf[e], t = lt & 0x7FFFFFFFu;
+            const vec3 a = P(tri[3u * t]), b = P(tri[3u * t + 1u]), c = P(tri[3u * t + 2u]);
+            const float dd = (lt >> 31) != 0u ? min(segD2(p, a, b), min(segD2(p, b, c), segD2(p, c, a))) : triD2(p, a, b, c, nrm[t].xyz);
+            best = min(best, dd);
+        }
+        if (MODE == 1u && best <= thr2) { stopped = true; break; }
+    }
+    if (stopped) {
+        if ((pc.flags & FLAG_STATS) != 0u) atomicAdd(outBits[2u * pc.nJobs + jb.w], 1u);
+        if ((pc.flags & FLAG_DBG) != 0u) dbg[g] = -1.0;
+        return;
+    }
+    const float d = sqrt(best) * pc.dScale;
+    const uint v = floatBitsToUint(d + r);
+    if (v > outBits[jb.w]) atomicMax(outBits[jb.w], v);   // a stale read only costs an extra atomic
+    if ((pc.flags & FLAG_STATS) != 0u) atomicAdd(outBits[pc.nJobs + jb.w], 1u);
+    if ((pc.flags & FLAG_DBG) != 0u) dbg[g] = d;
+}

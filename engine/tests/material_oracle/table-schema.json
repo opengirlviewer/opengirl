@@ -1,0 +1,96 @@
+{
+  "version": 2,
+  "storage": "32-bit floats; observer records distinct from MaterialParams/UBO",
+  "core_count": 75,
+  "extension_count": 14,
+  "fields": {
+    "coreFields": [
+      "baseColorR",
+      "baseColorG",
+      "baseColorB",
+      "baseColorA",
+      "metallic",
+      "roughness",
+      "normalScale",
+      "occlusionStrength",
+      "emissiveR",
+      "emissiveG",
+      "emissiveB",
+      "alphaMode",
+      "alphaCutoff",
+      "doubleSided"
+    ],
+    "channels": [
+      "base",
+      "normal",
+      "metallicRoughness",
+      "occlusion",
+      "emissive",
+      "clearcoat",
+      "clearcoatRoughness",
+      "clearcoatNormal",
+      "transmission",
+      "thickness"
+    ],
+    "transformFields": [
+      "offsetS",
+      "offsetT",
+      "rotation",
+      "scaleS",
+      "scaleT"
+    ],
+    "extensionFields": [
+      "unlit",
+      "clearcoat",
+      "transmission",
+      "volume",
+      "clearcoatFactor",
+      "clearcoatRoughnessFactor",
+      "clearcoatNormalScale",
+      "transmissionFactor",
+      "thicknessFactor",
+      "attenuationDistance",
+      "attenuationR",
+      "attenuationG",
+      "attenuationB",
+      "ior"
+    ]
+  },
+  "core_sections": [
+    {
+      "name": "core",
+      "offset_floats": 0,
+      "count": 14
+    },
+    {
+      "name": "ten_transforms",
+      "offset_floats": 14,
+      "count": 50
+    },
+    {
+      "name": "mask",
+      "offset_floats": 64,
+      "count": 1
+    },
+    {
+      "name": "ten_samplers",
+      "offset_floats": 65,
+      "count": 10
+    }
+  ],
+  "errors": {
+    "absent": 0,
+    "schema": -1,
+    "capacity": -2,
+    "null_pointer": -3
+  },
+  "required_check_order": [
+    "schema",
+    "capacity",
+    "output pointer",
+    "UUID pointer",
+    "table lookup",
+    "write"
+  ],
+  "compiled_status": "not run"
+}

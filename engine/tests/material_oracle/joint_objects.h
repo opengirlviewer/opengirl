@@ -1,0 +1,50 @@
+#pragma once
+#include "joint_inputs.h"
+namespace jr {
+uint64_t objectRetain(uint64_t,const uint64_t (&)[16],bool,uint64_t detail=0);
+uint64_t objectResolve(uint64_t,uint64_t,uint64_t binding=~0ull);
+bool objectRead(uint64_t,uint64_t (&)[16],uint64_t);
+void objectArchive(uint64_t);
+void objectRetire(uint64_t,uint64_t);
+void objectFailure(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
+VkResult resourceCreateShader(VkDevice,const VkShaderModuleCreateInfo*,const VkAllocationCallbacks*,VkShaderModule*);
+void resourceDestroyShader(VkDevice,VkShaderModule,const VkAllocationCallbacks*);
+VkResult resourceCreateSetLayout(VkDevice,const VkDescriptorSetLayoutCreateInfo*,const VkAllocationCallbacks*,VkDescriptorSetLayout*);
+void resourceDestroySetLayout(VkDevice,VkDescriptorSetLayout,const VkAllocationCallbacks*);
+VkResult resourceCreatePipelineLayout(VkDevice,const VkPipelineLayoutCreateInfo*,const VkAllocationCallbacks*,VkPipelineLayout*);
+void resourceDestroyPipelineLayout(VkDevice,VkPipelineLayout,const VkAllocationCallbacks*);
+void resourcePipelineCreated(VkDevice,const VkGraphicsPipelineCreateInfo&,VkPipeline,VkResult);
+uint64_t objectStorageBytes();
+VkResult objectCreateSampler(VkDevice,const VkSamplerCreateInfo*,const VkAllocationCallbacks*,VkSampler*);
+void objectDestroySampler(VkDevice,VkSampler,const VkAllocationCallbacks*);
+void objectRecordDescriptors(VkDevice,uint32_t,const VkWriteDescriptorSet*,uint32_t,const VkCopyDescriptorSet*);
+void objectRetireSwapchain(uint64_t);
+struct RetirementOrigin { uint64_t epoch,thread,tick; };
+RetirementOrigin retirementOrigin();
+void objectRetireSet(uint64_t,uint64_t,const RetirementOrigin* =nullptr);
+void objectRetirePool(uint64_t,const RetirementOrigin* =nullptr);
+void objectDestroyPool(VkDevice,VkDescriptorPool,const VkAllocationCallbacks*);
+void objectGeometryWrite(uint64_t logical,uint64_t type,uint64_t source,uint64_t destination,uint64_t sourceOffset,uint64_t destinationOffset,uint64_t bytes,const void*,bool staged);
+VkResult objectTransferSubmit(VkQueue,uint32_t,const VkSubmitInfo*,VkFence);
+VkResult objectQueueIdle(VkQueue);
+VkResult objectTransferWait(VkDevice,uint32_t,const VkFence*,VkBool32,uint64_t);
+VkResult objectAllocateSets(VkDevice,const VkDescriptorSetAllocateInfo*,VkDescriptorSet*);
+VkResult objectCreateRenderPass(VkDevice,const VkRenderPassCreateInfo*,const VkAllocationCallbacks*,VkRenderPass*);
+void objectDestroyRenderPass(VkDevice,VkRenderPass,const VkAllocationCallbacks*);
+void objectSwapchainImages(uint64_t,VkResult,uint32_t,const VkImage*,VkFormat,VkExtent2D);
+void objectUse(uint64_t type,uint64_t handle);
+void objectDescriptorUse(VkCommandBuffer,uint64_t set);
+VkResult objectCreateBuffer(VkDevice,const VkBufferCreateInfo*,const VkAllocationCallbacks*,VkBuffer*);
+void objectDestroyBuffer(VkDevice,VkBuffer,const VkAllocationCallbacks*);
+VkResult objectCreateImage(VkDevice,const VkImageCreateInfo*,const VkAllocationCallbacks*,VkImage*);
+void objectDestroyImage(VkDevice,VkImage,const VkAllocationCallbacks*);
+VkResult objectCreateView(VkDevice,const VkImageViewCreateInfo*,const VkAllocationCallbacks*,VkImageView*);
+void objectDestroyView(VkDevice,VkImageView,const VkAllocationCallbacks*);
+VkResult objectCreateFramebuffer(VkDevice,const VkFramebufferCreateInfo*,const VkAllocationCallbacks*,VkFramebuffer*);
+void objectDestroyFramebuffer(VkDevice,VkFramebuffer,const VkAllocationCallbacks*);
+void objectDescriptors(VkDevice,uint32_t,const VkWriteDescriptorSet*,uint32_t,const VkCopyDescriptorSet*);
+void objectBeginPass(VkCommandBuffer,const VkRenderPassBeginInfo*,VkSubpassContents);
+void objectEndPass(VkCommandBuffer);
+void objectBufferCopy(VkCommandBuffer,VkBuffer,VkBuffer,uint32_t,const VkBufferCopy*);
+void objectCapture(VkCommandBuffer,const JRCapture&,uint64_t color,uint64_t depth,uint64_t shadow);
+}

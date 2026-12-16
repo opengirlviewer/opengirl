@@ -1,0 +1,7 @@
+# requirements.in - the top-level packages of OpenSuite's Python. Compile to requirements.txt with
+#   pip-compile --generate-hashes --strip-extras requirements.in   (CPython 3.12, Windows x64; keeps existing pins)
+# The MCP server:
+mcp==2.3.0
+# The sealed-capture readers (sealed recordings use AES-GCM-SIV): AESGCMSIV needs cryptography >= 42. Pinned as
+# a DIRECT requirement so a future mcp that drops pyjwt cannot remove it or let it fall below 42.
+cryptography>=42

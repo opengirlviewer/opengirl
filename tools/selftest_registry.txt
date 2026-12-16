@@ -1,0 +1,25 @@
+# tools/selftest_registry.txt - the selftests EVERY BoxName build (dev + user) builds AND RUNS: remote_build_BoxName.ps1 step 8c.
+# The list travels with the sha: a branch that adds a line enrolls its selftest in its own builds.
+# One line per selftest; fields split by ' | ' (space, bar, space; a regex may use a bare | inside):
+#   cabal target | PASS-line regex | NEG arg | NEG source file | NEG FAIL-line regex      (the last three optional, together)
+# PIN-FAIL (blocking): non-zero exit, rc 0 without the PASS line, a target the cabal lacks (MISSING), no exe (BUILDFAIL),
+# a NEG that does not fire (non-zero exit WITH its FAIL line), or a NEG arg its source no longer carries (NEG=MISSING).
+# ENROL ONLY a selftest that PASSES today, with the pin that proves it in a comment line above it (Envy 11-26: dead
+# selftests are NOT mass-enrolled).
+#
+# proof: every BoxName pin since SVC .3 (10-20), e.g. 93 BoxName pins with selftests=ui-status-dispatch-selftest=PASS,NEG=FIRED
+ui-status-dispatch-selftest | ^PASS status dispatcher | --text-budget-neg | app\StatusBarDispatchSelftest.hs | ^FAIL text budget
+# proof: lanehpfeed-sdbwfu-land 480be5bd5 BoxName build 2026-11-27 15:07 (exe 2B5A5F48 dll 9A708945), rc 0 (build.log:3520;
+#   F1 + F3 early/maxout/SPLIT + Duet item 13 splitRows=N (N > 0) and UNSPLIT; this regex requires all of them):
+#   [SDBW-HUD-SELFTEST] PASS named=10/10 random=500/500 randRows=11258 randCand=7820 randHud=1481 splitRows=57 early=ok maxout=ok SPLIT=FIRED UNSPLIT=FIRED NEG=FIRED D1=FIRED
+sdbw-hud-selftest | ^\[SDBW-HUD-SELFTEST\] PASS named=10/10 random=500/500 .* splitRows=[1-9][0-9]* early=ok maxout=ok SPLIT=FIRED UNSPLIT=FIRED NEG=FIRED D1=FIRED$
+# proof: lanehpfeed-nb-user-4f44cba2 BoxName build 2026-12-12 04:56:28 (exe 8C951E3A dll 717E39B6), run from extra\: rc 0, 1310 ms,
+#   [SFW-ORACLE] RESULT PASS 21/21 (its 5 NEGs are planted inside every run and must DIFFER: no NEG arg)
+sfw-oracle-selftest | ^\[SFW-ORACLE\] RESULT PASS 21/21$
+# proof: same build, run from extra\: rc 0, 740 ms, IMPORT SELFTEST: PASS (dialog x3 + C3 planted secret printed nowhere)
+import-selftest | ^IMPORT SELFTEST: PASS$
+# proof: lanehpscene-nb-user-60ecc449 BoxName build 2026-12-13 08:20:51 (exe B413CE05 dll 28051351), extra\safe-read-selftest.exe
+#   (B34026E4) run on BoxName: rc 0, 5323 ms, safe-read-selftest: PASS (16 checks). H2 gates G0 (SafeFile.readStrict / listDir =
+#   BS.readFile / listDirectory on fixtures) + G5 (pipe read held 2500 ms: SAFE import GC wait 7.8 ms, UNSAFE NEG 2213.4 ms).
+#   Its NEG is planted inside every run (a NEG that does not hold = FAIL): no NEG arg.
+safe-read-selftest | ^safe-read-selftest: PASS \(16 checks\)$

@@ -1,0 +1,4 @@
+name,u1,v1,u2,v2,expectedTx,expectedTy,expectedTz,expectedW
+standard,1,0,0,1,1,0,0,1
+mirrored_u,-1,0,0,1,-1,0,0,-1
+degenerate_uv,0,0,0,0,1,0,0,1

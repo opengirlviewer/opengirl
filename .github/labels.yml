@@ -1,0 +1,53 @@
+# .github/labels.yml - the issue label set. A list of name / color / description.
+# Applying it to the repo is a maintainer step (the GitHub web UI, or `gh label create --force` per line); nothing here
+# runs by itself. Flow: a form sets the kind (a bug also starts as needs-repro); a triager swaps needs-repro for
+# confirmed once someone else makes it happen; a confirmed bug a newcomer could fix becomes an open-problem.
+# Kind (one per issue)
+- name: bug
+  color: d73a4a
+  description: Something does the wrong thing
+- name: feature
+  color: a2eeef
+  description: Something new to do
+- name: open-problem
+  color: 5319e7
+  description: A task the project wants solved, written for a newcomer; OpenSuite lists these
+# State
+- name: needs-repro
+  color: fbca04
+  description: Not yet seen by anyone but the reporter; needs steps, a replay or a receipt
+- name: confirmed
+  color: 0e8a16
+  description: Someone other than the reporter made it happen
+- name: has-receipt
+  color: 1d76db
+  description: A result receipt shows it (and verifies)
+- name: duplicate
+  color: cfd3d7
+  description: Already reported; linked in a comment
+- name: wontfix
+  color: ffffff
+  description: Not going to change; the reason is in a comment
+# Reach (who should look)
+- name: good-first
+  color: 7057ff
+  description: A small, well-described first contribution
+- name: help-wanted
+  color: 008672
+  description: Open for anyone to take
+- name: needs-envy
+  color: b60205
+  description: Needs the coordinator's decision; only triagers and trusted contributors set it
+# Area
+- name: area-viewer
+  color: c5def5
+  description: The viewer in world
+- name: area-suite
+  color: c5def5
+  description: OpenSuite buttons and commands
+- name: area-replay
+  color: c5def5
+  description: Record and replay
+- name: area-build
+  color: c5def5
+  description: Building and the test gate

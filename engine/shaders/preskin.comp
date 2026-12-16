@@ -1,0 +1,110 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+layout(constant_id = 0) const uint USE_SPLIT = 0u;
+layout(local_size_x = 64) in;
+
+struct PreSkinChunk {
+    uint srcWordBase;
+    uint dstWordBase;
+    uint vertexBase;
+    uint vertexCount;
+    uint representativeInstance;
+    uint sourceClass;
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer SourceVertexBuffer {
+    uint words[];
+} sourceVertices;
+layout(std430, set = 0, binding = 1) writeonly buffer PreSkinnedVertexBuffer {
+    uint words[];
+} preSkinnedVertices;
+layout(std430, set = 0, binding = 2) readonly buffer ChunkBuffer {
+    PreSkinChunk chunks[];
+} chunkTable;
+layout(std430, set = 0, binding = 3) readonly buffer JointBuffer {
+    mat4 joints[];
+} jointPalette;
+layout(std430, set = 0, binding = 4) readonly buffer JointOffsetBuffer {
+    uint offsets[];
+} jointOffsets;
+layout(std430, set = 0, binding = 5) readonly buffer InvBindBuffer {
+    mat4 mats[];
+} invBind;
+layout(std430, set = 0, binding = 6) readonly buffer InvBindOffsetBuffer {
+    uint offsets[];
+} invBindOffsets;
+
+layout(push_constant) uniform PushConstants {
+    uint groupsX;
+    uint chunkCount;
+} pc;
+
+#include "skinning.glsl"
+
+void main() {
+    uint chunkIndex = gl_WorkGroupID.x + gl_WorkGroupID.y * pc.groupsX;
+    if (chunkIndex >= pc.chunkCount) {
+        return;
+    }
+
+    PreSkinChunk chunk = chunkTable.chunks[chunkIndex];
+    uint lane = gl_LocalInvocationID.x;
+    if (lane >= chunk.vertexCount) {
+        return;
+    }
+
+    // VQUANT (2026-09-22): this reads the LEGACY 84 B record (21 words). The shader is not
+    // compiled (absent from CMake SHADER_SOURCES); if revived, read engine/skin_vertex_gpu.h's
+    // record (the atlas no longer holds 84 B skinned records unless OPENGIRL_SKIN_VQ=0).
+    uint src = chunk.srcWordBase + lane * 21u;
+    vec3 position = vec3(
+        uintBitsToFloat(sourceVertices.words[src + 0u]),
+        uintBitsToFloat(sourceVertices.words[src + 1u]),
+        uintBitsToFloat(sourceVertices.words[src + 2u]));
+    vec3 normal = vec3(
+        uintBitsToFloat(sourceVertices.words[src + 3u]),
+        uintBitsToFloat(sourceVertices.words[src + 4u]),
+        uintBitsToFloat(sourceVertices.words[src + 5u]));
+    vec3 tangent = vec3(
+        uintBitsToFloat(sourceVertices.words[src + 8u]),
+        uintBitsToFloat(sourceVertices.words[src + 9u]),
+        uintBitsToFloat(sourceVertices.words[src + 10u]));
+    uvec4 jointIndices = uvec4(
+        sourceVertices.words[src + 13u],
+        sourceVertices.words[src + 14u],
+        sourceVertices.words[src + 15u],
+        sourceVertices.words[src + 16u]);
+    vec4 jointWeights = vec4(
+        uintBitsToFloat(sourceVertices.words[src + 17u]),
+        uintBitsToFloat(sourceVertices.words[src + 18u]),
+        uintBitsToFloat(sourceVertices.words[src + 19u]),
+        uintBitsToFloat(sourceVertices.words[src + 20u]));
+
+    uint instance = chunk.representativeInstance;
+    uint jointOffset = jointOffsets.offsets[instance];
+    uint ibOffset = (USE_SPLIT != 0u) ? invBindOffsets.offsets[instance] : 0u;
+
+    vec4 skinnedPosition;
+    vec3 skinnedNormal;
+    vec3 skinnedTangent;
+    skinVertex(
+        jointOffset, ibOffset, jointIndices, jointWeights,
+        position, normal, tangent,
+        skinnedPosition, skinnedNormal, skinnedTangent);
+
+    uint dst = chunk.dstWordBase + (chunk.vertexBase + lane) * 13u;
+    preSkinnedVertices.words[dst + 0u] = floatBitsToUint(skinnedPosition.x);
+    preSkinnedVertices.words[dst + 1u] = floatBitsToUint(skinnedPosition.y);
+    preSkinnedVertices.words[dst + 2u] = floatBitsToUint(skinnedPosition.z);
+    preSkinnedVertices.words[dst + 3u] = floatBitsToUint(skinnedNormal.x);
+    preSkinnedVertices.words[dst + 4u] = floatBitsToUint(skinnedNormal.y);
+    preSkinnedVertices.words[dst + 5u] = floatBitsToUint(skinnedNormal.z);
+    preSkinnedVertices.words[dst + 6u] = sourceVertices.words[src + 6u];
+    preSkinnedVertices.words[dst + 7u] = sourceVertices.words[src + 7u];
+    preSkinnedVertices.words[dst + 8u] = floatBitsToUint(skinnedTangent.x);
+    preSkinnedVertices.words[dst + 9u] = floatBitsToUint(skinnedTangent.y);
+    preSkinnedVertices.words[dst + 10u] = floatBitsToUint(skinnedTangent.z);
+    preSkinnedVertices.words[dst + 11u] = sourceVertices.words[src + 11u];
+    preSkinnedVertices.words[dst + 12u] = sourceVertices.words[src + 12u];
+}

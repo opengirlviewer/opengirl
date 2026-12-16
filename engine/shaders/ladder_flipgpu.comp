@@ -1,0 +1,232 @@
+#version 450
+// ladder_flipgpu.comp -- [lane M 10-10; engine kernel since GI2, embedded by ladder_gpu.cpp] GPU flip kernel, mesh_ladder.cpp faceFlipsRaw in float32:
+// per query face, a ball query over a uniform grid (CSR cell lists), Ericson's point-triangle distance (RTCD 5.1.5), the
+// area-weighted normal sum of the members, then the coherent-normal flip predicate.
+// MODE 0: one invocation per query face. MODE 1: one workgroup per query face (cells strided over the lanes, shared reduce).
+// MODE 2: one invocation per query face over a BVH whose nodes carry the member aggregates (count, sum of 0.5 n, sum of
+// 0.5 |n|): a node wholly inside the ball adds its aggregate, so the work follows the ball's boundary, not its population.
+// MODE 2 also takes the CPU's fallback for an empty ball (the nearest source triangle's normal), so every record is gated.
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint MODE = 0u;
+layout(constant_id = 2) const uint DEBUG = 0u;   // 1: member bitsets for the tracked queries (slotOf != ~0)
+
+layout(std430, binding = 0) readonly buffer PosB { float pos[]; };          // 3 * nV
+layout(std430, binding = 1) readonly buffer TriB { int tri[]; };            // 3 * nT
+layout(std430, binding = 2) readonly buffer BoxB { vec4 tbox[]; };          // [2k] lo.xyz + bits(first cell x|y<<8|z<<16), [2k+1] hi.xyz + degenerate
+layout(std430, binding = 3) readonly buffer CellStartB { uint cellStart[]; };  // G^3 + 1
+layout(std430, binding = 4) readonly buffer CellTriB { uint cellTri[]; };
+layout(std430, binding = 5) readonly buffer QueryB { vec4 query[]; };       // centroid.xyz, r
+layout(std430, binding = 6) readonly buffer QTriB { ivec4 qtri[]; };        // the query face's vertex indices
+layout(std430, binding = 7) writeonly buffer OutSB { vec4 outS[]; };        // normal sum.xyz, area total
+layout(std430, binding = 8) writeonly buffer OutUB { uvec4 outU[]; };       // members, verdict, candidates, broad-phase passes
+layout(std430, binding = 9) readonly buffer SlotB { uint slotOf[]; };       // DEBUG: query -> bitset slot
+layout(std430, binding = 10) buffer BitsB { uint bits[]; };                 // DEBUG: slot * ceil(nT/32) words
+layout(std430, binding = 11) readonly buffer NodeB { vec4 node[]; };        // MODE 2: [4i] lo + bits(range start), [4i+1] hi + bits(tris),
+                                                                             // [4i+2] aggregate, [4i+3].x bits(left child; 0 = leaf)
+layout(std430, binding = 12) readonly buffer LeafTriB { uint leafTri[]; };  // MODE 2: triangles in BVH order
+
+layout(push_constant) uniform PC { vec4 gridLo; uint G; uint nQ; uint base; float rScale; uint words; float band, epsC, epsO, scale; } pc;
+
+// [FLIPGATE 10-10] UNCERTAIN queries (bits 2-4): the float verdict may differ from the CPU's double one, so the CPU's path
+// decides them. bit 0 (info): a tested triangle within the float band of the ball surface (a sliver: also within its height);
+// bit 1 (info): a wholly-inside node whose farthest corner is within the band. Either may be a member in one arithmetic and not
+// the other, so its area (a node: its whole area) widens both margins. bit 2: coherence |s| vs 0.5 tot within its error bound;
+// bit 3: orientation cos(nL, s) within its error bound; bit 4: the empty-ball fallback. Float error bound (first order, x4):
+// coordinate rounding (u x scale per vertex) times the face / member perimeters, plus the sums' own rounding: s and tot are
+// COMPENSATED (Kahan) sums, so that term is a few u x tot whatever the member count. A band triangle moves the orientation
+// term by |nL . 0.5 n_k| (signed effect; a band node by |nL| x its area) and the coherence term by 1.5 x its area.
+// Box rejection keeps an absolute slack (r + band), so a rejected triangle is outside the ball in both arithmetics.
+uint gUnc = 0u; float gR = 0.0, gRej2 = 0.0, gPerim = 0.0, gAband = 0.0, gOband = 0.0; uint gAdd = 0u;
+vec3 gNL = vec3(0.0), gSc = vec3(0.0); float gTc = 0.0;
+void kadd(inout vec3 s, inout float tot, vec3 x, float w) {   // Kahan: gSc / gTc carry the lost low-order parts
+    precise vec3 y = x - gSc; precise vec3 t = s + y; precise vec3 cs = (t - s) - y; gSc = cs; s = t;
+    precise float yw = w - gTc; precise float tw = tot + yw; precise float ct = (tw - tot) - yw; gTc = ct; tot = tw;
+}
+
+vec3 P(int i) { return vec3(pos[3 * i], pos[3 * i + 1], pos[3 * i + 2]); }
+float d2of(vec3 p, vec3 q) { vec3 d = p - q; return dot(d, d); }
+
+float ptTri2(vec3 p, vec3 a, vec3 b, vec3 c) {
+    vec3 ab = b - a, ac = c - a, ap = p - a;
+    float d1 = dot(ab, ap), d2 = dot(ac, ap);
+    if (d1 <= 0.0 && d2 <= 0.0) return d2of(p, a);
+    vec3 bp = p - b; float d3 = dot(ab, bp), d4 = dot(ac, bp);
+    if (d3 >= 0.0 && d4 <= d3) return d2of(p, b);
+    float vc = d1 * d4 - d3 * d2;
+    if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) { float v = d1 / (d1 - d3); return d2of(p, a + v * ab); }
+    vec3 cp = p - c; float d5 = dot(ab, cp), d6 = dot(ac, cp);
+    if (d6 >= 0.0 && d5 <= d6) return d2of(p, c);
+    float vb = d5 * d2 - d1 * d6;
+    if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) { float w = d2 / (d2 - d6); return d2of(p, a + w * ac); }
+    float va = d3 * d6 - d5 * d4;
+    if (va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0) {
+        float w = (d4 - d3) / ((d4 - d3) + (d5 - d6)); return d2of(p, b + w * (c - b));
+    }
+    vec3 n = cross(ab, ac); float pn = dot(ap, n);   // interior: the plane distance (va + vb + vc = |n|^2 cancels in float)
+    return pn * pn / dot(n, n);
+}
+
+// A sliver (host flag: sin^2 of the corner angle <= 1e-6) is measured by its nearest edge: Ericson's region tests cancel in
+// float there and FMA contraction decides the branch. Off by at most the sliver's height, which the gate allows for.
+float segD2(vec3 p, vec3 a, vec3 b) {
+    vec3 ab = b - a; float L = dot(ab, ab);
+    float t = L > 0.0 ? clamp(dot(p - a, ab) / L, 0.0, 1.0) : 0.0;
+    return d2of(p, a + t * ab);
+}
+
+void markMember(uint q, uint k) {
+    if (DEBUG != 0u && slotOf[q] != 0xFFFFFFFFu) atomicOr(bits[slotOf[q] * pc.words + (k >> 5)], 1u << (k & 31u));
+}
+
+void testTri(uint q, uint k, float hgt, vec3 c, float r2, inout uint m, inout vec3 s, inout float tot) {   // hgt != 0: a sliver (its height)
+    int ia = tri[3u * k], ib = tri[3u * k + 1u], ic = tri[3u * k + 2u];
+    vec3 A = P(ia), B = P(ib), C = P(ic);
+    float dd = hgt != 0.0 ? min(segD2(c, A, B), min(segD2(c, B, C), segD2(c, C, A))) : ptTri2(c, A, B, C);
+    const float bd = pc.band + hgt, blo = max(gR - bd, 0.0), bhi = gR + bd;
+    if (dd >= blo * blo && dd <= bhi * bhi) {
+        const vec3 nk = 0.5 * cross(B - A, C - A);
+        gUnc |= 1u; gAband += length(nk); gOband += abs(dot(gNL, nk));
+    }
+    if (dd <= r2) {
+        m++; markMember(q, k); gAdd++;
+        gPerim += length(B - A) + length(C - B) + length(A - C);
+        vec3 nb = cross(B - A, C - A);
+        kadd(s, tot, 0.5 * nb, 0.5 * length(nb));
+    }
+}
+
+// A triangle sits in every cell its box touches; it is tested only in the first cell of (its box ∩ the query box), so
+// exactly once per query without a visited set.
+void scanCell(uint q, ivec3 cc, ivec3 qlo, vec3 c, float r2, inout uint m, inout uint cand, inout uint brd, inout vec3 s, inout float tot) {
+    uint cell = (uint(cc.z) * pc.G + uint(cc.y)) * pc.G + uint(cc.x);
+    uint e = cellStart[cell + 1u];
+    for (uint j = cellStart[cell]; j < e; ++j) {
+        uint k = cellTri[j];
+        vec4 lo = tbox[2u * k];
+        uint pk = floatBitsToUint(lo.w);
+        ivec3 tlc = ivec3(int(pk & 255u), int((pk >> 8) & 255u), int((pk >> 16) & 255u));
+        if (max(tlc, qlo) != cc) continue;
+        cand++;
+        vec4 hi = tbox[2u * k + 1u];
+        vec3 d = max(max(lo.xyz - c, c - hi.xyz), vec3(0.0));
+        if (dot(d, d) > gRej2) continue;
+        brd++;
+        testTri(q, k, hi.w, c, r2, m, s, tot);
+    }
+}
+
+shared vec4 shS[256];
+shared uvec4 shU[256];
+
+void main() {
+    const uint lid = gl_LocalInvocationID.x;
+    const uint q = (MODE == 1u ? gl_WorkGroupID.x : gl_GlobalInvocationID.x) + pc.base;
+    if (q >= pc.nQ) return;   // uniform over the workgroup in MODE 1
+    const vec4 qr = query[q];
+    const vec3 c = qr.xyz; const float r = qr.w * pc.rScale; const float r2 = r * r;
+    gR = r; gRej2 = (r + pc.band) * (r + pc.band);
+    const ivec4 t = qtri[q];
+    const vec3 A = P(t.x), B = P(t.y), C = P(t.z);
+    const vec3 nL = cross(B - A, C - A);
+    gNL = nL;
+    const int Gm = int(pc.G) - 1;
+    const ivec3 qlo = clamp(ivec3(floor((c - vec3(r) - pc.gridLo.xyz) * pc.gridLo.w - 1e-3)), ivec3(0), ivec3(Gm));
+    const ivec3 qhi = clamp(ivec3(floor((c + vec3(r) - pc.gridLo.xyz) * pc.gridLo.w + 1e-3)), ivec3(0), ivec3(Gm));
+    uint m = 0u, cand = 0u, brd = 0u; vec3 s = vec3(0.0); float tot = 0.0;
+    if (MODE == 0u) {
+        for (int z = qlo.z; z <= qhi.z; ++z)
+            for (int y = qlo.y; y <= qhi.y; ++y)
+                for (int x = qlo.x; x <= qhi.x; ++x) scanCell(q, ivec3(x, y, z), qlo, c, r2, m, cand, brd, s, tot);
+    } else if (MODE == 2u) {
+        uint stack[64]; int sp = 0; stack[sp++] = 0u;
+        while (sp > 0) {
+            const uint i = stack[--sp];
+            const vec4 lo = node[4u * i], hi = node[4u * i + 1u];
+            const vec3 dn = max(max(lo.xyz - c, c - hi.xyz), vec3(0.0));
+            if (dot(dn, dn) > gRej2) continue;
+            brd++;
+            const uint first = floatBitsToUint(lo.w), cnt = floatBitsToUint(hi.w);
+            const vec3 fr = max(abs(c - lo.xyz), abs(hi.xyz - c));
+            if (dot(fr, fr) <= r2) {   // every point of the node within r: all its triangles are members
+                const vec4 ag = node[4u * i + 2u];
+                m += cnt; kadd(s, tot, ag.xyz, ag.w); gAdd++;
+                gPerim += node[4u * i + 3u].y;
+                { const float blo = max(r - pc.band, 0.0); if (dot(fr, fr) >= blo * blo) { gUnc |= 2u; gAband += ag.w; gOband += length(nL) * ag.w; } }
+                if (DEBUG != 0u) for (uint j = first; j < first + cnt; ++j) markMember(q, leafTri[j]);
+                continue;
+            }
+            const uint child = floatBitsToUint(node[4u * i + 3u].x);
+            if (child != 0u) { stack[sp++] = child; stack[sp++] = child + 1u; continue; }
+            for (uint j = first; j < first + cnt; ++j) {
+                const uint k = leafTri[j];
+                const vec4 tl = tbox[2u * k], th = tbox[2u * k + 1u];
+                const vec3 d = max(max(tl.xyz - c, c - th.xyz), vec3(0.0));
+                if (dot(d, d) > gRej2) continue;
+                cand++;
+                testTri(q, k, th.w, c, r2, m, s, tot);
+            }
+        }
+    } else {
+        const ivec3 n = qhi - qlo + ivec3(1);
+        const uint nc = uint(n.x * n.y * n.z);
+        for (uint i = lid; i < nc; i += gl_WorkGroupSize.x) {
+            const ivec3 cc = qlo + ivec3(int(i % uint(n.x)), int((i / uint(n.x)) % uint(n.y)), int(i / uint(n.x * n.y)));
+            scanCell(q, cc, qlo, c, r2, m, cand, brd, s, tot);
+        }
+        shS[lid] = vec4(s, tot); shU[lid] = uvec4(m, cand, brd, 0u);
+        barrier();
+        for (uint w = gl_WorkGroupSize.x / 2u; w > 0u; w >>= 1u) {
+            if (lid < w) { shS[lid] += shS[lid + w]; shU[lid] += shU[lid + w]; }
+            barrier();
+        }
+        if (lid != 0u) return;
+        s = shS[0].xyz; tot = shS[0].w; m = shU[0].x; cand = shU[0].y; brd = shU[0].z;
+    }
+    uint fb = 0u;
+    if (MODE == 2u && m == 0u) {   // empty ball: the nearest source triangle's normal (the CPU's fallback); ties -> lowest index
+        float best = 3.0e38; uint bk = 0xFFFFFFFFu;
+        uint stack[64]; int sp = 0; stack[sp++] = 0u;
+        while (sp > 0) {
+            const uint i = stack[--sp];
+            const vec4 lo = node[4u * i], hi = node[4u * i + 1u];
+            const vec3 dn = max(max(lo.xyz - c, c - hi.xyz), vec3(0.0));
+            if (dot(dn, dn) > best) continue;
+            const uint child = floatBitsToUint(node[4u * i + 3u].x);
+            if (child != 0u) {   // closest first: the nearer child is popped first
+                const vec4 l0 = node[4u * child], h0 = node[4u * child + 1u], l1 = node[4u * child + 4u], h1 = node[4u * child + 5u];
+                const vec3 d0 = max(max(l0.xyz - c, c - h0.xyz), vec3(0.0)), d1 = max(max(l1.xyz - c, c - h1.xyz), vec3(0.0));
+                if (dot(d0, d0) <= dot(d1, d1)) { stack[sp++] = child + 1u; stack[sp++] = child; }
+                else { stack[sp++] = child; stack[sp++] = child + 1u; }
+                continue;
+            }
+            const uint first = floatBitsToUint(lo.w), cnt = floatBitsToUint(hi.w);
+            for (uint j = first; j < first + cnt; ++j) {
+                const uint k = leafTri[j];
+                const vec3 A = P(tri[3u * k]), B = P(tri[3u * k + 1u]), C = P(tri[3u * k + 2u]);
+                const float dd = tbox[2u * k + 1u].w != 0.0 ? min(segD2(c, A, B), min(segD2(c, B, C), segD2(c, C, A))) : ptTri2(c, A, B, C);
+                if (dd < best || (dd == best && k < bk)) { best = dd; bk = k; }
+            }
+        }
+        if (bk != 0xFFFFFFFFu) {
+            const vec3 Ak = P(tri[3u * bk]), Bk = P(tri[3u * bk + 1u]), Ck = P(tri[3u * bk + 2u]);
+            const vec3 nb = cross(Bk - Ak, Ck - Ak);
+            s = 0.5 * nb; tot = 0.5 * length(nb); fb = 1u; cand = bk;
+        }
+    }
+    uint verdict = 0u;
+    if (tot > 0.0 && length(nL) > 0.0 && length(s) - 0.5 * tot >= 0.0 && dot(nL, s) < 0.0) verdict = 1u;
+    if (fb != 0u) gUnc |= 16u;
+    {
+        const float u = 5.97e-8, ln = length(nL), ls = length(s);
+        const float errF = MODE == 1u ? float(gAdd + 4u) * 4.0 * u * tot   // MODE 1 reduces plain sums across lanes
+                                      : 8.0 * u * (pc.scale * 0.5 * gPerim + 2.0 * tot);   // float error of |s| and of tot, absolute
+        const float errN = 4.0 * u * pc.scale * (length(B - A) + length(C - B) + length(A - C));   // |delta nL|
+        const float cohBand = pc.epsC * tot + 1.5 * (errF + gAband);
+        if (tot > 0.0 && abs(ls - 0.5 * tot) <= cohBand) gUnc |= 4u;
+        if (!(tot > 0.0) && gAband > 0.0) gUnc |= 4u;
+        // orientation matters only when the sum may be coherent: a certainly incoherent ball (two-sided) is certainly no flip
+        if (tot > 0.0 && ln > 0.0 && ls - 0.5 * tot >= -cohBand && abs(dot(nL, s)) <= pc.epsO * ln * ls + errN * ls + ln * errF + gOband) gUnc |= 8u;
+    }
+    outS[q] = vec4(s, tot);
+    outU[q] = uvec4(m, verdict | (fb << 1) | (gUnc << 2), cand, brd);   // a fallback query reports the chosen triangle in .z
+}

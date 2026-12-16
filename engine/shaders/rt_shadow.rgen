@@ -1,0 +1,97 @@
+#version 460
+#extension GL_EXT_ray_tracing : require
+
+// RT Shadow Ray Generation Shader
+// Traces shadow rays from G-buffer world positions toward the sun direction.
+// Output: R8 shadow mask (1.0 = lit, 0.0 = shadowed)
+// Supports temporal accumulation for smooth penumbra.
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT topLevelAS;
+layout(set = 0, binding = 1, r8) uniform image2D shadowMask;
+layout(set = 0, binding = 2) uniform sampler2D gPosition;
+layout(set = 0, binding = 3) uniform sampler2D gNormal;
+layout(set = 0, binding = 4, r8) uniform image2D prevShadowMask;
+
+layout(push_constant) uniform PushConstants {
+    vec4 sunDirection;      // xyz = dir, w = shadow softness
+    vec4 cameraPos;         // xyz = pos, w = max shadow distance
+    mat4 invViewProj;
+    uint width;
+    uint height;
+    uint frameIndex;
+    float temporalBlend;
+};
+
+layout(location = 0) rayPayloadEXT float hitValue;
+
+// Simple hash for jitter
+float hash(uvec2 seed) {
+    uint n = seed.x * 1597334677u + seed.y * 3812015801u;
+    n = (n << 13) ^ n;
+    return float(n * (n * n * 15731u + 789221u) + 1376312589u) / 4294967296.0;
+}
+
+void main() {
+    ivec2 pixelCoord = ivec2(gl_LaunchIDEXT.xy);
+    vec2 uv = (vec2(pixelCoord) + 0.5) / vec2(width, height);
+
+    // Read G-buffer world position and normal
+    vec4 worldPos = texture(gPosition, uv);
+    vec4 worldNormal = texture(gNormal, uv);
+
+    // Skip sky pixels (w == 0 or very far)
+    if (worldPos.w < 0.001) {
+        imageStore(shadowMask, pixelCoord, vec4(1.0));
+        return;
+    }
+
+    vec3 pos = worldPos.xyz;
+    vec3 normal = normalize(worldNormal.xyz);
+    vec3 lightDir = normalize(sunDirection.xyz);
+
+    // Normal bias to prevent self-shadowing (push origin along normal)
+    float normalBias = 0.05;
+    vec3 rayOrigin = pos + normal * normalBias;
+
+    // Slight jitter for soft shadows (using push constant softness)
+    float softness = sunDirection.w;
+    if (softness > 0.0 && frameIndex > 0u) {
+        float jx = hash(uvec2(pixelCoord) + uvec2(frameIndex * 7u, frameIndex * 13u)) * 2.0 - 1.0;
+        float jy = hash(uvec2(pixelCoord) + uvec2(frameIndex * 19u, frameIndex * 29u)) * 2.0 - 1.0;
+
+        // Construct perpendicular vectors to light direction
+        vec3 tangent = abs(lightDir.y) < 0.999 ?
+            normalize(cross(lightDir, vec3(0, 1, 0))) :
+            normalize(cross(lightDir, vec3(1, 0, 0)));
+        vec3 bitangent = cross(lightDir, tangent);
+
+        lightDir = normalize(lightDir + (tangent * jx + bitangent * jy) * softness);
+    }
+
+    float maxDist = cameraPos.w;
+
+    // Trace shadow ray
+    hitValue = 0.0;  // default: shadowed
+
+    traceRayEXT(topLevelAS,
+        gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+        0xFF,           // cull mask
+        0,              // SBT offset (hit group)
+        0,              // SBT stride
+        0,              // miss index
+        rayOrigin,
+        0.001,          // tMin
+        lightDir,
+        maxDist,        // tMax
+        0);             // payload location
+
+    float shadow = hitValue;  // 1.0 from miss (lit), 0.0 from hit (shadowed)
+
+    // Temporal accumulation
+    if (temporalBlend > 0.0) {
+        float prevShadow = imageLoad(prevShadowMask, pixelCoord).r;
+        shadow = mix(shadow, prevShadow, temporalBlend);
+    }
+
+    imageStore(shadowMask, pixelCoord, vec4(shadow));
+}

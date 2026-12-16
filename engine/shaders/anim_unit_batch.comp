@@ -1,0 +1,287 @@
+#version 450
+
+// ============================================================================
+// [S2G-ES v1] BATCHED anim eval+solve compute shader — PRODUCTION shape.
+// (_S2G_PRODUCTION_DESIGN_2026-07-07.md — ES.2 batched dispatch + col-major store)
+// ============================================================================
+//
+// Evolution of the single-avatar shadow prototype (anim_unit.comp), which stays
+// AS-IS as an independent diagnostic. This variant:
+//   * BATCHES all fed avatars into ONE dispatch. Flattened grid:
+//       gid -> avatarIdx = gid / 159, jointIdx = gid % 159   (local_size_x = 64)
+//   * indexes per-avatar data through a DISPATCH TABLE (binding 7): each fed
+//     avatar carries its own {outBase, selBase, distBase, ovrBase}.
+//   * ⚠ THE RISK LINE — writes the output palette COL-MAJOR: out[o + c*4 + r] =
+//     M[r][c] (std430 mat4 column-major, translation in the last column). The
+//     prototype writes ROW-major (for its element-compare); PRODUCTION targets
+//     the real palette layout, so the store is transposed here. In v1
+//     SHADOW-FIRST this writes to a SCRATCH device buffer (NOT the real
+//     _jointSSBO); the CPU stays authoritative and the oracle Frobenius-compares
+//     the scratch (col-major) against the CPU reference (row-major) by mapping
+//     logical element (r,c): scratch[c*4+r] vs cpuRef[r*4+c].
+//
+// The Layer-2 math (nlerp / quatMul / evalRotation / evalPosition / hierarchy
+// solve) is a bit-for-bit STRUCTURAL mirror of anim_unit.comp / anim_solve.cpp —
+// unchanged op order, f32. Layer-1 selection is EXACT-by-construction (the CPU
+// hands the per-joint winner table; a per-avatar FNV-1a checksum asserts the
+// transfer). The redundant root->joint chain walk is KEPT (design Q1: zero
+// cross-invocation dependency = no barriers in the solve; level-batching would be
+// a strict loss).
+
+layout(local_size_x = 64) in;
+
+const uint kBones   = 159u;
+const uint kOffBase = 477u;   // 159*3 — distortion offsets start here (per avatar)
+
+// binding 0 — skeleton (shared, device-local, uploaded once from the S0 store)
+layout(std430, binding = 0) readonly buffer SkeletonBuf {
+    int   sk_parent[256];
+    float sk_restPos[768];
+    float sk_cvScale[96];
+    float sk_cvRestRot[128]; // Fix R: 32*4 collision-volume rest-rotation quats (w,x,y,z)
+};
+
+// binding 1 — anim keyframe blobs (shared, device-local LRU; uint words)
+layout(std430, binding = 1) readonly buffer BlobBuf {
+    uint blob[];
+};
+
+// binding 2 — FLATTENED per-avatar Layer-1 selection table (avatarIdx*159 + joint).
+// Absolute blob word offsets are precomputed CPU-side (resident blob base folded in).
+struct GpuSel {
+    int  feedIdx;
+    uint rotWordOff;
+    int  numRot;
+    uint posWordOff;
+    int  numPos;
+    uint hasPos;
+    float t;
+    uint _pad;
+};
+layout(std430, binding = 2) readonly buffer SelBuf {
+    GpuSel sel[];
+};
+
+// binding 3 — FLATTENED distortions: per avatar adScales[159*3] then adOffsets[159*3]
+layout(std430, binding = 3) readonly buffer DistBuf {
+    float dist[];
+};
+
+// binding 4 — FLATTENED per-joint position override (dense: has + xyz), per avatar
+struct Ovr { uint has; float px; float py; float pz; };
+layout(std430, binding = 4) readonly buffer OvrBuf {
+    Ovr ov[];
+};
+
+// binding 5 — SCRATCH output world matrices, COL-MAJOR (avatarIdx slot via outBase)
+layout(std430, binding = 5) writeonly buffer OutBuf {
+    float outMats[];
+};
+
+// binding 6 — meta out: per-avatar selection-table checksum metaOut[avatarIdx]
+layout(std430, binding = 6) buffer MetaBuf {
+    uint metaOut[];
+};
+
+// binding 7 — per-avatar dispatch table (float/entry indices, densely packed CPU-side)
+struct DispatchEntry { uint outBase; uint selBase; uint distBase; uint ovrBase; };
+layout(std430, binding = 7) readonly buffer TableBuf {
+    DispatchEntry tbl[];
+};
+
+layout(push_constant) uniform Push {
+    uint cvBaseStart;   // 133 canonical
+    uint numCv;         // 26 canonical
+    uint nFed;          // fed avatars this dispatch
+} pc;
+
+// nlerp — mirror of animNlerp (anim_solve.cpp:434). quats (.x=w,.y=x,.z=y,.w=z).
+vec4 s2gNlerp(float u, vec4 a, vec4 b) {
+    float d = a.x*b.x + a.y*b.y + a.z*b.z + a.w*b.w;
+    vec4 bb = (d < 0.0) ? -b : b;
+    vec4 r = a + u * (bb - a);
+    float mag = sqrt(r.x*r.x + r.y*r.y + r.z*r.z + r.w*r.w);
+    if (mag > 0.0001) return r / mag;
+    return vec4(1.0, 0.0, 0.0, 0.0);
+}
+
+vec4 s2gQuatMul(vec4 p, vec4 a) {
+    float pw=p.x, px=p.y, py=p.z, pz=p.w;
+    float aw=a.x, ax=a.y, ay=a.z, az=a.w;
+    return vec4(
+        pw*aw - px*ax - py*ay - pz*az,
+        pw*ax + px*aw + py*az - pz*ay,
+        pw*ay - px*az + py*aw + pz*ax,
+        pw*az + px*ay - py*ax + pz*aw);
+}
+
+vec4 s2gEvalRotation(float t, uint rotWord, int n) {
+    if (n <= 0) return vec4(1.0, 0.0, 0.0, 0.0);
+    for (int i = 0; i + 1 < n; ++i) {
+        uint b0 = rotWord + uint(i) * 5u;
+        uint b1 = rotWord + uint(i + 1) * 5u;
+        float t0 = uintBitsToFloat(blob[b0]);
+        float t1 = uintBitsToFloat(blob[b1]);
+        vec4 q0 = vec4(uintBitsToFloat(blob[b0+1u]), uintBitsToFloat(blob[b0+2u]),
+                       uintBitsToFloat(blob[b0+3u]), uintBitsToFloat(blob[b0+4u]));
+        if (t <= t0) return q0;
+        if (t >= t1) continue;
+        vec4 q1 = vec4(uintBitsToFloat(blob[b1+1u]), uintBitsToFloat(blob[b1+2u]),
+                       uintBitsToFloat(blob[b1+3u]), uintBitsToFloat(blob[b1+4u]));
+        float u = (t - t0) / (t1 - t0);
+        return s2gNlerp(u, q0, q1);
+    }
+    uint bl = rotWord + uint(n - 1) * 5u;
+    return vec4(uintBitsToFloat(blob[bl+1u]), uintBitsToFloat(blob[bl+2u]),
+                uintBitsToFloat(blob[bl+3u]), uintBitsToFloat(blob[bl+4u]));
+}
+
+vec3 s2gEvalPosition(float t, uint posWord, int n) {
+    if (n <= 0) return vec3(0.0);
+    for (int i = 0; i + 1 < n; ++i) {
+        uint b0 = posWord + uint(i) * 4u;
+        uint b1 = posWord + uint(i + 1) * 4u;
+        float t0 = uintBitsToFloat(blob[b0]);
+        float t1 = uintBitsToFloat(blob[b1]);
+        vec3 p0 = vec3(uintBitsToFloat(blob[b0+1u]), uintBitsToFloat(blob[b0+2u]),
+                       uintBitsToFloat(blob[b0+3u]));
+        if (t <= t0) return p0;
+        if (t >= t1) continue;
+        vec3 p1 = vec3(uintBitsToFloat(blob[b1+1u]), uintBitsToFloat(blob[b1+2u]),
+                       uintBitsToFloat(blob[b1+3u]));
+        float u = (t - t0) / (t1 - t0);
+        return p0 + u * (p1 - p0);
+    }
+    uint bl = posWord + uint(n - 1) * 4u;
+    return vec3(uintBitsToFloat(blob[bl+1u]), uintBitsToFloat(blob[bl+2u]),
+                uintBitsToFloat(blob[bl+3u]));
+}
+
+// local pose for joint j of this avatar (per-avatar bases fold in).
+void s2gLocalPose(int j, uint selBase, uint distBase, uint ovrBase, out vec4 aq, out vec3 lp) {
+    aq = vec4(1.0, 0.0, 0.0, 0.0);
+    bool hasPos = false;
+    vec3 curvePos = vec3(0.0);
+    uint si = selBase + uint(j);
+    if (sel[si].feedIdx >= 0) {
+        aq = s2gEvalRotation(sel[si].t, sel[si].rotWordOff, sel[si].numRot);
+        hasPos = (sel[si].hasPos != 0u);
+        if (hasPos) curvePos = s2gEvalPosition(sel[si].t, sel[si].posWordOff, sel[si].numPos);
+    }
+    uint oi = ovrBase + uint(j);
+    if (ov[oi].has != 0u) {
+        lp = vec3(ov[oi].px, ov[oi].py, ov[oi].pz);
+    } else if (hasPos) {
+        lp = curvePos;
+    } else {
+        lp = vec3(sk_restPos[j*3+0] + dist[distBase + kOffBase + uint(j)*3u + 0u],
+                  sk_restPos[j*3+1] + dist[distBase + kOffBase + uint(j)*3u + 1u],
+                  sk_restPos[j*3+2] + dist[distBase + kOffBase + uint(j)*3u + 2u]);
+    }
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint avatarIdx = gid / kBones;
+    uint jointIdx  = gid % kBones;
+    if (avatarIdx >= pc.nFed) return;
+
+    uint outBase  = tbl[avatarIdx].outBase;
+    uint selBase  = tbl[avatarIdx].selBase;
+    uint distBase = tbl[avatarIdx].distBase;
+    uint ovrBase  = tbl[avatarIdx].ovrBase;
+
+    // Per-avatar selection-transfer checksum (Layer-1 exactness): jointIdx 0 folds
+    // this avatar's 159 discrete selection entries with FNV-1a; the CPU compares
+    // metaOut[avatarIdx] against the checksum of the bytes it uploaded.
+    if (jointIdx == 0u) {
+        uint h = 2166136261u;
+        for (int j = 0; j < int(kBones); ++j) {
+            uint s = selBase + uint(j);
+            h = (h ^ uint(sel[s].feedIdx)) * 16777619u;
+            h = (h ^ sel[s].rotWordOff)    * 16777619u;
+            h = (h ^ uint(sel[s].numRot))  * 16777619u;
+            h = (h ^ sel[s].posWordOff)    * 16777619u;
+            h = (h ^ uint(sel[s].numPos))  * 16777619u;
+            h = (h ^ sel[s].hasPos)        * 16777619u;
+            h = (h ^ floatBitsToUint(sel[s].t)) * 16777619u;
+        }
+        metaOut[avatarIdx] = h;
+    }
+
+    int i = int(jointIdx);
+
+    // root->i parent chain (leaf-to-root walk, processed root-first).
+    int chain[32];
+    int depth = 0;
+    int c = i;
+    while (c >= 0 && depth < 32) { chain[depth++] = c; c = sk_parent[c]; }
+
+    vec4 wRot = vec4(1.0, 0.0, 0.0, 0.0);
+    vec3 wPos = vec3(0.0);
+    for (int di = depth - 1; di >= 0; --di) {
+        int j = chain[di];
+        vec4 aq; vec3 lp;
+        s2gLocalPose(j, selBase, distBase, ovrBase, aq, lp);
+
+        if (di == depth - 1) {
+            wRot = aq;
+            wPos = lp;
+        } else {
+            int pj = chain[di + 1];
+            vec3 pscale = vec3(1.0 + dist[distBase + uint(pj)*3u+0u],
+                               1.0 + dist[distBase + uint(pj)*3u+1u],
+                               1.0 + dist[distBase + uint(pj)*3u+2u]);
+            vec3 slp = lp * pscale;
+            vec4 nRot = s2gQuatMul(wRot, aq);
+            float prw = wRot.x, prx = wRot.y, pry = wRot.z, prz = wRot.w;
+            float txr = 2.0 * (pry*slp.z - prz*slp.y);
+            float tyr = 2.0 * (prz*slp.x - prx*slp.z);
+            float tzr = 2.0 * (prx*slp.y - pry*slp.x);
+            vec3 rot = vec3(slp.x + prw*txr + (pry*tzr - prz*tyr),
+                            slp.y + prw*tyr + (prz*txr - prx*tzr),
+                            slp.z + prw*tzr + (prx*tyr - pry*txr));
+            wPos = wPos + rot;
+            wRot = nRot;
+        }
+    }
+
+    float dx = dist[distBase + uint(i)*3u+0u], dy = dist[distBase + uint(i)*3u+1u], dz = dist[distBase + uint(i)*3u+2u];
+    float bsx = 1.0, bsy = 1.0, bsz = 1.0;
+    if (uint(i) >= pc.cvBaseStart && (uint(i) - pc.cvBaseStart) < pc.numCv) {
+        uint cc = (uint(i) - pc.cvBaseStart) * 3u;
+        bsx = sk_cvScale[cc]; bsy = sk_cvScale[cc+1u]; bsz = sk_cvScale[cc+2u];
+    }
+    float sx = bsx + dx, sy = bsy + dy, sz = bsz + dz;
+
+    // Fix R (2026-09-15): collision-volume canonical REST rotation, composed on
+    // the RIGHT of the chain rotation and before scale -- see anim_unit.comp.
+    vec4 mRot = wRot;
+    if (uint(i) >= pc.cvBaseStart && (uint(i) - pc.cvBaseStart) < pc.numCv) {
+        uint rr = (uint(i) - pc.cvBaseStart) * 4u;
+        float crw = sk_cvRestRot[rr], crx = sk_cvRestRot[rr+1u],
+              cry = sk_cvRestRot[rr+2u], crz = sk_cvRestRot[rr+3u];
+        float bw = wRot.x, bx = wRot.y, by = wRot.z, bz = wRot.w;
+        mRot = vec4(bw*crw - bx*crx - by*cry - bz*crz,
+                    bw*crx + bx*crw + by*crz - bz*cry,
+                    bw*cry - bx*crz + by*crw + bz*crx,
+                    bw*crz + bx*cry - by*crx + bz*crw);
+    }
+
+    float qw = mRot.x, qx = mRot.y, qy = mRot.z, qz = mRot.w;
+    float x2 = qx+qx, y2 = qy+qy, z2 = qz+qz;
+    float xx = qx*x2, xy = qx*y2, xz = qx*z2;
+    float yy = qy*y2, yz = qy*z2, zz = qz*z2;
+    float wx = qw*x2, wy = qw*y2, wz = qw*z2;
+
+    // ⚠ COL-MAJOR store: out[o + c*4 + r] = M[r][c]. Column 3 = translation.
+    uint o = outBase + uint(i) * 16u;
+    // column 0 (M00, M10, M20, 0)
+    outMats[o+0u]  = (1.0-yy-zz)*sx; outMats[o+1u]  = (xy+wz)*sx;    outMats[o+2u]  = (xz-wy)*sx;    outMats[o+3u]  = 0.0;
+    // column 1 (M01, M11, M21, 0)
+    outMats[o+4u]  = (xy-wz)*sy;     outMats[o+5u]  = (1.0-xx-zz)*sy;outMats[o+6u]  = (yz+wx)*sy;    outMats[o+7u]  = 0.0;
+    // column 2 (M02, M12, M22, 0)
+    outMats[o+8u]  = (xz+wy)*sz;     outMats[o+9u]  = (yz-wx)*sz;    outMats[o+10u] = (1.0-xx-yy)*sz;outMats[o+11u] = 0.0;
+    // column 3 (M03, M13, M23, 1) = translation
+    outMats[o+12u] = wPos.x;         outMats[o+13u] = wPos.y;        outMats[o+14u] = wPos.z;        outMats[o+15u] = 1.0;
+}

@@ -1,0 +1,89 @@
+<llsd>
+  <map>
+    <key>success</key><boolean>true</boolean>
+    <key>environment</key>
+    <map>
+      <key>day_cycle</key>
+      <map>
+        <key>frames</key>
+        <map>
+          <key>water-main</key>
+          <map>
+            <key>name</key><string>Altitude Fixture Water</string>
+            <key>type</key><string>water</string>
+            <key>water_fog_density</key><real>7.0</real>
+          </map>
+          <key>sky-ground</key>
+          <map>
+            <key>name</key><string>Altitude Fixture Ground</string>
+            <key>type</key><string>sky</string>
+            <key>sun_rotation</key>
+            <array><real>0</real><real>0</real><real>0</real><real>1</real></array>
+            <key>gamma</key><real>0.5</real>
+            <key>haze_density</key><real>0.25</real>
+            <key>star_brightness</key><real>0.1</real>
+          </map>
+          <key>sky-1000</key>
+          <map>
+            <key>name</key><string>Altitude Fixture 1000</string>
+            <key>type</key><string>sky</string>
+            <key>sun_rotation</key>
+            <array><real>0</real><real>-0.25</real><real>0</real><real>0.9682458</real></array>
+            <key>gamma</key><real>1.5</real>
+            <key>haze_density</key><real>0.5</real>
+            <key>star_brightness</key><real>0.2</real>
+          </map>
+          <key>sky-2000</key>
+          <map>
+            <key>name</key><string>Altitude Fixture 2000</string>
+            <key>type</key><string>sky</string>
+            <key>sun_rotation</key>
+            <array><real>0</real><real>-0.5</real><real>0</real><real>0.8660254</real></array>
+            <key>gamma</key><real>2.5</real>
+            <key>haze_density</key><real>0.75</real>
+            <key>star_brightness</key><real>0.3</real>
+          </map>
+          <key>sky-3000</key>
+          <map>
+            <key>name</key><string>Altitude Fixture 3000</string>
+            <key>type</key><string>sky</string>
+            <key>sun_rotation</key>
+            <array><real>0</real><real>-0.7071068</real><real>0</real><real>0.7071068</real></array>
+            <key>gamma</key><real>3.5</real>
+            <key>haze_density</key><real>1.0</real>
+            <key>star_brightness</key><real>0.4</real>
+          </map>
+        </map>
+        <key>name</key><string>Altitude Fixture Parcel Day</string>
+        <key>tracks</key>
+        <array>
+          <array>
+            <map><key>key_keyframe</key><real>0</real><key>key_name</key><string>water-main</string></map>
+          </array>
+          <array>
+            <map><key>key_keyframe</key><real>0</real><key>key_name</key><string>sky-ground</string></map>
+          </array>
+          <array>
+            <map><key>key_keyframe</key><real>0</real><key>key_name</key><string>sky-1000</string></map>
+          </array>
+          <array>
+            <map><key>key_keyframe</key><real>0</real><key>key_name</key><string>sky-2000</string></map>
+          </array>
+          <array>
+            <map><key>key_keyframe</key><real>0</real><key>key_name</key><string>sky-3000</string></map>
+          </array>
+        </array>
+        <key>type</key><string>daycycle</string>
+      </map>
+      <key>day_hash</key><integer>46002</integer>
+      <key>day_length</key><integer>14400</integer>
+      <key>day_offset</key><integer>57600</integer>
+      <key>env_version</key><integer>1</integer>
+      <key>is_default</key><boolean>false</boolean>
+      <key>parcel_id</key><integer>37</integer>
+      <key>region_id</key><uuid>aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee</uuid>
+      <key>track_altitudes</key>
+      <array><real>1000</real><real>2000</real><real>3000</real></array>
+    </map>
+  </map>
+</llsd>

@@ -1,0 +1,130 @@
+-- | Object state flags.
+-- Replaces object_flags.h.
+module LLPrimitive.ObjectFlags
+  ( pattern FLAGS_USE_PHYSICS
+  , pattern FLAGS_CREATE_SELECTED
+  , pattern FLAGS_OBJECT_MODIFY
+  , pattern FLAGS_OBJECT_COPY
+  , pattern FLAGS_OBJECT_ANY_OWNER
+  , pattern FLAGS_OBJECT_YOU_OWNER
+  , pattern FLAGS_SCRIPTED
+  , pattern FLAGS_HANDLE_TOUCH
+  , pattern FLAGS_OBJECT_MOVE
+  , pattern FLAGS_TAKES_MONEY
+  , pattern FLAGS_PHANTOM
+  , pattern FLAGS_INVENTORY_EMPTY
+  , pattern FLAGS_AFFECTS_NAVMESH
+  , pattern FLAGS_CHARACTER
+  , pattern FLAGS_VOLUME_DETECT
+  , pattern FLAGS_INCLUDE_IN_SEARCH
+  , pattern FLAGS_ALLOW_INVENTORY_DROP
+  , pattern FLAGS_OBJECT_TRANSFER
+  , pattern FLAGS_OBJECT_GROUP_OWNED
+  , pattern FLAGS_CAMERA_DECOUPLED
+  , pattern FLAGS_ANIM_SOURCE
+  , pattern FLAGS_CAMERA_SOURCE
+  , pattern FLAGS_SERVER_AUTOPILOT
+  , pattern FLAGS_OBJECT_OWNER_MODIFY
+  , pattern FLAGS_TEMPORARY_ON_REZ
+  , pattern FLAGS_LOCAL
+  , pattern FLAGS_WORLD
+  , EHavokJointType(..)
+  ) where
+
+import Data.Word (Word32)
+
+pattern FLAGS_USE_PHYSICS :: Word32
+pattern FLAGS_USE_PHYSICS = 0x00000001
+
+pattern FLAGS_CREATE_SELECTED :: Word32
+pattern FLAGS_CREATE_SELECTED = 0x00000002
+
+pattern FLAGS_OBJECT_MODIFY :: Word32
+pattern FLAGS_OBJECT_MODIFY = 0x00000004
+
+pattern FLAGS_OBJECT_COPY :: Word32
+pattern FLAGS_OBJECT_COPY = 0x00000008
+
+pattern FLAGS_OBJECT_ANY_OWNER :: Word32
+pattern FLAGS_OBJECT_ANY_OWNER = 0x00000010
+
+pattern FLAGS_OBJECT_YOU_OWNER :: Word32
+pattern FLAGS_OBJECT_YOU_OWNER = 0x00000020
+
+pattern FLAGS_SCRIPTED :: Word32
+pattern FLAGS_SCRIPTED = 0x00000040
+
+pattern FLAGS_HANDLE_TOUCH :: Word32
+pattern FLAGS_HANDLE_TOUCH = 0x00000080
+
+pattern FLAGS_OBJECT_MOVE :: Word32
+pattern FLAGS_OBJECT_MOVE = 0x00000100
+
+pattern FLAGS_TAKES_MONEY :: Word32
+pattern FLAGS_TAKES_MONEY = 0x00000200
+
+pattern FLAGS_PHANTOM :: Word32
+pattern FLAGS_PHANTOM = 0x00000400
+
+pattern FLAGS_INVENTORY_EMPTY :: Word32
+pattern FLAGS_INVENTORY_EMPTY = 0x00000800
+
+pattern FLAGS_AFFECTS_NAVMESH :: Word32
+pattern FLAGS_AFFECTS_NAVMESH = 0x00001000
+
+pattern FLAGS_CHARACTER :: Word32
+pattern FLAGS_CHARACTER = 0x00002000
+
+pattern FLAGS_VOLUME_DETECT :: Word32
+pattern FLAGS_VOLUME_DETECT = 0x00004000
+
+pattern FLAGS_INCLUDE_IN_SEARCH :: Word32
+pattern FLAGS_INCLUDE_IN_SEARCH = 0x00008000
+
+pattern FLAGS_ALLOW_INVENTORY_DROP :: Word32
+pattern FLAGS_ALLOW_INVENTORY_DROP = 0x00010000
+
+pattern FLAGS_OBJECT_TRANSFER :: Word32
+pattern FLAGS_OBJECT_TRANSFER = 0x00020000
+
+pattern FLAGS_OBJECT_GROUP_OWNED :: Word32
+pattern FLAGS_OBJECT_GROUP_OWNED = 0x00040000
+
+-- Bit 19 is skipped
+
+pattern FLAGS_CAMERA_DECOUPLED :: Word32
+pattern FLAGS_CAMERA_DECOUPLED = 0x00100000  -- bit 20
+
+pattern FLAGS_ANIM_SOURCE :: Word32
+pattern FLAGS_ANIM_SOURCE = 0x00200000  -- bit 21
+
+pattern FLAGS_CAMERA_SOURCE :: Word32
+pattern FLAGS_CAMERA_SOURCE = 0x00400000  -- bit 22
+
+-- Bit 23 skipped
+
+pattern FLAGS_SERVER_AUTOPILOT :: Word32
+pattern FLAGS_SERVER_AUTOPILOT = 0x01000000  -- bit 24
+
+-- Bits 25-27 skipped
+
+pattern FLAGS_OBJECT_OWNER_MODIFY :: Word32
+pattern FLAGS_OBJECT_OWNER_MODIFY = 0x10000000  -- bit 28
+
+pattern FLAGS_TEMPORARY_ON_REZ :: Word32
+pattern FLAGS_TEMPORARY_ON_REZ = 0x20000000  -- bit 29
+
+-- Combined flags
+pattern FLAGS_LOCAL :: Word32
+pattern FLAGS_LOCAL = 0x00600000  -- ANIM_SOURCE | CAMERA_SOURCE
+
+pattern FLAGS_WORLD :: Word32
+pattern FLAGS_WORLD = 0x20000401  -- USE_PHYSICS | PHANTOM | TEMPORARY_ON_REZ
+
+-- | Havok joint types.
+data EHavokJointType
+  = HJT_INVALID
+  | HJT_HINGE
+  | HJT_POINT
+  | HJT_EOF
+  deriving (Show, Eq, Ord, Enum, Bounded)

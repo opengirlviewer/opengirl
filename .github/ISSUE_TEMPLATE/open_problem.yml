@@ -1,0 +1,52 @@
+name: Open problem
+description: A known problem the project wants solved, written so a newcomer can pick it up (maintainers and trusted contributors).
+labels: ["open-problem"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        An open problem is a task, not a report: what is wrong, how to see it, what "fixed" means, and where to start.
+        OpenSuite lists these for contributors.
+  - type: input
+    id: build-id
+    attributes:
+      label: Seen on build
+    validations:
+      required: true
+  - type: input
+    id: receipt-id
+    attributes:
+      label: Receipt id that shows it (optional)
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: How to see it
+      description: A Suite command, a replay with "Same frame every run", a selftest, or numbered steps.
+    validations:
+      required: true
+  - type: textarea
+    id: done
+    attributes:
+      label: What "fixed" means
+      description: The check that must pass (a test, a counter, a receipt that must MATCH).
+    validations:
+      required: true
+  - type: textarea
+    id: start
+    attributes:
+      label: Where to start
+      description: Files, functions or notes a newcomer should read first.
+  - type: dropdown
+    id: size
+    attributes:
+      label: Size
+      options:
+        - Small (an evening)
+        - Medium (a few days)
+        - Large (needs a plan first)

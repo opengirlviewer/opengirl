@@ -1,0 +1,2471 @@
+cabal-version:      3.0
+name:               opengirlH
+version:            0.2.0.0
+synopsis:           A Second Life viewer written in Haskell, with a C++ Vulkan engine
+license:            LGPL-2.1-only
+license-file:       LICENSE
+extra-source-files:
+  test/fixtures/eep/*.xml
+  -- #included by cbits/miniaudio.c (Ogg Vorbis decoding); not a c-source of its own.
+  cbits/stb_vorbis.c
+
+-- [DEVTOOLS] Owner ruling 2026-11-10: the capture / UUID tools leave USER builds as a
+-- COMPILE-TIME dev-only build (not a setting, not an env var). Default False ON PURPOSE:
+-- these are developer capture tools, not features, so the "features ship default-on" rule
+-- does not apply -- do not "fix" this default. Off = the user flavor: the network-capture
+-- writer, the asset vacuum, the annotation tool (Ctrl+Shift+A), the scene oracle dump
+-- (Ctrl+Shift+O), the geometry oracle + marker schedule are compiled as no-op stubs (same
+-- module, same exports), so none of their writer code is in the exe. The replay READER stays
+-- in both flavors, so the fleet measures the exe that ships. Fleet boxes build the dev flavor:
+--   cabal build opengirl -f +dev-tools        (tools/remote_build_BoxName.ps1 -Flavor dev, its default)
+-- A user kit is built with -f -dev-tools and must pass tools/devtools_absence_scan.ps1.
+-- The exe prints "[BUILD] flavor=user|dev" at startup.
+flag dev-tools
+  description: Developer capture tools (net capture, vacuum, annotation, oracle dumps). NEVER in a user kit.
+  default:     False
+  manual:      True
+
+-- [OUTBOUND] Owner ruling 2026-12-13: a build made from the public source never contacts a server we run. The one
+-- module that names our endpoints, Viewer.Release.Endpoints, comes from src/release-stub/ (tracked, every endpoint
+-- Nothing) in every build EXCEPT our release build, which alone passes -f official and compiles src/release-gen/
+-- (generated from a file outside every repo by tools/release_endpoints_gen.ps1; gitignored; deleted after the
+-- build). Default False ON PURPOSE, like dev-tools: this is a release-build switch, not a feature. Proof:
+-- outbound-gate-selftest (default flags) + tools/devtools_absence_scan.ps1 -Source / -Official on one tag's two exes.
+flag official
+  description: Our signed release build only: compile the generated endpoint URLs (src/release-gen/). NEVER set by a source build.
+  default:     False
+  manual:      True
+
+-- [MPG123-LINK] libmpg123 (tracked import lib in libs/) is linked by every component that links the library,
+-- not by the library itself: a library's lib dirs are registered with ghc-pkg, which refuses a relative one, and
+-- the repo carries no absolute path. Executable / test stanzas are never registered, so the relative dir is legal
+-- here (the same way the engine import lib is linked). A new component whose build-depends names opengirlH must
+-- start with "import: mpg123-link", or its link fails on the mpg123_* symbols.
+common mpg123-link
+  if os(windows)
+    extra-libraries: mpg123
+    extra-lib-dirs:  libs
+
+library
+  other-modules:   Viewer.SelfAppearanceRestore
+  exposed-modules:  TransformModel
+                  , OpenGirl.Env
+                  , TransformFFI
+                  , Properties
+                  , QCReplay
+                  , OracleCompare
+                  , LLCommon.Types
+                  , LLCommon.UUID
+                  , LLCommon.LLSD
+                  , LLCommon.LLSDSerialize
+                  , LLCommon.StringUtil
+                  , LLCommon.Error
+                  , LLCommon.Singleton
+                  , LLCommon.Timer
+                  , LLCommon.AssetType
+                  , LLCommon.CallbackList
+                  , LLCommon.OffHeapGauge
+                  , LLCommon.FFI
+                  , LLCommon.Properties
+                  , LLXml.XmlTree
+                  , LLXml.Control
+                  , LLXml.XMLRPC
+                  , LLXml.Properties
+                  , LLCoreHttp.Types
+                  , LLCoreHttp.Constants
+                  , LLCoreHttp.Headers
+                  , LLCoreHttp.Options
+                  , LLCoreHttp.BufferArray
+                  , LLCoreHttp.Request
+                  , LLCoreHttp.Properties
+                  , LLMessage.Host
+                  , LLMessage.RegionHandle
+                  , LLMessage.XORCipher
+                  , LLMessage.DataPacker
+                  , LLMessage.Flags
+                  , LLMessage.Dispatcher
+                  , LLMessage.AvatarName
+                  , LLMessage.Throttle
+                  , LLMessage.MeanCollision
+                  , LLMessage.NameValue
+                  , LLMessage.PackedParticle86
+                  , LLMessage.PartData
+                  , LLMessage.Circuit
+                  , LLMessage.CoroHttpUtil
+                  , LLMessage.MessageTemplate
+                  , LLMessage.PacketRing
+                  , LLMessage.TransferManager
+                  , LLMessage.XferManager
+                  , LLMessage.ZeroCoding
+                  , LLMessage.MessageSystem
+                  , LLMessage.AssetStorage
+                  , LLMessage.AvatarNameCache
+                  , LLMessage.CacheName
+                  , LLMessage.CoprocedureManager
+                  , LLMessage.ExperienceCache
+                  , LLMessage.Cipher
+                  , LLMessage.VehicleParams
+                  , LLMessage.PacketAck
+                  , LLMessage.NetConstants
+                  , LLMessage.Proxy
+                  , LLMessage.PatchCode
+                  , LLMessage.MessageThrottle
+                  , LLMessage.IOPipe
+                  , LLMessage.TaskName
+                  , LLMessage.StoredMessage
+                  , LLMessage.GenericStreamingMessage
+                  , LLMessage.MessageConfig
+                  , LLMessage.MessageBuilder
+                  , LLMessage.MessageReader
+                  , LLMessage.QueryFlags
+                  , LLMessage.ClassifiedFlags
+                  , LLMessage.EventFlags
+                  , LLMessage.LoginFlags
+                  , LLMessage.ExtendedStatus
+                  , LLMessage.InstantMessage
+                  , LLMessage.DBStrings
+                  , LLMessage.Invite
+                  , LLMessage.MessageTemplateParser
+                  , LLMessage.Xfer
+                  , LLMessage.Mail
+                  , LLMessage.PartSysPacket
+                  , LLMessage.MessageSenderInterface
+                  , LLMessage.UserOperation
+                  , LLMessage.TrustedMessageService
+                  , LLMessage.TransferSourceAsset
+                  , LLMessage.TransferSourceFile
+                  , LLMessage.TransferTarget
+                  , LLMessage.RegionFlags
+                  , LLMessage.TeleportFlags
+                  , LLMessage.FollowCamParams
+                  , LLMessage.MsgVariableType
+                  , LLMessage.PatchDCT
+                  , LLMessage.Machine
+                  , LLMessage.Net
+                  , LLMessage.PacketBuffer
+                  , LLMessage.BlowfishCipher
+                  , LLMessage.Buffer
+                  , LLMessage.ChainIO
+                  , LLMessage.IOUtil
+                  , LLMessage.Service
+                  , LLMessage.ServiceBuilder
+                  , LLMessage.LLSDMessageBuilder
+                  , LLMessage.LLSDMessageReader
+                  , LLMessage.TemplateMessageBuilder
+                  , LLMessage.TemplateMessageReader
+                  , LLMessage.TemplateMessageDispatcher
+                  , LLMessage.XferFile
+                  , LLMessage.XferMem
+                  , LLMessage.XferVFile
+                  , LLMessage.HttpNode
+                  , LLMessage.SDAppServices
+                  , LLMessage.MessagePrehash
+                  , LLMessage.IOBuffer
+                  , LLMessage.IOSocket
+                  , LLMessage.BufferStream
+                  , LLMessage.HttpNodeAdapter
+                  , LLMessage.HttpSDHandler
+                  , LLMessage.IOHttpServer
+                  , LLMessage.SDHttpServer
+                  , LLMessage.PumpIO
+                  , LLMessage.Properties
+                  , LLFilesystem.Dir
+                  , LLFilesystem.FileSystem
+                  , LLFilesystem.DiskCache
+                  , LLFilesystem.DirIterator
+                  , LLFilesystem.DirGuard
+                  , LLFilesystem.LFSThread
+                  , LLFilesystem.Properties
+                  , LLPrimitive.LegacyObjectTypes
+                  , LLPrimitive.LSLConstants
+                  , LLPrimitive.Material
+                  , LLPrimitive.MaterialId
+                  , LLPrimitive.MaterialTable
+                  , LLPrimitive.MaterialCodes
+                  , LLPrimitive.MediaEntry
+                  , LLPrimitive.ObjectFlags
+                  , LLPrimitive.Primitive
+                  , LLPrimitive.PrimLinkInfo
+                  , LLPrimitive.PrimTextureList
+                  , LLPrimitive.TextureAnim
+                  , LLPrimitive.TextureEntry
+                  , LLPrimitive.TreeCommon
+                  , LLPrimitive.TreeParams
+                  , LLPrimitive.TreeSpecies
+                  , LLPrimitive.GLTFMaterial
+                  , LLPrimitive.VolumeMessage
+                  , LLPrimitive.Properties
+                  , LLImage.Image
+                  , LLImage.ImageFormats
+                  , LLImage.ImageFilter
+                  , LLImage.MapImageType
+                  , LLImage.OpenJPEG
+                  , LLImage.TGA
+                  , LLImage.Properties
+                  , LLCharacter.Joint
+                  , LLCharacter.JointState
+                  , LLCharacter.Motion
+                  , LLCharacter.AnimationStates
+                  , LLCharacter.BVHConstants
+                  , LLCharacter.HandMotion
+                  , LLCharacter.Gesture
+                  , LLCharacter.Pose
+                  , LLCharacter.KeyframeMotion
+                  , LLCharacter.VisualParam
+                  , LLCharacter.StateMachine
+                  , LLCharacter.Properties
+                  , LLAppearance.AppearanceDefines
+                  , LLAppearance.WearableType
+                  , LLAppearance.AvatarJoint
+                  , LLAppearance.TexLayer
+                  , LLAppearance.Properties
+                  , LLWindow.Window
+                  , LLWindow.Cursor
+                  , LLWindow.KeyboardTypes
+                  , LLWindow.Properties
+                  , LLMessage.FFI
+                  , LLXml.FFI
+                  , LLCoreHttp.FFI
+                  , LLFilesystem.FFI
+                  , LLPrimitive.FFI
+                  , LLImage.FFI
+                  , LLCharacter.FFI
+                  , LLAppearance.FFI
+                  , LLWindow.FFI
+                  , Renderer.Types
+                  , Renderer.FFI
+                  , Renderer.MeshBuffersFFI
+                  , Viewer.Platform
+                  , Viewer.Login
+                  , Viewer.LoginMachine
+                  , Viewer.LoginMfa
+                  , Viewer.LaunchDisposition
+                  , Viewer.LaunchManifest
+                  , Viewer.LoginProfiles
+                  , Viewer.ImportScan
+                  , Viewer.ImportApply
+                  , Viewer.GUI.CameraGuide
+                  , Viewer.GUI.CameraGuideMarker
+                  , Viewer.GUI.ImportDialog
+                  , Viewer.Dpapi
+                  , Viewer.LoginMenu
+                  , Viewer.LoginProviderTiles
+                  , Viewer.PreSession
+                  , Viewer.SceneTypes
+                  , Viewer.Animesh
+                  , Viewer.AnimeshAnim
+                  , Viewer.PetAnimPos
+                  , Viewer.S2gPetWatch
+                  , Viewer.ParticleParent
+                  , Viewer.ParticleFrame
+                  , Viewer.ParticleWireLedger
+                  , Renderer.ParticleWire
+                  , Viewer.ParticlePublication
+                  , Viewer.TextureAnimPublication
+                  , Renderer.ReflectionLayout
+                  , Renderer.ReflectionWire
+                  , Viewer.ReflectionLedger
+                  , Viewer.ReflectionDelivery
+                  , Viewer.ReflectionActivation
+                  , Viewer.ReflectionFrame
+                  , Viewer.IndoorVolumes
+                  , Viewer.ReflectionPublication
+                  , LLMessage.ReflectionProbe90
+                  , Viewer.SceneBuffer
+                  , Viewer.SceneFFI
+                  , Viewer.ChildRegionState
+                  , Viewer.ChildObjectState
+                  , Viewer.SceneRegionGuard
+                  , Viewer.ChildScene
+                  , LLMessage.ChildRegionOffer
+                  , LLMessage.ChildRegionWire
+                  , LLMessage.ChildRegionCapture
+                  , LLMessage.ChildRegionSend
+                  , Viewer.ChildRegionHTTP
+                  , Viewer.ChildRegions
+                  , Viewer.CollectFFI
+                  , Viewer.Frame.CollectInfr
+                  , Viewer.RefitScanFFI
+                  , Viewer.RefitDemoteQueue
+                  , Viewer.MapSharp
+                  , Viewer.FeedBuildFFI
+                  , Viewer.DrawLoopFFI
+                  , Viewer.SightedAssets
+                  , Viewer.StandingAvatarInstruments
+                  , Viewer.SlimSpine
+                  , Viewer.OraclePhase
+                  , Viewer.UdpCircuit
+                  , Viewer.PayPrice
+                  , Viewer.ScriptPrompts
+                  , Viewer.CircuitHealth
+                  , Viewer.SessionDeath
+                  , Viewer.RadiusProbe
+                  , Viewer.PrimMesh
+                  , Viewer.Foliage
+                  , Viewer.Volume
+                  , Viewer.TextureEntry
+                  , Viewer.Capabilities
+                  , Viewer.EventQueue
+                  , Viewer.EventQueueManager
+                  , Viewer.DevRoot
+                  , Viewer.TeleportResume
+                  , Viewer.ObjectPicking
+                  , Viewer.WorldClick
+                  , Viewer.AnnotationTool
+                  , Viewer.AnnotationOracle
+                  , Viewer.Oracle
+                  , Viewer.OracleCompare
+                  , Viewer.SessionCleanup
+                  , Viewer.SmallFileWriter
+                  , Viewer.SafeFile
+                  , Viewer.StrictPublish
+                  , Viewer.HUDInteraction
+                  , Viewer.HudMove
+                  , Viewer.HUDRaycast
+                  , Viewer.HudHit
+                  , Viewer.HudCache
+                  , Viewer.HudCacheRead
+                  , Viewer.HudCacheReadProps
+                  , Viewer.HudLock
+                  , Viewer.HudPredict
+                  , Viewer.HudTouchDefer
+                  , Viewer.HttpThrottle
+                  , Viewer.NetworkCapture
+                  , Viewer.NetworkReplay
+                  , Viewer.ReplayCounts
+                  , Viewer.ReplayEgressPolicy
+                  , Viewer.ReplayHttpClient
+                  , Viewer.ReplaySocket
+                  , Viewer.ReplaySocketByteString
+                  , Viewer.ReplayProcess
+                  , Viewer.ReplayDriver
+                  , Viewer.ReplayAssets
+                  , Viewer.AssetVacuum
+                  , Viewer.LiveScript
+                  , Viewer.GeometryOracle
+                  , Viewer.GoldHighlight
+                  , Viewer.MarkerSchedule
+                  , Viewer.TextureCache
+                  , Viewer.DiskCacheCap
+                  , Viewer.ILDelete
+                  , Viewer.LidCollide
+                  , Viewer.MeshDecode
+                  , Viewer.VisualCorpusR9
+                  , Viewer.MeshCache
+                  , Viewer.CloudParticleTest
+                  , Viewer.Skinning.PaletteEngine
+                  , Viewer.Skinning.SkinWorkerPool
+                  , Viewer.Skinning.AnimBlob
+                  , Viewer.Skinning.AvatarSlot
+                  , Viewer.Skinning.AnimUnitShadow
+                  , Viewer.Skinning.PalettePush
+                  , Viewer.Frame.DrawEmit
+                  , Viewer.Frame.DrawLoop
+                  , Viewer.Frame.MeshEviction
+                  , Viewer.BentoMeta
+                  , Viewer.Frame.AvatarResidency
+                  , Viewer.AvatarAdmitFFI
+                  , Viewer.Frame.TpShed
+                  , Viewer.Frame.AvatarAdmitJournal
+                  , Viewer.Frame.AvatarAdmitSelect
+                  , Viewer.Frame.AvatarClosure
+                  , Viewer.Frame.VramFill
+                  , Viewer.Frame.LampProbe
+                  , Viewer.Frame.TelPhase
+                  , Viewer.Frame.FrustSplit
+                  , Viewer.Frame.ProtectStage
+                  , Viewer.Frame.FrTexRoll
+                  , Viewer.Frame.SnapSplit
+                  , Viewer.Frame.PhaseLeaf
+                  , Viewer.Frame.ResolveSplit
+                  , Viewer.Frame.CollectDiag
+                  , Viewer.Frame.CollectArrivals
+                  , Viewer.Frame.AvatarBudget
+                  , Viewer.Frame.DrawLoopBody
+                  , Viewer.Frame.DrawCacheBuilt
+                  , Viewer.Frame.DrawLoopParity
+                  , Viewer.Frame.DrawRecOracle
+                  , Viewer.Frame.RetainedDraw
+                  , Viewer.Frame.PerfTrace
+                  , Viewer.Frame.GcSyncWitness
+                  , Viewer.Frame.PerfCsvWriter
+                  , Viewer.Frame.ThreadCpuAttr
+                  , Viewer.Frame.VisCore
+                  , Viewer.Frame.VisPhase
+                  , Viewer.Frame.NameTagFast
+                  , Viewer.Frame.ArrLat
+                  , Viewer.Frame.Stamp
+                  , Viewer.Frame.StampKept
+                  , Viewer.Frame.BottleneckMap
+                  , Viewer.Frame.SeMax
+                  , Viewer.Frame.HealthReport
+                  , Viewer.Frame.PanelSubmit
+                  , Viewer.Frame.UIEventDispatch
+                  , Viewer.Frame.UIEventTail
+                  , Viewer.Frame.HudRender
+                  , Viewer.Frame.AutoTP
+                  , Viewer.Frame.SelfCheck
+                  , Viewer.Frame.SelfHoleFill
+                  , Viewer.Frame.ViewerStateInit
+                  , Viewer.SculptCache
+                  , Viewer.SceneHealth
+                  , Viewer.Skeleton
+                  , Viewer.UITypes
+                  , Viewer.UIFFI
+                  , Viewer.CommandSurface
+                  , Viewer.Ellie.Config
+                  , Viewer.Ellie.CliOAuth
+                  , Viewer.Ellie.Providers
+                  , Viewer.Ellie.OpenAI
+                  , Viewer.Ellie.Types
+                  , Viewer.Ellie.Worker
+                  , Viewer.Ellie
+                  , Viewer.GUI.PanelSpec
+                  , Viewer.GUI.PanelState
+                  , Viewer.GUI.Panels
+                  , Viewer.GUI.DJStats
+                  , Viewer.GUI.OnAir
+                  , Viewer.GUI.Broadcast
+                  , Viewer.GUI.ParcelMediaForm
+                  , Viewer.GUI.ProfileEdit
+                  , Viewer.GUI.LandRows
+                  , Viewer.GUI.EllieRows
+                  , Viewer.GUI.WidgetIds
+                  , Viewer.GUI.AreaSearch
+                  , Viewer.GUI.MessageWiring
+                  , Viewer.GUI.EventHandlers
+                  , Viewer.GUI.MeshUpload
+                  , Viewer.GUI.EventSearch
+                  , Viewer.GUI.GroupSearch
+                  , Viewer.GUI.GroupTitle
+                  , Viewer.GUI.PanelContext
+                  , Viewer.GUI.Components
+                  , Viewer.GUI.FilterBox
+                  , Viewer.GUI.InventoryRows
+                  , Viewer.PeopleProtocol
+                  , Viewer.GUI.PeopleModel
+                  , Viewer.GUI.PeopleController
+                  , Viewer.GUI.PeoplePanel
+                  , Viewer.GUI.StatusBar
+                  , Viewer.GUI.PeopleSearch
+                  , Viewer.GUI.TieredFilter
+                  , Viewer.GUI.PlacesSearch
+                  , Viewer.GUI.UnifiedSearch
+                  , Viewer.GUI.ViewRect
+                  , Viewer.GUI.Emoji
+                  , Viewer.GUI.Preferences
+                  , Viewer.GUI.CrashConsent
+                  -- [TPV-FIX2 item 4] 2026-12-09: the first-run updates + RLV questions card
+                  , Viewer.GUI.FirstRunConsent
+                  -- [BETAGATE] duet 2026-12-06 (queue item 42): beta build expiry + auto-update.
+                  , Viewer.BetaGate
+                  , Viewer.BetaManifest
+                  , Viewer.Suite.Menu
+                  , Viewer.Suite.Render
+                  , Viewer.Suite.Run
+                  , Viewer.BetaVerify
+                  , Viewer.BetaUpdate
+                  , Viewer.GUI.BetaPref
+                  -- [RELEASE] TPV-FIX item 7 (2026-12-07): the one release constant + this build's label.
+                  , Viewer.Release
+                  -- [OUTBOUND] src/release-stub/ (every build) or src/release-gen/ (-f official only): see the flag above.
+                  , Viewer.Release.Endpoints
+                  , Viewer.CrashBundle
+                  , Viewer.Config
+                  , Viewer.ConfigWatch
+                  , Viewer.ConfigOwner
+                  , Viewer.GUI.Derender
+                  , Viewer.GUI.ChatPanel
+                  , Viewer.GUI.WorldMap
+                  , Viewer.GUI.AvatarEditor
+                  , Viewer.GUI.BuildTools
+                  , Viewer.GUI.ScriptEditor
+                  , Viewer.Inventory
+                  , Viewer.CofWriter
+                  , Viewer.OutfitStore
+                  , Viewer.ParcelMusic
+                  , Viewer.ParcelMusicCore
+                  , Viewer.NameLookup
+                  , Viewer.ParcelMusicTap
+                  , Viewer.AlertMessage
+                  , Viewer.InventoryBulk
+                  , Viewer.InventoryDerived
+                  , Viewer.InventoryDirty
+                  , Viewer.InventoryModel
+                  , Viewer.MaterialCache
+                  , Viewer.MaterialReplay
+                  , Viewer.LegacyMaterialFrame
+                  , Viewer.TexturePriorityView
+                  , Viewer.LegacyRequestQueue
+                  , Viewer.LegacyReferenceDelta
+                  , Viewer.GLTFMaterialCache
+                  , Viewer.Properties
+                  , Viewer.VisualParamData
+                  , Viewer.VisualParams
+                  , Viewer.AnimDecode
+                  , Viewer.AnimationCache
+                  , Viewer.AnimationState
+                  , Viewer.AttachmentRez
+                  , Viewer.AvatarCache
+                  , Viewer.AvatarAttachmentCache
+                  , Viewer.SelfAvatarShelter
+                  , Viewer.Camera
+                  , Viewer.CameraDefaults
+                  , Viewer.AvatarPrefs
+                  , Viewer.CameraWall
+                  , Viewer.GraphicsPrefs
+                  , Viewer.PoolSizing
+                  , Viewer.RetryBudget
+                  , Viewer.GroupNoticeBody
+                  , Viewer.ScriptPermissions
+                  , Viewer.BuildPackets
+                  , Viewer.IMDialog
+                  , Viewer.NameRequestBatch
+                  , Viewer.PickDesc
+                  , Viewer.EvictStageOracle
+                  , Viewer.EvictStageRun
+                  , Viewer.EvictStage
+                  , Viewer.EvictTier
+                  , Viewer.MeshKey
+                  , Viewer.ReplayMotion
+                  , Viewer.CamStress
+                  , Viewer.CamWave
+                  , Viewer.Materials
+                  , Viewer.PrimGeom
+                  , Viewer.WndProc
+                  , Viewer.HudVisibility
+                  , Viewer.AutoRun
+                  , Viewer.ParcelPoll
+                  , Viewer.InventoryHandler
+                  , Viewer.Terrain
+                  , Viewer.TerrainCache
+                  , Viewer.QueueMerge
+                  , Viewer.QueueForce
+                  , Viewer.HudKill
+                  , Viewer.WaterPlane
+                  , Viewer.CallbackWiring
+                  , Viewer.Scout
+                  , Viewer.SkyCompute
+                  , Viewer.EEPParser
+                  , Viewer.EnvironmentSettings
+                  , Viewer.TeleportHandler
+                  , Viewer.TeleportFailurePolicy
+                  , Viewer.TeleportSplashPolicy
+                  , Viewer.TeleportFFI
+                  , Viewer.SceneResolve
+                  , Viewer.CollectJournal
+                  , Viewer.SceneDoubleBuffer
+                  , Viewer.SceneCullFFI
+                  , Viewer.AssetCollect
+                  , Viewer.RLV
+                  , Viewer.RLVState
+                  , Viewer.RLVLocks
+                  , Viewer.RLVEarly
+                  , Viewer.GUI.RLVPanel
+                  , Audio.Engine
+                  , Audio.Icy
+                  , Audio.SoundCache
+                  , Audio.AttachedSoundQueue
+                  , Audio.LoopSoundIndex
+                  , Audio.Stream
+                  , Audio.WorkerMain
+                  , Audio.Broadcast.Config
+                  , Audio.Broadcast.Session
+                  , Audio.Broadcast.Icecast
+                  , Audio.Broadcast.PcmQueue
+                  , Audio.Broadcast.Protocol
+                  , Audio.Broadcast.Meter
+                  , Audio.Broadcast.Client
+                  , Audio.WorkerClient
+                  , Texture.WorkerMain
+                  , Texture.WorkerClient
+                  , Viewer.Mesh.Types
+                  , Viewer.Mesh.Decimation
+                  , Viewer.Mesh.Convexity
+                  , Viewer.Mesh.Components
+                  , Viewer.Mesh.OBJLoader
+                  , Viewer.Mesh.GLTFLoader
+                  , Viewer.Mesh.ColladaLoader
+                  , Viewer.Mesh.Decomposition
+                  , Viewer.Mesh.HullSerialize
+                  , Viewer.Mesh.Upload
+                  , Viewer.Mesh.CoACD
+                  , Viewer.Mesh.FBXLoader
+                  , Viewer.VoiceFFI
+                  , Viewer.VoiceWebRTC
+                  , Viewer.Voice
+                  , BabyGrid.Types
+                  , BabyGrid.Protocol
+                  , BabyGrid.BloomFilter
+                  , BabyGrid.DiskCache
+                  , BabyGrid.Transfer
+                  , BabyGrid.Swarm
+                  , Viewer.BabyGridWiring
+                  , Viewer.TestMode
+                  , Mesh.WorkerMain
+                  , Mesh.WorkerClient
+  hs-source-dirs:   src
+  c-sources:        cbits/legacy_priority_order.c
+                    cbits/audio_bridge.c
+                    cbits/audio_stream.c
+                    cbits/miniaudio.c
+                    -- [BETAGATE] SHA-256 of a staged installer, its Authenticode check, and starting it (stubs off Windows).
+                    cbits/bg_sha256.c
+                    cbits/bg_authenticode.c
+                    cbits/bg_installer.c
+  include-dirs:     cbits
+  if os(windows)
+    -- Viewer.Splash: launch splash screen. Win32/GDI only (its own window +
+    -- thread + message pump), hence Windows-only alongside Viewer.Win32.
+    -- gdi32/user32 supply BitBlt/StretchDIBits/CreateFontW/TextOutW/GetDC.
+    -- Viewer.CrashMap (lane-HP 2026-10-30): crash_phase.bin / crash_state.txt as kernel32 file mappings.
+    exposed-modules: Viewer.Win32
+                     Viewer.Splash
+                     Viewer.CrashMap
+    -- crypt32: Viewer.Dpapi (CryptProtectData / CryptUnprotectData) for the login-profile store.
+    -- wintrust: [BETAGATE] WinVerifyTrust on a staged beta installer (cbits/bg_authenticode.c).
+    -- shell32 + ole32: [BETAGATE] ShellExecuteExW starts it with the normal elevation prompt (cbits/bg_installer.c).
+    -- mpg123 is NOT linked here: every component that links this library imports the common stanza
+    -- mpg123-link (top of file), because ghc-pkg refuses to register a relative library dir.
+    extra-libraries: gdi32 user32 msimg32 crypt32 wintrust shell32 ole32
+  if os(linux)
+    exposed-modules: Viewer.XCB
+    extra-libraries: xcb dl pthread m mpg123
+  build-depends:
+    base >= 4.14 && < 5,
+    linear >= 1.21,
+    QuickCheck >= 2.14,
+    aeson >= 2.0,
+    bytestring >= 0.10,
+    containers >= 0.6,
+    text >= 1.2,
+    uuid >= 1.3,
+    pureMD5 >= 2.1,
+    vector >= 0.12,
+    array >= 0.5,
+    time >= 1.9,
+    base64-bytestring >= 1.0,
+    binary >= 0.8,
+    deepseq >= 1.4,
+    stm >= 2.5,
+    http-client >= 0.7,
+    http-client-tls >= 0.3,
+    http-types >= 0.12,
+    network >= 3.1,
+    network-uri >= 2.6,
+    case-insensitive >= 1.2,
+    zlib >= 0.6,
+    scientific >= 0.3,
+    filepath >= 1.4,
+    directory >= 1.3,
+    process >= 1.6,
+    -- Viewer.Splash decodes assets/opengirl_logo.png (same asset the TP screen
+    -- uses). Already an executable dep — no new package is fetched.
+    JuicyPixels >= 3.3,
+    ghc-heap
+  default-language: Haskell2010
+  default-extensions: PatternSynonyms
+  -- NOTE: -feager-blackholing was TRIED here as the global GHC-blackholing-AV closer but
+  -- REVERTED 2026-06-16 — in this -xn(non-moving GC) + heavily-lazy + -N12 codebase it
+  -- ~halved cold-load FPS and spiked working set to 20GB+ (measured). The AV is closed by
+  -- targeted per-site WHNF forces on the shared-cache spine thunks instead (MeshCache/
+  -- TextureCache/AvatarCache inserts). See [[project_nrretain_leak_perf_av_fix_2026-06-16]].
+  ghc-options:      -Wall -O2 -cpp
+  if flag(dev-tools)
+    cpp-options:    -DBG_DEV_TOOLS
+    -- [NETCAP-PRIVACY] record-time capture filter + offline scrubber: dev flavor only, beside the
+    -- capture writer that uses it (it carries the NRPIDX literal; tools/devtools_absence_scan.ps1).
+    exposed-modules: Viewer.NetCapPrivacy
+  -- [OUTBOUND] Viewer.Release.Endpoints: see the official flag at the top of this file.
+  if flag(official)
+    hs-source-dirs: src/release-gen
+  else
+    hs-source-dirs: src/release-stub
+
+executable login-test
+  import: mpg123-link
+  main-is:          LoginTest.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    opengirlH,
+    network >= 3.1
+  if os(windows)
+    -- Linked like scripttp-selftest (the UDP circuit pulls engine-linked modules).
+    c-sources:        cbits/imgui_stubs.c
+    extra-libraries:  sl-engine-dll openjp2 user32 kernel32 comdlg32 gdi32
+    extra-lib-dirs:   engine/build-oa1-channel
+                      engine/build_baseline/Release
+  default-language: Haskell2010
+  ghc-options:      -Wall -threaded
+
+-- RUNG C3 (2026-09-23): QuickCheck equivalence proof, incremental bento meta == full walk.
+executable bento-meta-selftest
+  import: mpg123-link
+  main-is:          BentoMetaSelftest.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    containers,
+    QuickCheck >= 2.14,
+    opengirlH
+  default-language: Haskell2010
+  ghc-options:      -Wall
+
+-- [MESH-HIT] (lane-HPFEED 2026-11-30; card lane-HPFEED_MESHHIT_CARD_2026-11-30.md 175EE6B4, Envy GLANCE GO dcd9ae4d).
+-- The real noteCacheHit through the real cap (installed READY over an injected index) + the real MeshCache read seams
+-- on real temp files: H1-H4 + NEG H1N / H4N (no note = the code before MESH-HIT) must trip. Runs < 1 s. Exit 0 = PASS.
+executable mesh-hit-selftest
+  import: mpg123-link
+  main-is:          MeshHitSelftest.hs
+  hs-source-dirs:   app
+  -- ReplayAssets' one engine import (engine_capture_miss_note), stubbed: never called (replay inactive, PRE-checked).
+  c-sources:        app/mesh_hit_selftest_stubs.c
+  build-depends:
+    base >= 4.14 && < 5,
+    bytestring,
+    directory,
+    filepath,
+    time,
+    opengirlH
+  default-language: Haskell2010
+  ghc-options:      -Wall -threaded
+
+-- VISCORE (CPU arc lane B rung 1, 2026-09-23): QuickCheck of the C++ visible-set kernel
+-- (engine/frame_core_vis.cpp, compiled standalone into this exe) against the legacy Haskell semantics
+-- (Viewer.Frame.VisCore.hystStepRef / visFPRef / set differences), with a negative control.
+executable viscore-selftest
+  main-is:          VisCoreSelftest.hs
+  hs-source-dirs:   app, src
+  other-modules:    OpenGirl.Env Viewer.Frame.VisCore
+  cxx-sources:      engine/frame_core_vis.cpp
+  cxx-options:      -std=c++17 -O2 -DFCVIS_STANDALONE -fno-exceptions -fno-rtti
+  build-depends:
+    base >= 4.14 && < 5,
+    containers,
+    QuickCheck >= 2.14
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1
+
+-- STAMP (CPU arc lane B rung 2, 2026-09-23): QuickCheck of the C++ stamp store (engine/frame_core_stamp.cpp,
+-- compiled standalone into this exe) against the legacy semantics (the FIFO-of-Sets visSet, the mcTouchedRef
+-- batch, the kept Set, the warm-half cand algebra), with a negative control.
+-- 2026-10-30 (laneBox, MEASUREMENT FIX, Envy ruling on page A175C829): the [TRAJECTORY] replay cursor counts
+-- (Viewer.ReplayCounts running totals) QuickChecked against the old three-filter prefix definition over random record
+-- streams, advance schedules and rewinds; a dropped-udp-increment advance is the negative control (must fail).
+executable replay-counts-selftest
+  main-is:          ReplayCountsSelftest.hs
+  hs-source-dirs:   app, src
+  other-modules:    OpenGirl.Env Viewer.ReplayCounts
+  build-depends:
+    base >= 4.14 && < 5,
+    vector,
+    QuickCheck >= 2.14
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1
+
+-- 2026-10-01 (lane B): TEXQ-MERGE publish rules (Viewer.QueueMerge) QuickChecked against a worker-queue model,
+-- with the legacy replace semantics as the negative control (must fail).
+executable texqmerge-selftest
+  main-is:          TexQMergeSelftest.hs
+  hs-source-dirs:   app, src
+  other-modules:    OpenGirl.Env Viewer.QueueMerge
+  build-depends:
+    base >= 4.14 && < 5,
+    containers,
+    QuickCheck >= 2.14
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1
+
+-- 2026-12-03 (lane-DEVTOOLS, BETA row 6, Envy RULING 20:3x): the crash bundler's redaction + log scrub
+-- (Viewer.CrashBundle) on a synthetic minidump with planted canaries (ASCII, UTF-8, UTF-16LE incl. Cyrillic + CJK,
+-- an XMM slot): every canary absent from every bundle file; pointers into modules / stacks survive; WALK PROOF =
+-- per-thread module-pointing stack qwords identical before/after (synthetic, plus `--real <dump>` on one real stacks
+-- dump). NEG-A = identity bundle shows every canary; NEG-B = walk proof sees one zeroed return address. Run from an
+-- EMPTY scratch dir outside any checkout (writes ./cbst). Exit 0 = PASS.
+executable crashbundle-selftest
+  main-is:          CrashBundleSelftest.hs
+  hs-source-dirs:   app, src
+  other-modules:    OpenGirl.Env, Viewer.CrashBundle, Viewer.UITypes, Viewer.Release.Endpoints
+  build-depends:
+    base >= 4.14 && < 5,
+    bytestring,
+    containers,
+    text,
+    directory,
+    filepath,
+    time
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1
+  if flag(official)
+    hs-source-dirs: src/release-gen
+  else
+    hs-source-dirs: src/release-stub
+
+-- 2026-11-06 (lane-HP, Envy [52ff6f] ruling (3)): PIN_SOLE_FORCER queue writes (Viewer.QueueForce) for
+-- mcLodNeededQueue, mcShadowNeededQueue, tcEnvironmentQueue and tcRefitQueue. Per queue: the written list holds no
+-- unevaluated cell or element (GHC.Exts.Heap, nothing forced), tracked cells / elements are forced once on the producer
+-- thread, pops FIFO; NEG = the pre-fix write leaves a thunk (must fire). QuickCheck FIFO prop vs a list model, NEG = a
+-- prepend writer (must fail). Runs < 1 s. Exit 0 = PASS.
+executable solefq-selftest
+  main-is:          SoleForcerQueueSelftest.hs
+  hs-source-dirs:   app, src
+  other-modules:    OpenGirl.Env Viewer.QueueForce
+  build-depends:
+    base >= 4.14 && < 5,
+    containers,
+    stm,
+    ghc-heap,
+    QuickCheck >= 2.14
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1 -threaded -rtsopts
+
+-- 2026-10-20 (lane-PUMP P1 ADMIT-RESTORE): the off-frustum avatar admission band decision (Viewer.Frame.AvatarAdmitSelect)
+-- QuickChecked: restore OFF = the legacy selection, FILL / RELEASE unchanged, HOLD restores owed admits within N_res; the A2
+-- latch timeline with restore OFF is the negative control (must fail).
+executable admit-select-selftest
+  main-is:          AdmitSelectSelftest.hs
+  hs-source-dirs:   app, src
+  other-modules:    OpenGirl.Env Viewer.Frame.AvatarAdmitSelect
+  build-depends:
+    base >= 4.14 && < 5,
+    containers,
+    QuickCheck >= 2.14
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1
+
+-- 2026-11-04 (lane-GRATE, TestVenue grate fog): the particle wire rules QuickChecked. C4: an unstable prepared frame keeps
+-- every live wire (Viewer.ParticleWireLedger.reconcileFrame); master's driver (reconcile the empty desired set) is the
+-- negative control (must fail). Also the row-reason precedence that feeds the sprite requester, supportedWire's grate
+-- admission, the engine-basis pose and the wire v2 layout. The three engine imports are stubbed (never called).
+executable particle-wire-selftest
+  main-is:          ParticleWireSelftest.hs
+  hs-source-dirs:   app, src
+  other-modules:    OpenGirl.Env Viewer.ParticleWireLedger
+                    Renderer.ParticleWire
+                    LLMessage.PartData
+                    LLMessage.DataPacker
+                    LLCommon.UUID
+  c-sources:        app/particle_wire_selftest_stubs.c
+  build-depends:
+    base >= 4.14 && < 5,
+    bytestring,
+    containers,
+    uuid,
+    pureMD5,
+    binary,
+    deepseq,
+    QuickCheck >= 2.14
+  default-language: Haskell2010
+  default-extensions: PatternSynonyms
+  ghc-options:      -Wall -O1
+
+-- 2026-10-01 (lane B): HUD-KILL TOMBSTONE rule (Viewer.HudKill) QuickChecked against a kill / re-deliver / tick
+-- timeline model, with a naive kill-means-detach rule as the negative control (must fail).
+executable hudkill-selftest
+  main-is:          HudKillSelftest.hs
+  hs-source-dirs:   app, src
+  other-modules:    OpenGirl.Env Viewer.HudKill
+  build-depends:
+    base >= 4.14 && < 5,
+    bytestring,
+    containers,
+    QuickCheck >= 2.14
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1
+
+-- 2026-11-04 (lane-PET-B H2): Viewer.AnimeshAnim pure core (ObjectAnimation sender registry:
+-- latest-wins, owner kept across lists, cap, per-owner union incl. stop-all, idempotent apply).
+-- 2026-11-05 (lane-PET-B): + PETS PLACEMENT properties over both resolve twins (calls the
+-- scene_resolve_transforms export: run with sl-engine-dll.dll beside the exe or on PATH).
+-- 2026-11-06 (lane-PET-B): + [PET-ANIMPOS] properties over the pure core Viewer.PetAnimPos.
+executable animesh-anim-selftest
+  import: mpg123-link
+  main-is: AnimeshAnimSelftest.hs
+  hs-source-dirs: app
+  build-depends: base >= 4.14 && < 5, opengirlH, containers, linear, QuickCheck >= 2.14
+  default-language: Haskell2010
+  -- lane-HPFEED [FOLLOWGATHER-RACE] 2026-11-28: -threaded for the race mode's forkOS writer; -N2 is given at that
+  -- invocation only (+RTS -N2 -RTS), so the default property run keeps its scheduling (Envy GLANCE ruling b).
+  ghc-options: -Wall -threaded -rtsopts
+  if os(windows)
+    extra-libraries: sl-engine-dll user32 kernel32
+    -- lane-HPFEED [FOLLOWGATHER-RACE] 2026-11-28: build-oa1-channel FIRST: its import lib carries scene_follow_gather_stats
+    -- (the 61c459fe link failure was the stale tracked build_baseline import lib); build_baseline stays as the fallback dir.
+    extra-lib-dirs: engine/build-oa1-channel engine/build_baseline/Release
+
+executable stamp-selftest
+  main-is:          StampSelftest.hs
+  hs-source-dirs:   app
+  cxx-sources:      engine/frame_core_stamp.cpp
+  cxx-options:      -std=c++17 -O2 -DFCST_STANDALONE -fno-exceptions -fno-rtti
+  build-depends:
+    base >= 4.14 && < 5,
+    bytestring,
+    containers,
+    QuickCheck >= 2.14
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1
+
+-- 2026-10-30 (lane-HP CRASHMAP): crash_phase.bin + crash_state.txt survive an abrupt death (Viewer.CrashMap): a child
+-- maps both, stores, then TerminateProcess-es itself; the parent requires the LAST phase + the padded short line. A child
+-- that dies before storing is the negative control ([0] + 64 zero bytes). QC on the 64-B line image.
+executable crashmap-selftest
+  main-is:          CrashMapSelftest.hs
+  hs-source-dirs:   app, src
+  other-modules:    OpenGirl.Env Viewer.CrashMap
+  build-depends:
+    base >= 4.14 && < 5,
+    bytestring,
+    directory,
+    filepath,
+    process,
+    QuickCheck >= 2.14
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1
+
+-- 2026-09-28 (lane C): group IM session titles = the group's name from the groups list, id fallback, never the
+-- first speaker (Viewer.GUI.GroupTitle).
+executable group-title-selftest
+  import: mpg123-link
+  main-is:          GroupTitleSelftest.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    bytestring,
+    text,
+    QuickCheck >= 2.14,
+    opengirlH
+  default-language: Haskell2010
+  ghc-options:      -Wall
+
+-- 2026-11-12 (lane-PAY): the Pay window's pure rules (Viewer.PayPrice) QuickChecked: a typed amount with no Enter is
+-- what Pay sends (master's Enter-only rule is the negative control and must fail), PayPriceReply decodes from bytes
+-- hand-built per the public message template, and an object's buttons / amount box follow PAY_HIDE / PAY_DEFAULT.
+-- 2026-12-03 (lane-HPSCENE): RLV B1 offline gate. (a) the lock check of every wear / take-off / replace entry point
+-- (A1-A6, B1-B4, C1-C4, C7, D1-D3, E1-E3, E2p, L1) with NEG cases, (b) the honest query replies through
+-- processRLVMessage with fake actions, (c) the early-boot queue (in order, once, [RLV-EARLY] counts). Pure modules
+-- only (RLV, RLVState, RLVLocks, RLVEarly): no engine import libs. INVOKER: the lane-HPSCENE B1 gate (exit 0 = all PASS;
+-- RLV_B1_NEG=1 = NEG control: the lock gate is removed, as on master, and the run MUST exit 1).
+executable rlv-b1-selftest
+  import: mpg123-link
+  main-is:          RlvB1Selftest.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    text,
+    time,
+    opengirlH
+  default-language: Haskell2010
+  ghc-options:      -Wall
+
+-- RLV B2 (lane-HPSCENE 2026-12-04): flags -> layer / point, honest replies, force-sit rules, and the
+-- sole-forcer HEAP view + 50K ingest timing of the strict invNodes / AttachmentCache writers.
+-- NEG: RLV_B2_NEG=1 (master behaviour at each tested seam; must exit 1).
+executable rlv-b2-selftest
+  import: mpg123-link
+  main-is:          RlvB2Selftest.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    bytestring,
+    containers,
+    ghc-heap,
+    text,
+    time,
+    opengirlH
+  -- It reaches Viewer.UdpCircuit / AvatarAttachmentCache, whose objects pull SceneFFI's engine symbols:
+  -- linked like test-suite properties (engine import libs + imgui_stubs.c). Run it with sl-engine-dll.dll
+  -- (and its DLLs) beside the exe or on PATH. (4f6116ed7 had no link block: 20+ undefined scene_* at link.)
+  if os(windows)
+    c-sources:        cbits/imgui_stubs.c
+    extra-libraries:  sl-engine-dll openjp2 user32 kernel32 comdlg32 gdi32
+    extra-lib-dirs:   engine/build-oa1-channel
+                      engine/build_baseline/Release
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1 -threaded -rtsopts
+
+-- 2026-12-04 (lane-BUY, selector-thunk sweep step 2): Viewer.StrictPublish, the forced publish for IORefs another
+-- thread reads. HEAP cases (root = constructor, 0 thunks; NEG atomicModifyIORef' / lazy write must show the thunk) +
+-- CONCURRENT 4x2000 (Map: none lost, lost CAS > 0; Int counter: no livelock under a 60 s cap; NEG no-CAS loses updates).
+-- Sweep batch 1 adds one HEAP case per converted ref (P1-P5), on the real payload types and producers, so it links
+-- opengirlH (as payprice-selftest does): it imports only LLCommon.UUID, Viewer.VisualParams, Viewer.AnimationState and
+-- Viewer.StrictPublish, a closure with no foreign import, so no engine import libs are needed.
+executable strict-publish-selftest
+  import: mpg123-link
+  main-is:          StrictPublishSelftest.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    bytestring,
+    containers,
+    ghc-heap,
+    linear,
+    vector,
+    opengirlH
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1 -threaded -rtsopts
+
+executable payprice-selftest
+  import: mpg123-link
+  main-is:          PayPriceSelftest.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    bytestring,
+    text,
+    QuickCheck >= 2.14,
+    opengirlH
+  default-language: Haskell2010
+  ghc-options:      -Wall
+
+-- 2026-12-13 (lane-VIDEO): WORLD CLICK, the pure parts (Viewer.WorldClick) QuickChecked: an ACTIONABLE invisible box in
+-- front of the drawn pixel is the click target (PEAK Lounge's alpha-0 venue-teleport sit box, census fixture), one behind
+-- it loses, a non-actionable one never wins; the pixel-only rule (pre-fix) is the negative control and must FAIL; ray vs
+-- oriented box invariances; the click-action table (0 = touch only with a handler, 1 sit, 2-7 menu, 8/9 nothing); the
+-- face + ST of a ray on our own Volume box; reversed-Z depth inverse.
+executable clickaction-selftest
+  import: mpg123-link
+  main-is:          ClickActionSelftest.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    QuickCheck >= 2.14,
+    opengirlH
+  default-language: Haskell2010
+  ghc-options:      -Wall
+
+-- 2026-12-13 (lane-VIDEO): llMapDestination landing proof. A ScriptTeleportRequest (Low 195) is INJECTED as a whole
+-- UDP packet through the real handlePacket; the production wiring fills a real GUIState; clicks go through the
+-- production processUIEvents + handleUIEvents with a stub that records every teleport. The prompt shows the right
+-- region + position, nothing moves until [Teleport]; unusable / malformed offers are ignored with no throw; a receive
+-- path that teleports at once is the negative control and must FAIL.
+executable scripttp-selftest
+  import: mpg123-link
+  main-is:          ScriptTpSelftest.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    opengirlH,
+    bytestring,
+    directory,
+    filepath,
+    network,
+    QuickCheck >= 2.14,
+    text
+  if os(windows)
+    c-sources:        cbits/imgui_stubs.c
+    extra-libraries:  sl-engine-dll openjp2 user32 kernel32 comdlg32 gdi32
+    extra-lib-dirs:   engine/build-oa1-channel
+                      engine/build_baseline/Release
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1 -threaded
+
+-- 2026-11-04 (lane-OUTFIT): server outfits + inventory W4, the pure parts (Viewer.OutfitStore) QuickChecked: a Save
+-- writes exactly the COF's item-link targets, the Save target rule, the import never plans an unresolved id, the move
+-- guard (own entries only, nothing worn, nothing in the COF, no system folder, no folder into itself). Master's local
+-- Save (outfits.txt only, zero server records) is the negative control (must fail).
+executable outfit-store-selftest
+  import: mpg123-link
+  main-is:          OutfitStoreSelftest.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    containers,
+    QuickCheck >= 2.14,
+    opengirlH
+  -- Links the library like test-suite properties does, so the same engine import libs (see the note there).
+  if os(windows)
+    extra-libraries:  sl-engine-dll openjp2 user32 kernel32 comdlg32 gdi32
+    extra-lib-dirs:   engine/build-oa1-channel
+                      engine/build_baseline/Release
+  default-language: Haskell2010
+  ghc-options:      -Wall
+
+-- 2026-11-18 (lane-DEVTOOLS): the inventory-offer fix, the pure parts: the Received tab's "still loading" count
+-- (Viewer.InventoryModel.receivedView: never read or being read, 6 cases + 2 negative controls) and the UDP
+-- BulkUpdateInventory parse (Viewer.InventoryBulk: a body built from the public wiki layout, every prefix, a lying
+-- count, the stale-folder rule). INVOKER: the lane-DEVTOOLS land gate script runs it from the pin's extra\ and
+-- records its exit code; a gate PASS without that line is void.
+executable received-view-selftest
+  import: mpg123-link
+  main-is:          ReceivedViewSelftest.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    bytestring,
+    containers,
+    opengirlH
+  -- Links the library like outfit-store-selftest does, so the same engine import libs.
+  if os(windows)
+    extra-libraries:  sl-engine-dll openjp2 user32 kernel32 comdlg32 gdi32
+    extra-lib-dirs:   engine/build-oa1-channel
+                      engine/build_baseline/Release
+  default-language: Haskell2010
+  ghc-options:      -Wall
+
+-- 2026-12-06 (lane-DEVFIX, [INVFILTER]): the inventory Browse rows, old vs new. --check: QuickCheck new == the
+-- pre-memo rows (an oracle copied verbatim into the exe) on random folder graphs, the bench trees, a rename NEG,
+-- and the memo's invalidation through the real Panels.renderInventory (exit 0 = all PASS). --bench [sizes]: ms per
+-- panel rebuild, per inventory change and per query at 1k-100k items. INVOKER: lane-DEVFIX's BoxName bench run
+-- (dispatcher pin -Targets inv-filter-bench; paper LocalDir/devfix_1206/filtercost/), which records both exit codes.
+-- It reaches Viewer.GUI.Panels, whose objects pull Renderer.FFI's panel symbols (renderer_chat_* / friends_* /
+-- worldmap_* / console_log* ...): linked like rlv-b2-selftest, with cbits/imgui_stubs.c. (4125fe757 had no
+-- c-sources: 20 undefined renderer_* at link on BoxName.)
+executable inv-filter-bench
+  import: mpg123-link
+  main-is:          InvFilterBench.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    containers,
+    text,
+    QuickCheck >= 2.14,
+    opengirlH
+  if os(windows)
+    c-sources:        cbits/imgui_stubs.c
+    extra-libraries:  sl-engine-dll openjp2 user32 kernel32 comdlg32 gdi32
+    extra-lib-dirs:   engine/build-oa1-channel
+                      engine/build_baseline/Release
+  default-language: Haskell2010
+  -- -xn: the viewer's non-moving GC, so the timings carry the viewer's GC shape.
+  ghc-options:      -Wall -O2 -threaded -rtsopts "-with-rtsopts=-xn"
+
+-- 2026-09-29 (lane S): the Firestorm LSL bridge handshake is filtered from local chat, real chat is not.
+executable chat-bridge-selftest
+  import: mpg123-link
+  main-is:          ChatBridgeSelftest.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    QuickCheck >= 2.14,
+    opengirlH
+  default-language: Haskell2010
+  ghc-options:      -Wall
+
+-- 2026-11-08 (lane-ALPHA, TPMIN): the teleport screen's minimum time, readiness hold, fill, picture fit, picker and
+-- overlay layout (Viewer.TeleportSplashPolicy), with a NEG control.
+executable tp-mintime-selftest
+  import: mpg123-link
+  main-is:          TpMinTimeSelftest.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    QuickCheck >= 2.14,
+    opengirlH
+  default-language: Haskell2010
+  ghc-options:      -Wall
+
+-- Task #29: injected-only firing controls for every circuit-health field.
+executable circuit-health-selftest
+  import: mpg123-link
+  main-is:          CircuitHealthSelftest.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    opengirlH
+  default-language: Haskell2010
+  ghc-options:      -Wall
+
+-- 2026-11-05 (lane-FRACTAL, the EQG held-5xx fix, Envy's ruling condition 5): the real EventQueueGet loop
+-- against a local stub endpoint (127.0.0.1): held 5xx x12 stays alive, fast 500 x10 still stops (the NEG),
+-- 502 unchanged, a 500 with a valid LLSD body still dispatched, a short-held 500 / long-held 501 still
+-- errors. Real waits, ~5 min: run it on BoxName (the ruling), not as an instant extra on BoxName.
+executable eventqueue-selftest
+  import: mpg123-link
+  main-is:          EventQueueSelftest.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    opengirlH,
+    bytestring,
+    http-client,
+    network
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1 -threaded
+
+-- 2026-11-18 (lane-DEVTOOLS, the UDP receive-thread guard): every truncated prefix of a well-formed
+-- packet through the real handlePacket (the oracle for a handler that throws), then the guard cases.
+executable udp-guard-selftest
+  import: mpg123-link
+  main-is:          UdpGuardSelftest.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    opengirlH,
+    bytestring,
+    network,
+    stm
+  if os(windows)
+    c-sources:        cbits/imgui_stubs.c
+    extra-libraries:  sl-engine-dll openjp2 user32 kernel32 comdlg32 gdi32
+    extra-lib-dirs:   engine/build-oa1-channel
+                      engine/build_baseline/Release
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1 -threaded
+
+-- 2026-12-13 (lane-VIDEO, [XING-2] + [TP-NOREPLY]): a region crossing that arrives during another teleport's loading
+-- screen is queued in engine/teleport_handler.cpp and runs when that TP ends (EQG events through the real
+-- dispatchOne into the real C++ state machine); the no-reply net through the real request senders + handlePacket.
+-- NEGCTL re-runs P1 in a child with OPENGIRL_XING2=0. Run it with sl-engine-dll.dll beside the exe.
+executable tp-xing-selftest
+  import: mpg123-link
+  main-is:          TpXingSelftest.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    opengirlH,
+    bytestring,
+    containers,
+    network,
+    process,
+    time,
+    vector
+  if os(windows)
+    c-sources:        cbits/imgui_stubs.c
+    extra-libraries:  sl-engine-dll openjp2 user32 kernel32 comdlg32 gdi32
+    extra-lib-dirs:   engine/build-oa1-channel
+                      engine/build_baseline/Release
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1 -threaded
+
+-- Task #29 review: flood-path instrument overhead benchmark.
+executable circuit-health-bench
+  import: mpg123-link
+  main-is:          CircuitHealthBench.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    opengirlH
+  default-language: Haskell2010
+  ghc-options:      -Wall -O2
+
+executable cube-demo
+  import: mpg123-link
+  main-is:          CubeDemo.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    opengirlH, linear
+  if os(windows)
+    -- Same stubs + lib dirs as mesh-worker: imgui_stubs.c carries the retired panel symbols Renderer.FFI still names.
+    -- comdlg32: Viewer.Win32 (GetOpenFileNameW).
+    c-sources:        cbits/imgui_stubs.c
+    extra-libraries:  sl-engine-dll openjp2 user32 kernel32 comdlg32
+    extra-lib-dirs:   engine/build-oa1-channel
+                      engine/build_baseline/Release
+  if os(linux)
+    extra-libraries:  sl-engine xcb
+  default-language: Haskell2010
+  ghc-options:      -Wall -threaded
+
+executable oracle-compare
+  import: mpg123-link
+  main-is:          OracleCompare.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    opengirlH,
+    aeson >= 2.0,
+    bytestring >= 0.10,
+    containers >= 0.6,
+    text >= 1.2,
+    vector >= 0.12
+  default-language: Haskell2010
+  ghc-options:      -Wall
+
+executable volume-diag
+  import: mpg123-link
+  main-is:          VolumeDiag.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    opengirlH
+  default-language: Haskell2010
+
+executable opengirl
+  import: mpg123-link
+  main-is:          OpenGirl.hs
+  hs-source-dirs:   app
+  c-sources:        cbits/rts_heap_bounds.c
+                    cbits/gpu_preference.c
+  cc-options:       -DTHREADED_RTS
+  -- [LINEAGE] BuildStamp bakes the build-time git sha into the exe via a TH
+  -- splice (printed as "[LINEAGE] viewer=<sha>" at startup). It lives in the
+  -- executable rather than the library on purpose: it is the EXE's provenance,
+  -- and keeping it out of opengirlH means a new commit never re-triggers the
+  -- library / foreign-library / worker builds.
+  other-modules:    AppTerminal, DjShutdownBoundary, BuildStamp, Logq, StartupPump, LifecyclePublication, NrReadyFanPolicy, ReflectionDemand, ReflectionDemandFrame, ReflectionLifecycle, ReflectionLifecycleProtocol, ReflectionReadiness, WalkCapture
+  build-depends:
+    base >= 4.14 && < 5,
+    opengirlH,
+    -- [LINEAGE] TH splice in BuildStamp. Boot library shipped with GHC — no new
+    -- package is fetched, and no gitrev dependency is introduced.
+    template-haskell >= 2.16,
+    linear >= 1.20,
+    bytestring >= 0.10,
+    containers >= 0.6,
+    -- [TEXCAPFORCE lane-HPFEED 2026-11-30] Control.DeepSeq in OpenGirl.hs (replay caps-map force).
+    -- Boot package, already in the plan through opengirlH: nothing new is fetched.
+    deepseq >= 1.4,
+    network >= 3.1,
+    stm >= 2.5,
+    text >= 1.2,
+    directory >= 1.3,
+    JuicyPixels >= 3.3,
+    http-client >= 0.7,
+    http-client-tls >= 0.3,
+    http-types >= 0.12,
+    vector >= 0.12,
+    process >= 1.6,
+    filepath >= 1.4,
+    time >= 1.9,
+    aeson >= 2.0
+  if os(windows)
+    c-sources:        cbits/imgui_stubs.c
+    extra-libraries:  sl-engine-dll openjp2 user32 kernel32 comdlg32 gdi32
+    extra-lib-dirs:   engine/build-oa1-channel
+                      engine/build_baseline/Release
+    -- App icon (owner-approved B badge, 2026-09-28): the windres-compiled resource object (icon ID 1, loaded by
+    -- Viewer.Win32.registerClassEx). Regenerate with tools/build_icon_res.ps1 after changing assets/icon/opengirl.ico.
+    -- The leading ./ is load-bearing: cabal hands this to ghc as -optl<path>, and ghc reads
+    -- "-optlassets/..." as -optlas (the LLVM assembler's options) + "sets/...", silently dropping
+    -- the object -- the first build linked no icon at all.
+    ld-options:       ./assets/icon/opengirl_icon.o
+  if os(linux)
+    build-depends:    unix >= 2.7
+    c-sources:        cbits/linux_stubs.c
+    cxx-sources:      cbits/submit_ui.cpp
+    cxx-options:      -std=c++17
+    extra-libraries:  sl-engine bridge-stub openjp2 xcb stdc++
+  default-language: Haskell2010
+  -- -feager-blackholing: GLOBAL closer for the GHC non-moving-GC optimistic-
+  -- blackholing AV (the "texture-MIP AV", crash 0x7ff6bffffff8 in nonmovingScavenge
+  -- NOTE: -feager-blackholing was TRIED as the global GHC-blackholing-AV closer and
+  -- REVERTED 2026-06-16 — it ~halved cold-load FPS + spiked working set to 20GB+ in a
+  -- then-N12 -xn + heavily-lazy codebase (measured). AV is closed by targeted per-site WHNF
+  -- forces instead. See [[project_nrretain_leak_perf_av_fix_2026-06-16]].
+  --
+  -- Rung 1e (2026-07-11 bottleneck report §3): GC-shape retune. WAS -N12 -A256m on a
+  -- 6-physical-core box → a 12-cap STW sync (double the GC-thread fan-out vs cores) plus a
+  -- never-tuned 256 MB/cap nursery (3 GB total nursery, ~51 ms worst pause). NOW -N6 -qn6
+  -- (one cap per physical core; 6-thread parallel GC = half the STW sync coordination) +
+  -- -A64m (384 MB total nursery: far less per-minor-GC copy/scan volume → shorter, more
+  -- frequent pauses, which is the tail win). -xn (non-moving major GC) is INVIOLABLE
+  -- (CLAUDE.md) and PRESERVED verbatim; -qg0 (parallel GC all gens) and -T (RTSStats)
+  -- unchanged. Conservative first cut — this item gets its OWN A/B in the leg (p50 ≈ 0
+  -- expected; p99/p99.9 are the movers, per the report).
+  -- RTS: -A256m (2026-07-12 GC A/B REVERT — the Phase-1 -A64m shrink was a NET
+  -- REGRESSION: at 80av club, -A64m gave gcMs med=13.3 / totalMs 125.4; -A256m gives
+  -- gcMs med=0 / totalMs 102.9 (-22ms, 8->9.7fps, workerMs 111->91 too). With -xn
+  -- nonmoving GC + heavy per-frame allocation a SMALL nursery fires minor GC 4x more
+  -- often and the cumulative pause eats the MEDIAN (the report's "smaller=shorter-tails"
+  -- rationale was wrong for this workload). -N6 -qn6 KEPT (fixes the 12-cap-on-6-core
+  -- oversubscription; validated in the same A/B). -xn INVIOLABLE. GHCRTS=-A<n> overrides
+  -- at runtime for re-A/B (-rtsopts allows it).
+  -- -kc3k RETIRED 2026-09-25 (Ctrl+I / Area Search freeze, lane B + Envy).
+  -- It was the 2026-08-01 "freeze armor": stack chunks under the large-object threshold,
+  -- meant to make the BF_LARGE branch of updateRemembSetPushStack unreachable (the
+  -- 9.12.2 busy-wait whose bd->flags load clang hoists out of the loop,
+  -- _FREEZE_FORENSICS_2026-08-01.md). Two facts retire it:
+  --   1. It never made that branch unreachable. threadStackOverflow grows chunks
+  --      geometrically past -kc (OA1, _OA1_KC3K_FREEZE_RECURRENCE_2026-08-08.md, 2c4be4c9).
+  --   2. It causes a freeze of its own. Opening Inventory (Ctrl+I) or Area Search
+  --      (Ctrl+B) parks every mutator while one GC thread copies an ever-growing chain
+  --      of EMPTY 3 KB stack chunks into the nonmoving heap (evacuate ->
+  --      alloc_for_copy_nonmoving -> osGetMBlocks, about 2.8 GB/s) until the box runs
+  --      out of memory. Same exe with GHCRTS=-kc32k: no freeze, 4 opens + Area Search
+  --      (memory/_CTRLI_FREEZE_INVESTIGATION_2026-09-24.md).
+  -- The 08-01 busy-wait is now closed at its ROOT instead of armored against:
+  -- integration/rts/lib/libHSrts-1.0.2_thr.a is a COPY of the stock 9.12.2 threaded RTS
+  -- archive with exactly TWO members replaced (the second, Storage.thr_o, is described below).
+  -- The first is NonMovingMark.thr_o = NonMovingMark_hoistfix.obj,
+  -- GHC 9.12.2's NonMovingMark.c with the upstream flags-reload fix (upstream bedd38b01d6b /
+  -- 9.12 backport 75e629bf; patch from 53b4a8e9). The -L below is GHC's own library path,
+  -- which ghc puts BEFORE the package paths, so this exe's -lHSrts-1.0.2_thr resolves to the
+  -- copy. The installed RTS stays stock and no other program is affected. Regenerate + verify:
+  -- integration/rts/build_rts_hoistfix.sh. -kc32k is GHC's default chunk size, written
+  -- explicitly so the retirement is visible. -xn stays (INVIOLABLE).
+  -- SECOND member (lane-ALPHA 2026-10-31, the master heap-creep fix): Storage.thr_o =
+  -- integration/rts/Storage_nurseryfix.obj, GHC 9.12.2's Storage.c with
+  -- integration/rts/ghc-9.12.2-nursery-trim-fix.patch. A 4-8 KiB heap check makes the scheduler
+  -- link a 2-block group into the middle of the nursery. The stock per-GC trim frees from the
+  -- list's front, so the group survives every GC and pins its megablock. The patched
+  -- resizeNurseriesEach frees those groups first. Leg D1 (TestVenue 1-h replay,
+  -- memory/lanes/lane-ALPHA_NURSERY_D1_RESULT_2026-10-31.md): GHC-heap creep 13.5 -> 0.3 MB/min,
+  -- private bytes +0.68 -> -0.11 GB/h. No RTS flag does this (-n is overwritten when -A >= 16m).
+  -- Regenerate + verify: integration/rts/build_rts_nurseryfix.sh. tools/remote_build.ps1 gates the
+  -- linked exe's resizeNurseriesEach / resizeNurseriesFixed against the object. A GHC bump must
+  -- re-port BOTH members: this code is unchanged in 9.12.3, 9.14.1 and GHC master.
+  -- Routes tried and why they fail:
+  --   * ld-options <obj>: cabal's configure step link-tests C libraries with ld-options, and the
+  --     object's RTS references fail that bare test ("Missing (or bad) C libraries ...").
+  --   * -optl<obj>: ghc appends it AFTER -lHSrts, and lld has already fetched the stock member
+  --     -> duplicate markQueuePush*/nonmoving*Flush (08:12 link fail).
+  --   * <obj> as a ghc input file: ghc also loads it into the Template Haskell interpreter
+  --     (BuildStamp's splice), where RTS internals do not resolve ("unknown symbol initMutex").
+  --   * -optl-L<dir>: lands after the package -L paths, so the stock archive is found first.
+  -- Relative paths are from the package root (cabal runs ghc there).
+  -- [GCSYNC] --long-gc-sync=0.1 (lane-HP 2026-11-06, F2a, Envy [769606]): the RTS's own hook writes "slow GC sync"
+  -- stderr lines every 100 ms while a parallel-GC sync still waits for a capability, and "waited Nus" at its end.
+  -- Ships ON, so a friend's bug zip names a long sync. Blind to the nonmoving collector's own sync and stop-all syncs.
+  ghc-options:      -Wall -O2 -threaded -cpp -rtsopts "-with-rtsopts=-N6 -qn6 -A256m -xn -qg0 -T -kc32k --long-gc-sync=0.1"
+                    -Lintegration/rts/lib
+  -- [DEVTOOLS] see the dev-tools flag at the top of this file.
+  if flag(dev-tools)
+    cpp-options:    -DBG_DEV_TOOLS
+
+-- LOGQ R1 (lane-MAT 2026-10-30): engine/logq.cpp linked standalone + the Haskell half (app/Logq.hs) + the real
+-- Viewer.ReplayProcess. Gates (a)-(c) + PREREG AMENDMENT A2-A5 + Envy (e); every case has a negative control.
+-- Runs ~3.5 min (logq-selftest --quick skips the 2-minute frames case). -rtsopts: the WinIO case passes
+-- +RTS --io-manager=native.
+executable logq-selftest
+  main-is:          LogqSelftest.hs
+  -- src: the real Viewer.ReplayProcess (+ its one import) compiled in, so the selftest does not pull the library.
+  hs-source-dirs:   app src
+  other-modules:    OpenGirl.Env, Logq, Viewer.ReplayProcess, Viewer.ReplayEgressPolicy
+  cxx-sources:      engine/logq.cpp
+                    cbits/logq_selftest.cpp
+  cxx-options:      -std=c++17 -O2 -DLOGQ_STANDALONE -DNOMINMAX -fno-exceptions -fno-rtti
+  include-dirs:     engine
+  build-depends:
+    base >= 4.14 && < 5,
+    bytestring,
+    directory,
+    filepath,
+    process
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1 -threaded -rtsopts
+
+-- [SMALLFILE-WRITER] (lane-HP 2026-11-05, FRZ item C; Envy [4780ce] oracle spec). The real Viewer.SmallFileWriter
+-- compiled in (no library pull). A 30 s sleep inside the write action: the UDP-thread and hs-render callers return in
+-- < 5 ms; NEG = the same calls with the opt-out (inline, the old sync path) hold >= 30 s; the final drain before a
+-- spawn names the queued paths and nothing queued is written after it; coalescing (100 saves -> 1 write) and
+-- read-through of a pending save. Runs ~35 s. Exit 0 = PASS.
+-- [CONFIG-OWNER] (lane-HP 2026-11-06, ALPHA MUST; Envy [769606] conditions 1 + 3): the real Viewer.ConfigOwner too.
+-- A camera-wall key and a graphics key changed in the same frame both survive (NEG: the old read-modify-write over
+-- the async writer loses one); every converted hs-render producer returns in < 1 ms with the writer held; the
+-- watcher's post of our own write is not reloaded, an external edit is. Runs ~45 s in total.
+executable small-file-writer-selftest
+  main-is:          SmallFileWriterSelftest.hs
+  hs-source-dirs:   app src
+  other-modules:    Viewer.DevRoot OpenGirl.Env Viewer.SmallFileWriter
+                    Viewer.SafeFile
+                    Viewer.ConfigOwner
+                    Viewer.ConfigWatch
+                    Viewer.Config
+  build-depends:
+    base >= 4.14 && < 5,
+    aeson,
+    bytestring,
+    containers,
+    deepseq,
+    directory,
+    filepath,
+    stm,
+    text,
+    time
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1 -threaded -rtsopts
+
+-- [ELLIE-USER] (lane-DEVTOOLS 2026-11-19, P1 option A, Envy ruling). The real Viewer.Ellie.Config over real files in a
+-- temp dir: the shipped roster ellie-providers.json is never written; the friend's choice lives in ellie-user.json
+-- beside it. Merge (user choice / missing / garbage / unknown -> roster default + notice), a switch writes the user
+-- file only (roster bytes unchanged), NEG unknown switch refused, single-provider roster, and the upgrade (new roster,
+-- kept choice + new model). Headless, no network, < 2 s. Exit 0 = PASS.
+executable ellie-user-selftest
+  main-is:          EllieUserSelftest.hs
+  hs-source-dirs:   app src
+  other-modules:    Viewer.DevRoot OpenGirl.Env Viewer.Ellie.Config
+                    Viewer.Ellie.Types
+                    Viewer.SmallFileWriter
+                    Viewer.SafeFile
+  build-depends:
+    base >= 4.14 && < 5,
+    aeson,
+    bytestring,
+    containers,
+    deepseq,
+    directory,
+    filepath,
+    network-uri,
+    stm,
+    text,
+    -- [F7a] lane-HPFEED 2026-11-29: Viewer.SafeFile's getAccessTime returns a UTCTime
+    time
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1 -threaded -rtsopts
+
+-- [SAFEFILE] (lane-HP 2026-11-06, ALPHA MUST F1, G1 of memory/lanes/lane-HP_F1F2_SAFEFILE_DESIGN_2026-11-06.md;
+-- Envy [769606] READ OK; sharing ruling Envy [e743de]). The real Viewer.SafeFile compiled in (no library pull). Every
+-- payload goes through the OLD call into one dir and the NEW safe call into another, and each pair of files must be
+-- byte-equal (also with a second handle holding the file open); NEG: a payload altered by one byte must compare
+-- UNEQUAL. SHARE: a mid-write reader is refused on a fresh file, admitted on an in-place rewrite and an append; a
+-- sharing violation is logged once per site and never drops the write. E1: GetLastError read after a FAILED safe
+-- CreateFileW = 3 (path not found). Runs < 5 s. Exit 0 = PASS.
+-- [BETAGATE] duet 2026-12-06 (queue item 42). The pure beta gate (Viewer.BetaGate) and the installer checks
+-- (Viewer.BetaVerify): version order, build-date -> expiry phases at day 75/76/89/90/103/104, clock rollback, manifest
+-- validation (schema, oldest_allowed, extension only for our exact version and only longer), URL policy, menu surfaces
+-- and widget ids, update-state round trip, download / start decisions, signer pin NEGs, SHA-256 vectors with a
+-- flipped-byte NEG, and a staged file with the right hash still refused off Windows (no Authenticode there).
+-- No network, no engine. Runs < 1 s. Exit 0 = PASS.
+executable beta-gate-selftest
+  main-is:          BetaGateSelftest.hs
+  hs-source-dirs:   app src
+  other-modules:    OpenGirl.Env Viewer.BetaGate
+                    Viewer.BetaVerify
+                    Viewer.LaunchDisposition
+                    Viewer.StrictPublish
+                    Viewer.UITypes
+  c-sources:        cbits/bg_sha256.c
+                    cbits/bg_authenticode.c
+  include-dirs:     cbits
+  if os(windows)
+    extra-libraries: wintrust crypt32
+  -- ghc-heap: [ITEM42 F2] HP1-HP3 read the published Runtime's closures (nothing forced by the check).
+  build-depends:
+    base >= 4.14 && < 5,
+    bytestring,
+    containers,
+    deepseq,
+    directory,
+    filepath,
+    ghc-heap,
+    text,
+    time
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1
+
+-- [OUTBOUND] owner ruling 2026-12-13: a build made from the public source never contacts a server we run. Built
+-- with DEFAULT flags: (a) every Viewer.Release.Endpoints value is empty and releaseBuild is False; (b) the update
+-- plan (Viewer.BetaGate.updatePlan) is NoFetch for every armed x answer combination; (c) the crash upload target is
+-- KeepLocal; P1-P5 positive controls (planted URLs DO plan a fetch / an upload). --negative-control plants the
+-- endpoints: exactly the six endpoint checks must fail (rc 1, NEG=FIRED). With -f official (a) fails by design.
+-- No network, no engine. Runs < 1 s. Exit 0 = PASS.
+executable outbound-gate-selftest
+  main-is:          OutboundGateSelftest.hs
+  hs-source-dirs:   app src
+  other-modules:    OpenGirl.Env Viewer.BetaGate
+                    Viewer.CrashBundle
+                    Viewer.Release.Endpoints
+                    Viewer.UITypes
+  build-depends:
+    base >= 4.14 && < 5,
+    bytestring,
+    containers,
+    deepseq,
+    directory,
+    filepath,
+    text,
+    time
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1
+  if flag(official)
+    hs-source-dirs: src/release-gen
+  else
+    hs-source-dirs: src/release-stub
+
+executable safe-file-selftest
+  main-is:          SafeFileSelftest.hs
+  hs-source-dirs:   app src
+  other-modules:    OpenGirl.Env Viewer.SafeFile
+  build-depends:
+    base >= 4.14 && < 5,
+    bytestring,
+    directory,
+    filepath,
+    text,
+    -- [F7a] lane-HPFEED 2026-11-29: Viewer.SafeFile's getAccessTime returns a UTCTime
+    time
+  default-language: Haskell2010
+  -- -N4: case E1s reads GetLastError from 4 threads beside a busy one
+  ghc-options:      -Wall -O1 -threaded -rtsopts "-with-rtsopts=-N4"
+
+-- [HUDCACHE-RD] H2 (lane-HPSCENE 2026-12-13, Envy's AMEND on H_PREREG). Viewer.SafeFile's safe whole-file read and
+-- listing. G0: the same bytes / names as BS.readFile / listDirectory on fixtures (incl. a file another process holds:
+-- this exe re-run as the holder); absent vs unreadable. G5: a GC completes while a reader is blocked inside the SAFE
+-- read (NEG: the same read through an UNSAFE import holds the GC until the read ends at the pipe close). -threaded is
+-- load-bearing: G5 cannot pass on the non-threaded RTS. -xn = the viewer's GC. About 10 s. Exit 0 = PASS.
+executable safe-read-selftest
+  main-is:          SafeReadSelftest.hs
+  hs-source-dirs:   app src
+  other-modules:    OpenGirl.Env Viewer.SafeFile
+  build-depends:
+    base >= 4.14 && < 5,
+    bytestring,
+    directory,
+    filepath,
+    process,
+    text,
+    time
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1 -threaded -rtsopts "-with-rtsopts=-N4 -xn"
+
+-- [TRIMFIX] (lane-BUG 2026-11-12). The real Viewer.DiskCacheCap sweep over real files with an injected index.
+-- NEG: one sweep (the old code) on a lagging index deletes nothing and stops above the low mark. FIX: the shipped
+-- sweep bound reaches the low mark, deleting the oldest by REAL access time. Two controls. Runs < 1 s. Exit 0 = PASS.
+-- [DISKGUARD-UI] lane-DEVTOOLS 2026-12-04: + ghc-heap for TX9 / TX10 (the stored guard reading holds no thunk).
+executable disk-cap-trim-selftest
+  main-is:          DiskCapTrimSelftest.hs
+  hs-source-dirs:   app src
+  other-modules:    OpenGirl.Env Viewer.DiskCacheCap
+                    Viewer.SafeFile
+  build-depends:
+    base >= 4.14 && < 5,
+    bytestring,
+    containers,
+    directory,
+    filepath,
+    ghc-heap,
+    text,
+    time
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1 -threaded -rtsopts
+
+-- [CONFIG-WATCH] (lane-HP 2026-11-05, FRZ C commit 3; Envy [87dc11] oracle spec). The real Viewer.ConfigWatch
+-- compiled in (no library pull). A 30 s hold inside the stat: watchLatest (all the hot-reload ticks call on hs-render)
+-- returns in < 5 ms and keeps the last good content; the new content lands after the hold; a half-written file is not
+-- posted; NEG = the opt-out (inline, the old tick's stat) holds >= 30 s. Runs ~75 s. Exit 0 = PASS.
+-- [CFG-STAT] (lane-HPSCENE 2026-12-13): + Viewer.SafeFile (the stat is its safe GetFileAttributesExW now). Cases 9-10:
+-- safe stat = directory's exactly (closed / writer open / missing; NEG wrong field), and defaultStat takes the safe
+-- route (a path past 260 characters: directory answers, the safe route does not).
+-- [REFIT-DEMOTE] (lane-HP 2026-11-06, Envy alpha MUST). The real Viewer.RefitDemoteQueue compiled in (no library
+-- pull): G1 demote-first pop + the pending-upload pause, G2 in-flight cap, G3 growth hold, G4 take-back of QUEUED
+-- jobs only, FIX 1 the in-flight count reaches 0 on every exit (pop/finish, TP clear, G4). Each with a NEG that
+-- must fire. Runs < 1 s. Exit 0 = PASS.
+executable refit-demote-selftest
+  main-is:          RefitDemoteSelftest.hs
+  hs-source-dirs:   app src
+  other-modules:    OpenGirl.Env Viewer.RefitDemoteQueue
+  build-depends:
+    base >= 4.14 && < 5,
+    containers,
+    stm
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1 -threaded -rtsopts
+
+-- [IMPORT] (lane-IMPORT 2026-11-13; Envy READ OK with 4 changes). The real Viewer.ImportScan + Viewer.ImportApply
+-- compiled in (no library pull) against a SYNTHETIC other-viewer data tree the test writes itself. Proves: the file
+-- shapes parse; location-link coordinates win over the global position (C1); a planted secret in a credential-like
+-- key and in a .dat file reaches NO output (C3); too little free space copies no log (C4); a second run adds nothing.
+-- Runs < 5 s. Exit 0 = PASS.
+executable import-selftest
+  main-is:          ImportSelftest.hs
+  hs-source-dirs:   app src
+  other-modules:    OpenGirl.Env Viewer.ImportScan
+                    Viewer.ImportApply
+                    Viewer.GUI.ImportDialog
+                    Viewer.LaunchDisposition
+                    Viewer.SafeFile
+                    Viewer.SmallFileWriter
+                    Viewer.UITypes
+  build-depends:
+    base >= 4.14 && < 5,
+    bytestring,
+    containers,
+    deepseq,
+    directory,
+    filepath,
+    stm,
+    text,
+    time
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1 -threaded -rtsopts
+
+-- [FZ-R1 SFW ORACLE] (lane-HPFEED 2026-12-12, Envy ruling). The three hs-render file writes moved to the
+-- SmallFileWriter (F1 camera-guide marker, F2 import_seen.txt clear, F3 HUD-cache .bin deletes): the OLD synchronous
+-- call and the NEW production call run into two temp dirs from the same start state; after the final drain the two
+-- dirs must hold the same files, byte for byte. NEG: a planted one-byte mutation and skipped deletes in the new path
+-- must FAIL the compare, and a read before the drain must differ while the write is held. Headless, < 5 s.
+-- Exit 0 = PASS.
+executable sfw-oracle-selftest
+  main-is:          SfwOracleSelftest.hs
+  hs-source-dirs:   app src
+  other-modules:    OpenGirl.Env Viewer.GUI.CameraGuideMarker
+                    Viewer.ImportApply
+                    Viewer.ImportScan
+                    Viewer.SafeFile
+                    Viewer.SmallFileWriter
+  build-depends:
+    base >= 4.14 && < 5,
+    bytestring,
+    containers,
+    deepseq,
+    directory,
+    filepath,
+    stm,
+    text,
+    time
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1 -threaded -rtsopts
+
+executable config-watch-selftest
+  main-is:          ConfigWatchSelftest.hs
+  hs-source-dirs:   app src
+  other-modules:    OpenGirl.Env Viewer.ConfigWatch
+                    Viewer.Config
+                    Viewer.SafeFile
+  build-depends:
+    base >= 4.14 && < 5,
+    aeson,
+    bytestring,
+    deepseq,
+    directory,
+    filepath,
+    text,
+    time
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1 -threaded -rtsopts
+
+executable u10-replay-egress-selftest
+  import: mpg123-link
+  main-is:          U10ReplayEgressSelftest.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    opengirlH,
+    bytestring,
+    http-client,
+    network
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1
+
+executable texture-worker
+  import: mpg123-link
+  main-is:          TexWorker.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    opengirlH
+  if os(windows)
+    -- Linked exactly like mesh-worker: ReplayAssets pulls the engine export engine_capture_miss_note, and the
+    -- tracked openjp2 import lib sits in build_baseline/Release (a fresh checkout has no other copy).
+    c-sources:        cbits/imgui_stubs.c
+    extra-libraries:  sl-engine-dll openjp2 comdlg32
+    extra-lib-dirs:   engine/build-oa1-channel
+                      engine/build_baseline/Release
+  default-language: Haskell2010
+  ghc-options:      -Wall -O2 -threaded -rtsopts "-with-rtsopts=-N2 -A4m -xn -T"
+
+executable mesh-worker
+  import: mpg123-link
+  main-is:          MeshWorker.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    opengirlH
+  if os(windows)
+    c-sources:        cbits/imgui_stubs.c
+    extra-libraries:  sl-engine-dll openjp2 comdlg32
+    extra-lib-dirs:   engine/build-oa1-channel
+                      engine/build_baseline/Release
+  default-language: Haskell2010
+  ghc-options:      -Wall -O2 -threaded -rtsopts "-with-rtsopts=-N2 -A4m -xn -T"
+
+foreign-library opengirlH-ffi
+  type:             native-shared
+  if os(windows)
+    options:        standalone
+    mod-def-file:   opengirlH.def
+  other-modules:    TransformModel
+                  , TransformFFI
+                  , LLCommon.Types
+                  , LLCommon.UUID
+                  , LLCommon.LLSD
+                  , LLCommon.LLSDSerialize
+                  , LLCommon.StringUtil
+                  , LLCommon.Error
+                  , LLCommon.Singleton
+                  , LLCommon.Timer
+                  , LLCommon.AssetType
+                  , LLCommon.CallbackList
+                  , LLCommon.FFI
+                  , LLXml.XmlTree
+                  , LLXml.Control
+                  , LLXml.XMLRPC
+                  , LLXml.FFI
+                  , LLCoreHttp.Types
+                  , LLCoreHttp.Constants
+                  , LLCoreHttp.Headers
+                  , LLCoreHttp.Options
+                  , LLCoreHttp.BufferArray
+                  , LLCoreHttp.Request
+                  , LLCoreHttp.FFI
+                  , LLMessage.Host
+                  , LLMessage.RegionHandle
+                  , LLMessage.XORCipher
+                  , LLMessage.DataPacker
+                  , LLMessage.Flags
+                  , LLMessage.Dispatcher
+                  , LLMessage.AvatarName
+                  , LLMessage.Throttle
+                  , LLMessage.MeanCollision
+                  , LLMessage.NameValue
+                  , LLMessage.PartData
+                  , LLMessage.Circuit
+                  , LLMessage.CoroHttpUtil
+                  , LLMessage.MessageTemplate
+                  , LLMessage.PacketRing
+                  , LLMessage.TransferManager
+                  , LLMessage.XferManager
+                  , LLMessage.ZeroCoding
+                  , LLMessage.MessageSystem
+                  , LLMessage.AssetStorage
+                  , LLMessage.AvatarNameCache
+                  , LLMessage.CacheName
+                  , LLMessage.CoprocedureManager
+                  , LLMessage.ExperienceCache
+                  , LLMessage.Cipher
+                  , LLMessage.VehicleParams
+                  , LLMessage.PacketAck
+                  , LLMessage.NetConstants
+                  , LLMessage.Proxy
+                  , LLMessage.PatchCode
+                  , LLMessage.MessageThrottle
+                  , LLMessage.IOPipe
+                  , LLMessage.TaskName
+                  , LLMessage.StoredMessage
+                  , LLMessage.GenericStreamingMessage
+                  , LLMessage.MessageConfig
+                  , LLMessage.MessageBuilder
+                  , LLMessage.MessageReader
+                  , LLMessage.QueryFlags
+                  , LLMessage.ClassifiedFlags
+                  , LLMessage.EventFlags
+                  , LLMessage.LoginFlags
+                  , LLMessage.ExtendedStatus
+                  , LLMessage.InstantMessage
+                  , LLMessage.DBStrings
+                  , LLMessage.Invite
+                  , LLMessage.MessageTemplateParser
+                  , LLMessage.Xfer
+                  , LLMessage.Mail
+                  , LLMessage.PartSysPacket
+                  , LLMessage.MessageSenderInterface
+                  , LLMessage.UserOperation
+                  , LLMessage.TrustedMessageService
+                  , LLMessage.TransferSourceAsset
+                  , LLMessage.TransferSourceFile
+                  , LLMessage.TransferTarget
+                  , LLMessage.RegionFlags
+                  , LLMessage.TeleportFlags
+                  , LLMessage.FollowCamParams
+                  , LLMessage.MsgVariableType
+                  , LLMessage.PatchDCT
+                  , LLMessage.Machine
+                  , LLMessage.Net
+                  , LLMessage.PacketBuffer
+                  , LLMessage.BlowfishCipher
+                  , LLMessage.Buffer
+                  , LLMessage.ChainIO
+                  , LLMessage.IOUtil
+                  , LLMessage.Service
+                  , LLMessage.ServiceBuilder
+                  , LLMessage.LLSDMessageBuilder
+                  , LLMessage.LLSDMessageReader
+                  , LLMessage.TemplateMessageBuilder
+                  , LLMessage.TemplateMessageReader
+                  , LLMessage.TemplateMessageDispatcher
+                  , LLMessage.XferFile
+                  , LLMessage.XferMem
+                  , LLMessage.XferVFile
+                  , LLMessage.HttpNode
+                  , LLMessage.SDAppServices
+                  , LLMessage.MessagePrehash
+                  , LLMessage.IOBuffer
+                  , LLMessage.IOSocket
+                  , LLMessage.BufferStream
+                  , LLMessage.HttpNodeAdapter
+                  , LLMessage.HttpSDHandler
+                  , LLMessage.IOHttpServer
+                  , LLMessage.SDHttpServer
+                  , LLMessage.PumpIO
+                  , LLMessage.FFI
+                  , LLFilesystem.Dir
+                  , LLFilesystem.FileSystem
+                  , LLFilesystem.DiskCache
+                  , LLFilesystem.DirIterator
+                  , LLFilesystem.DirGuard
+                  , LLFilesystem.LFSThread
+                  , LLFilesystem.FFI
+                  , LLPrimitive.LegacyObjectTypes
+                  , LLPrimitive.LSLConstants
+                  , LLPrimitive.Material
+                  , LLPrimitive.MaterialId
+                  , LLPrimitive.MaterialTable
+                  , LLPrimitive.MaterialCodes
+                  , LLPrimitive.MediaEntry
+                  , LLPrimitive.ObjectFlags
+                  , LLPrimitive.Primitive
+                  , LLPrimitive.PrimLinkInfo
+                  , LLPrimitive.PrimTextureList
+                  , LLPrimitive.TextureAnim
+                  , LLPrimitive.TextureEntry
+                  , LLPrimitive.TreeCommon
+                  , LLPrimitive.TreeParams
+                  , LLPrimitive.TreeSpecies
+                  , LLPrimitive.GLTFMaterial
+                  , LLPrimitive.VolumeMessage
+                  , LLPrimitive.FFI
+                  , LLImage.Image
+                  , LLImage.ImageFormats
+                  , LLImage.ImageFilter
+                  , LLImage.MapImageType
+                  , LLImage.FFI
+                  , LLImage.TGA
+                  , LLCharacter.Joint
+                  , LLCharacter.JointState
+                  , LLCharacter.Motion
+                  , LLCharacter.AnimationStates
+                  , LLCharacter.BVHConstants
+                  , LLCharacter.HandMotion
+                  , LLCharacter.Gesture
+                  , LLCharacter.Pose
+                  , LLCharacter.KeyframeMotion
+                  , LLCharacter.VisualParam
+                  , LLCharacter.StateMachine
+                  , LLCharacter.FFI
+                  , LLAppearance.AppearanceDefines
+                  , LLAppearance.WearableType
+                  , LLAppearance.AvatarJoint
+                  , LLAppearance.TexLayer
+                  , LLAppearance.FFI
+                  , LLWindow.Window
+                  , LLWindow.Cursor
+                  , LLWindow.KeyboardTypes
+                  , LLWindow.FFI
+  hs-source-dirs:   src
+  build-depends:
+    base >= 4.14 && < 5,
+    linear >= 1.21,
+    QuickCheck >= 2.14,
+    aeson >= 2.0,
+    bytestring >= 0.10,
+    containers >= 0.6,
+    text >= 1.2,
+    uuid >= 1.3,
+    pureMD5 >= 2.1,
+    vector >= 0.12,
+    array >= 0.5,
+    time >= 1.9,
+    base64-bytestring >= 1.0,
+    binary >= 0.8,
+    deepseq >= 1.4,
+    stm >= 2.5,
+    http-client >= 0.7,
+    http-client-tls >= 0.3,
+    http-types >= 0.12,
+    network >= 3.1,
+    network-uri >= 2.6,
+    case-insensitive >= 1.2
+  default-language: Haskell2010
+  default-extensions: PatternSynonyms
+  ghc-options:      -Wall
+
+-- 2026-11-08 (lane-GLASS, TERRAIN STEP 2, Envy [9583df] R2): the per-region heightfield LRU (Viewer.TerrainCache)
+-- on its own: store / restore / evict / overwrite, fresh LAND cells win over the cache, the shared edge comes from
+-- the cache; a QuickCheck op-sequence prop against an MRU list model, NEG = a FIFO model (a hit does not refresh)
+-- must be told apart. Pure, built from src (no library, no engine link). Runs < 1 s. Exit 0 = PASS.
+test-suite terrain-cache
+  type:             exitcode-stdio-1.0
+  main-is:          Main.hs
+  hs-source-dirs:   test/TerrainCache, src
+  other-modules:    OpenGirl.Env Viewer.TerrainCache
+  build-depends:
+    base >= 4.14 && < 5,
+    containers >= 0.6,
+    vector >= 0.12,
+    QuickCheck >= 2.14
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1
+
+-- [OLDPREFS] 2026-12-12 (lane-CULL, Step A old-prefs check; Envy: OWED before the land). The real Viewer.AvatarPrefs
+-- load + save over real files in a fresh temp dir: an old avatar_prefs.json carrying the dropped "clothMargin" key
+-- (the deleted "Hide skin under clothes" slider 6138) keeps the user's other values whatever the dropped key holds,
+-- and a re-save through the real writer writes only the three live keys. NEG = a truncated old file falls back to
+-- the defaults and so fails the user's-values check. Built from src (no library, no engine link). < 1 s. Exit 0 = PASS.
+test-suite avatar-prefs-oldfile
+  type:             exitcode-stdio-1.0
+  main-is:          Main.hs
+  hs-source-dirs:   test/OldPrefs, src
+  other-modules:    OpenGirl.Env Viewer.AvatarPrefs
+                    Viewer.SmallFileWriter
+                    Viewer.SafeFile
+                    Viewer.UITypes
+  build-depends:
+    base >= 4.14 && < 5,
+    aeson >= 2.0,
+    bytestring,
+    containers,
+    deepseq,
+    directory,
+    filepath,
+    stm,
+    text,
+    time
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1 -threaded -rtsopts
+
+test-suite eep-fixtures
+  import: mpg123-link
+  type:             exitcode-stdio-1.0
+  main-is:          Main.hs
+  hs-source-dirs:   test/EEP
+  build-depends:
+    base >= 4.14 && < 5,
+    opengirlH,
+    bytestring >= 0.10,
+    containers >= 0.6
+  default-language: Haskell2010
+  ghc-options:      -Wall -rtsopts
+
+executable pbr-slim-material-fetch-probe
+  import: mpg123-link
+  main-is:          pbr_slim_material_fetch_probe.hs
+  hs-source-dirs:   tools
+  build-depends:
+    base >= 4.14 && < 5,
+    opengirlH,
+    containers >= 0.6
+  if os(windows)
+    -- Linked like pbr-channel-texture-fetch-probe (ReplayAssets pulls the engine export engine_capture_miss_note).
+    c-sources:        cbits/imgui_stubs.c
+    extra-libraries:  sl-engine-dll openjp2 user32 kernel32
+    extra-lib-dirs:   engine/build-oa1-channel
+                      engine/build_baseline/Release
+  default-language: Haskell2010
+  ghc-options:      -Wall
+
+executable pbr-channel-texture-fetch-probe
+  import: mpg123-link
+  main-is:          pbr_channel_texture_fetch_probe.hs
+  hs-source-dirs:   tools
+  build-depends:
+    base >= 4.14 && < 5,
+    opengirlH,
+    bytestring >= 0.10,
+    containers >= 0.6
+  if os(windows)
+    c-sources:        cbits/imgui_stubs.c
+    extra-libraries:  sl-engine-dll openjp2 user32 kernel32
+    extra-lib-dirs:   engine/build-oa1-channel
+                      engine/build_baseline/Release
+  default-language: Haskell2010
+  ghc-options:      -Wall
+
+test-suite properties
+  import: mpg123-link
+  type:             exitcode-stdio-1.0
+  main-is:          Main.hs
+  hs-source-dirs:   test
+  build-depends:
+    base >= 4.14 && < 5,
+    opengirlH,
+    QuickCheck >= 2.14,
+    linear >= 1.21,
+    bytestring >= 0.10,
+    text >= 1.2,
+    uuid >= 1.3,
+    containers >= 0.6,
+    vector >= 0.12
+  default-language: Haskell2010
+  ghc-options:      -Wall
+  -- The library's Viewer.SceneFFI references engine exports (scene_journal_drain,
+  -- scene_get_nearby_perf, scene_sizeof_*, ...), so any test binary that links the
+  -- library needs the same engine import lib the opengirl exe links. Without this
+  -- block the suite has been UNLINKABLE (20 undefined symbols) since SceneFFI landed
+  -- -- the QuickCheck gate was dead, not failing. Mirrors the opengirl stanza.
+  -- imgui_stubs.c (lane-HPSCENE 2026-11-19): Viewer.Properties now reaches
+  -- Viewer.Frame.AvatarResidency (rider R-A), whose object pulls Renderer.FFI's, whose
+  -- renderer_* symbols only imgui_stubs.c defines (not engine exports). Same line as
+  -- the opengirl and udp-guard-selftest stanzas.
+  if os(windows)
+    c-sources:        cbits/imgui_stubs.c
+    extra-libraries:  sl-engine-dll openjp2 user32 kernel32 comdlg32 gdi32
+    extra-lib-dirs:   engine/build-oa1-channel
+                      engine/build_baseline/Release
+
+test-suite m31-gate-phase01
+  import: mpg123-link
+  type:             exitcode-stdio-1.0
+  main-is:          Main.hs
+  hs-source-dirs:   test/Gate
+  build-depends:
+    base >= 4.14 && < 5,
+    opengirlH,
+    aeson >= 2.0,
+    base64-bytestring >= 1.0,
+    bytestring >= 0.10,
+    containers >= 0.6,
+    directory >= 1.3,
+    filepath >= 1.4,
+    network >= 3.1,
+    process >= 1.6,
+    text >= 1.2,
+    time >= 1.9
+  if os(windows)
+    c-sources:       test/Gate/ffi_stubs.c
+    extra-libraries: user32 kernel32 comdlg32 gdi32
+  default-language: Haskell2010
+  ghc-options:      -Wall -rtsopts
+
+-- Login compliance (2026-09-24): mac/id0 hash shape, consent defaults, and
+-- the ToS path (canned refusal -> chooser dialog, no auto-resubmit).  Offline;
+-- links against the gate's engine stubs, so no engine DLL is needed.
+test-suite login-compliance
+  import: mpg123-link
+  type:             exitcode-stdio-1.0
+  main-is:          Main.hs
+  hs-source-dirs:   test/LoginCompliance
+  build-depends:
+    base >= 4.14 && < 5,
+    opengirlH,
+    QuickCheck >= 2.14,
+    directory >= 1.3,
+    filepath >= 1.4,
+    text >= 1.2
+  if os(windows)
+    c-sources:       test/Gate/ffi_stubs.c
+    extra-libraries: user32 kernel32 comdlg32 gdi32
+  default-language: Haskell2010
+  ghc-options:      -Wall -rtsopts
+
+-- Two-step sign-in against a mock login server on 127.0.0.1 (lane-MFA,
+-- 2026-11-12): the real loginRequest + code hand-over + profile store, the
+-- server replaying Linden Lab's public login-MFA page.  Offline, gate stubs.
+-- -threaded: the mock server's blocking accept must not stall the client.
+test-suite login-mfa-mock
+  import: mpg123-link
+  type:             exitcode-stdio-1.0
+  main-is:          Main.hs
+  hs-source-dirs:   test/LoginMfaMock
+  build-depends:
+    base >= 4.14 && < 5,
+    opengirlH,
+    bytestring >= 0.10,
+    directory >= 1.3,
+    filepath >= 1.4,
+    network >= 3.1,
+    text >= 1.2
+  if os(windows)
+    c-sources:       test/Gate/ffi_stubs.c
+    extra-libraries: user32 kernel32 comdlg32 gdi32
+  default-language: Haskell2010
+  ghc-options:      -Wall -threaded -rtsopts
+
+test-suite ellie-conversation-gate
+  import: mpg123-link
+  type:             exitcode-stdio-1.0
+  main-is:          Main.hs
+  hs-source-dirs:   test/EllieConversation
+  build-depends:
+    base >= 4.14 && < 5,
+    opengirlH,
+    aeson >= 2.0,
+    bytestring >= 0.10,
+    containers >= 0.6,
+    directory >= 1.3,
+    network >= 3.1,
+    text >= 1.2
+  if os(windows)
+    c-sources:       test/Gate/ffi_stubs.c
+    extra-libraries: user32 kernel32 comdlg32 gdi32
+  default-language: Haskell2010
+  ghc-options:      -Wall -threaded -rtsopts
+
+-- [TPV-2e] (lane-DEVFIX 2026-12-09, Envy, ALPHA 6 TPV application). SL TPV policy 2.e: Ellie sends no SL
+-- username and no avatar UUID to any AI provider. The exact provider payloads (codex prompt, claude / gemini
+-- prompt, OpenAI body) of a real turn over a nearby set incl. the owner: POS no name / UUID hit, NEG (scrub
+-- bypassed) must hit, SCREEN names shown locally, QC 200 random sets. Headless, no network. Exit 0 = PASS.
+executable ellie-privacy-selftest
+  import: mpg123-link
+  main-is:          ElliePrivacySelftest.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    opengirlH,
+    aeson >= 2.0,
+    bytestring >= 0.10,
+    text >= 1.2,
+    QuickCheck >= 2.14
+  if os(windows)
+    c-sources:       test/Gate/ffi_stubs.c
+    extra-libraries: user32 kernel32 comdlg32 gdi32
+  default-language: Haskell2010
+  ghc-options:      -Wall -threaded -rtsopts
+
+-- uiTextFull 127-B fix (2026-12-04): lossless text marshaller (cmdsToRaws, head +
+-- UI_TEXT_CONT), whole-character truncText, 64 KiB cap. POS + NEG vs master's routes.
+executable ui-text-cont-selftest
+  import: mpg123-link
+  main-is: UiTextContSelftest.hs
+  hs-source-dirs: app
+  build-depends: base >= 4.14 && < 5, opengirlH, bytestring, text
+  default-language: Haskell2010
+  ghc-options: -Wall
+  if os(windows)
+    extra-libraries: sl-engine-dll user32 kernel32
+    extra-lib-dirs: engine/build_baseline/Release engine/build-oa1-channel
+
+-- Scoped production renderer/People presentation contracts for UI-PICK1007.
+executable ui-pick-selftest
+  import: mpg123-link
+  main-is: UiPickSelftest.hs
+  hs-source-dirs: app
+  build-depends: base >= 4.14 && < 5, opengirlH, bytestring, containers, text
+  default-language: Haskell2010
+  ghc-options: -Wall
+  if os(windows)
+    extra-libraries: sl-engine-dll user32 kernel32
+    extra-lib-dirs: engine/build_baseline/Release engine/build-oa1-channel
+
+executable ui-components-hs-selftest
+  import: mpg123-link
+  main-is: UiComponentsSelftest.hs
+  hs-source-dirs: app
+  build-depends: base >= 4.14 && < 5, opengirlH, bytestring, containers, text
+  default-language: Haskell2010
+  ghc-options: -Wall
+  if os(windows)
+    extra-libraries: sl-engine-dll user32 kernel32
+    extra-lib-dirs: engine/build-oa1-channel
+                    engine/build_baseline/Release
+
+
+executable people-p2-selftest
+  import: mpg123-link
+  main-is: PeopleP2Selftest.hs
+  hs-source-dirs: app
+  build-depends: base >= 4.14 && < 5, opengirlH, bytestring, containers, text, time, directory, filepath
+  default-language: Haskell2010
+  ghc-options: -Wall
+  if os(windows)
+    c-sources: cbits/imgui_stubs.c
+    extra-libraries: sl-engine-dll openjp2 user32 kernel32 comdlg32 gdi32
+    extra-lib-dirs: engine/build-oa1-channel
+                    engine/build_baseline/Release
+
+-- Pure status model/layout contracts: no renderer DLL or session/account needed.
+executable ui-status-hs-selftest
+  main-is: StatusBarSelftest.hs
+  hs-source-dirs: app src
+  other-modules: OpenGirl.Env Viewer.GUI.StatusBar
+                 Viewer.GUI.Components
+                 Viewer.GUI.PanelSpec
+                 Viewer.UITypes
+  -- containers: Viewer.GUI.PanelSpec (StatusBar takes ##statsbar from the manifest, gate G1).
+  build-depends: base >= 4.14 && < 5, aeson, bytestring, containers, text, time
+  default-language: Haskell2010
+  ghc-options: -Wall
+
+-- Exercise the real Panels.processUIEvents path, without initializing a renderer.
+-- Also the UI text-budget guard (K5b): every Advanced Graphics render's text payloads fit
+-- uiTextByteBudget; --text-budget-neg plants a 128-byte Tooltip and must FAIL.
+executable ui-status-dispatch-selftest
+  import: mpg123-link
+  main-is: StatusBarDispatchSelftest.hs
+  hs-source-dirs: app
+  build-depends: base >= 4.14 && < 5, opengirlH, bytestring, containers, text, time
+  default-language: Haskell2010
+  ghc-options: -Wall
+  if os(windows)
+    -- The actual dispatcher imports Renderer.FFI; mirror the viewer's support
+    -- for retired native panels without stubbing the Haskell dispatcher.
+    c-sources: cbits/imgui_stubs.c
+    extra-libraries: sl-engine-dll openjp2 user32 kernel32 comdlg32 gdi32
+    extra-lib-dirs: engine/build-oa1-channel
+                    engine/build_baseline/Release
+
+
+-- Broadcast foundation: no renderer or account required by these targets.
+executable dj-broadcast-core-selftest
+  main-is: DjBroadcastCoreSelftest.hs
+  hs-source-dirs: app src
+  other-modules: OpenGirl.Env Audio.Broadcast.Config
+                 Audio.Broadcast.Session
+                 Audio.Broadcast.Icecast
+                 Audio.Broadcast.PcmQueue
+  build-depends: base >= 4.14 && < 5, text, bytestring, base64-bytestring, containers, stm
+  default-language: Haskell2010
+  ghc-options: -Wall
+
+executable dj-broadcast-capability-probe
+  main-is: DjBroadcastCapabilityProbe.hs
+  hs-source-dirs: app
+  build-depends: base >= 4.14 && < 5
+  default-language: Haskell2010
+  ghc-options: -Wall
+  if os(windows)
+    cxx-sources: cbits/dj_mf_probe.cpp
+    cxx-options: -std=c++17 -fno-exceptions -fno-rtti
+    extra-libraries: mfplat mfuuid wmcodecdspuuid ole32 uuid
+
+executable dj-broadcast-worker
+  main-is: DjBroadcastWorker.hs
+  hs-source-dirs: app src
+  other-modules: OpenGirl.Env Audio.Broadcast.Native
+                 Audio.Broadcast.Config
+                 Audio.Broadcast.Icecast
+                 Audio.Broadcast.Transport
+                 Audio.Broadcast.Protocol
+                 Audio.Broadcast.Meter
+                 Audio.Broadcast.Pipeline
+                 Audio.Broadcast.ClockedPcm
+                 Audio.Broadcast.Server
+                 Audio.Broadcast.Admin
+  build-depends: base >= 4.14 && < 5, bytestring, text, stm, network, base64-bytestring, aeson, http-client, http-types, network-uri, vector, scientific
+  default-language: Haskell2010
+  ghc-options: -Wall -threaded -rtsopts
+  if os(windows)
+    cxx-sources: cbits/dj_native.cpp
+    cxx-options: -std=c++17 -fno-exceptions -fno-rtti
+    extra-libraries: mfplat mfuuid wmcodecdspuuid ole32 uuid
+  else
+    buildable: False
+
+executable dj-broadcast-transport-selftest
+  main-is: DjBroadcastTransportSelftest.hs
+  hs-source-dirs: app src
+  other-modules: OpenGirl.Env Audio.Broadcast.Config
+                 Audio.Broadcast.Icecast
+                 Audio.Broadcast.Transport
+  build-depends: base >= 4.14 && < 5, bytestring, text, stm, network, base64-bytestring
+  default-language: Haskell2010
+  ghc-options: -Wall -threaded
+
+executable dj-broadcast-product-selftest
+  main-is: DjBroadcastProductSelftest.hs
+  hs-source-dirs: app src
+  other-modules: Audio.Broadcast.Protocol
+                 Audio.Broadcast.Meter
+                 Audio.Broadcast.ClockedPcm
+  build-depends: base >= 4.14 && < 5, bytestring, text, aeson
+  default-language: Haskell2010
+  ghc-options: -Wall -threaded -rtsopts
+
+-- L4: the viewer's DJ shutdown boundary (DjShutdownBoundary, linked by opengirl)
+-- against a literal model of the 739be80d call and a planted async-swallowing negative.
+executable dj-shutdown-boundary-selftest
+  main-is: DjShutdownBoundarySelftest.hs
+  hs-source-dirs: app
+  other-modules: DjShutdownBoundary
+  build-depends: base >= 4.14 && < 5
+  default-language: Haskell2010
+  ghc-options: -Wall -threaded
+
+executable dj-broadcast-client-selftest
+  main-is: DjBroadcastClientSelftest.hs
+  hs-source-dirs: app src
+  other-modules: OpenGirl.Env Audio.Broadcast.Protocol
+                 Audio.Broadcast.Client
+                 Viewer.ReplayProcess
+                 Viewer.ReplayEgressPolicy
+  build-depends: base >= 4.14 && < 5, bytestring, text, aeson, stm, process, directory, filepath
+  default-language: Haskell2010
+  ghc-options: -Wall -threaded -rtsopts
+
+executable rich1-legacy-selftest
+  import: mpg123-link
+  main-is: Rich1LegacySelftest.hs
+  hs-source-dirs: app
+  build-depends: base >= 4.14 && < 5, opengirlH, bytestring, containers, vector, zlib, directory
+  default-language: Haskell2010
+  ghc-options: -Wall
+  -- [DEVTOOLS] drives the real network-capture writer; the user flavor has only its stub.
+  if !flag(dev-tools)
+    buildable: False
+  if os(windows)
+    c-sources: cbits/imgui_stubs.c
+    extra-libraries: sl-engine-dll openjp2 user32 kernel32 comdlg32 gdi32
+    extra-lib-dirs: engine/build-oa1-channel
+                    engine/build_baseline/Release
+
+executable rich1-incremental-selftest
+  import: mpg123-link
+  main-is: Rich1IncrementalSelftest.hs
+  hs-source-dirs: app
+  build-depends: base >= 4.14 && < 5, opengirlH, bytestring, containers, directory, filepath
+  default-language: Haskell2010
+  ghc-options: -Wall -O2
+  if os(windows)
+    c-sources: cbits/imgui_stubs.c
+    extra-libraries: sl-engine-dll openjp2 user32 kernel32 comdlg32 gdi32
+    extra-lib-dirs: engine/build-oa1-channel
+                    engine/build_baseline/Release
+
+executable rich1-tailbudget-selftest
+  import: mpg123-link
+  main-is: Rich1TailBudgetSelftest.hs
+  hs-source-dirs: app
+  build-depends: base >= 4.14 && < 5, opengirlH, bytestring, containers, stm
+  default-language: Haskell2010
+  ghc-options: -Wall -O2 -rtsopts
+  if os(windows)
+    c-sources: cbits/imgui_stubs.c
+    extra-libraries: sl-engine-dll openjp2 user32 kernel32 comdlg32 gdi32
+    extra-lib-dirs: engine/build-oa1-channel
+                    engine/build_baseline/Release
+
+-- 2026-11-26 (lane-HPFEED SDBW PART B D2): the engine's HUD candidate lids (scene_resolve_hud_candidates_ex)
+-- folded by buildHudResolvedFrom == buildHudResolved, bit for bit, through the SHIPPED exports on a
+-- caller-owned CullState; NEG + D1 controls must fire. One PASS/FAIL line; exit 0 = PASS.
+-- Run with sl-engine-dll.dll beside the exe or on PATH (template: animesh-anim-selftest).
+executable sdbw-hud-selftest
+  import: mpg123-link
+  main-is: SdbwHudSelftest.hs
+  hs-source-dirs: app
+  build-depends: base >= 4.14 && < 5, opengirlH, containers, QuickCheck >= 2.14
+  default-language: Haskell2010
+  ghc-options: -Wall
+  if os(windows)
+    extra-libraries: sl-engine-dll user32 kernel32
+    -- build-oa1-channel FIRST: its import lib carries scene_resolve_hud_candidates_ex (the 08e3 link
+    -- failure was the stale build_baseline import lib); build_baseline stays as the fallback dir.
+    extra-lib-dirs: engine/build-oa1-channel engine/build_baseline/Release
+
+-- 2026-12-13 (Duet item 69, [NETCAP-PRIVACY]): the record-time privacy filter in the capture writer.
+-- Random synthetic sessions are written through the REAL Viewer.NetworkCapture twice (filter on, and
+-- OPENGIRL_NETCAP_PRIVACY=0): (a) no name / chat / IM / agent-id bytes in the filtered file, (b) the
+-- filtered file equals the session with the stand-in map applied, record for record, and the REAL
+-- Viewer.NetworkReplay loader replays it with consistent stand-ins, (c) offline scrub == record-time
+-- filter. NEG: (a) on the unfiltered file must fail every time. No engine DLL needed. Exit 0 = PASS.
+executable netcap-privacy-selftest
+  main-is:          NetCapPrivacySelftest.hs
+  hs-source-dirs:   app, src
+  -- NetCapSynth (app/): the synthetic session model, shared with the item-77 release-copy selftest
+  -- (app/NetCapReleaseSelftest.hs, run by tools/release_recorder/run_release_selftest.sh, not cabal).
+  other-modules:    OpenGirl.Env NetCapSynth
+                    Viewer.NetCapPrivacy
+                    Viewer.NetworkCapture
+                    Viewer.NetworkReplay
+                    Viewer.ReplayCounts
+                    Viewer.MaterialReplay
+                    LLCommon.LLSD
+                    LLCommon.LLSDSerialize
+                    LLCommon.UUID
+                    LLMessage.ZeroCoding
+                    LLMessage.Circuit
+                    LLMessage.Host
+  build-depends:
+    base >= 4.14 && < 5,
+    aeson >= 2.0,
+    base64-bytestring >= 1.0,
+    binary >= 0.8,
+    bytestring >= 0.10,
+    containers >= 0.6,
+    deepseq >= 1.4,
+    directory >= 1.3,
+    pureMD5 >= 2.1,
+    stm >= 2.5,
+    text >= 1.2,
+    time >= 1.9,
+    uuid >= 1.3,
+    vector >= 0.12,
+    QuickCheck >= 2.14
+  default-language: Haskell2010
+  default-extensions: PatternSynonyms
+  ghc-options:      -Wall -O1 -cpp
+  -- [DEVTOOLS] drives the real capture writer, which exists only in the dev flavor.
+  cpp-options:      -DBG_DEV_TOOLS
+  if !flag(dev-tools)
+    buildable: False

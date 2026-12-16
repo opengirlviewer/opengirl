@@ -1,0 +1,17 @@
+<llsd>
+  <array>
+    <map>
+      <key>name</key><string>Legacy Fixture</string>
+      <key>skySettings</key>
+      <array>
+        <map>
+          <key>name</key><string>Legacy Sky</string>
+          <key>lightnorm</key>
+          <array><real>0.2</real><real>0.3</real><real>0.9</real><real>0</real></array>
+        </map>
+      </array>
+      <key>waterSettings</key>
+      <map><key>name</key><string>Legacy Water</string><key>waterFogDensity</key><real>2.0</real></map>
+    </map>
+  </array>
+</llsd>

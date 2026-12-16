@@ -1,0 +1,8 @@
+Wood Table 001 - Poly Haven (photographic texture)
+Source https://polyhaven.com/a/wood_table_001
+Asset license CC0: https://polyhaven.com/license
+Photographer: Dimitrios Savva; processing: Rico Cilliers
+1k diffuse source: https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/wood_table_001/wood_table_001_diff_1k.jpg
+Public API MD5 verified: 56652a7339b16a76afad20d3585f66ea
+SHA256 460DD08D240F4A1F02982415048C3C5C200F385DB212DA18DC7E2DF68BF4D0BE
+Fetched 2026-10-07 UTC for owner UI-PICK2674. This is the texture asset, not an example render.

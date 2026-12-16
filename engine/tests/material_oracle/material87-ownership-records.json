@@ -1,0 +1,221 @@
+{
+  "status": "source-only proposal; not implemented",
+  "base": "631c860511086bb1e10547412d1b5e565f527188",
+  "nativeKind": 40,
+  "payloadVersion": 1,
+  "payloadWords": 32,
+  "commonPrefix": {
+    "d0": "version=1",
+    "d1": "subtype"
+  },
+  "unusedWords": "must be zero",
+  "identity": "monotonic creation/snapshot IDs; raw handles never substitute for generation",
+  "subtypes": [
+    {
+      "id": 1,
+      "name": "resource",
+      "commonValidity": [
+        "job if in run",
+        "slot if owned"
+      ],
+      "data": {
+        "2": "resource class",
+        "3": "raw Vulkan handle",
+        "4": "creation generation",
+        "5": "logical handle or zero with explicit absence",
+        "6": "allocation generation",
+        "7": "byte offset",
+        "8": "byte extent",
+        "9": "format/type",
+        "10": "parent resource raw handle",
+        "11": "parent generation",
+        "12": "creation source ordinal",
+        "13": "operation: create/retire/write/relocate",
+        "14": "validity bitmask"
+      }
+    },
+    {
+      "id": 2,
+      "name": "transform bytes",
+      "commonValidity": [
+        "job",
+        "slot",
+        "owner",
+        "material"
+      ],
+      "data": {
+        "2": "snapshot ID",
+        "3": "mapped source buffer raw handle",
+        "4": "source allocation generation",
+        "5": "selected byte offset",
+        "6": "exact byte count64",
+        "7": "root local ID",
+        "8": "transform index",
+        "9": "original DRAW_OWNER ordinal",
+        "10": "write version",
+        "11": "destination buffer or zero if not transferred",
+        "12": "destination generation",
+        "13": "transfer/mode validity",
+        "14": "mapped pointer identity for audit only",
+        "15": "reserved",
+        "16..23": "exact64 matrix bytes"
+      }
+    },
+    {
+      "id": 3,
+      "name": "buffer copy",
+      "commonValidity": [
+        "job",
+        "slot",
+        "command"
+      ],
+      "data": {
+        "2": "call ordinal",
+        "3": "source buffer",
+        "4": "source generation",
+        "5": "destination buffer",
+        "6": "destination generation",
+        "7": "source offset",
+        "8": "destination offset",
+        "9": "copy byte count",
+        "10": "copy index",
+        "11": "copy total",
+        "12": "selected source snapshot",
+        "13": "actual copy/host-visible mode",
+        "14": "barrier observation reference"
+      }
+    },
+    {
+      "id": 4,
+      "name": "descriptor arguments",
+      "commonValidity": [
+        "command for use; job/slot when available"
+      ],
+      "data": {
+        "2": "call ID",
+        "3": "set",
+        "4": "allocation generation",
+        "5": "binding",
+        "6": "array element",
+        "7": "descriptor type",
+        "8": "buffer or view",
+        "9": "resource generation",
+        "10": "offset or sampler",
+        "11": "range or image layout",
+        "12": "snapshot/reference",
+        "13": "operation argument/completion/use",
+        "14": "actual layout for use",
+        "15": "first set",
+        "16": "count",
+        "17": "dynamic offset count"
+      }
+    },
+    {
+      "id": 5,
+      "name": "vertex input chunk",
+      "commonValidity": [],
+      "data": {
+        "2": "pipeline handle",
+        "3": "pipeline generation",
+        "4": "binding or attribute table",
+        "5": "total entries",
+        "6": "entry offset",
+        "7": "entry count <=6",
+        "8..31": "four words per entry; exact binding/stride/rate or location/binding/format/offset"
+      }
+    },
+    {
+      "id": 6,
+      "name": "attachment chunk",
+      "commonValidity": [
+        "command for actual begin/end"
+      ],
+      "data": {
+        "2": "framebuffer",
+        "3": "framebuffer generation",
+        "4": "render pass",
+        "5": "render-pass generation",
+        "6": "total attachments",
+        "7": "attachment index",
+        "8": "view",
+        "9": "view generation",
+        "10": "image",
+        "11": "image generation",
+        "12": "format",
+        "13": "aspect",
+        "14": "width",
+        "15": "height",
+        "16": "layers",
+        "17": "actual begin/end/create",
+        "18": "actual render area x",
+        "19": "actual render area y",
+        "20": "actual render area width",
+        "21": "actual render area height",
+        "22": "actual subpass contents"
+      }
+    },
+    {
+      "id": 7,
+      "name": "capture source arguments",
+      "commonValidity": [
+        "capture",
+        "job",
+        "slot",
+        "command"
+      ],
+      "data": {
+        "2": "capture ID",
+        "3": "source snapshot ID",
+        "4": "staging buffer",
+        "5": "color image",
+        "6": "depth image",
+        "7": "shadow image",
+        "8": "image index",
+        "9": "image generation",
+        "10": "color format",
+        "11": "scene depth format",
+        "12": "shadow format",
+        "13": "color width",
+        "14": "color height",
+        "15": "shadow width",
+        "16": "shadow height",
+        "17": "color offset",
+        "18": "color bytes",
+        "19": "depth offset",
+        "20": "depth bytes",
+        "21": "shadow offset",
+        "22": "shadow bytes",
+        "23": "scene barrier aspects",
+        "24": "scene copy aspect",
+        "25": "scene restored layout",
+        "26": "shadow writer generation",
+        "27": "retained submit if available"
+      }
+    },
+    {
+      "id": 8,
+      "name": "capture matrices",
+      "commonValidity": [
+        "capture",
+        "job",
+        "slot",
+        "command"
+      ],
+      "data": {
+        "2": "capture ID",
+        "3": "source snapshot ID",
+        "4": "byte offset0",
+        "5": "byte count192",
+        "6": "total192",
+        "7": "reserved",
+        "8..31": "exact view/projection/retained-or-current shadowVP192 bytes"
+      }
+    }
+  ],
+  "rejection": {
+    "nativeKind": 19,
+    "code": 90,
+    "detail": "version, simultaneous reason bits, resource IDs and expected/actual generations; no partial success"
+  },
+  "sourceOnly": true
+}

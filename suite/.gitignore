@@ -1,0 +1,24 @@
+# OpenSuite: everything start.ps1 or the installer puts beside the tracked files.
+/runtime/
+/runtime.new/
+/opengirl/
+/babygirl/
+/.venv/
+/python/
+/qc/
+/.suite/
+/captures/
+/runs/
+/installed.json
+/opengirl.lock.local
+# [NAME-SCRUB 2026-12-16] pre-rename names kept (additions only)
+/babygirl.lock.local
+/suite.local.json
+# Copies start.ps1 makes from the checkout (EXPORT_MANIFEST.txt): never edited, never committed.
+/tools/replay.ps1
+/tools/u10_replay_job_launcher.ps1
+/tools/readers/
+__pycache__/
+# The Suite's .mcp.json is tracked ON PURPOSE (a relative command, no secrets). The repo root ignores .mcp.json
+# everywhere for its own local configs; this re-includes only this one file.
+!/.mcp.json

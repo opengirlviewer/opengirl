@@ -1,0 +1,26 @@
+# EXPORT_MANIFEST.txt - files OpenSuite takes from the OpenGirl repo, so each has ONE source.
+# The OpenSuite export and the Suite kit builder copy these from the SAME tag as opengirl.lock pins. Never edit a copy.
+# Format: <path in the OpenGirl repo> -> <path in the Suite>   [kit] = the installed Suite only
+tools/replay.ps1 -> tools/replay.ps1
+tools/u10_replay_job_launcher.ps1 -> tools/u10_replay_job_launcher.ps1
+tools/qc_local.ps1 -> qc/qc_local.ps1   [kit]
+# [kit] also: the tag's built properties suite -> qc/properties.exe, and the tag sha -> qc/sha.txt (one line).
+# The m31 gate is NOT shipped: it scans src\ and test\, so it only runs in a checkout.
+#
+# Capture + perf readers (shipped so Inspect / Decode / Avatar audit / Slow frames work with no checkout). Pure Python, stdlib only; each finds its siblings through __file__, so every folder keeps its files together.
+tools/nrpcap_list.py -> tools/readers/nrpcap_list.py
+tools/nrpcap_avatar_audit.py -> tools/readers/nrpcap_avatar_audit.py
+tools/nrpcap_avatar_audit_test.py -> tools/readers/nrpcap_avatar_audit_test.py
+tools/nrpcap_giants.py -> tools/readers/nrpcap_giants.py
+tools/nrpcap_missing_roots.py -> tools/readers/nrpcap_missing_roots.py
+tools/nrpcap_synth_richer.py -> tools/readers/nrpcap_synth_richer.py
+tools/nrpcap_synth_test.py -> tools/readers/nrpcap_synth_test.py
+tools/texanim/capdecode.py -> tools/readers/texanim/capdecode.py
+tools/texanim/club_split.py -> tools/readers/texanim/club_split.py
+tools/spike_anatomy/spike_anatomy.py -> tools/readers/spike_anatomy/spike_anatomy.py
+# NOT shipped (stay checkout-only): texanim/texanim_census.py + texanim_expected.py (the census compares a capture with
+# the viewer's own texture-animation dumps; with a capture alone it reports FAIL rows=0); texanim/texanim_diff.py +
+# texanim_eval_driver.cpp (needs a compiled C++ driver); spike_anatomy/{leaf_owner,mode_check,tail_ceiling}.py and
+# telphase_gate/*.py (one-off analyses with hard-coded run folders); nrpcap_avmotion_audit.js (needs Node).
+# Sealed recordings: the readers use the size, status and content
+# type of HTTP_RESP bodies, never their content, so they read sealed recordings with no key.

@@ -1,0 +1,17 @@
+#version 450
+// Native-resolution scene copy -> half-resolution, normalized separable-product
+// 5x5 binomial frost. No UI/text is sampled. Fixed bounded cost at every >0 value.
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=0) uniform sampler2D scene;
+layout(set=0,binding=1,rgba8) writeonly uniform image2D frost;
+layout(push_constant) uniform Params { float radius; } pc;
+void main(){
+ ivec2 pixel=ivec2(gl_GlobalInvocationID.xy),extent=imageSize(frost);
+ if(any(greaterThanEqual(pixel,extent)))return;
+ vec2 uv=(vec2(pixel)+.5)/vec2(extent),stepUV=vec2(pc.radius)/vec2(textureSize(scene,0));
+ const float w[5]=float[](1,4,6,4,1);
+ vec3 sum=vec3(0);
+ for(int y=-2;y<=2;++y)for(int x=-2;x<=2;++x)
+  sum+=w[x+2]*w[y+2]*textureLod(scene,uv+vec2(x,y)*stepUV,0).rgb;
+ imageStore(frost,pixel,vec4(sum/256,1));
+}
