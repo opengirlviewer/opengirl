@@ -175,7 +175,7 @@ runEventQueue mgr label eqgUrl aliveRef circuitHealth cb = do
               pollStart <- getMonotonicTime
               result <- try (pollOnce mgr eqgUrl ackId)
               heldSec <- subtract pollStart <$> getMonotonicTime
-              case result :: Either SomeException (Int, Int, LLSD, Bool) of
+              case result :: Either SomeException (Int, Maybe Int, LLSD, Bool) of
                 Left exc
                   -- killThread from the TP teardown path MUST win: the
                   -- blanket `try` used to swallow ThreadKilled and keep the
@@ -201,7 +201,35 @@ runEventQueue mgr label eqgUrl aliveRef circuitHealth cb = do
                           CH.circuitHealthEqgSetPhase circuitHealth loopId CH.EqgBackoff
                           threadDelay (min 30000000 (ec * 3000000))  -- backoff: 3s, 6s, 9s... max 30s
                           continue ackId ec 0
-                Right (status, newAckId, llsd, parsedOk) -> do
+                Right (status, newIdM, llsd, parsedOk) -> do
+                  -- A poll that delivered nothing to dispatch and was not held (R2-18):
+                  -- count it as an error, back off 3 s, 6 s, ... (max 30 s), stop after
+                  -- 10 in a row. The ack is unchanged. Every no-dispatch outcome below
+                  -- goes here except 502/404/410 and a HELD quiet poll (heldEmpty), so
+                  -- none can hot-loop.
+                  let failedPoll what stopLine = do
+                        let ec = errCount + 1
+                        say (what ec)
+                        if ec >= 10
+                          then say stopLine
+                          else do
+                            CH.circuitHealthEqgSetPhase circuitHealth loopId CH.EqgBackoff
+                            threadDelay (min 30000000 (ec * 3000000))
+                            continue ackId ec 0
+                      -- A reply the sim HELD >= 10 s that carries nothing to dispatch is
+                      -- a quiet poll, as a 502 is: reset the counts, re-poll at once,
+                      -- same ack. It cannot hot-loop (the sim held it). LOG ONLY:
+                      -- heldStreak never stops or escalates the loop.
+                      heldEmpty kind = do
+                        CH.circuitHealthNoteEqgTimeout circuitHealth loopId
+                        let hs = heldStreak + 1 :: Int
+                        when (hs `mod` 10 == 0) $
+                          say $ "held " ++ kind ++ " streak " ++ show hs ++ " (status " ++ show status
+                                ++ ", held " ++ show (round heldSec :: Int) ++ " s): treated as empty polls"
+                        loop loopId tag say releaseQueue markDead lastAckRef mgr ackId 0 0 hs
+                      hasEvents = case mapGet "events" llsd of
+                        LLSDArray _ -> True
+                        _           -> False
                   if status == 502
                     then do
                       CH.circuitHealthNoteEqgTimeout circuitHealth loopId
@@ -231,7 +259,7 @@ runEventQueue mgr label eqgUrl aliveRef circuitHealth cb = do
                           CH.circuitHealthEqgSetPhase circuitHealth loopId CH.EqgBackoff
                           threadDelay (nfc * 3000000)  -- 3s
                           continue ackId 0 nfc
-                    else if not parsedOk && heldQuiet5xx status heldSec
+                    else if not (is2xx status) && heldQuiet5xx status heldSec
                     then do
                       -- HELD 5xx = a quiet long poll that expired with the wrong
                       -- status. The documented quiet answer is 502 after ~20-30 s
@@ -244,46 +272,84 @@ runEventQueue mgr label eqgUrl aliveRef circuitHealth cb = do
                       -- backs off and stops so that a FAST failure cannot hot-loop
                       -- the sim, and that is why the threshold exists. A held poll
                       -- cannot hot-loop; fast 5xx keep R2-18's backoff + stop.
-                      CH.circuitHealthNoteEqgTimeout circuitHealth loopId
-                      let hs = heldStreak + 1 :: Int
-                      when (hs `mod` 10 == 0) $
-                        say $ "held 5xx streak " ++ show hs ++ " (status " ++ show status
-                              ++ ", held " ++ show (round heldSec :: Int) ++ " s): treated as empty polls"
-                      loop loopId tag say releaseQueue markDead lastAckRef mgr ackId 0 0 hs
+                      -- Its body is never read: a non-2xx reply is never dispatched
+                      -- (2026-12-17), so an LLSD body makes it no less an empty poll.
+                      heldEmpty "5xx"
                     else if not parsedOk
-                    then do
+                    then
                       -- R2-18: unparseable body on a non-502/404 status. The old
                       -- code passed ackId through with errCount reset to 0, so it
                       -- re-POSTed the same ack forever with no backoff and never
                       -- hit the stop. Count it as an error and back off.
-                      let ec = errCount + 1
-                      say $ "unparseable body (#" ++ show ec ++ "), status " ++ show status
-                      if ec >= 10
-                        then say "too many parse failures, stopping"
-                        else do
-                          CH.circuitHealthEqgSetPhase circuitHealth loopId CH.EqgBackoff
-                          threadDelay (min 30000000 (ec * 3000000))
-                          continue ackId ec 0
-                    else do
-                      CH.circuitHealthEqgSetPhase circuitHealth loopId CH.EqgDispatching
-                      -- Record the id we will owe as an ack BEFORE dispatch, so
-                      -- a release fired from any exit path acks what we consumed.
-                      writeIORef lastAckRef newAckId
-                      -- Process events. TeleportFinish/CrossedRegion end this
-                      -- queue's life by definition: release NOW and exit rather
-                      -- than leaving a live long-poll on the region we are
-                      -- leaving (the 2026-08-02 wedge).
-                      sawHandoff <- dispatchEvents cb llsd
-                      if sawHandoff
-                        then do
-                          say "teleport handoff dispatched — releasing this region's queue"
-                          releaseQueue "handoff"
-                        else continue newAckId 0 0
+                      failedPoll (\ec -> "unparseable body (#" ++ show ec ++ "), status " ++ show status)
+                                 "too many parse failures, stopping"
+                    else if not (is2xx status)
+                    then
+                      -- Any other non-2xx: never dispatched, whatever the body, and
+                      -- the ack is unchanged. Until 2026-12-17 an LLSD body on such a
+                      -- status was dispatched and its id acked.
+                      failedPoll (\ec -> "status " ++ show status ++ " with an LLSD body (#" ++ show ec
+                                         ++ "): not dispatched, ack " ++ show ackId ++ " kept")
+                                 "too many failed polls, stopping"
+                    else case newIdM of
+                      -- Dispatch ONLY a 2xx carrying an events array AND an integer id;
+                      -- the ack becomes that id, verbatim.
+                      Just newAckId | hasEvents ->
+                        if ackId /= 0 && newAckId == ackId
+                          then
+                            -- The batch we already acked, sent again: its events were
+                            -- dispatched when it first came, so drop it. (Ack 0 is the
+                            -- first poll's: nothing acked yet, so nothing to resend.)
+                            failedPoll (\ec -> "id " ++ show newAckId ++ " == last ack: resend dropped (#"
+                                               ++ show ec ++ ")")
+                                       "too many failed polls, stopping"
+                          else do
+                            -- A LOWER id than our ack: the sim restarted its queue. Its
+                            -- new batch is real, so take it and ack its id.
+                            when (newAckId < ackId) $
+                              say $ "id " ++ show newAckId ++ " < last ack " ++ show ackId
+                                    ++ ": sim reset, accepted"
+                            CH.circuitHealthEqgSetPhase circuitHealth loopId CH.EqgDispatching
+                            -- Record the id we will owe as an ack BEFORE dispatch, so
+                            -- a release fired from any exit path acks what we consumed.
+                            writeIORef lastAckRef newAckId
+                            -- Process events. TeleportFinish/CrossedRegion end this
+                            -- queue's life by definition: release NOW and exit rather
+                            -- than leaving a live long-poll on the region we are
+                            -- leaving (the 2026-08-02 wedge).
+                            sawHandoff <- dispatchEvents cb llsd
+                            if sawHandoff
+                              then do
+                                say "teleport handoff dispatched — releasing this region's queue"
+                                releaseQueue "handoff"
+                              else continue newAckId 0 0
+                      _ ->
+                        -- A 2xx without an events array or without an integer id:
+                        -- skipped, ack unchanged. (The old code dispatched it and, with
+                        -- no id, acked ackId + 1: an id the sim never sent.) HELD >= 10 s
+                        -- = a quiet poll (a sim may answer quiet polls this way; ten R2-18
+                        -- errors would stop the queue in a quiet region = a TP hang): warn
+                        -- on the first of a streak, then heldEmpty. FAST = R2-18.
+                        let missing = case (newIdM, hasEvents) of
+                              (Nothing, True) -> "an integer id"
+                              (Just _, _)     -> "an events array"
+                              _               -> "an events array or an integer id"
+                            what = "status " ++ show status ++ " without " ++ missing
+                        in if heldSec >= heldQuietSec
+                             then do
+                               when (heldStreak == 0) $
+                                 say $ what ++ ", held " ++ show (round heldSec :: Int)
+                                       ++ " s: a quiet poll, skipped, ack " ++ show ackId ++ " kept"
+                               heldEmpty "2xx skip"
+                             else failedPoll (\ec -> what ++ " (#" ++ show ec ++ "): skipped, ack "
+                                                     ++ show ackId ++ " kept")
+                                             "too many failed polls, stopping"
 
--- | Single long-poll request. Returns (httpStatus, newAckId, responseBody,
--- parsedOk). R2-18: parsedOk=False distinguishes an unparseable body from a
--- legitimately-empty one so the caller can back off instead of hot-re-acking.
-pollOnce :: HC.Manager -> String -> Int -> IO (Int, Int, LLSD, Bool)
+-- | Single long-poll request. Returns (httpStatus, the body's integer id,
+-- responseBody, parsedOk). R2-18: parsedOk=False distinguishes an unparseable
+-- body from a legitimately-empty one so the caller can back off instead of
+-- hot-re-acking. No integer id = Nothing: the caller never invents one.
+pollOnce :: HC.Manager -> String -> Int -> IO (Int, Maybe Int, LLSD, Bool)
 pollOnce mgr url ackId = do
   req0 <- HC.parseRequest url
   let bodyXML = BS8.pack $ "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<llsd><map>"
@@ -303,26 +369,33 @@ pollOnce mgr url ackId = do
   let status = HT.statusCode (HC.responseStatus resp)
       bodyBytes = LBS.toStrict (HC.responseBody resp)
   if status == 502
-    then return (502, ackId, LLSDUndefined, True)
+    then return (502, Nothing, LLSDUndefined, True)
     else case deserialize bodyBytes of
       Left err -> do
         putStrLn $ "[EQG] LLSD parse error: " ++ err
         hFlush stdout
-        return (status, ackId, LLSDUndefined, False)
+        return (status, Nothing, LLSDUndefined, False)
       Right llsd -> do
         let newId = case mapGet "id" llsd of
-              LLSDInteger i -> fromIntegral i
-              _             -> ackId + 1
+              LLSDInteger i -> Just (fromIntegral i)
+              _             -> Nothing
         -- A ParcelProperties event whose text had a number our XML reader could not read
         -- exactly is marked, so the DJ parcel music write refuses it (never writes a made-up 0).
         return (status, newId, markUnreadNumbers bodyBytes llsd, True)
 
 -- | A 500 / 503 / 504 answered after the sim held the poll >= 10 s: a quiet
--- long poll that expired with the wrong status (the caller also requires an
--- unparseable body). 10 s: documented quiet expiries take ~20-30 s, and a real
--- fault answers at once.
+-- long poll that expired with the wrong status, whatever its body. 10 s:
+-- documented quiet expiries take ~20-30 s, and a real fault answers at once.
 heldQuiet5xx :: Int -> Double -> Bool
-heldQuiet5xx status heldSec = status `elem` [500, 503, 504] && heldSec >= 10
+heldQuiet5xx status heldSec = status `elem` [500, 503, 504] && heldSec >= heldQuietSec
+
+-- | Held this long (s) with nothing to dispatch = a quiet poll, not a fault.
+heldQuietSec :: Double
+heldQuietSec = 10
+
+-- | Only a 2xx reply is ever dispatched.
+is2xx :: Int -> Bool
+is2xx status = status >= 200 && status < 300
 
 -- | Final POST releasing a queue: same envelope as a poll but done=true —
 -- the LL teardown handshake. The sim completes/expires any outstanding poll

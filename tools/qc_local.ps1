@@ -1,7 +1,7 @@
 # tools/qc_local.ps1 - build and run the QC suite on THIS machine, with the fleet's verdict rules (lane-SUITE D1,
 # 2026-12-13). PURE ASCII.
 #
-# The fleet runs QC on BoxName through tools\remote_build.ps1 -Qc (remote_build_BoxName.ps1: build 'properties', build and
+# The fleet runs QC on BoxName through tools\remote_build.ps1 -Qc (the fleet's remote QC script: build 'properties', build and
 # run 'm31-gate-phase01', build every other test-suite compile-only, then Write-QcSummary). This is the same sequence
 # and the same verdict on one machine, for contributors and fresh clones. Nothing in the fleet calls it.
 #
@@ -14,7 +14,7 @@
 # libgcc_s_seh-1.dll: taken from the repo root, else $env:OPENGIRL_LIBGCC, else Git for Windows' mingw64, and staged
 # in <OutDir>\runtime (not a whole mingw bin dir on PATH, which would shadow other DLLs).
 #
-# VERDICT (as remote_build_BoxName.ps1 Write-QcSummary): PASS = 'All properties passed.' + every group below printed
+# VERDICT (as the fleet's remote QC script's summary): PASS = 'All properties passed.' + every group below printed
 # '<group> properties passed.' + no '*** Failed' / '*** Gave up' + the m31 gate passed (rc 0 and a '^M31_GATE PASS '
 # line) + every other test-suite compiled. FAIL = any failure. INCOMPLETE = neither (e.g. the run died early).
 # properties.exe exits 1 AFTER a full pass when oracle\oracle_firestorm.jsonl is absent (its last step reads that file,
@@ -48,7 +48,7 @@ if ($PrebuiltDir) {
 if (-not $OutDir) { $OutDir = Join-Path $repo 'dist-newstyle\qc-local' }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $Groups = @('LLCommon', 'LLXml', 'LLCoreHttp', 'LLMessage', 'LLFilesystem', 'LLPrimitive', 'LLImage', 'LLCharacter',
-            'LLAppearance', 'LLWindow', 'Viewer')   # the same list as remote_build_BoxName.ps1 Write-QcSummary
+            'LLAppearance', 'LLWindow', 'Viewer')   # the same list as the fleet's remote QC script
 function Say([string]$m) { Write-Output ('[qc-local] ' + $m) }
 function Rec([string]$k, [string]$v) { Add-Content -LiteralPath (Join-Path $OutDir 'qc_state.txt') -Value ($k + '=' + $v) -Encoding ascii }
 function ReadState {
@@ -115,7 +115,7 @@ function Write-Verdict {
   $sum = @(
     # The verdict is line 1: the OpenSuite menu shows a summary's first line (MENU_SPEC rule 9).
     ('verdict=' + $verdict + ' exit=' + $(if ($null -eq $xc) { 'not-run' } else { $xc }) + $(if ($st['mode'] -eq 'prebuilt') { ' mode=prebuilt' } else { '' }) + $(if ($note) { ' note=' + $note } else { '' })),
-    ('[QC-LOCAL] repo=' + $repo + ' at=' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' host=' + $env:COMPUTERNAME + ' sha=' + $st['sha']),
+    ('[QC-LOCAL] repo=' + $repo + ' at=' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' sha=' + $st['sha']),
     ('quickcheck results: ok=' + $ok + ' failed=' + $failL + ' gaveUp=' + $gave),
     ('top-level block (Main.allProperties): ' + $top + ' ; groups: ' + ($grp -join ' ')),
     ('failed properties: ' + $(if ($failed.Count) { $failed -join ' | ' } else { 'none' }))

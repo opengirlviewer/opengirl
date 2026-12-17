@@ -566,6 +566,7 @@ library
                   , Audio.Engine
                   , Audio.Icy
                   , Audio.SoundCache
+                  , Audio.SoundFetchRetry
                   , Audio.AttachedSoundQueue
                   , Audio.LoopSoundIndex
                   , Audio.Stream
@@ -1182,6 +1183,23 @@ executable eventqueue-selftest
     bytestring,
     http-client,
     network
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1 -threaded
+
+-- 2026-12-17 (lane-OPEN, Duet 138 audit S2-10): the session abandoned at a caps-empty re-login is logged
+-- out; a stub UDP sim on 127.0.0.1 hears UseCircuitCode + LogoutRequest. No grid, no GPU.
+executable relogin-logout-selftest
+  import: mpg123-link
+  main-is:          ReloginLogoutSelftest.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    opengirlH,
+    bytestring,
+    network
+  if os(windows)
+    c-sources:       test/Gate/ffi_stubs.c
+    extra-libraries: user32 kernel32 comdlg32 gdi32
   default-language: Haskell2010
   ghc-options:      -Wall -O1 -threaded
 
@@ -2131,6 +2149,23 @@ test-suite m31-gate-phase01
 -- Login compliance (2026-09-24): mac/id0 hash shape, consent defaults, and
 -- the ToS path (canned refusal -> chooser dialog, no auto-resubmit).  Offline;
 -- links against the gate's engine stubs, so no engine DLL is needed.
+-- Duet 138 (2026-12-17): a sound GET that fails for a passing reason is tried
+-- again with backoff, as the Second Life Viewer's asset fetch is.  Pure, no network.
+test-suite sound-fetch-retry
+  import: mpg123-link
+  type:             exitcode-stdio-1.0
+  main-is:          Main.hs
+  hs-source-dirs:   test/SoundFetchRetry
+  build-depends:
+    base >= 4.14 && < 5,
+    opengirlH,
+    QuickCheck >= 2.14
+  if os(windows)
+    c-sources:       test/Gate/ffi_stubs.c
+    extra-libraries: user32 kernel32 comdlg32 gdi32
+  default-language: Haskell2010
+  ghc-options:      -Wall -rtsopts
+
 test-suite login-compliance
   import: mpg123-link
   type:             exitcode-stdio-1.0
@@ -2166,6 +2201,25 @@ test-suite login-mfa-mock
     filepath >= 1.4,
     network >= 3.1,
     text >= 1.2
+  if os(windows)
+    c-sources:       test/Gate/ffi_stubs.c
+    extra-libraries: user32 kernel32 comdlg32 gdi32
+  default-language: Haskell2010
+  ghc-options:      -Wall -threaded -rtsopts
+
+-- Duet 138 (2026-12-17): the login POST is sent once and waits 90 s, like the
+-- Second Life Viewer.  Real loginRequest against a POST-counting mock server on
+-- 127.0.0.1; no profile store, so it runs on any OS.  About 70 s.
+test-suite login-no-retry-mock
+  import: mpg123-link
+  type:             exitcode-stdio-1.0
+  main-is:          Main.hs
+  hs-source-dirs:   test/LoginNoRetryMock
+  build-depends:
+    base >= 4.14 && < 5,
+    opengirlH,
+    bytestring >= 0.10,
+    network >= 3.1
   if os(windows)
     c-sources:       test/Gate/ffi_stubs.c
     extra-libraries: user32 kernel32 comdlg32 gdi32

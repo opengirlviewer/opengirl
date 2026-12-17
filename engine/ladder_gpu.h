@@ -72,6 +72,9 @@ constexpr bool kBuilderGpu = false;
  * this TRUE (private compute queue open; builder off in all of them). Do NOT turn it on until the Ampere A/B has run (OFF arm =
  * master, 75 legs; ON arm = forced-on control that must reproduce). If ON hangs and OFF is clean, the hang is localized to this
  * queue: it stays false until that cause is named + fixed + passes the same Ampere bar. */
+/* [PIXQ1 lane-HPFEED 12-17, Envy] the A/B ran: ON on the compute-only family lost the device (11 of 130 legs), ON on queue #1
+ * of the graphics family did not (0 of 123). vk_engine's initLogicalDevice now picks graphics-family queue #1 whenever this
+ * switch is on. STILL false: turning it on waits for the queue-idle read (190 legs on the 3090) and Envy's word. */
 constexpr bool kPixelGpu = false;
 /* The builder workers' service: lazily created on the first call (pipelines built on the calling worker, never the render
  * thread); nullptr = the CPU path. Thread-safe, lock-free after the first call. */

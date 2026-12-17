@@ -4,18 +4,18 @@ This validation-only target exercises the Haskell ViewerAsset cache over a loopb
 
 The generated corpus contains 41 cases plus 70 FIFO pressure materials. It covers omitted and missing textures, stale handles, restoration, actual LRU eviction, material isolation, emissive strength/defaults, base factors, alpha OPAQUE/BLEND/MASK, normal/MR/occlusion factors, transformed stripe textures, repeat/clamp/mirror samplers, and malformed/overflow rejection. GLB is explicitly a rejected-format control for the existing ViewerAsset JSON endpoint. Distinct occlusion images remain a coherent-fallback control, not supported separate bindings. Attachment/linked-child legacy policy is outside the root PBR lane exercised here.
 
-Build on the reconciled BoxName toolchain:
+Build from the repo root with CMake, Ninja and clang++ (for example the one in GHC's MinGW toolchain). The build directory sits inside the gitignored `dist-newstyle`:
 
 ```powershell
-cmake -S engine/tests/material_oracle -B D:/oa1-builds/material-oracle-20260905 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=C:/ghcup/ghc/9.12.2/mingw/bin/clang++.exe -DBGH_GIT_SHA=<validation-commit>
-cmake --build D:/oa1-builds/material-oracle-20260905 --target material-oracle --parallel 4
-powershell -File tools/build_material_oracle.ps1
+cmake -S engine/tests/material_oracle -B dist-newstyle/material-oracle -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=<ghc-dir>/mingw/bin/clang++.exe -DBGH_GIT_SHA=<validation-commit>
+cmake --build dist-newstyle/material-oracle --target material-oracle --parallel 4
+# then build the Haskell driver, tools/material_oracle.hs (no build script for it ships in this tree; see the response-file note below)
 python tools/material_oracle_corpus.py generate <new-corpus-directory>
-powershell -File tools/run_material_oracle.ps1 -Corpus <corpus> -Output <new-evidence-directory>
+powershell -File tools/run_material_oracle.ps1 -Build dist-newstyle/material-oracle -Corpus <corpus> -Output <new-evidence-directory>
 python tools/material_oracle_pixels.py <evidence> <corpus>
 ```
 
-The Haskell response file pins the installed BoxName package identities, including the selected HTTP package family. It is not a portable package solver. The driver directly compiles 22 modules and uses the existing UI-only stubs; material/texture/renderer functions are real. Runtime requires the Vulkan loader, OpenJPEG, and their transitive DLLs. Archive their hashes. Copy shaders and dependencies into a dedicated run directory; never overwrite a retained production evidence root.
+The Haskell response file pins the package identities installed on the machine it was made on, including the selected HTTP package family. It is not a portable package solver. The driver directly compiles 22 modules and uses the existing UI-only stubs; material/texture/renderer functions are real. Runtime requires the Vulkan loader, OpenJPEG, and their transitive DLLs. Archive their hashes. Copy shaders and dependencies into a dedicated run directory; never overwrite a retained production evidence root.
 
 The run wrapper acquires the existing shared benchmark lease, serves generated material bytes only on 127.0.0.1, runs a bounded native window, and stops its own server afterward. No viewer login or owner credentials are involved. Texture queue processing occurs once per frame, matching production; repeated drains inside one frame are invalid test setup.
 

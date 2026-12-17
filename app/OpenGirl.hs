@@ -180,7 +180,7 @@ import Viewer.Frame.DrawCacheBuilt (isDrawCacheBuilt, invalidateDrawCacheBuilt)
 import Viewer.Win32
 import Viewer.UITypes
 import Viewer.UIFFI hiding (rendererImGuiWantsMouse, rendererImGuiWantsKeyboard)
-import Viewer.Login (LoginCredentials(..), LoginError(..), SimConnection(..), effectiveStartLocation, login, loginConsentRequired, loginCredentialsAfterSuccess, loginMfaPrompt, renderLoginFailure, saveCircuitState, clearCircuitState, openUdpCircuit, sendCompleteAgentMovement)
+import Viewer.Login (LoginCredentials(..), LoginError(..), SimConnection(..), effectiveStartLocation, login, loginConsentRequired, loginCredentialsAfterSuccess, loginMfaPrompt, loginRefusalRetiresSecret, renderLoginFailure, saveCircuitState, clearCircuitState, logoutAbandonedSession, openUdpCircuit, sendCompleteAgentMovement)
 import Viewer.LaunchDisposition
   ( LaunchDisposition(..), LaunchError(..), LegacyCredentialAvailability(..)
   , LoginFailureResponse(..), launchAllowsInteractiveErrors
@@ -4226,11 +4226,13 @@ mainBody = do
                               putStrLn "[LOGIN-MFA] returning to the login menu for the sign-in code"
                               hFlush stdout
                               exitWith (ExitFailure loginRetryExitStatus)
-                        -- Only a grid refusal can mean the secret itself is wrong.
-                        -- An unreachable grid, a bad reply or a dead circuit is not
-                        -- the password's fault: keep the fast path so one click retries.
+                        -- Only the grid's credentials refusal (reason "key") means the
+                        -- secret itself is wrong (Viewer.Login.loginRefusalRetiresSecret).
+                        -- "presence", "connect", an unreachable grid, a bad reply or a
+                        -- dead circuit is not the password's fault: keep the fast path
+                        -- so one click retries.
                         Nothing -> returnToLoginMenu
-                          (case err of { LoginDenied _ _ -> True; _ -> False })
+                          (loginRefusalRetiresSecret err)
                           (renderLoginFailure err)
                 Right sc' -> do
                   putStrLn "LOGIN SUCCESS!"
@@ -4258,7 +4260,11 @@ mainBody = do
                     then do
                       putStrLn "[LOGIN] Caps empty - closing socket, will re-login..."
                       NS.close (scUdpSocket sc')
-                      clearCircuitState  -- prevent next login from logging out our own circuit
+                      -- Duet 138 audit S2-10 (12-17): log the abandoned session out before the re-login, so
+                      -- the grid holds no ghost of it (and has no reason to answer "presence"). Fire-and-forget,
+                      -- 2 s cap: the crash recovery's own stale-circuit logout (Viewer.Login).
+                      logoutAbandonedSession sc'
+                      clearCircuitState  -- logged out above: the next login must not send a second logout
                       -- The one-shot code was spent on this success; the re-login
                       -- carries the trusted value it earned instead.
                       loginWithCapsAs (Just (loginCredentialsAfterSuccess creds (scMfaTrusted sc')))
@@ -4266,6 +4272,7 @@ mainBody = do
                     else case loginFailureResponse launchDisposition args of
                       ReturnToLoginMenu | Map.null c -> do
                         NS.close (scUdpSocket sc')
+                        logoutAbandonedSession sc'  -- same ghost as the re-login above; the person may retry at once
                         clearCircuitState
                         returnToLoginMenu False
                           "The grid accepted the login but did not send the region's services. Try again in a moment."

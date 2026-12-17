@@ -22,7 +22,7 @@ import Viewer.LaunchDisposition
   ( LoginConsent(..), loginConsentArgs, loginConsentsFromArgs, loginMenuHandoffFlag )
 import Viewer.Login
   ( LoginCredentials(..), LoginError(..), buildLoginParams, handleLoginResponse
-  , loginConsentRequired, loginRetryable )
+  , loginConsentRequired, loginRefusalRetiresSecret, loginRetryable )
 import Viewer.LoginMachine
 import Viewer.LoginMenu
 import Viewer.LoginProfiles
@@ -156,6 +156,35 @@ main = do
     case tosResult of
       Left err -> loginConsentRequired err == Just (ConsentTermsOfService, tosText)
       _ -> False
+
+  -- Which refusals retire the saved one-click login (Duet 138, 2026-12-17).  The
+  -- Second Life Viewer clears the saved credential for reason "key" only
+  -- (llstartup.cpp, STATE_LOGIN_PROCESS_RESPONSE); "presence" (still logged in /
+  -- being logged out after a crash or a quick relog), "connect" and the rest say
+  -- nothing about the password, so the fast path must survive them.  Through the
+  -- real reply classifier, so a reason renamed there is caught here.
+  presenceResult <- handleLoginResponse (cannedRefusal "presence" "You are already logged in.")
+  connectResult <- handleLoginResponse (cannedRefusal "connect" "Region is not available.")
+  unknownResult <- handleLoginResponse (cannedRefusal "disabled" "Account is suspended.")
+  check "reason=key retires the saved one-click login" $ case keyResult of
+    Left err -> loginRefusalRetiresSecret err
+    _ -> False
+  check "reason=presence keeps the saved one-click login" $ case presenceResult of
+    Left err -> not (loginRefusalRetiresSecret err)
+    _ -> False
+  check "reason=connect keeps the saved one-click login" $ case connectResult of
+    Left err -> not (loginRefusalRetiresSecret err)
+    _ -> False
+  check "any other refusal reason keeps the saved one-click login" $ case unknownResult of
+    Left err -> not (loginRefusalRetiresSecret err)
+    _ -> False
+  check "network / reply / circuit / consent failures keep it" $
+    not (any loginRefusalRetiresSecret
+      [ LoginHttpError "x", LoginXmlError "x", LoginUdpError "x"
+      , LoginTosRequired "x", LoginCriticalRequired "x", LoginMfaRequired "x"
+      , LoginUpdateRequired "x" ])
+  prop "only a LoginDenied with reason \"key\" retires it" $
+    \reason message -> loginRefusalRetiresSecret (LoginDenied reason message) == (reason == "key")
 
   -- The viewer -> chooser note keeps the consent and the full text.
   tmp <- getTemporaryDirectory

@@ -13,10 +13,12 @@ module Viewer.Login
   , handleLoginResponse
   , classifyLoginReply
   , loginRequest
+  , loginHttpOptions
   , loginRetryCredentials
   , loginCredentialsAfterSuccess
   , loginMfaPrompt
   , loginMfaRetypeReasons
+  , loginRefusalRetiresSecret
   , SimConnection(..)
   , InventoryFolder(..)
     -- * Login
@@ -24,6 +26,8 @@ module Viewer.Login
     -- * Circuit state persistence (crash recovery)
   , saveCircuitState
   , clearCircuitState
+  , logoutAbandonedSession
+  , logoutAbandonedCircuit
     -- * Password hashing
   , hashPassword
   , effectiveStartLocation
@@ -393,7 +397,7 @@ loginRequest machine creds = do
     responseRef <- newIORef (Nothing :: Maybe HttpResponse)
     let handler _h resp = writeIORef responseRef (Just resp)
     _ <- httpPost ctx 0 (lcLoginURI creds) bodyBS
-           defaultHttpOptions { optTimeout = 60 }
+           loginHttpOptions
            (appendHeader emptyHeaders "Content-Type" "text/xml")
            handler
     waitForResponse ctx responseRef
@@ -466,6 +470,22 @@ loginMfaPrompt creds err = case err of
 loginMfaRetypeReasons :: [String]
 loginMfaRetypeReasons = ["key"]
 {-# INLINE loginMfaRetypeReasons #-}
+
+-- | Should this refusal retire the saved one-click login (the chooser's fast
+-- path)?  Only the grid's credentials refusal, reason @"key"@ ("the password
+-- or the code was wrong"): the Second Life Viewer clears its saved credential
+-- for that reason alone (llstartup.cpp, STATE_LOGIN_PROCESS_RESPONSE,
+-- clearAuthenticator).  @"presence"@ (the agent is still logged in, or being
+-- logged out, after a crash or a quick relog), @"connect"@ (region down) and
+-- any other reason say nothing about the secret, and until 2026-12-17 every
+-- one of them made the person pick or retype the account although the
+-- password was right.  A typed code refused with "key" never reaches here:
+-- 'loginMfaPrompt' sends that to the code screen first.  Pure.
+loginRefusalRetiresSecret :: LoginError -> Bool
+loginRefusalRetiresSecret err = case err of
+  LoginDenied reason _ -> reason == "key"
+  _ -> False
+{-# INLINE loginRefusalRetiresSecret #-}
 
 parseSuccessResponse :: XmlRpcValue -> IO LoginResult
 parseSuccessResponse val = do
@@ -677,7 +697,21 @@ sendCompleteAgentMovement sock agentId sessionId circuitCode = do
 -- Helpers
 -- ============================================================
 
--- | Poll for HTTP response with a 90-second deadline.
+-- | The login POST's HTTP options: sent once, with a 90 s response timeout.
+--
+-- The Second Life Viewer never re-sends a login by itself
+-- (lllogininstance.cpp, LOGIN_MAX_RETRIES = 0: "Viewer should not
+-- automatically retry login") and waits LoginSRVTimeout = 90 s for the reply
+-- (lllogininstance.cpp around line 277, settings.xml).  A resubmitted POST can
+-- also re-send a one-time code the first attempt already spent, and a grid
+-- that is slow under load gets every request again.  A failure is shown to
+-- the person, who presses Log in again.  (loginWithRetry's own retry of a
+-- failed UDP circuit is separate and unchanged.)
+loginHttpOptions :: HttpOptions
+loginHttpOptions = defaultHttpOptions { optTimeout = 90, optRetries = 0 }
+
+-- | Poll for HTTP response with a 100-second deadline (just past
+-- loginHttpOptions' 90 s timeout, so the HTTP layer's own error wins).
 -- Without the deadline, a dropped connection can loop forever.
 waitForResponse :: HttpContext -> IORef (Maybe HttpResponse) -> IO HttpResponse
 waitForResponse ctx ref = do
@@ -690,8 +724,8 @@ waitForResponse ctx ref = do
           Nothing -> do
             now <- getCurrentTime
             let elapsed = realToFrac (diffUTCTime now t0) :: Double
-            if elapsed > 90
-              then fail "waitForResponse: timed out after 90 seconds"
+            if elapsed > 100
+              then fail "waitForResponse: timed out after 100 seconds"
               else do
                 threadDelay 10000  -- 10ms poll
                 go
@@ -928,3 +962,24 @@ sendStaleLogout simIp simPort circuitCode sessionId agentId = do
   case result of
     Left e -> putStrLn $ "[Login] Stale circuit cleanup failed (non-fatal): " ++ show e
     Right () -> return ()
+
+-- | Log out a session we are about to abandon: the seed caps came back empty and the
+-- viewer logs in again (Duet 138 protocol audit, rows S2-10 / S2-4, 2026-12-17). Before
+-- this the abandoned session was only forgotten, so the grid kept a ghost of it while the
+-- re-login ran, and could answer that re-login "already logged in" (reason presence).
+-- The socket is closed first, so from the sim's side this is the crash case, and the
+-- logout is the crash recovery's own: UseCircuitCode + LogoutRequest from a fresh socket,
+-- fire-and-forget, capped at 2 s.
+logoutAbandonedSession :: SimConnection -> IO ()
+logoutAbandonedSession sc =
+  logoutAbandonedCircuit (scSimIP sc) (scSimPort sc) (scCircuitCode sc) (scSessionId sc) (scAgentId sc)
+
+-- | The send half of 'logoutAbandonedSession', on plain fields so relogin-logout-selftest
+-- can aim it at a stub sim.
+logoutAbandonedCircuit :: String -> Word16 -> Word32 -> LLUUID -> LLUUID -> IO ()
+logoutAbandonedCircuit simIp simPort circuitCode sessionId agentId = do
+  putStrLn $ "[Login] Caps empty: logging out the abandoned session at " ++ simIp ++ ":"
+           ++ show simPort ++ " before the re-login"
+  _ <- timeout 2000000 $
+    sendStaleLogout simIp (fromIntegral simPort) circuitCode sessionId agentId
+  pure ()

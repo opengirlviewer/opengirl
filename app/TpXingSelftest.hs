@@ -86,11 +86,11 @@ mkSim (a, b, c, d) port (gx, gy) cap =
 
 -- | A = his log's TP #3 target (port 13001, handle 1096213093155840); B = the crossing that arrived during
 -- its loading screen (port 13034; its handle is not in the log: the east neighbour stands in); C = a third.
--- The A and B addresses are RFC 5737 documentation addresses, not the logged ones.
+-- All three addresses are RFC 5737 documentation addresses (A and B are not the logged ones).
 simA, simB, simC :: Sim
 simA = mkSim (192, 0, 2, 53) 13001 (255232, 263168) "https://sim-a.invalid/cap/a"
 simB = mkSim (198, 51, 100, 35) 13034 (255488, 263168) "https://sim-b.invalid/cap/b"
-simC = mkSim (10, 0, 0, 3) 13003 (255744, 263168) "https://sim-c.invalid/cap/c"
+simC = mkSim (203, 0, 113, 3) 13003 (255744, 263168) "https://sim-c.invalid/cap/c"
 
 be64 :: Word64 -> BS.ByteString
 be64 w = BS.pack [fromIntegral (w `shiftR` (8 * k)) | k <- [7, 6 .. 0]]

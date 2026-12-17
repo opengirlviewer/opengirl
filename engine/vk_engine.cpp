@@ -14682,7 +14682,8 @@ void VulkanEngine::initLogicalDevice() {
 
     // [lane M GI2 10-10] a PRIVATE queue for the ladder builder's GPU step 5b (ladder_gpu.h; prereg
     // lanes/lane-M_PREREG_gpuint_2026-10-10.md): a compute-only family first; else queue #1 of the graphics family when
-    // it has two; else none, and the builder runs its CPU path. The renderer never submits to it and the builder never
+    // it has two; else none, and the builder runs its CPU path ([PIXQ1 12-17] the pixel screen reverses the first two,
+    // see below). The renderer never submits to it and the builder never
     // touches graphicsQueue. One edge joins the DAG (lane M 10-11, Envy ruling): ladder_gpu::device_wait_idle holds
     // g_queueMx THEN _ctx.queueMx (vkDeviceWaitIdle syncs every queue); order g_queueMx < queueMx. Graphics 1.0, builder 0.5.
     // OPENGIRL_LADDER_GPU=0 (opt-out) requests no extra queue at all: the device is created exactly as before.
@@ -14709,22 +14710,37 @@ void VulkanEngine::initLogicalDevice() {
             vkGetPhysicalDeviceQueueFamilyProperties(_ctx.physicalDevice, &nf, nullptr);
             std::vector<VkQueueFamilyProperties> fams(nf);
             vkGetPhysicalDeviceQueueFamilyProperties(_ctx.physicalDevice, &nf, fams.data());
-            for (uint32_t i = 0; i < nf; ++i)
-                if ((fams[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && !(fams[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && fams[i].queueCount > 0) {
-                    _ctx.builderQueueFamily = i;
-                    break;
-                }
+            // [PIXQ1 lane-HPFEED 2026-12-17, Envy ruling] WHEN THE PIXEL SCREEN IS ON, the order is the other way round: queue #1
+            // of the GRAPHICS family first, the compute-only family only when the graphics family has a single queue.
+            // Measured (our legs, RTX 3090 + RTX 4060 Ti, the pixel screen forced on): the service on the compute-only
+            // family lost the device in 11 of 130 legs, on graphics-family queue #1 in 0 of 123; frame cost inside noise.
+            // The cause is not named, so the old order is kept for a device whose graphics family has one queue.
+            // Cert / flip alone (pixelOn false) keeps the GI2 order above. With both switches off this block is never
+            // reached, so the device is created exactly as before.
+            const bool gfxHasTwo = _ctx.graphicsQueueFamily < nf && fams[_ctx.graphicsQueueFamily].queueCount >= 2;
+            if (!(pixelOn && gfxHasTwo))
+                for (uint32_t i = 0; i < nf; ++i)
+                    if ((fams[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && !(fams[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && fams[i].queueCount > 0) {
+                        _ctx.builderQueueFamily = i;
+                        break;
+                    }
             if (_ctx.builderQueueFamily != UINT32_MAX) {
                 bCI.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
                 bCI.queueFamilyIndex = _ctx.builderQueueFamily;
                 bCI.queueCount = 1;
                 bCI.pQueuePriorities = &kBuilderPrio;
-            } else if (_ctx.graphicsQueueFamily < nf && fams[_ctx.graphicsQueueFamily].queueCount >= 2) {
+            } else if (gfxHasTwo) {
                 _ctx.builderQueueFamily = _ctx.graphicsQueueFamily;
                 builderQueueIndex = 1;
                 qCI.queueCount = 2;
                 qCI.pQueuePriorities = kGfxBuilderPrio;
             }
+            fprintf(stdout, "[LADDER-QUEUE] builder queue: pixel=%d certFlip=%d graphicsFamily=%u graphicsFamilyQueueCount=%u -> %s\n",
+                    pixelOn ? 1 : 0, certFlipOn ? 1 : 0, _ctx.graphicsQueueFamily,
+                    _ctx.graphicsQueueFamily < nf ? fams[_ctx.graphicsQueueFamily].queueCount : 0u,
+                    _ctx.builderQueueFamily == UINT32_MAX ? "none (CPU path)"
+                    : builderQueueIndex == 1 ? "graphics family, queue index 1"
+                    : pixelOn ? "compute-only family (graphics family has one queue)" : "compute-only family");
         }
     }
 

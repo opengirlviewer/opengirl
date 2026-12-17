@@ -32,10 +32,10 @@ module Audio.SoundCache
 import qualified Viewer.DevRoot as DevRoot   -- [NAME-SCRUB] per-user folder names
 import Viewer.LaunchManifest (maskUserPath)
 import Control.Monad (when, unless, forM, forM_, forever)
-import Control.Concurrent (forkIO)
+import Control.Concurrent (forkIO, threadDelay)
 import Control.Concurrent.STM
 import Control.DeepSeq (NFData(..), force)
-import Control.Exception (SomeException, try, evaluate)
+import Control.Exception (SomeException, try, evaluate, throwIO)
 import Numeric.Natural (Natural)
 import Data.IORef
 import Data.List (sortBy, sort, intercalate)
@@ -58,6 +58,7 @@ import Audio.WorkerClient (AudioWorker, workerPlaySfx, workerLoopStart, workerLo
                            workerGeneration)
 import Audio.AttachedSoundQueue (enableAttachedSoundQueue, drainAttachedOneShots)
 import qualified Viewer.SafeFile as SF   -- [SAFEFILE] fetchSound's disk write off unsafe calls
+import Audio.SoundFetchRetry (SoundTry(..), retrySoundFetch)
 
 -- | Cache entry states.
 data SoundEntry
@@ -360,12 +361,27 @@ fetchSound :: SoundCache -> String -> LLUUID -> IO ()
 fetchSound sc capUrl soundId = do
   let url = capUrl ++ "/?sound_id=" ++ uuidToString soundId
   req <- HC.parseRequest url
-  resp <- withHttpSlot (scThrottle sc) $ HC.httpLbs req (scManager sc)
-  let status = HT.statusCode (HC.responseStatus resp)
+  bodyRef <- newIORef Nothing
+  -- Duet 138: the sound_id GET runs through retrySoundFetch (Audio.SoundFetchRetry).
+  let oneTry _ = do
+        r <- tryHttp (withHttpSlot (scThrottle sc) $ HC.httpLbs req (scManager sc))
+        case r of
+          Left e -> case e of
+            HC.HttpExceptionRequest _ _ -> pure (SoundTransport (show e))
+            _ -> throwIO e
+          Right resp -> do
+            let st = HT.statusCode (HC.responseStatus resp)
+            when (st == 200) $ writeIORef bodyRef (Just (HC.responseBody resp))
+            pure (SoundHttp st)
+  final <- retrySoundFetch (\secs -> threadDelay (round (secs * 1000000))) oneTry
+  status <- case final of
+    SoundTransport msg -> ioError (userError ("[SND] Download failed: " ++ msg
+                                              ++ " for " ++ uuidToString soundId))
+    SoundHttp st -> pure st
   if status == 200
     then do
       let path = diskPath sc soundId
-          body = HC.responseBody resp
+      body <- maybe (fail "SoundCache.fetchSound: 200 with no body") pure =<< readIORef bodyRef
       -- [DISKCAP] NOT gated by the free-disk guard on purpose: this file IS the playback medium (the
       -- worker plays SEReady's path), so a refused write would silence the sound, for a KB-class file.
       SF.writeLazy "SoundCache.fetchSound" path body
@@ -379,6 +395,10 @@ fetchSound sc capUrl soundId = do
         then SF.writeLazy "SoundCache.fetchSound" (diskPath sc soundId) (HC.responseBody resp2)
         else error $ "[SND] Download failed: HTTP " ++ show status ++ "/" ++ show status2
                       ++ " for " ++ uuidToString soundId
+
+-- | 'try' for http-client's own exceptions only; anything else still escapes.
+tryHttp :: IO a -> IO (Either HC.HttpException a)
+tryHttp = try
 
 -- | Return cache stats: (downloaded, played, failed, active downloads).
 {-# INLINE soundCacheStats #-}

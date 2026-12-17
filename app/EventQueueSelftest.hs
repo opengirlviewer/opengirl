@@ -3,7 +3,15 @@
 -- EventQueueGet loop (Viewer.EventQueue.runEventQueue) against a local STUB endpoint on 127.0.0.1.
 -- Real waits, ~5 min: every hold below is the stub's, every backoff is the loop's own.
 --   C  502 x5 -> unchanged: re-polled at once, each counted as a timeout.
---   D  a fast 500 WITH a valid LLSD body -> dispatched as today (the next poll acks its id 7).
+--   D  a 500 WITH a valid LLSD batch (id 7, one event) is never dispatched (2026-12-17; was "dispatched
+--      as today"): fast = an R2-18 error (backoff 3 s), held 10.5 s = an empty poll; every ack stays 0.
+--   F  a 200 with an events array but no integer id -> skipped, ack unchanged (was dispatched + ack 0+1).
+--   G  a 200 with an id but no events array -> skipped, ack unchanged (was ack 7).
+--   H  the same id twice -> the second is dropped as a resend (one backoff), then id 8 is taken.
+--   I  a LOWER id than the ack -> "sim reset", accepted: dispatched, and the next poll acks it.
+--   J  a 200 without an id HELD 10.5 s x12 = quiet polls: the loop stays alive, no backoff gap, no
+--      error line, one warn line (first of the streak) + ONE "held 2xx skip streak 10" line.
+-- Only an EnableSimulator event is ever served; the case counts its eqOnChildEvent calls = dispatches.
 --   E  boundary: a 500 held 5 s, then a 501 held 10.5 s -> both still R2-18 errors (backoff 3 s, 6 s).
 --   A  held 5xx x12 (500 x10, 503, 504; 10.5 s each, unparseable) -> the loop stays alive: a 13th
 --      poll comes, no backoff gap, no "unparseable body" line, ONE "held 5xx streak 10" line.
@@ -52,6 +60,7 @@ data Run = Run
   , rLog      :: [String]    -- the loop's stdout during the case
   , rEnded    :: Bool        -- runEventQueue returned before the deadline
   , rAlive    :: Bool        -- the stop flag at the end: True = the loop stopped on its own
+  , rDispatched :: Int       -- events the loop dispatched (eqOnChildEvent calls)
   , rSnap     :: CH.CircuitHealthSnapshot
   }
 
@@ -216,12 +225,15 @@ runCase name script deadline = do
   mgr <- H.newManager (H.managerSetProxy H.noProxy H.defaultManagerSettings)
   health <- CH.newCircuitHealthAt True 0
   aliveRef <- newIORef True
+  dispRef <- newIORef (0 :: Int)
+  let countingCallbacks = noCallbacks
+        { eqOnChildEvent = \_ _ -> atomicModifyIORef' dispRef (\n -> (n + 1, ())) }
   (sock, url, pollsRef, releasesRef) <- startStub script (writeIORef aliveRef False)
   doneVar <- newEmptyMVar
   t0 <- getMonotonicTime
   (ended, logLines) <- captureStdout ("eventqueue-selftest-" ++ name ++ ".log") $ do
     _ <- forkIO $ do
-      res <- try (runEventQueue mgr ("selftest-" ++ name) url aliveRef health noCallbacks)
+      res <- try (runEventQueue mgr ("selftest-" ++ name) url aliveRef health countingCallbacks)
       case res of
         Left (e :: SomeException) -> putStrLn ("[EVENTQUEUE-SELFTEST] loop threw: " ++ show e)
         Right () -> pure ()
@@ -236,15 +248,17 @@ runCase name script deadline = do
   polls <- readIORef pollsRef
   releases <- readIORef releasesRef
   alive <- readIORef aliveRef
+  dispatched <- readIORef dispRef
   snap <- CH.circuitHealthPeekAt health t1
   mapM_ (\l -> putStrLn ("  | " ++ l)) logLines
   note ("case " ++ name ++ ": " ++ show (length polls) ++ " polls in " ++ fmt (t1 - t0) ++ " s; holds "
         ++ unwords [ fmt (b - a) | (a, b, _) <- polls ] ++ "; gaps " ++ unwords (map fmt (gaps polls))
         ++ "; acks " ++ show (acks polls) ++ "; releases " ++ show releases
+        ++ "; dispatched " ++ show dispatched
         ++ "; eqgTimeouts " ++ show (CH.chsEqgTimeouts snap) ++ "; phase " ++ show (CH.chsEqgPhase snap)
         ++ "; ended " ++ show ended ++ "; stopFlagStillTrue " ++ show alive)
   pure Run { rPolls = polls, rReleases = releases, rLog = logLines, rEnded = ended, rAlive = alive
-           , rSnap = snap }
+           , rDispatched = dispatched, rSnap = snap }
 
 exitPathOk :: Run -> [Int] -> Bool
 exitPathOk run rel = CH.chsEqgPhase (rSnap run) == CH.EqgStopped && rReleases run == rel
@@ -257,7 +271,13 @@ main = withSocketsDo $ do
   let unparseable hold status = Reply hold status BS.empty
       upstream = Reply 0 502 (BS8.pack "Upstream error: ")
       -- No <?xml prolog: deserializeXML reads <llsd> at the start only (run 1 on BoxName failed D with one).
-      validLLSD = BS8.pack "<llsd><map><key>id</key><integer>7</integer></map></llsd>"
+      -- One EnableSimulator event: dispatched, it calls eqOnChildEvent (the case counts it).
+      oneEvent = "<map><key>message</key><string>EnableSimulator</string><key>body</key><map /></map>"
+      batch :: Int -> BS.ByteString
+      batch i = BS8.pack ("<llsd><map><key>events</key><array>" ++ oneEvent ++ "</array><key>id</key><integer>"
+                          ++ show i ++ "</integer></map></llsd>")
+      noId = BS8.pack ("<llsd><map><key>events</key><array>" ++ oneEvent ++ "</array></map></llsd>")
+      noEvents = BS8.pack "<llsd><map><key>id</key><integer>7</integer></map></llsd>"
 
   -- C: 502 = the documented quiet answer: unchanged.
   runC <- runCase "C" (replicate 5 upstream) 15
@@ -271,15 +291,89 @@ main = withSocketsDo $ do
     , assertCase "C-exit-path" (exitPathOk runC [0])
     ]
 
-  -- D: a 500 whose body IS valid LLSD is dispatched as today (no deserialize skip).
-  runD <- runCase "D" [Reply 0 500 validLLSD] 15
+  -- D (flipped 2026-12-17): a 500 whose body IS a valid batch is never dispatched and never acked.
+  -- Fast: an R2-18 error (backoff 3 s). Held 10.5 s: an empty poll (re-polled at once, counts reset).
+  runD <- runCase "D" [Reply 0 500 (batch 7), Reply 10.5 500 (batch 7)] 35
   nD <- sequence
     [ assertCase "D-ended-by-stop-flag" (rEnded runD && not (rAlive runD))
-    , assertCase "D-dispatched-next-ack-7" (acks (rPolls runD) == [0, 7])
+    , assertCase "D-not-dispatched" (rDispatched runD == 0)
+    , assertCase "D-acks-unchanged-0" (acks (rPolls runD) == [0, 0, 0])
+    , assertCase "D-fast-500-one-error" (count "status 500 with an LLSD body (#1): not dispatched, ack 0 kept"
+                                           (rLog runD) == 1
+                                         && count "with an LLSD body" (rLog runD) == 1)
+    , assertCase "D-backoff-then-held-at-once" (case gaps (rPolls runD) of
+                                                  [g1, g2] -> g1 >= 2.5 && g2 < 1.5
+                                                  _ -> False)
     , assertCase "D-no-parse-lines" (count "LLSD parse error" (rLog runD) == 0
                                      && count "unparseable body" (rLog runD) == 0)
-    , assertCase "D-eqgTimeouts-1" (CH.chsEqgTimeouts (rSnap runD) == 1)
-    , assertCase "D-exit-path" (exitPathOk runD [7])
+    , assertCase "D-eqgTimeouts-2" (CH.chsEqgTimeouts (rSnap runD) == 2)
+    , assertCase "D-exit-path" (exitPathOk runD [0])
+    ]
+
+  -- F: a 200 with events but no integer id: skipped, ack unchanged (no invented ack 0+1).
+  runF <- runCase "F" [Reply 0 200 noId] 15
+  nF <- sequence
+    [ assertCase "F-ended-by-stop-flag" (rEnded runF && not (rAlive runF))
+    , assertCase "F-not-dispatched" (rDispatched runF == 0)
+    , assertCase "F-ack-unchanged-0" (acks (rPolls runF) == [0, 0])
+    , assertCase "F-warn-line" (count "status 200 without an integer id (#1): skipped, ack 0 kept" (rLog runF) == 1)
+    , assertCase "F-backoff" (case gaps (rPolls runF) of
+                                [g1] -> g1 >= 2.5
+                                _ -> False)
+    , assertCase "F-exit-path" (exitPathOk runF [0])
+    ]
+
+  -- G: a 200 with an id but no events array: skipped, ack unchanged (the old loop acked 7).
+  runG <- runCase "G" [Reply 0 200 noEvents] 15
+  nG <- sequence
+    [ assertCase "G-ended-by-stop-flag" (rEnded runG && not (rAlive runG))
+    , assertCase "G-not-dispatched" (rDispatched runG == 0)
+    , assertCase "G-ack-unchanged-0" (acks (rPolls runG) == [0, 0])
+    , assertCase "G-warn-line" (count "status 200 without an events array (#1): skipped, ack 0 kept" (rLog runG) == 1)
+    , assertCase "G-exit-path" (exitPathOk runG [0])
+    ]
+
+  -- H: id 7, id 7 again, id 8: the repeat is dropped as a resend (one backoff), then 8 is taken.
+  runH <- runCase "H" [Reply 0 200 (batch 7), Reply 0 200 (batch 7), Reply 0 200 (batch 8)] 20
+  nH <- sequence
+    [ assertCase "H-ended-by-stop-flag" (rEnded runH && not (rAlive runH))
+    , assertCase "H-dispatched-2" (rDispatched runH == 2)
+    , assertCase "H-acks-0-7-7-8" (acks (rPolls runH) == [0, 7, 7, 8])
+    , assertCase "H-resend-line" (count "id 7 == last ack: resend dropped (#1)" (rLog runH) == 1
+                                  && count "resend dropped" (rLog runH) == 1)
+    , assertCase "H-gaps-once-backoff-once" (case gaps (rPolls runH) of
+                                               [g1, g2, g3] -> g1 < 1.5 && g2 >= 2.5 && g3 < 1.5
+                                               _ -> False)
+    , assertCase "H-no-sim-reset" (count "sim reset" (rLog runH) == 0)
+    , assertCase "H-exit-path" (exitPathOk runH [8])
+    ]
+
+  -- I: id 9 then id 3 (LOWER than the ack): the sim restarted its queue; accepted and acked.
+  runI <- runCase "I" [Reply 0 200 (batch 9), Reply 0 200 (batch 3)] 15
+  nI <- sequence
+    [ assertCase "I-ended-by-stop-flag" (rEnded runI && not (rAlive runI))
+    , assertCase "I-dispatched-2" (rDispatched runI == 2)
+    , assertCase "I-acks-0-9-3" (acks (rPolls runI) == [0, 9, 3])
+    , assertCase "I-sim-reset-line" (count "id 3 < last ack 9: sim reset, accepted" (rLog runI) == 1)
+    , assertCase "I-no-backoff" (all (< 1.5) (gaps (rPolls runI)))
+    , assertCase "I-exit-path" (exitPathOk runI [3])
+    ]
+
+  -- J: a 200 without an id, HELD 10.5 s, x12: quiet polls (only a FAST 2xx skip is an R2-18 error).
+  runJ <- runCase "J" (replicate 12 (Reply 10.5 200 noId)) 170
+  nJ <- sequence
+    [ assertCase "J-alive-after-12-held-skips" (rEnded runJ && not (rAlive runJ) && length (rPolls runJ) == 13)
+    , assertCase "J-stub-held-each-10.5s" (all (>= 10.4) [ b - a | (a, b, _) <- take 12 (rPolls runJ) ])
+    , assertCase "J-no-backoff" (all (< 1.5) (gaps (rPolls runJ)))
+    , assertCase "J-not-dispatched" (rDispatched runJ == 0)
+    , assertCase "J-acks-unchanged" (all (== 0) (acks (rPolls runJ)))
+    , assertCase "J-no-error-lines" (count "(#" (rLog runJ) == 0 && count "too many" (rLog runJ) == 0)
+    , assertCase "J-one-warn-line" (count "status 200 without an integer id, held " (rLog runJ) == 1
+                                    && count "a quiet poll, skipped, ack 0 kept" (rLog runJ) == 1)
+    , assertCase "J-one-streak-line-at-10" (count "held 2xx skip streak" (rLog runJ) == 1
+                                            && count "held 2xx skip streak 10 (status 200" (rLog runJ) == 1)
+    , assertCase "J-eqgTimeouts-13" (CH.chsEqgTimeouts (rSnap runJ) == 13)
+    , assertCase "J-exit-path" (exitPathOk runJ [0] && count "shutting down (stop flag)" (rLog runJ) == 1)
     ]
 
   -- E: boundary. Held < 10 s, or a status outside 500/503/504, stays an R2-18 error.
@@ -328,5 +422,5 @@ main = withSocketsDo $ do
     ]
 
   tEnd <- getMonotonicTime
-  putStrLn $ "[EVENTQUEUE-SELFTEST] passed=" ++ show (sum (nC ++ nD ++ nE ++ nA ++ nB))
+  putStrLn $ "[EVENTQUEUE-SELFTEST] passed=" ++ show (sum (nC ++ nD ++ nF ++ nG ++ nH ++ nI ++ nJ ++ nE ++ nA ++ nB))
           ++ " failed=0 stub=127.0.0.1 secs=" ++ fmt (tEnd - tStart)
