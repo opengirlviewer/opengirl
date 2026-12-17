@@ -50,19 +50,19 @@ check("parse finds printed and trigger quotes",
 cache = {}
 check("placeholder pieces matched in order",
       tc.check_message(ROOT, "ERROR: Ninja not found at {path} (set OPENGIRL_NINJA, or put ninja on PATH)",
-                       "build_engine.sh", 148, cache) == "")
+                       "build_engine.sh", 149, cache) == "")
 check("helper prefix stripped and checked",
-      tc.check_message(ROOT, "[qc-local] FAIL: cabal is not on PATH", "tools/qc_local.ps1", 168, cache) == "")
+      tc.check_message(ROOT, "[qc-local] FAIL: cabal is not on PATH", "tools/qc_local.ps1", 169, cache) == "")
 check("placeholder-only message refused",
-      tc.check_message(ROOT, "{path}", "build_engine.sh", 148, cache) != "")
+      tc.check_message(ROOT, "{path}", "build_engine.sh", 149, cache) != "")
 check("pieces out of order refused",
       tc.check_message(ROOT, "(set OPENGIRL_NINJA, or put ninja on PATH) {x} ERROR: Ninja not found at",
-                       "build_engine.sh", 148, cache) != "")
+                       "build_engine.sh", 149, cache) != "")
 
 # NEGCTRL: the same run on mutated docs must fail.
 mutants = {
     "word changed in a message": mutate(base, "ERROR: cmake not found on PATH", "ERROR: CMake not found on PATH"),
-    "wrong line number": mutate(base, "Printed by: `build_engine.sh` line 153.", "Printed by: `build_engine.sh` line 154."),
+    "wrong line number": mutate(base, "Printed by: `build_engine.sh` line 154.", "Printed by: `build_engine.sh` line 155."),
     "cited file renamed": mutate(base, "Printed by: `run.bat` line 8.", "Printed by: `tools/run.bat` line 8."),
     "message block with no citation": mutate(base, "Printed by: `run.bat` line 19.", "Printed in: `run.bat` line 19."),
     "two-line message block": mutate(base, "BUILD FAILED\n```", "BUILD FAILED\nmore\n```"),
@@ -87,7 +87,7 @@ with tempfile.TemporaryDirectory() as d:
     lines.insert(100, "# a new line")
     q.write_text("\n".join(lines), encoding="utf-8")
     rc, out = run_doc(base, troot)
-    check("NEGCTRL script gained a line -> FAIL", rc == 1 and "tools/qc_local.ps1:120" in out)
+    check("NEGCTRL script gained a line -> FAIL", rc == 1 and "tools/qc_local.ps1:121" in out)
 
 print("ALL PASS" if not fails else "%d FAILED" % len(fails))
 sys.exit(1 if fails else 0)

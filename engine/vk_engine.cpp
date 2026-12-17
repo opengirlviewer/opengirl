@@ -8349,6 +8349,13 @@ void VulkanEngine::prepareFrame() {
         _fspanAtlasMs = static_cast<float>(
             (fspanAtlasB.QuadPart - fspanAtlasA.QuadPart) * fspanToMs);
     }
+    // [OQWIT PLANT] must-fire probe, DIAG ONLY (OPENGIRL_OQWIT_PLANT unset = never true): once, after the plant arms, ONE
+    // empty one-shot through the real begin/endSingleTimeCommands, at the site where processPendingAtlasCopies above
+    // already issues them on this thread. Its END goes stale, so the PLANT dump must read lane 0 INFLIGHT naming this line.
+    if (gpufx::oqwitPlantProbeDue()) {
+        VkCommandBuffer oqProbe = _ctx.beginSingleTimeCommands();
+        _ctx.endSingleTimeCommands(oqProbe);
+    }
 
     // Set ResourceManager frame index so staging pool and UBO double-buffering
     // use the correct slot for the frame we're about to render.
@@ -14948,7 +14955,10 @@ void VulkanEngine::initLogicalDevice() {
     // frame ~264, so there is no "warm up first" window to wait for.
     gpufx::initCheckpoints(_ctx.device, _checkpointsSupported);
     gpufx::initAddressBinding(_addrBindingSupported);
-    gpufx::initGqwit(_ctx.physicalDevice, _ctx.device);
+    {   // [OQWIT 2026-12-15] the builder's compute-only family marks the same page: CONCURRENT sharing when it exists
+        const uint32_t oqFams[2] = { _ctx.graphicsQueueFamily, _ctx.builderQueueFamily };   // UINT32_MAX = no builder queue
+        gpufx::initGqwit(_ctx.physicalDevice, _ctx.device, oqFams, 2);
+    }
     if (uafStampsEnabled()) {
         s_uafEngine = this;
         g_uafPollCompleted = &uafPollCompletedThunk;

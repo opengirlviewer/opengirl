@@ -1,3 +1,4 @@
+{-# LANGUAGE CPP #-}
 module Viewer.ReplayProcess
   ( module Base
   , callCommand
@@ -18,11 +19,25 @@ module Viewer.ReplayProcess
   , system
   , withCreateProcess
   , setLogqOriginalFds
+    -- * A console with no window
+  , NoWindowProcess
+  , spawnNoWindow
+  , getNoWindowExitCode
+  , windowsCommandLine
   ) where
 
 import Control.Exception (SomeException, finally, try)
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Foreign.C.Types (CInt(..))
+#if defined(mingw32_HOST_OS)
+import Data.Int (Int32)
+import Data.Word (Word32)
+import Foreign.C.String (CWString, withCWString)
+import Foreign.Marshal.Alloc (alloca, allocaBytes)
+import Foreign.Marshal.Utils (fillBytes, maybeWith)
+import Foreign.Ptr (Ptr, nullPtr)
+import Foreign.Storable (peek, peekByteOff, pokeByteOff)
+#endif
 import GHC.IO.Device (IODeviceType(Stream))
 import GHC.IO.Handle.FD (fdToHandle')
 import System.Exit (ExitCode(..))
@@ -225,3 +240,109 @@ withCreateProcess
 {-# INLINE withCreateProcess #-}
 withCreateProcess cp action =
   guardEgress "process.create" (withLogqStd cp (\cp' -> Raw.withCreateProcess cp' action))
+
+-- ---------------------------------------------------------------------------
+-- [SUITE-NOWIN] A child whose console has NO window (CREATE_NO_WINDOW).
+--
+-- System.Process can start a console program three ways from here: with its own visible console
+-- (create_new_console), sharing ours, or DETACHED (detach_console). The Suite window is a GUI process with no
+-- console, so the second also opens a visible one, and a DETACHED powershell.exe exits 0 without running its script
+-- (found on the real exe, 12-15). CREATE_NO_WINDOW gives the child a real console that is never shown: the script
+-- runs, its output goes nowhere, and the windows it opens itself (a terminal, the viewer) appear as usual.
+-- No handle is inherited (bInheritHandles = FALSE) and no std handles are passed: the child's std handles are its
+-- own hidden console's, so LOGQ's pipes (above) never reach it. The same process.create guard as every spawn here.
+-- Exit code: polled, never waited on (the Suite's frame loop asks once a frame).
+-- Not Windows: a plain spawn (there is no console window to hide), so callers need no #if of their own.
+-- ---------------------------------------------------------------------------
+
+#if defined(mingw32_HOST_OS)
+-- | A started child. The process HANDLE while it runs; its exit code once seen (the handle is then closed).
+newtype NoWindowProcess = NoWindowProcess (IORef (Either (Ptr ()) ExitCode))
+
+foreign import ccall safe "CreateProcessW"
+  c_CreateProcessW :: CWString -> CWString -> Ptr () -> Ptr () -> CInt -> Word32 -> Ptr () -> CWString
+                   -> Ptr () -> Ptr () -> IO CInt
+foreign import ccall unsafe "GetLastError" c_nwGetLastError :: IO Word32
+foreign import ccall unsafe "WaitForSingleObject" c_nwWaitForSingleObject :: Ptr () -> Word32 -> IO Word32
+foreign import ccall unsafe "GetExitCodeProcess" c_nwGetExitCodeProcess :: Ptr () -> Ptr Word32 -> IO CInt
+foreign import ccall unsafe "CloseHandle" c_nwCloseHandle :: Ptr () -> IO CInt
+
+-- | Start @exe args@ (cwd = the first argument, if given) with a console that has no window. Throws an IOError
+-- naming the Windows error code when CreateProcessW refuses.
+spawnNoWindow :: Maybe FilePath -> FilePath -> [String] -> IO NoWindowProcess
+{-# INLINE spawnNoWindow #-}
+spawnNoWindow dir exe args = guardEgress "process.create" $
+  -- lpCommandLine must be writable (CreateProcessW may edit it in place): withCWString's buffer is ours.
+  withCWString (windowsCommandLine (exe : args)) $ \cmdW ->
+  maybeWith withCWString dir $ \dirW ->
+  allocaBytes startupInfoSize $ \si ->
+  allocaBytes processInfoSize $ \pinfo -> do
+    fillBytes si 0 startupInfoSize
+    pokeByteOff si 0 (fromIntegral startupInfoSize :: Word32)     -- STARTUPINFOW.cb; nothing else set
+    fillBytes pinfo 0 processInfoSize
+    ok <- c_CreateProcessW nullPtr cmdW nullPtr nullPtr 0 createNoWindow nullPtr dirW si pinfo
+    if ok == 0
+      then do
+        err <- c_nwGetLastError
+        ioError (mkIOError userErrorType "spawnNoWindow" Nothing Nothing
+                   `ioeSetErrorString` (exe ++ ": CreateProcessW failed, Windows error " ++ show err))
+      else do
+        hProcess <- peekByteOff pinfo 0 :: IO (Ptr ())
+        hThread <- peekByteOff pinfo 8 :: IO (Ptr ())
+        _ <- c_nwCloseHandle hThread
+        NoWindowProcess <$> newIORef (Left hProcess)
+  where
+    startupInfoSize = 104      -- sizeof(STARTUPINFOW), x64
+    processInfoSize = 24       -- sizeof(PROCESS_INFORMATION), x64: hProcess, hThread, dwProcessId, dwThreadId
+    createNoWindow = 0x08000000 :: Word32
+
+-- | 'Nothing' while it runs; its exit code once it has ended (asked again: the same code, no system call).
+getNoWindowExitCode :: NoWindowProcess -> IO (Maybe ExitCode)
+{-# INLINE getNoWindowExitCode #-}
+getNoWindowExitCode (NoWindowProcess ref) = do
+  st <- readIORef ref
+  case st of
+    Right code -> pure (Just code)
+    Left h -> do
+      w <- c_nwWaitForSingleObject h 0
+      if w == 258                                                    -- WAIT_TIMEOUT: still running
+        then pure Nothing
+        else do
+          code <- if w /= 0                                          -- not WAIT_OBJECT_0: the handle is unusable
+            then pure (ExitFailure (-1))
+            else alloca $ \cp -> do
+              okCode <- c_nwGetExitCodeProcess h cp
+              n <- peek cp
+              pure $ if okCode == 0 then ExitFailure (-1)
+                     else if n == 0 then ExitSuccess
+                     else ExitFailure (fromIntegral (fromIntegral n :: Int32))
+          _ <- c_nwCloseHandle h
+          writeIORef ref (Right code)
+          pure (Just code)
+#else
+newtype NoWindowProcess = NoWindowProcess Raw.ProcessHandle
+
+spawnNoWindow :: Maybe FilePath -> FilePath -> [String] -> IO NoWindowProcess
+{-# INLINE spawnNoWindow #-}
+spawnNoWindow dir exe args =
+  guardEgress "process.create" (NoWindowProcess <$> spawnCreated "spawnNoWindow" (Raw.proc exe args) { Raw.cwd = dir })
+
+getNoWindowExitCode :: NoWindowProcess -> IO (Maybe ExitCode)
+{-# INLINE getNoWindowExitCode #-}
+getNoWindowExitCode (NoWindowProcess ph) = Raw.getProcessExitCode ph
+#endif
+
+-- | One Windows command line from an argv list, so that the C runtime's (and CommandLineToArgvW's) split gives the
+-- list back: an argument with no space, tab, newline or double quote (and not empty) goes as it is; any other is
+-- quoted, its double quotes escaped and the backslashes in front of a double quote (or of the closing one) doubled.
+windowsCommandLine :: [String] -> String
+{-# INLINE windowsCommandLine #-}
+windowsCommandLine = unwords . map quote
+  where
+    quote a
+      | not (null a) && not (any (`elem` " \t\n\v\"") a) = a
+      | otherwise = '"' : body a
+    body s = case span (== '\\') s of
+      (bs, []) -> bs ++ bs ++ "\""
+      (bs, '"' : rest) -> bs ++ bs ++ "\\\"" ++ body rest
+      (bs, c : rest) -> bs ++ c : body rest

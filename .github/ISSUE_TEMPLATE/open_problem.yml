@@ -27,7 +27,7 @@ body:
     id: repro
     attributes:
       label: How to see it
-      description: A Suite command, a replay with "Same frame every run", a selftest, or numbered steps.
+      description: A Suite command, a replay with "Stop at a fixed frame", a selftest, or numbered steps.
     validations:
       required: true
   - type: textarea

@@ -183,7 +183,15 @@ $others = @($suites | Where-Object { $_ -ne 'properties' -and $_ -ne 'm31-gate-p
 
 Remove-Item -LiteralPath (Join-Path $OutDir 'qc_state.txt') -ErrorAction SilentlyContinue
 $sha = ''
-try { $ea = $ErrorActionPreference; $ErrorActionPreference = 'Continue'; $sha = [string](& git -C $repo rev-parse --short=9 HEAD 2>$null) } catch { } finally { $ErrorActionPreference = $ea }
+# A tree with no .git of its own (a release export, an installed OpenSuite's opengirl\) names its source commit in
+# .export_source_sha; git is asked only when this tree IS a checkout (never a parent folder's repo).
+$expF = Join-Path $repo '.export_source_sha'
+if (Test-Path -LiteralPath (Join-Path $repo '.git')) {
+  try { $ea = $ErrorActionPreference; $ErrorActionPreference = 'Continue'; $sha = [string](& git -C $repo rev-parse --short=9 HEAD 2>$null) } catch { } finally { $ErrorActionPreference = $ea }
+} elseif (Test-Path -LiteralPath $expF -PathType Leaf) {
+  $sha = ([string](Get-Content -LiteralPath $expF -TotalCount 1)).Trim()
+  if ($sha -match '^[0-9a-fA-F]{9,40}$') { $sha = $sha.Substring(0, 9) } else { $sha = '' }
+}
 Rec 'sha' $(if ($sha) { $sha.Trim() } else { 'unknown' })
 $bd = '--builddir=' + $builddir
 

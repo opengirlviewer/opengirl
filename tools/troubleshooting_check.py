@@ -28,7 +28,7 @@ from pathlib import Path
 
 # file -> [(prefix as printed, line where the helper adds it)], longest prefix first.
 PREFIXES = {
-    "tools/qc_local.ps1": [("[qc-local] ", 51)],
+    "tools/qc_local.ps1": [("[qc-local] ", 52)],
     "tools/fetch_runtime_dlls.ps1": [("[fetch-runtime] FAIL: ", 24), ("[fetch-runtime] ", 25)],
 }
 PLACEHOLDER = re.compile(r"\{[a-z][a-z0-9 _-]*\}")

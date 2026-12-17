@@ -241,6 +241,7 @@ library
                   , Viewer.LoginMfa
                   , Viewer.LaunchDisposition
                   , Viewer.LaunchManifest
+                  , Viewer.LogMaskProperties
                   , Viewer.LoginProfiles
                   , Viewer.ImportScan
                   , Viewer.ImportApply
@@ -1600,6 +1601,24 @@ executable safe-read-selftest
     time
   default-language: Haskell2010
   ghc-options:      -Wall -O1 -threaded -rtsopts "-with-rtsopts=-N4 -xn"
+
+-- [SUITE-NOWIN] (12-16). OpenSuite's console:false spawn: Viewer.ReplayProcess spawnNoWindow (CREATE_NO_WINDOW), the
+-- way Viewer.Suite.Run starts those menu rows and Refresh. Q: windowsCommandLine round-trips 4000 generated argv lists
+-- under the C runtime's split (NEG planted: plain unwords must fail). S (Windows): a probe script started that way
+-- runs, its exit code 7 comes back, and its console has no visible window. --neg-detached starts the same probe the
+-- OLD way (detach_console) and must FAIL (a detached powershell.exe runs nothing). --quoting-only: Q alone, any OS.
+-- About 5 s. Exit 0 = PASS. Not enrolled in tools/selftest_registry.txt until a Windows build proves it passes.
+executable suite-nowindow-selftest
+  main-is:          SuiteNoWindowSelftest.hs
+  hs-source-dirs:   app src
+  other-modules:    Viewer.ReplayProcess Viewer.ReplayEgressPolicy
+  build-depends:
+    base >= 4.14 && < 5,
+    directory,
+    filepath,
+    process
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1 -threaded
 
 -- [TRIMFIX] (lane-BUG 2026-11-12). The real Viewer.DiskCacheCap sweep over real files with an injected index.
 -- NEG: one sweep (the old code) on a lagging index deletes nothing and stops above the low mark. FIX: the shipped

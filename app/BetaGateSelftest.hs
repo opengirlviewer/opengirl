@@ -48,6 +48,11 @@ main = do
           modifyIORef' fails (+ 1)
           putStrLn ("FAIL " ++ name)
         hFlush stdout
+      -- [PINGUARD] (AFTER_WED row 42) a gate that holds prints its own line, so a QC log shows G1-G5 one by one.
+      gateCheck name ok = do
+        check name ok
+        when ok (putStrLn ("PINGUARD PASS " ++ name))
+        hFlush stdout
 
   -- ---------------------------------------------------------------- versions
   let v t = maybe (error ("bad version " ++ T.unpack t)) id (parseVersion t)
@@ -337,13 +342,13 @@ main = do
   -- [PINGUARD] an empty pin (the shipped default) must not download: the installer could only be refused afterwards.
   let emptyPin = SignerPin [] "Microsoft ID Verified CS"
       oldAuto settingsYes folderUsable = settingsYes && folderUsable          -- the formula before the guard
-  check "G1 empty pin: not armed" (not (autoUpdateArmed True True emptyPin))
-  check "G2 empty pin: a newer beta is line + link only, no download"
+  gateCheck "G1 empty pin: not armed" (not (autoUpdateArmed True True emptyPin))
+  gateCheck "G2 empty pin: a newer beta is line + link only, no download"
     (decideDownload ours (autoUpdateArmed True True emptyPin) emptyUpdateState (Just newer) == AutoOff)
-  check "G3 NEG the old formula downloads under an empty pin (what the guard stops)"
+  gateCheck "G3 NEG the old formula downloads under an empty pin (what the guard stops)"
     (decideDownload ours (oldAuto True True) emptyUpdateState (Just newer) == Fetch newer)
-  check "G4 a pinned name still downloads" (decideDownload ours (autoUpdateArmed True True pin) emptyUpdateState (Just newer) == Fetch newer)
-  check "G5 NEG a pinned name does not override settings off or an unusable folder"
+  gateCheck "G4 a pinned name still downloads" (decideDownload ours (autoUpdateArmed True True pin) emptyUpdateState (Just newer) == Fetch newer)
+  gateCheck "G5 NEG a pinned name does not override settings off or an unusable folder"
     (not (autoUpdateArmed False True pin) && not (autoUpdateArmed True False pin))
   check "P2 NEG empty pin refuses everyone" (not (accepted (judgeSigner (SignerPin [] "Microsoft ID Verified CS") False VerifyOk "Envy Example LLC" issuer)))
   check "P3 NEG other signer" (not (accepted (judgeSigner pin False VerifyOk "Someone Else LLC" issuer)))

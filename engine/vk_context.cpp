@@ -337,7 +337,27 @@ std::vector<uint32_t> VulkanContext::loadShaderFile(const char* filename) {
     return buf;
 }
 
-VkCommandBuffer VulkanContext::beginSingleTimeCommands() {
+// [OQWIT 2026-12-15] one-shot lane seqs by command buffer, per thread (begin + end run on one thread). A slot a caller
+// never ends through us is overwritten in turn; its seq then reads ENDLESS in the dump (no claim), never INFLIGHT.
+namespace {
+struct OneShotSeq { VkCommandBuffer cmd; uint32_t seq; };
+thread_local OneShotSeq t_oneShot[8] = {};
+thread_local uint32_t   t_oneShotNext = 0;
+uint32_t oneShotTake(VkCommandBuffer cmd) {
+    for (OneShotSeq& s : t_oneShot)
+        if (s.cmd == cmd && s.seq) { const uint32_t q = s.seq; s = OneShotSeq{}; return q; }
+    return 0;
+}
+} // namespace
+
+uint32_t VulkanContext::oneShotWitnessEnd(VkCommandBuffer cmd) {
+    const uint32_t seq = oneShotTake(cmd);
+    gpufx::oqwitEnd(cmd, gpufx::kOqOneShot, seq);
+    return seq;
+}
+void VulkanContext::oneShotWitnessSubmitted(uint32_t seq) { gpufx::oqwitSubmitted(gpufx::kOqOneShot, seq); }
+
+VkCommandBuffer VulkanContext::beginSingleTimeCommands(const char* site, int line) {
     VkCommandBufferAllocateInfo ai = {};
     ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     ai.commandPool = commandPool;
@@ -350,10 +370,14 @@ VkCommandBuffer VulkanContext::beginSingleTimeCommands() {
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     VK_CHECK(JR_vkBeginCommandBuffer(cmd, &bi));
+    if (const uint32_t seq = gpufx::oqwitBegin(device, cmd, gpufx::kOqOneShot, site, line)) {   // [OQWIT]
+        t_oneShot[t_oneShotNext++ % 8] = OneShotSeq{ cmd, seq };
+    }
     return cmd;
 }
 
 void VulkanContext::endSingleTimeCommands(VkCommandBuffer cmd, double* outSubmitMs, double* outWaitMs) {
+    const uint32_t oqSeq = oneShotWitnessEnd(cmd);   // [OQWIT] END mark: the last command in the buffer
     VK_CHECK(JR_vkEndCommandBuffer(cmd));
 
     VkSubmitInfo si = {};
@@ -377,8 +401,10 @@ void VulkanContext::endSingleTimeCommands(VkCommandBuffer cmd, double* outSubmit
         if (_measure) QueryPerformanceCounter(&_tA);
         sr = JR_vkQueueSubmit(graphicsQueue, 1, &si, VK_NULL_HANDLE);
         if (_measure) QueryPerformanceCounter(&_tB);
-        if (sr == VK_SUCCESS)
+        if (sr == VK_SUCCESS) {
+            oneShotWitnessSubmitted(oqSeq);   // [OQWIT] host stamp
             wr = JR_vkQueueWaitIdle(graphicsQueue);
+        }
         if (_measure) QueryPerformanceCounter(&_tC);
     });
     if (outSubmitMs) *outSubmitMs = _measure ? (double)(_tB.QuadPart - _tA.QuadPart) * _qpcToMs : 0.0;

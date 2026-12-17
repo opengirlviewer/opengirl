@@ -16,8 +16,9 @@ filled-in GitHub form that the person reads, finishes and submits themselves, si
    `python tools\github_issues.py new --kind <bug|feature> --title "<title>"`. It fills in the build id (their
    checkout, else the pinned build) and their newest receipt id (`runs\...\receipt.json`) if there is one. Show the
    link and what it filled in, then open it with `--open` only after they say yes.
-3. Before they attach a log zip, offer to look through it with them for their avatar name, region names, chat or
-   IM text, and paths with their user name, so they can remove anything they don't want public.
+3. Before they attach a log zip, offer to look through it with them for region and object names, chat or IM text,
+   and paths with their user name, so they can remove anything they don't want public. (Avatar and group names and
+   keys, their own included, print only as short tags such as `name#1a2b`; a music stream prints only its host.)
 4. If the list can't be read, say why in the tool's words (offline, the hourly limit, or the repo is private) and
    give the repo's Issues page instead.
 Never create, comment on, label or close an issue yourself, and never use a GitHub token for this command.

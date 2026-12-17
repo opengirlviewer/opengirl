@@ -410,11 +410,18 @@ struct VulkanContext {
     VkImageView createImageView(VkImage image, VkFormat format, VkImageAspectFlags aspect, uint32_t mipLevels);
     VkShaderModule createShaderModule(const std::vector<uint32_t>& code);
     std::vector<uint32_t> loadShaderFile(const char* filename);
-    VkCommandBuffer beginSingleTimeCommands();
+    // [OQWIT 2026-12-15] site/line default to the CALLER's file:line (no caller edits): the one-shot's
+    // GPU-side BEGIN mark carries them, so a loss names which one-shot was on the GPU (gpu_forensics.h).
+    VkCommandBuffer beginSingleTimeCommands(const char* site = __builtin_FILE(), int line = __builtin_LINE());
     // [ATLAS-STAGE-LEDGER W1 2026-09-06] optional out-params report the vkQueueSubmit vs
     // vkQueueWaitIdle split to callers that price it; nullptr (the default, every existing
     // caller) => zero measurement cost.
     void endSingleTimeCommands(VkCommandBuffer cmdBuf, double* outSubmitMs = nullptr, double* outWaitMs = nullptr);
+    // [OQWIT] a caller that begins with beginSingleTimeCommands but ends + submits the buffer itself
+    // (createTextureBatch) calls these: END mark right before its vkEndCommandBuffer, the host stamp
+    // after its vkQueueSubmit succeeded. Returns/takes the lane seq (0 = not marked).
+    uint32_t oneShotWitnessEnd(VkCommandBuffer cmdBuf);
+    void oneShotWitnessSubmitted(uint32_t seq);
     void transitionImageLayout(VkImage image, VkFormat format,
                                VkImageLayout oldLayout, VkImageLayout newLayout);
     static void transitionImageLayout(VkCommandBuffer cmd, VkImage image,

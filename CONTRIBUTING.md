@@ -30,8 +30,9 @@ for it; if it adds a selftest, give it a must-fail control (`tools/selftest_regi
   A feature hidden behind an opt-in flag gets forgotten.
 - **Say what you measured.** For anything about speed or memory, give the before and after numbers and how you got
   them. For a bug, say how to make it happen.
-- **Clean room.** Write OpenGirl from our own code and public protocol documentation. Do not copy, paraphrase or
-  describe the internals of another viewer's source code, in code, comments, commits or messages.
+- **Code from another viewer.** OpenGirl is LGPL-2.1, like the Second Life Viewer and Firestorm, so you may read
+  their source and reuse it. Anything you take keeps its copyright notice, gets a note saying where it came from, and
+  gets an entry in `THIRD-PARTY-NOTICES.md`. Nothing proprietary comes along (no FMOD, no Kakadu).
 - Engine code (C++) stays in `engine/`; the Haskell tree (`src/`, `app/`) stays Haskell.
 
 ## The pull request

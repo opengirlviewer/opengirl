@@ -237,7 +237,7 @@ answerObjectOffer gs va myName answer payload = case IMD.taskOfferReply answer p
         isThisOffer t = T.unpack (tnTitle t) == IMD.objectOfferTitle && tnData t == key
     vaSendIM va toId offId myName "" dlg
     putStrLn $ "[OBJ-OFFER] answer=" ++ show answer ++ " dialog=" ++ show dlg
-            ++ " to=" ++ uuidToString toId ++ " id=" ++ uuidToString offId
+            ++ " to=" ++ maskAvatarId (uuidToString toId) ++ " id=" ++ uuidToString offId
     hFlush stdout
     pending <- guiTakePendingNotif gs PendingObjectOffer (IMD.torId r)
     atomicModifyIORef' (gsToasts gs) (\ts -> (filter (not . isThisOffer) ts, ()))

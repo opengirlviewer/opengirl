@@ -1,9 +1,10 @@
 module Main (main) where
 
 import qualified OpenGirl.Env
-import Control.Monad (unless)
+import Control.Monad (forM_, unless)
 import Data.IORef
 import qualified Data.ByteString as BS
+import qualified Data.ByteString.Char8 as BC
 import Data.Int (Int8)
 import Data.List (isInfixOf)
 import qualified Data.Map.Strict as Map
@@ -17,13 +18,15 @@ import Renderer.Types (SkyParams(..))
 import Viewer.EEPParser
   ( DayCycle(..), interpSkyAt, interpSkyAtAltitude
   , interpSkyAtPos, interpSkyAtPosAltitude, parseDayCycleSky
-  , parseExtEnvironment
+  , parseExtEnvironment, parseSkySettings
   )
+import Viewer.Camera (engineToSLPos)
 import Viewer.EnvironmentSettings
 
 main :: IO ()
 main = do
   OpenGirl.Env.adoptLegacyEnv  -- [NAME-SCRUB] pre-rename setting names still read (OpenGirl.Env)
+  sunFrameOracle
   assertEqual "SkyParams ABI size" 180 (sizeOf (undefined :: SkyParams))
   modern <- decodeFile ExtEnvironmentCapability
     "test/fixtures/eep/modern_region.xml"
@@ -166,6 +169,60 @@ main = do
   assertContains "no-data reason" "reason=\"http-404\"" noDataLine
 
   putStrLn "EEP fixture tests: PASS"
+
+-- [SUNFRAME lane-HPSCENE 2026-12-14] The EEP sun/moon must land in the SAME
+-- engine frame as the scene and the camera. Each case is an EEP sky with a
+-- sun_rotation / moon_rotation quaternion (public EEP format: the body
+-- direction is the +X axis rotated by the quaternion). The parsed engine
+-- direction goes back through the camera's engineToSLPos and must give the
+-- key's true compass azimuth (0 = north, 90 = east) and elevation. The first
+-- three are a region default day cycle's keys 0.25 / 0.5 / 0.75 (sunrise E,
+-- noon zenith, sunset W); the last is a synthetic NE sun so a north/south
+-- flip cannot pass. MUST FAIL on the old (slX, slZ, -slY) mapping: there the
+-- 0.25 sun reads azimuth 180 (south) and the 0.75 sun azimuth 0 (north).
+sunFrameOracle :: IO ()
+sunFrameOracle = do
+  let cases =
+        -- (label, sun q, moon q, sun az, sun el, moon az, moon el); az Nothing = at the zenith/nadir
+        [ ("key 0.25 sunrise", (0, -0.04711, 0, 0.99889), (0, 0.99889, 0, 0.04711)
+          , Just 90, 5.4, Just 270, -5.4)
+        , ("key 0.50 noon", (0, -0.70711, 0, 0.70711), (0, 0.70711, 0, 0.70711)
+          , Nothing, 90, Nothing, -90)
+        , ("key 0.75 sunset", (0, -0.99929, 0, 0.03769), (0, 0.03769, 0, 0.99929)
+          , Just 270, 4.3, Just 90, -4.3)
+        , ("synthetic NE", (0.099046, -0.239118, 0.369644, 0.892399)
+          , (0.099046, -0.239118, 0.369644, 0.892399), Just 45, 30, Just 45, 30)
+        ]
+  forM_ cases $ \(label, sq, mq, sAz, sEl, mAz, mEl) -> do
+    sky <- either (fail . ((label ++ ": ") ++)) (pure . parseSkySettings)
+             (deserialize (BC.pack (skyXml sq mq)))
+    let (sa, se) = compassAzEl (spSunDirection sky)
+        (ma, me) = compassAzEl (spMoonDirection sky)
+    putStrLn ("SUNFRAME " ++ label ++ ": sun az/el " ++ show (sa, se)
+              ++ " moon az/el " ++ show (ma, me))
+    assertAzEl (label ++ " sun") sAz sEl (sa, se)
+    assertAzEl (label ++ " moon") mAz mEl (ma, me)
+  putStrLn "SUNFRAME oracle: PASS"
+  where
+    skyXml (a, b, c, d) (e, f, g, h) =
+      "<llsd><map><key>sun_rotation</key>" ++ arr [a, b, c, d :: Double]
+        ++ "<key>moon_rotation</key>" ++ arr [e, f, g, h :: Double] ++ "</map></llsd>"
+    arr :: [Double] -> String
+    arr vs = "<array>" ++ concatMap (\v -> "<real>" ++ show v ++ "</real>") vs ++ "</array>"
+    compassAzEl :: (Float, Float, Float) -> (Float, Float)
+    compassAzEl dir =
+      let (x, y, z) = engineToSLPos dir        -- SL: x east, y north, z up
+          len = sqrt (x * x + y * y + z * z)
+          az = atan2 x y * 180 / pi
+      in (if az < 0 then az + 360 else az, asin (max (-1) (min 1 (z / len))) * 180 / pi)
+    assertAzEl :: String -> Maybe Float -> Float -> (Float, Float) -> IO ()
+    assertAzEl label wantAz wantEl (az, el) = do
+      assertTrue (label ++ ": elevation " ++ show el ++ ", want " ++ show wantEl)
+        (abs (el - wantEl) < 0.5)
+      case wantAz of
+        Nothing -> pure ()
+        Just w  -> assertTrue (label ++ ": azimuth " ++ show az ++ ", want " ++ show w)
+          (let d = abs (az - w) in min d (360 - d) < 1.0)
 
 decodeFile :: EnvironmentCapability -> FilePath -> IO EnvironmentSettings
 decodeFile capability path = do

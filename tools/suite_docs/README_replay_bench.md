@@ -3,8 +3,10 @@
 Plays a `.nrpcap` capture back through the viewer with deterministic time, holds the
 replay at the frame target, waits for loading to settle, then saves a screenshot of
 the viewer window. Same capture + same frame target holds at the same replay frame every
-run, so two builds can be compared image to image when the viewer runs windowed (see
-"Getting a real screenshot" below). No live login. Windows, PowerShell 5.1+.
+run, so two builds can be compared at that frame when the viewer runs windowed (see
+"Getting a real screenshot" below). The screenshots are not byte-identical even between two
+runs of the same build: take that A/A floor first (run one build twice) and count only a
+difference larger than it. No live login. Windows, PowerShell 5.1+.
 
 ```
 powershell -NoProfile -File tools\replay_bench.ps1 -Tag mybuild

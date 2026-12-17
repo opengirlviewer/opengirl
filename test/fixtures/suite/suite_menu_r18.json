@@ -228,7 +228,7 @@
             },
             "options": [
               {
-                "label": "Same frame every run",
+                "label": "Stop at a fixed frame",
                 "args": [
                   "-FrameTarget",
                   "1500",

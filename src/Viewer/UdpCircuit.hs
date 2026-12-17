@@ -160,7 +160,7 @@ module Viewer.UdpCircuit
   , agentControlFly, agentControlFastAt, agentControlFastLeft, agentControlMouselook
   , agentControlFinishAnim
   ) where
-import Viewer.LaunchManifest (maskAvatarId, maskAvatarName, maskFreeText, maskGroupId)
+import Viewer.LaunchManifest (maskAvatarId, maskAvatarName, maskFreeText, maskGroupId, maskGroupName)
 import qualified Viewer.PeopleProtocol as PeopleProtocol
 import Numeric (showHex)   -- [CTLFLAGS] leg-only ControlFlags witness
 import qualified Viewer.GUI.ProfileEdit as ProfileEdit
@@ -5413,7 +5413,7 @@ sendGroupMembersRequest cfg groupId = do
         , uuidBytes groupId  -- RequestID = GroupID (use as correlation)
         ]
   sendCounted cfg packet
-  putStrLn $ "[UDP] Sent GroupMembersRequest for " ++ take 8 (uuidToString groupId) ++ "..."
+  putStrLn $ "[UDP] Sent GroupMembersRequest for " ++ maskGroupId (uuidToString groupId) ++ "..."
   hFlush stdout
 
 -- | Send GroupProfileRequest (Low #351 = 0x015F).
@@ -5430,7 +5430,7 @@ sendGroupProfileRequest cfg groupId = do
         , uuidBytes groupId
         ]
   sendCounted cfg packet
-  putStrLn $ "[UDP] Sent GroupProfileRequest for " ++ take 8 (uuidToString groupId) ++ "..."
+  putStrLn $ "[UDP] Sent GroupProfileRequest for " ++ maskGroupId (uuidToString groupId) ++ "..."
   hFlush stdout
 
 -- | Send DirFindQuery (Low #31) for group search.
@@ -5471,7 +5471,7 @@ sendJoinGroupRequest cfg groupId = do
         , uuidBytes groupId
         ]
   sendCounted cfg packet
-  putStrLn $ "[GROUPS] Sent JoinGroupRequest for " ++ take 8 (uuidToString groupId) ++ "..."
+  putStrLn $ "[GROUPS] Sent JoinGroupRequest for " ++ maskGroupId (uuidToString groupId) ++ "..."
   hFlush stdout
 
 -- | Send InviteGroupRequest (Low #340 = 0x0154).
@@ -5636,7 +5636,7 @@ sendActivateGroup cfg groupId = do
         , uuidBytes groupId
         ]
   sendCounted cfg packet
-  putStrLn $ "[UDP] Sent ActivateGroup for " ++ take 8 (uuidToString groupId) ++ "..."
+  putStrLn $ "[UDP] Sent ActivateGroup for " ++ maskGroupId (uuidToString groupId) ++ "..."
   hFlush stdout
 
 -- | Send LeaveGroupRequest (Low #341 = 0x0155).
@@ -5653,7 +5653,7 @@ sendLeaveGroupRequest cfg groupId = do
         , uuidBytes groupId
         ]
   sendCounted cfg packet
-  putStrLn $ "[UDP] Sent LeaveGroupRequest for " ++ take 8 (uuidToString groupId) ++ "..."
+  putStrLn $ "[UDP] Sent LeaveGroupRequest for " ++ maskGroupId (uuidToString groupId) ++ "..."
   hFlush stdout
 
 -- | Friend presence as the SIM last told us, keyed by UUID string.
@@ -8305,7 +8305,7 @@ handleGroupMembersReply cfg payload = do
                         member = (agentId, title, online, isOwner)
                     in parseMembers nextOff (member : acc)
             members = parseMembers 52 []
-        putStrLn $ "[UDP] GroupMembersReply: " ++ show (length members) ++ "/" ++ show memberCount ++ " members for " ++ take 8 (uuidToString groupId)
+        putStrLn $ "[UDP] GroupMembersReply: " ++ show (length members) ++ "/" ++ show memberCount ++ " members for " ++ maskGroupId (uuidToString groupId)
         hFlush stdout
         cb <- readIORef (ucOnGroupMembersReply cfg)
         cb groupId memberCount members
@@ -8369,7 +8369,7 @@ handleAgentDataUpdate cfg payload =
     Just (aid, gid, gname) | aid == ucAgentId cfg -> do
       rlvSetActiveGroup (isNull gid) (T.dropWhileEnd (== '\0') (T.pack gname))   -- SL strings carry a trailing NUL
       putStrLn $ "[RLV] AgentDataUpdate: active group "
-              ++ (if isNull gid then "none" else take 8 (uuidToString gid) ++ " " ++ show gname)
+              ++ (if isNull gid then "none" else maskGroupId (uuidToString gid) ++ " " ++ maskGroupName (takeWhile (/= '\0') gname))
       hFlush stdout
     Just _  -> pure ()   -- not about us
     Nothing -> putStrLn ("[RLV] AgentDataUpdate: malformed (" ++ show (BS.length payload) ++ " bytes)")
@@ -8481,7 +8481,7 @@ handleGroupProfileReply cfg payload = do
             money = if afterFounder + 9 <= maxLen then fromIntegral (getS32LE payload (afterFounder + 5)) else 0
             memberCount = if afterFounder + 13 <= maxLen then fromIntegral (getS32LE payload (afterFounder + 9)) else 0
             roleCount = if afterFounder + 17 <= maxLen then fromIntegral (getS32LE payload (afterFounder + 13)) else 0
-        putStrLn $ "[UDP] GroupProfileReply: " ++ name ++ " (" ++ show memberCount ++ " members, " ++ show roleCount ++ " roles)"
+        putStrLn $ "[UDP] GroupProfileReply: " ++ maskGroupName (takeWhile (/= '\0') name) ++ " (" ++ show memberCount ++ " members, " ++ show roleCount ++ " roles)"
         hFlush stdout
         cb <- readIORef (ucOnGroupProfileReply cfg)
         cb groupId name charter showInList founderId membershipFee openEnroll money memberCount roleCount
@@ -8536,7 +8536,7 @@ sendGroupRoleDataRequest cfg groupId = do
         , uuidBytes nullUUID                  -- RequestID (can be null)
         ]
   sendCounted cfg packet
-  putStrLn $ "[UDP] Sent GroupRoleDataRequest for " ++ uuidToString groupId
+  putStrLn $ "[UDP] Sent GroupRoleDataRequest for " ++ maskGroupId (uuidToString groupId)
 
 -- | Handle GroupTitlesReply (Low #375).
 -- AgentData: AgentID(16), GroupID(16), RequestID(16)
@@ -8586,7 +8586,7 @@ sendGroupTitlesRequest cfg groupId = do
         , uuidBytes nullUUID                  -- RequestID
         ]
   sendCounted cfg packet
-  putStrLn $ "[UDP] Sent GroupTitlesRequest for " ++ uuidToString groupId
+  putStrLn $ "[UDP] Sent GroupTitlesRequest for " ++ maskGroupId (uuidToString groupId)
 
 -- | Send GroupTitleUpdate (Low #376 = 0xFFFF0178).
 -- Sets the active group title (by role UUID).
@@ -8624,7 +8624,7 @@ sendGroupNoticesListRequest cfg groupId = do
         , uuidBytes groupId
         ]
   sendCounted cfg packet
-  putStrLn $ "[UDP] Sent GroupNoticesListRequest for " ++ take 8 (uuidToString groupId)
+  putStrLn $ "[UDP] Sent GroupNoticesListRequest for " ++ maskGroupId (uuidToString groupId)
 
 -- | Send GroupNoticeRequest (Low #60 = 0xFFFF003C) for one notice's text; the answer is an
 -- ImprovedInstantMessage, dialog 37 (MessageWiring). Bytes from the pure, QC'd builder.

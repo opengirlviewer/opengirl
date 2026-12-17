@@ -9,7 +9,10 @@ lists the places where that was not the whole story, so nobody has to dig for th
 - An internal audit on **2026-08-17** found no reference-viewer source text in `src/`, `app/` or `engine/`: no licence
   header and no verbatim lines. It did find modules whose comments say they were ported from, matched against, or
   checked against those viewers' source.
-- On **2026-08-21** the owner withdrew the reading permission. All new work is clean-room (`AGENTS.md` §10).
+- On **2026-08-21** the owner withdrew the reading permission. From then until 2026-12-16 all new work was
+  clean-room.
+- On **2026-12-16** the owner dropped the clean-room rule. OpenGirl is LGPL-2.1 like the code it reads; anything
+  taken keeps its copyright notice and a source note (`AGENTS.md` §10).
 - We did **not** rewrite or scrub those modules, and their history is kept as it is: the comments below are still in
   the files, word for word. OpenGirl is LGPL-2.1, the same licence as that code, and the credit is in
   `THIRD-PARTY-NOTICES.md`.

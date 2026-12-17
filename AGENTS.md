@@ -258,16 +258,16 @@ depend on list length). `std::stable_sort` is not a fix.
 - Features ship **on by default**. A flag, if any, is an opt-out. Only throwaway diagnostics may default off, and they
   are deleted when done.
 
-## 10. Clean room: how OpenGirl is written
+## 10. Code from other viewers
 
-OpenGirl's code comes from **public protocol documentation, our own captures and observed behaviour**. Contributors:
-- **do not** read another viewer's source to implement a feature of OpenGirl, and do not paste, port or paraphrase it;
-- **do** use the public message template and wiki docs, capture-and-decode, and side-by-side observation of rendered
-  output (comparing what two viewers *show* is fine; copying how one *works* is not);
-- run `powershell -NoProfile -ExecutionPolicy Bypass -File tools\install_cleanroom_hook.ps1` once per clone:
-  `tools/cleanroom_check.ps1` then scans every commit's added lines and message. It catches names, not paraphrase, so
-  the rule is on you.
-- Modules that predate this rule are listed in `DISCLOSURE.md` with their history.
+OpenGirl is LGPL-2.1, the same licence as the Second Life Viewer and Firestorm. You may read their source and reuse
+it. When you take code from them (or from any other project):
+- keep its copyright notice, and add a source note beside it: which project, which file;
+- add an entry to `THIRD-PARTY-NOTICES.md` in the same change;
+- bring nothing proprietary along. Those viewers link pieces under other licences (FMOD and Kakadu, for example);
+  none of that may enter OpenGirl.
+- Until 2026-12-16 this project worked under a clean-room rule (no reading of another viewer's source). The owner
+  dropped it that day. `DISCLOSURE.md` keeps the history of how older modules were written.
 
 ## 11. Working style that holds up
 

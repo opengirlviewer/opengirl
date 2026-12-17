@@ -53,6 +53,7 @@ import LLCommon.LLSDSerialize (serializeXML, deserialize)
 import LLMessage.RegionHandle (gridToRegionHandle, fromRegionHandle)
 import Viewer.UdpCircuit
 import Viewer.ParcelMusic (installParcelMusic)
+import Viewer.LaunchManifest (maskAvatarId, maskGroupId, redactStreamUrl)
 import Viewer.ParcelMusicCore (ParcelGeneral(..))
 import Viewer.NameLookup (LookupKind(..))
 import Viewer.SceneTypes
@@ -363,7 +364,7 @@ wireCallbacks ctx = do
     ourIdStr <- readIORef (gsOurAgentId guiState)
     when (uuidToString senderId == ourIdStr) $
       writeIORef (gsOurAppearanceBytes guiState) (Just vpBytes)
-    when False $ putStrLn $ "[Appearance] " ++ show (length vpBytes) ++ " params for " ++ uuidToString senderId
+    when False $ putStrLn $ "[Appearance] " ++ show (length vpBytes) ++ " params for " ++ maskAvatarId (uuidToString senderId)
       ++ " joints=" ++ show (V.length (adScales distortions))
       ++ " nonzero=" ++ show (V.length (V.filter (/= V3 0 0 0) (adScales distortions)))
     -- Debug: compare against oracle scales for ALL joints with non-default scale
@@ -610,7 +611,7 @@ wireCallbacks ctx = do
   -- 9. Wire ParcelProperties callback (UDP path)
   writeIORef (ucOnParcelProps udpCfg) $ \localId pName pDesc musicURL ownerStr groupStr area pflags saleP cat -> do
     putStrLn $ "[PARCEL] LocalID=" ++ show localId
-      ++ " Name=" ++ show pName ++ " Music=" ++ show musicURL
+      ++ " Name=" ++ show pName ++ " Music=" ++ show (redactStreamUrl musicURL)
     hFlush stdout
     -- Legacy UDP route (modern sims use the EventQueue): its values as decoded there.
     wireParcelProperties guiState (requestPartyNames udpCfg) pName pDesc musicURL ParcelGeneral
@@ -894,14 +895,14 @@ wireCallbacks ctx = do
         roleInfos = [ GroupRoleInfo rid (T.pack rname) (T.pack rtitle) (T.pack rdesc) rmembers
                     | (rid, rname, rtitle, rdesc, rmembers) <- roles ]
     guiSetGroupRoles guiState groupIdStr roleInfos
-    logConsoleInfo $ "[Groups] Roles: " ++ show (length roles) ++ " roles for " ++ groupIdStr
+    logConsoleInfo $ "[Groups] Roles: " ++ show (length roles) ++ " roles for " ++ maskGroupId groupIdStr
 
   writeIORef (ucOnGroupTitlesReply udpCfg) $ \groupId titles -> do
     let groupIdStr = uuidToString groupId
         titleInfos = [ GroupTitleInfo rid (T.pack title) sel
                      | (rid, title, sel) <- titles ]
     guiSetGroupTitles guiState groupIdStr titleInfos
-    logConsoleInfo $ "[Groups] Titles: " ++ show (length titles) ++ " titles for " ++ groupIdStr
+    logConsoleInfo $ "[Groups] Titles: " ++ show (length titles) ++ " titles for " ++ maskGroupId groupIdStr
 
   -- 16b. Wire ParcelInfoReply callback → PlacesSearchState detail
   writeIORef (ucOnParcelInfoReply udpCfg) $ \parcelId name desc simName gx gy gz dwell area salePrice ownerId flags -> do
@@ -966,7 +967,7 @@ wireCallbacks ctx = do
       atomicModifyIORef' (gsGroupNotices guiState) $ \s ->  -- B2b: atomic append (callback thread)
         let s' = s Seq.|> notice
         in (if Seq.length s' > 200 then Seq.drop 1 s' else s', ())
-    logConsoleInfo $ "[Groups] Notices: " ++ show (length notices) ++ " for " ++ take 8 groupIdStr
+    logConsoleInfo $ "[Groups] Notices: " ++ show (length notices) ++ " for " ++ maskGroupId groupIdStr
 
   -- 18. Wire GrantUserRights inbound callback — update friend rights mid-session
   writeIORef (ucOnGrantRights udpCfg) $ \agentRelated rights -> do
@@ -1057,7 +1058,9 @@ wireCallbacks ctx = do
   -- environment is active, feed the fallback sun-direction target that
   -- computeSkyFromSun interpolates toward.
   -- SL sends sun direction in SL coordinates (X=East, Y=North, Z=Up).
-  -- Engine uses Y-up: engineX=slX, engineY=slZ, engineZ=-slY.
+  -- Engine frame = the scene/camera frame (Viewer.Camera.slToEnginePos):
+  -- engineX=-slY, engineY=slZ, engineZ=-slX. [SUNFRAME lane-HPSCENE 2026-12-14]
+  -- was (slX, slZ, -slY), which drew the sun 90 deg off in azimuth.
   let eepActiveRef = ccEEPActiveRef ctx
       sunDirTargetRef = ccSunDirTargetRef ctx
       sunPhaseRef = ccSunPhaseRef ctx
@@ -1066,7 +1069,7 @@ wireCallbacks ctx = do
     writeIORef regionTimeRef (regionTimeSec, secPerDay)
     eepActive <- readIORef eepActiveRef
     unless eepActive $ do
-      writeIORef sunDirTargetRef (slX, slZ, negate slY)
+      writeIORef sunDirTargetRef (negate slY, slZ, negate slX)
       writeIORef sunPhaseRef phase
 
   -- No network queries in replay. A normal live viewer gets one lightweight
@@ -1098,7 +1101,7 @@ makeEQCallback ctx =
     { eqOnChildEvent = \name body -> readIORef (ucChildEvent (ccUdpCfg ctx)) >>= (\f -> f name body)
     , eqOnParcelProperties = \localId pName pDesc musicURL general -> do
         putStrLn $ "[EQG-PARCEL] LocalID=" ++ show localId
-          ++ " Name=" ++ show pName ++ " Music=" ++ show musicURL
+          ++ " Name=" ++ show pName ++ " Music=" ++ show (redactStreamUrl musicURL)
         hFlush stdout
         wireParcelProperties guiState (requestPartyNames (ccUdpCfg ctx)) pName pDesc musicURL general
         handleParcelChange ctx localId
@@ -1205,12 +1208,12 @@ makeEQCallback ctx =
           sessionIdStr fromIdStr fromName message dialogType
 
     , eqOnChatterBoxSessionStart = \sessionIdStr success -> do
-        logConsoleInfo $ "[EQG] ChatterBox session: " ++ take 8 sessionIdStr
+        logConsoleInfo $ "[EQG] ChatterBox session: " ++ maskGroupId sessionIdStr
                        ++ " success=" ++ show success
         wireChatterBoxSessionStart guiState logConsoleInfo sessionIdStr success
 
     , eqOnChatterBoxAgentListUpdate = \sessionIdStr agents -> do
-        logConsoleInfo $ "[EQG] ChatterBox agents: session=" ++ take 8 sessionIdStr
+        logConsoleInfo $ "[EQG] ChatterBox agents: session=" ++ maskGroupId sessionIdStr
                        ++ " " ++ show (length agents) ++ " updates"
         wireChatterBoxAgentListUpdate guiState logConsoleInfo sessionIdStr agents
 

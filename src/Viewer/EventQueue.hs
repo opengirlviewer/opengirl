@@ -15,7 +15,7 @@ module Viewer.EventQueue
   , selectTeleportFailureReason
   ) where
 
-import Viewer.LaunchManifest (maskAvatarName, redactCapUrl)
+import Viewer.LaunchManifest (maskAvatarName, maskGroupId, redactCapUrl, redactStreamUrl)
 import Control.Concurrent (threadDelay, forkIO)
 import Control.DeepSeq (force)
 import Control.Exception (SomeException, SomeAsyncException, try, fromException, finally, throwIO)
@@ -521,7 +521,7 @@ handleParcelProperties cb body = do
       -- Strict fields read with bangs: WHNF here forces every value (this thread is its sole forcer).
       !general  = parcelGeneralFromReply body
   putStrLn $ "[EQG] ParcelProperties: localID=" ++ show localId
-    ++ " name=" ++ show name ++ " desc=" ++ show desc ++ " music=" ++ show musicURL
+    ++ " name=" ++ show name ++ " desc=" ++ show desc ++ " music=" ++ show (redactStreamUrl musicURL)
     ++ " " ++ generalSummary general
   hFlush stdout
   eqOnParcelProperties cb localId name desc musicURL general
@@ -538,7 +538,7 @@ handleChatterBoxInvitation cb body = do
       !fromName = force (asString (mapGet "from_name" params))
       !message = force (asString (mapGet "message" params))
       !dialogType = fromIntegral (asInteger (mapGet "type" params)) :: Int
-  putStrLn $ "[EQG] ChatterBoxInvitation: session=" ++ take 8 sessionId
+  putStrLn $ "[EQG] ChatterBoxInvitation: session=" ++ maskGroupId sessionId
            ++ " from=" ++ maskAvatarName fromName ++ " dialog=" ++ show dialogType
   hFlush stdout
   eqOnChatterBoxInvitation cb sessionId fromId fromName message dialogType
@@ -550,7 +550,7 @@ handleChatterBoxSessionStart cb body = do
   -- Fix#3 Path A: force both extractors at decode-time.
   let !sessionId = force (asString (mapGet "session_id" body))
       !success = asBoolean (mapGet "success" body)
-  putStrLn $ "[EQG] ChatterBoxSessionStart: session=" ++ take 8 sessionId
+  putStrLn $ "[EQG] ChatterBoxSessionStart: session=" ++ maskGroupId sessionId
            ++ " success=" ++ show success
   hFlush stdout
   eqOnChatterBoxSessionStart cb sessionId success
@@ -567,7 +567,7 @@ handleChatterBoxAgentList cb body = do
         _         -> []
       !agents = force [ (k, asString (mapGet "transition" (mapGet k updatesMap)))
                       | k <- agentKeys ]
-  putStrLn $ "[EQG] ChatterBoxAgentList: session=" ++ take 8 sessionId
+  putStrLn $ "[EQG] ChatterBoxAgentList: session=" ++ maskGroupId sessionId
            ++ " agents=" ++ show (length agents)
   hFlush stdout
   eqOnChatterBoxAgentListUpdate cb sessionId agents

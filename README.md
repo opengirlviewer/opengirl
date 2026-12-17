@@ -72,8 +72,8 @@ Claude and Claude Code are trademarks of Anthropic, PBC. OpenGirl is not affilia
 
 ## Rules for contributors
 
-- Clean room: no other viewer's source in OpenGirl (`AGENTS.md` §10). Install the commit hook with
-  `powershell -NoProfile -ExecutionPolicy Bypass -File tools\install_cleanroom_hook.ps1`.
+- Code from another viewer is welcome if its licence fits LGPL-2.1: keep its copyright notice, say where it came
+  from, and add it to `THIRD-PARTY-NOTICES.md` (`AGENTS.md` §10). Nothing proprietary.
 - Measure, then claim. Every change passes `tools/qc_local.ps1`.
 - Never automate a live Second Life login. Measurements come from replays.
 - The rest is in `CONTRIBUTING.md`.

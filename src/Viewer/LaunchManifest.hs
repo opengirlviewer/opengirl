@@ -10,6 +10,10 @@ module Viewer.LaunchManifest
   , maskUserPath
   , maskFreeText
   , maskGroupId
+  , maskGroupName
+  , maskFolderId
+  , redactStreamUrl
+  , redactUrlsIn
   , animStateKeysLine
   , logLineHasKey
   , storeOrphanUuidField
@@ -17,7 +21,7 @@ module Viewer.LaunchManifest
   ) where
 
 import Data.Bits (xor, (.&.))
-import Data.Char (isHexDigit, toLower, toUpper)
+import Data.Char (isAsciiLower, isAsciiUpper, isDigit, isHexDigit, isSpace, toLower, toUpper)
 import Data.List (isInfixOf, isPrefixOf, tails)
 import Data.Word (Word32)
 import Numeric (showHex)
@@ -111,6 +115,79 @@ maskFreeText t = "<text " ++ show (length t) ++ " chars>"
 maskGroupId :: String -> String
 maskGroupId u = "grp#" ++ logTag u
 {-# INLINE maskGroupId #-}
+
+-- | A group's name as @gname#xxxx@: the name picks out the group as surely as its key.
+maskGroupName :: String -> String
+maskGroupName n = "gname#" ++ logTag n
+{-# INLINE maskGroupName #-}
+
+-- | One of the user's own inventory folders (36-character text form) as @fld#xxxx@:
+-- the Current Outfit folder's key is fixed for the account, so in clear it names the
+-- account as surely as the avatar key does.
+maskFolderId :: String -> String
+maskFolderId u = "fld#" ++ logTag u
+{-# INLINE maskFolderId #-}
+
+-- | A stream address (parcel music, media) as scheme + host (+ port) only. A stream URL
+-- can carry a user name and password (@user:pass\@host@), a token in its path or query,
+-- or a fragment: none of those ever print. Total on any text: the empty string prints
+-- @<none>@; anything that is not @scheme://host[:port]@ followed by @/ ? #@, a
+-- backslash or the end (no scheme, a bad host character, a non-numeric port, an empty
+-- host, an IPv6 host without its closing bracket) prints @<unparsed>@. The host is the
+-- text after the LAST \@ of the authority, so a password holding an \@ is still dropped.
+-- One pass over the address, no allocation beyond the result: cheap enough for the
+-- network-message path.
+redactStreamUrl :: String -> String
+redactStreamUrl url0 = case span isSchemeChar url of
+  (sch@(c0 : _), ':' : '/' : '/' : rest)
+    | isAsciiAlpha c0 ->
+        let authority = takeWhile (`notElem` "/?#\\") rest
+            hostPort  = reverse (takeWhile (/= '@') (reverse authority))
+        in if hostPortOk hostPort then sch ++ "://" ++ hostPort else "<unparsed>"
+  _ | all isSpace url0 -> "<none>"
+    | otherwise -> "<unparsed>"
+  where
+    url = dropWhile isSpace url0
+    isAsciiAlpha c = isAsciiLower c || isAsciiUpper c
+    isSchemeChar c = isAsciiAlpha c || isDigit c || c `elem` "+-."
+    hostChar c = isAsciiAlpha c || isDigit c || c `elem` "-._"
+    portOk p = case p of
+      [] -> True
+      ':' : ds -> not (null ds) && length ds <= 5 && all isDigit ds
+      _ -> False
+    hostPortOk hp = case hp of
+      '[' : v6rest ->
+        let (v6, close) = break (== ']') v6rest
+        in not (null v6) && all (\c -> isHexDigit c || c `elem` ":.") v6
+             && take 1 close == "]" && portOk (drop 1 close)
+      _ ->
+        let (host, port) = break (== ':') hp
+        in not (null host) && all hostChar host && portOk port
+{-# INLINE redactStreamUrl #-}
+
+-- | Every @scheme://...@ address inside free text (a raw reply, a request body) through
+-- 'redactStreamUrl'; all other text unchanged. An address ends at white space, a quote,
+-- @<@, @>@, a backtick or an escaped quote (@\\"@, as 'show' writes one); text with no
+-- @://@ in it comes back as it was.
+redactUrlsIn :: String -> String
+redactUrlsIn = go True
+  where
+    go _ [] = []
+    go boundary s@(c : cs)
+      | boundary, isAsciiAlpha c
+      , (sch, rest) <- span isSchemeChar s
+      , "://" `isPrefixOf` rest
+      = let (tok, after) = breakUrl rest
+        in redactStreamUrl (sch ++ tok) ++ go True after
+      | otherwise = c : go (not (isSchemeChar c)) cs
+    breakUrl [] = ([], [])
+    breakUrl t@(x : xs)
+      | isSpace x || x `elem` "\"'<>`" = ([], t)
+      | x == '\\', take 1 xs == "\"" = ([], t)
+      | otherwise = let (a, b) = breakUrl xs in (x : a, b)
+    isAsciiAlpha c = isAsciiLower c || isAsciiUpper c
+    isSchemeChar c = isAsciiAlpha c || isDigit c || c `elem` "+-."
+{-# INLINE redactUrlsIn #-}
 
 -- | The frame-200 animation diagnostic's key list. Every key is an avatar's UUID
 -- (36-character text form), ours and everyone else's, so each prints as @av#xxxx@;

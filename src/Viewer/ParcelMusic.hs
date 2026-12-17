@@ -45,6 +45,7 @@ import LLCommon.LLSDSerialize (serializeXML)
 import LLCommon.UUID (LLUUID, uuidToString)
 import Viewer.ParcelMusicCore
 import Viewer.ParcelMusicTap
+import Viewer.LaunchManifest (maskUuidsIn, redactStreamUrl, redactUrlsIn)
 import qualified Viewer.ReplayHttpClient as HC
 import Viewer.TeleportFFI (teleportIsActive, teleportHasPending)
 import Viewer.UdpCircuit
@@ -118,6 +119,11 @@ installParcelMusic cfg http caps = do
 say :: String -> IO ()
 say s = putStrLn ("[PARCEL-MUSIC] " ++ s) >> hFlush stdout
 
+-- | A raw parcel reply or request body in the log: every address cut to scheme + host
+-- (the music / media URL, any cap) and every key as a tag (the owner, the land group).
+rawForLog :: String -> String
+rawForLog = maskUuidsIn . redactUrlsIn
+
 -- | Written forced: the panel reads it on the render thread.
 setStatus :: PM -> T.Text -> IO ()
 setStatus pm t = writeIORef (pmStatus pm) $! t
@@ -187,7 +193,7 @@ runOp pm name act = do
       r <- try act
       case r of
         Left (e :: SomeException) -> do
-          say ("RESULT op=" ++ name ++ " outcome=ERROR " ++ take 200 (show e))
+          say ("RESULT op=" ++ name ++ " outcome=ERROR " ++ take 200 (redactUrlsIn (show e)))
           setStatus pm "Something went wrong; see the log. Nothing more will be sent."
         Right () -> pure ()
       writeIORef (pmBusy pm) False
@@ -233,7 +239,7 @@ snapshot pm lid = do
   case r of
     Nothing -> pure (Left "The region did not answer the parcel check within 10 s. Nothing was changed.")
     Just (tag, body) -> do
-      say ("SNAPSHOT tag=" ++ show tag ++ " localID=" ++ show lid ++ " region=" ++ show rh ++ " raw=" ++ show body)
+      say ("SNAPSHOT tag=" ++ show tag ++ " localID=" ++ show lid ++ " region=" ++ show rh ++ " raw=" ++ rawForLog (show body))
       pure $ case parcelFieldsFromReply body of
         Left why -> Left ("Not safe to change this land's music: " <> T.pack why <> ". Nothing was changed.")
         Right f
@@ -351,7 +357,7 @@ applyOp pm url password = do
                 Left e -> refuse pm "apply" ("Could not save the restore card (" <> T.pack e <> "). Nothing was changed.")
                 Right path -> do
                   say ("SAVED-OLD localID=" ++ show lid ++ " region=" ++ show rh
-                       ++ " old=" ++ show (bytesText (pfMusicURL f)) ++ " card=" ++ path)
+                       ++ " old=" ++ show (redactStreamUrl (T.unpack (bytesText (pfMusicURL f)))) ++ " card=" ++ path)
                   setStatus pm ("Setting the music on " <> parcelName f <> "...")
                   o <- changeSettings pm "apply" body f plan
                   case o of
@@ -396,7 +402,7 @@ restoreOp pm = do
                   Right plan -> writeCard pm rh body f >>= \c -> case c of
                     Left e -> refuse pm "restore" ("Could not save the restore card (" <> T.pack e <> "). Nothing was changed.")
                     Right path -> do
-                      say ("RESTORING localID=" ++ show (svLocalId sv) ++ " to old=" ++ show (bytesText (svOld sv))
+                      say ("RESTORING localID=" ++ show (svLocalId sv) ++ " to old=" ++ show (redactStreamUrl (T.unpack (bytesText (svOld sv))))
                            ++ " card=" ++ path)
                       o <- changeSettings pm "restore" body f plan
                       case o of
@@ -542,7 +548,7 @@ writeAndCheck pm lid snapBody targets restoring send = do
               say ("READBACK tag=" ++ show tag ++ " try=" ++ show n
                    ++ " outside=" ++ show (jOutside j) ++ " became=" ++ show (jBecame j)
                    ++ " notYet=" ++ show (jNotYet j) ++ " counters=" ++ show (rdVolatileKeys d)
-                   ++ " raw=" ++ show body)
+                   ++ " raw=" ++ rawForLog (show body))
               if judgeApplied j then pure Checked
               else if not (null (jBecame j)) then pure (Moved (off j))
               else if not (null (jOutside j)) && (null (jNotYet j) || not restoring) then pure (Moved (off j))
@@ -553,7 +559,7 @@ writeAndCheck pm lid snapBody targets restoring send = do
 postCap :: PM -> String -> LLSD -> IO (Maybe String)
 postCap pm url body = do
   let xml = serializeXML body
-  say ("CAPBODY " ++ show (bytesText xml))
+  say ("CAPBODY " ++ rawForLog (show (bytesText xml)))
   r <- try $ do
     req0 <- HC.parseRequest url
     let req = req0
@@ -574,7 +580,7 @@ postCap pm url body = do
     Right resp -> do
       let code = HT.statusCode (HC.responseStatus resp)
           text = take 300 (T.unpack (bytesText (LBS.toStrict (HC.responseBody resp))))
-      say ("CAP-REPLY http=" ++ show code ++ " body=" ++ show text)
+      say ("CAP-REPLY http=" ++ show code ++ " body=" ++ rawForLog (show text))
       pure (if code >= 200 && code < 300 then Nothing else Just ("HTTP " ++ show code ++ ": " ++ text))
   where
     -- A cap URL is a bearer secret: hide it (whole, its path, its last segment) in whatever

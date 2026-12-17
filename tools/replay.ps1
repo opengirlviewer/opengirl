@@ -15,8 +15,10 @@
 #          [-AssetDir <dir>] [-AllowNoAssets]
 #   -Exe          default: the exe of this clone's last 'cabal build exe:opengirl' (run run.bat once: it stages the DLLs
 #                 and shaders beside the exe)
-#   -FrameTarget  >0: deterministic time (--replay-deterministic-time --replay-frame-target N): the same frame, byte for
-#                 byte, on every run of the same build
+#   -FrameTarget  >0: deterministic time (--replay-deterministic-time --replay-frame-target N): plays the recording
+#                 frame by frame instead of by the clock and stops at frame N, so runs are comparable. Byte-identical
+#                 frames between two runs are not proven: two runs of the same build can differ in pixels, so compare
+#                 against an A/A floor (run the same build twice) and count only a difference larger than that
 #   Without -FrameTarget, on a slow GPU a replay can take much longer than the recording; it ends when the viewer has
 #   drawn as many frames as were recorded.
 #   -PauseAtEof   hold the last frame (OPENGIRL_REPLAY_PAUSE_AT_EOF=1); the run then ends when you close the viewer
@@ -192,7 +194,7 @@ try {
       if (($now - $since).TotalSeconds -ge $NoGrantSec) {
         $stop = 'no-grant'
         Say "This recording can't finish replaying (it has no event-queue grant), so it was stopped."
-        Say "To replay it to a fixed frame, use 'Same frame every run' (-FrameTarget N); to replay it to the end, record it again."
+        Say "To replay it to a fixed frame, use 'Stop at a fixed frame' (-FrameTarget N); to replay it to the end, record it again."
       }
     }
     if ($stop) {
@@ -246,7 +248,7 @@ elseif ($eof.Count -and ($lrc -eq 0 -or ($PauseAtEof -and $lrc -eq 124) -or $sto
 $stopLine = switch ($stop) {
   'exit-hang' { 'stopped by replay.ps1 (rule A): the viewer printed [SHUTDOWN] complete but its process was still alive ' + $HangGraceSec + ' s later (known viewer exit hang); its Job was closed' }
   'shutdown-stuck' { 'stopped by replay.ps1 (rule A): no [SHUTDOWN] complete ' + $DoneNoShutdownSec + ' s after the Done line; its Job was closed; the viewer had NOT finished closing down, so its last log lines may be missing' }
-  'no-grant' { "stopped by replay.ps1 (rule B): this recording can't finish replaying (it has no event-queue grant); use 'Same frame every run' (-FrameTarget N) to replay it to a fixed frame, or record it again" }
+  'no-grant' { "stopped by replay.ps1 (rule B): this recording can't finish replaying (it has no event-queue grant); use 'Stop at a fixed frame' (-FrameTarget N) to replay it to a fixed frame, or record it again" }
   default { 'none: the viewer exited by itself' + $(if ($lrc -eq 124) { ' (launcher -TimeoutSec)' } else { '' }) }
 }
 if ($stop -and $leftAlive.Count) { $stopLine += '; ' + $leftAlive.Count + ' viewer process(es) outlived the Job close and were stopped directly' }

@@ -103,6 +103,7 @@ import Viewer.Win32
 
 #else
 
+import Data.Text (Text)
 import System.Exit (ExitCode(..))
 
 #endif

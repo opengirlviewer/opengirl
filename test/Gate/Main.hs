@@ -1904,7 +1904,35 @@ privacyMaskSuite root = do
     (camNameLeak "      camLog gs $ \"[Camera] Focused on \" ++ T.unpack (naName na)")
   gateAssert "privmask NEGCTL: the camLog reader accepts the old not-in-region line"
     (camNameLeak "          camLog gs $ \"[Camera] \" ++ T.unpack name ++ \" is not in this region (uuid \"")
-  putStrLn ("PRIVACY_MASK keys=" ++ show (length keys) ++ " printers=PASS negctl=PASS sites=10 PASS")
+  -- (5) 2026-12-16: the user's OWN name / key / Current Outfit folder, group keys and
+  -- names, and parcel music addresses. Each fragment below is the text an old printer
+  -- carried; none may come back in the files that held them (a source read, like (3)).
+  let ownGroupStreamFiles =
+        [ "src/Viewer/Login.hs", "app/OpenGirl.hs", "src/Viewer/AttachmentRez.hs"
+        , "src/Viewer/UdpCircuit.hs", "src/Viewer/EventQueue.hs", "src/Viewer/CallbackWiring.hs"
+        , "src/Viewer/GUI/MessageWiring.hs", "src/Audio/WorkerMain.hs", "src/Audio/Stream.hs" ]
+      oldPrinters :: [String]
+      oldPrinters =
+        [ "Agent: \" ++ lcFirstName", "Agent: \" ++ uuidToString agentId", "COF folder: \" ++ uuidToString cofId"
+        , "Agent ID:   \" ++ uuidToString", "myId=\" ++ uuidToString myId", "COF contents: \" ++ uuidToString"
+        , "take 8 (uuidToString groupId)", "take 8 (uuidToString gid)", "++ uuidToString groupId"
+        , "take 8 sessionId", "take 8 groupIdStr", "\" ++ show gname"
+        , ": \" ++ url", "++ nextURI", "++ psURL ps", "Redirect -> \" ++ newUrl"
+        , "Music=\" ++ show musicURL", "music=\" ++ show musicURL" ]
+      oldPrinterIn :: String -> Bool
+      oldPrinterIn l = any (`isInfixOf` l) oldPrinters
+  srcs5 <- mapM (\rel -> (,) rel . lines . BSC.unpack <$> BS.readFile (root </> rel)) ownGroupStreamFiles
+  let hits5 = [ rel ++ ":" ++ show n | (rel, ls) <- srcs5, (n, l) <- zip [1 :: Int ..] ls, oldPrinterIn l ]
+  gateAssert ("privmask site: own identity / group key / stream address printed raw at " ++ intercalate ", " hits5)
+    (null hits5)
+  gateAssert "privmask NEGCTL: the old-printer reader accepts the old ActivateGroup line"
+    (oldPrinterIn "  putStrLn $ \"[UDP] Sent ActivateGroup for \" ++ take 8 (uuidToString groupId) ++ \"...\"")
+  gateAssert "privmask NEGCTL: the old-printer reader accepts the old login key line"
+    (oldPrinterIn "      putStrLn $ \"[Login] Success! Agent: \" ++ uuidToString agentId")
+  gateAssert "privmask NEGCTL: the old-printer reader accepts the old stream line"
+    (oldPrinterIn "  hPutStrLn stderr $ \"[AudioWorker] Starting stream: \" ++ url")
+  putStrLn ("PRIVACY_MASK keys=" ++ show (length keys) ++ " printers=PASS negctl=PASS sites=10 PASS"
+            ++ " own/group/stream files=" ++ show (length srcs5) ++ " PASS")
   where
     uuidStr k = maybe k uuidToString (uuidFromString k)
 
@@ -6135,7 +6163,8 @@ viewRectSuite = withFreshDirectory "viewrect" $ \_ -> do
             ++ " roundtrip=axis+ray-vs-frustum(X,Y) plant=x-only-frustum-fails band=central+fallback bar=hide+tab+restore tab=fits(plant-old-overflows)")
 
 -- [SUITE] lane-GUI 2026-12-13: the --suite menu's pure rules (Viewer.Suite.Menu) on lane-SUITE's own data,
--- test/fixtures/suite/suite_menu_r17.json = `git show 522f1822e:suite/suite_menu.json` byte for byte (13FE0CB1).
+-- test/fixtures/suite/suite_menu_r17.json = `git show 522f1822e:suite/suite_menu.json` byte for byte (13FE0CB1), except the
+-- replay option's label, renamed later in the menu and here (it said "Same frame every run"; now "Stop at a fixed frame").
 -- MENU_SPEC_r1 r1.17 rules 2d / 3 / 3b / 5 / 6 / 7 / 9 / 10 / 11 / 15 / 16 / 17a + GUI_ANSWERS_r0 (rule 21) Q2 / Q6.
 -- Expected values are read from the fixture where they are words (never retyped here), counted where structure.
 suiteMenuSuite :: FilePath -> IO ()
@@ -6273,7 +6302,8 @@ suiteMenuSuite root = do
             ++ " rules=2d,3,3b,5,6,7,9,10,15,16,17a,20,21(Q2,Q6) plant=ext-only-script-check-accepts-escapes")
   suiteRenderChecks menu allTrue
   -- r18 (lane-SUITE chain 4): test/fixtures/suite/suite_menu_r18.json = `git show 6ba51afae:suite/suite_menu.json`
-  -- byte for byte. It parses, passes the same render checks, and (leg 5 B4) on Windows gates, where start.ps1
+  -- byte for byte, except the replay option's label (renamed, as in r17's note). It parses, passes the same render
+  -- checks, and (leg 5 B4) on Windows gates, where start.ps1
   -- sets record_platform_ok = not Wine and record_supported = the pin's feature, Record shows the row's own
   -- greyed_text, never the Linux line.
   bytes18 <- BS.readFile (root </> "test" </> "fixtures" </> "suite" </> "suite_menu_r18.json")

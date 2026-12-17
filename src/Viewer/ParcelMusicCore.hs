@@ -88,7 +88,7 @@ import Numeric (showHex)
 
 import LLCommon.LLSD (LLSD(..))
 import LLCommon.UUID (LLUUID(..), uuidFromString, uuidToString)
-import Viewer.LaunchManifest (maskAvatarId, maskGroupId)
+import Viewer.LaunchManifest (maskAvatarId, maskGroupId, redactStreamUrl)
 
 -- | The 18 ParcelData fields the update copies (LocalID included), as they ride the wire.
 -- Strings are the UTF-8 bytes of the reply's text.
@@ -867,6 +867,11 @@ showV3 (x, y, z) = show x ++ ", " ++ show y ++ ", " ++ show z
 quoted :: BS.ByteString -> String
 quoted = show . T.unpack . bytesText
 
+-- | A parcel's music / media address in a log line: scheme + host only (never a
+-- user name, password, path or query; 'redactStreamUrl').
+quotedUrl :: BS.ByteString -> String
+quotedUrl = show . redactStreamUrl . T.unpack . bytesText
+
 -- | One log line: the decoded fields Envy reads before the first write.
 fieldSummary :: ParcelFields -> String
 fieldSummary f = unwords
@@ -875,7 +880,7 @@ fieldSummary f = unwords
   , "userLocation=(" ++ showV3 (pfUserLocation f) ++ ")"
   , "userLookAt=(" ++ showV3 (pfUserLookAt f) ++ ")"
   , "parcelFlags=" ++ hex32 (pfParcelFlags f)
-  , "musicURL=" ++ quoted (pfMusicURL f), "mediaURL=" ++ quoted (pfMediaURL f)
+  , "musicURL=" ++ quotedUrl (pfMusicURL f), "mediaURL=" ++ quotedUrl (pfMediaURL f)
   , "salePrice=" ++ show (pfSalePrice f), "groupID=" ++ maskGroupId (uuidToString (pfGroupID f)) ]
 
 -- | The restore card: every field the update carries in plain words, then the whole reply.

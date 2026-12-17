@@ -18,12 +18,12 @@ Kind, default and audience are worked out from the code by a script, so treat th
 read the code (the **Read in** column) before relying on one. `tools/env_vars_check.py` fails when
 the code reads a variable this file does not list.
 
-Totals: 1557 variables. By audience: Suite / dev scripts 1, dev build only 48, dev scripts 20, launch scripts 1, system / toolchain 20, tests / selftests 40, viewer 1427. By kind: ? 280, opt-in 389, opt-out 550, script input 22, value 316. The three `build script` rows below are listed by hand: they are not in these
+Totals: 1558 variables. By audience: Suite / dev scripts 1, dev build only 48, dev scripts 20, launch scripts 1, system / toolchain 19, tests / selftests 40, viewer 1429. By kind: ? 280, opt-in 389, opt-out 551, script input 21, value 317. The three `build script` rows below are listed by hand: they are not in these
 totals or in **All variables**.
 
 **Renamed 2026-12-16.** Every variable here was renamed to its `OPENGIRL_` name when the project became
 OpenGirl. A setting still set under its pre-rename name (same suffix, old project-name prefix) is read when the
-`OPENGIRL_` name is unset or empty; the `OPENGIRL_` name wins when both are set. See `tools/name_scrub/README.md`.
+`OPENGIRL_` name is unset or empty; the `OPENGIRL_` name wins when both are set.
 
 ## Variables you might set
 
@@ -65,7 +65,6 @@ Standard variables, not ours; listed so the checker can tell them apart.
 | `COMSPEC` | an internal script (+1 more) |
 | `ERRORLEVEL` | `launch_ellie.bat` (+9 more) |
 | `GHCRTS` | `app/OpenGirl.hs` (+1 more) |
-| `GIT_INDEX_FILE` | `tools/cleanroom_check.ps1` |
 | `HOME` | `src/Audio/SoundCache.hs` |
 | `HOSTNAME` | `src/Viewer/LoginMachine.hs` |
 | `LOCALAPPDATA` | `engine/overlay_system.cpp` (+9 more) |
@@ -73,7 +72,7 @@ Standard variables, not ours; listed so the checker can tell them apart.
 | `PATH` | `suite/tools/install_claude_code.ps1` (+16 more) |
 | `SSH_ORIGINAL_COMMAND` | an internal script |
 | `SYSTEMROOT` | `suite/tools/open_claude_code.ps1` (+4 more) |
-| `TEMP` | `tools/cleanroom_check.ps1` (+11 more) |
+| `TEMP` | `tools/fetch_runtime_dlls.ps1` (+10 more) |
 | `USERDOMAIN` | `test/Gate/Main.hs` (+3 more) |
 | `USERNAME` | an internal script (+5 more) |
 | `USERPROFILE` | `engine/blink_catcher.cpp` (+5 more) |
@@ -900,6 +899,8 @@ Standard variables, not ours; listed so the checker can tell them apart.
 | `OPENGIRL_OFFTHREAD_TEXCONV` | ? | - | viewer | `engine/texture_manager.cpp` |
 | `OPENGIRL_OOD_REBUILD` | opt-out | on (set 0 to turn off) | viewer | `engine/vk_engine.cpp` |
 | `OPENGIRL_OPENAI_API_KEY` | ? | - | tests / selftests | `test/Gate/Main.hs` |
+| `OPENGIRL_OQWIT` | opt-out | on (set 0 to turn off) | viewer | `engine/gpu_forensics.cpp` |
+| `OPENGIRL_OQWIT_PLANT` | value | unset (off); a frame number, diagnostics only | viewer | `engine/gpu_forensics.cpp` |
 | `OPENGIRL_ORACLE_CHORD` | opt-out | on (set 0 to turn off) | dev build only | `app/ImportSelftest.hs` (+1 more) |
 | `OPENGIRL_ORBIT_FOLLOW` | opt-out | on (set 0 to turn off) | viewer | `app/OpenGirl.hs` |
 | `OPENGIRL_ORPHAN_PARENT_REQ` | opt-out | on (set 0 to turn off) | viewer | `app/OpenGirl.hs` |

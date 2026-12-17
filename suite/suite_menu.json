@@ -80,6 +80,7 @@
       "rows": [
         {
           "id": "claude",
+          "exit_codes": {"1": "Claude Code did not install (see its window).", "2": "Not installed: you said no.", "3": "Claude Code not found. If you just installed it, restart the Suite.", "4": "Not a Suite command (see AGENTS.md)."},
           "label": "Open Claude Code",
           "line": "Your own Claude Code, in this Suite folder, with the Suite tools connected.",
           "state": "live",
@@ -93,10 +94,9 @@
               "-WinRect",
               "${winRect}",
               "-ReserveBottom",
-              "${reserveBottom}",
-              "-FromMenu"
+              "${reserveBottom}"
             ],
-            "console": true
+            "console": false
           },
           "style": "primary_big",
           "glyph": {
@@ -139,10 +139,9 @@
             "script": "tools/play.ps1",
             "args": [
               "-Which",
-              "pinned",
-                "-FromMenu"
+              "pinned"
             ],
-            "console": true
+            "console": false
           },
           "minimise_while_running": true,
           "greyed_text": "The pinned OpenGirl isn't downloaded yet: the Suite console says why (the lock file, or the download)."
@@ -163,10 +162,9 @@
             "script": "tools/play.ps1",
             "args": [
               "-Which",
-              "workspace",
-              "-FromMenu"
+              "workspace"
             ],
-            "console": true
+            "console": false
           },
           "minimise_while_running": true
         }
@@ -231,7 +229,7 @@
             },
             "options": [
               {
-                "label": "Same frame every run",
+                "label": "Stop at a fixed frame",
                 "args": [
                   "-FrameTarget",
                   "1500",
@@ -255,6 +253,7 @@
         },
         {
           "id": "inspect",
+          "exit_codes": {"3": "Claude Code not found. If you just installed it, restart the Suite.", "4": "Not a Suite command (see AGENTS.md)."},
           "label": "Inspect a capture",
           "line": "Claude summarises a recording: messages, sizes, format check.",
           "state": "live",
@@ -272,14 +271,14 @@
               "-ReserveBottom",
               "${reserveBottom}",
               "-Command",
-              "inspect-capture",
-              "-FromMenu"
+              "inspect-capture"
             ],
-            "console": true
+            "console": false
           }
         },
         {
           "id": "decode",
+          "exit_codes": {"3": "Claude Code not found. If you just installed it, restart the Suite.", "4": "Not a Suite command (see AGENTS.md)."},
           "label": "Decode objects in a capture",
           "line": "Claude lists the objects, texture animations and lights in a recording.",
           "state": "live",
@@ -297,14 +296,14 @@
               "-ReserveBottom",
               "${reserveBottom}",
               "-Command",
-              "decode-capture",
-              "-FromMenu"
+              "decode-capture"
             ],
-            "console": true
+            "console": false
           }
         },
         {
           "id": "avatar_audit",
+          "exit_codes": {"3": "Claude Code not found. If you just installed it, restart the Suite.", "4": "Not a Suite command (see AGENTS.md)."},
           "label": "Avatar delivery audit",
           "line": "Claude checks which avatars and meshes a recording actually delivered.",
           "state": "live",
@@ -322,14 +321,14 @@
               "-ReserveBottom",
               "${reserveBottom}",
               "-Command",
-              "avatar-audit",
-              "-FromMenu"
+              "avatar-audit"
             ],
-            "console": true
+            "console": false
           }
         },
         {
           "id": "synth",
+          "exit_codes": {"3": "Claude Code not found. If you just installed it, restart the Suite.", "4": "Not a Suite command (see AGENTS.md)."},
           "label": "Make a test capture",
           "line": "Claude builds a small synthetic recording for testing the readers.",
           "state": "live",
@@ -347,10 +346,9 @@
               "-ReserveBottom",
               "${reserveBottom}",
               "-Command",
-              "make-test-capture",
-              "-FromMenu"
+              "make-test-capture"
             ],
-            "console": true
+            "console": false
           }
         }
       ]
@@ -361,7 +359,7 @@
         {
           "id": "qc",
           "label": "Run tests",
-          "line": "Run the test gate on this machine: ~715 properties. With your own checkout and its toolchain, every suite.",
+          "line": "Run the test gate on this machine: about 730 properties. With your own checkout and its toolchain, every suite.",
           "state": "live",
           "gates": [
             "qc_ready"
@@ -384,6 +382,7 @@
         },
         {
           "id": "selftests",
+          "exit_codes": {"3": "Claude Code not found. If you just installed it, restart the Suite.", "4": "Not a Suite command (see AGENTS.md)."},
           "label": "Selftests",
           "line": "Claude runs every subsystem selftest, each with its must-fail control.",
           "state": "live",
@@ -401,14 +400,14 @@
               "-ReserveBottom",
               "${reserveBottom}",
               "-Command",
-              "selftests",
-              "-FromMenu"
+              "selftests"
             ],
-            "console": true
+            "console": false
           }
         },
         {
           "id": "spikes",
+          "exit_codes": {"3": "Claude Code not found. If you just installed it, restart the Suite.", "4": "Not a Suite command (see AGENTS.md)."},
           "label": "Slow-frame anatomy",
           "line": "Claude breaks every slow frame of a replay into its phases.",
           "state": "live",
@@ -426,14 +425,14 @@
               "-ReserveBottom",
               "${reserveBottom}",
               "-Command",
-              "slow-frames",
-              "-FromMenu"
+              "slow-frames"
             ],
-            "console": true
+            "console": false
           }
         },
         {
           "id": "renderdoc",
+          "exit_codes": {"3": "Claude Code not found. If you just installed it, restart the Suite.", "4": "Not a Suite command (see AGENTS.md)."},
           "label": "Frame captures (RenderDoc)",
           "line": "Claude pulls textures and material bytes out of a RenderDoc capture.",
           "state": "live",
@@ -451,14 +450,14 @@
               "-ReserveBottom",
               "${reserveBottom}",
               "-Command",
-              "frame-capture",
-              "-FromMenu"
+              "frame-capture"
             ],
-            "console": true
+            "console": false
           }
         },
         {
           "id": "checkers",
+          "exit_codes": {"3": "Claude Code not found. If you just installed it, restart the Suite.", "4": "Not a Suite command (see AGENTS.md)."},
           "label": "Material and skeleton checkers",
           "line": "Claude checks material tables and joint traces against their oracles.",
           "state": "live",
@@ -476,10 +475,9 @@
               "-ReserveBottom",
               "${reserveBottom}",
               "-Command",
-              "check-materials",
-              "-FromMenu"
+              "check-materials"
             ],
-            "console": true
+            "console": false
           }
         }
       ]
@@ -489,6 +487,7 @@
       "rows": [
         {
           "id": "connect",
+          "exit_codes": {"3": "Claude Code not found. If you just installed it, restart the Suite.", "4": "Not a Suite command (see AGENTS.md)."},
           "label": "Connect your fork",
           "line": "Claude points your checkout at your own GitHub fork, with your own login.",
           "state": "live",
@@ -506,14 +505,14 @@
               "-ReserveBottom",
               "${reserveBottom}",
               "-Command",
-              "connect-fork",
-              "-FromMenu"
+              "connect-fork"
             ],
-            "console": true
+            "console": false
           }
         },
         {
           "id": "pull",
+          "exit_codes": {"3": "Claude Code not found. If you just installed it, restart the Suite.", "4": "Not a Suite command (see AGENTS.md)."},
           "label": "Pull",
           "line": "Claude brings in the latest OpenGirl and tells you what changed.",
           "state": "live",
@@ -531,14 +530,14 @@
               "-ReserveBottom",
               "${reserveBottom}",
               "-Command",
-              "pull-latest",
-              "-FromMenu"
+              "pull-latest"
             ],
-            "console": true
+            "console": false
           }
         },
         {
           "id": "branch",
+          "exit_codes": {"3": "Claude Code not found. If you just installed it, restart the Suite.", "4": "Not a Suite command (see AGENTS.md)."},
           "label": "New branch",
           "line": "Claude starts a branch for your change.",
           "state": "live",
@@ -556,14 +555,14 @@
               "-ReserveBottom",
               "${reserveBottom}",
               "-Command",
-              "new-branch",
-              "-FromMenu"
+              "new-branch"
             ],
-            "console": true
+            "console": false
           }
         },
         {
           "id": "push_pr",
+          "exit_codes": {"3": "Claude Code not found. If you just installed it, restart the Suite.", "4": "Not a Suite command (see AGENTS.md)."},
           "label": "Push and open a pull request",
           "line": "Claude sends your branch to your fork and opens a pull request, with your own login.",
           "state": "live",
@@ -581,14 +580,14 @@
               "-ReserveBottom",
               "${reserveBottom}",
               "-Command",
-              "push-pr",
-              "-FromMenu"
+              "push-pr"
             ],
-            "console": true
+            "console": false
           }
         },
         {
           "id": "open_problems",
+          "exit_codes": {"3": "Claude Code not found. If you just installed it, restart the Suite.", "4": "Not a Suite command (see AGENTS.md)."},
           "label": "Open problems and reports",
           "line": "Claude lists what the project wants help with, or fills in a bug report for you to submit.",
           "state": "live",
@@ -606,15 +605,14 @@
               "-ReserveBottom",
               "${reserveBottom}",
               "-Command",
-              "open-problems",
-              "-FromMenu"
+              "open-problems"
             ],
-            "console": true
+            "console": false
           }
         }
       ]
     }
   ],
   "default_greyed_text": "Needs Claude Code: press Install Claude Code first.",
-  "revision": "r23 (12-15): the rows that start a script with no window of its own (Claude rows, Run) now say console true and pass -FromMenu; the script hides that console at once. The menu cannot start a console-less script (it exits 0 and runs nothing). r22 (12-15): the Suite's tool server is renamed to opensuite (the menu schema id stays), no menu change. r21 (12-15): two row texts lose the codename (the dev build's greyed text says 'the lock file', 'Run my build' says 'your own checkout'); Claude Code now runs in the docked terminal in the bottom strip (tools/dock_terminal.ps1), no menu change. r20 (12-14): the pink persona is CaliGirl (Yeuph 22:16Z): theme label 'CaliGirl' (id pastel unchanged); the title is 'OpenSuite' (Suite in the title colour); the viewer is still OpenGirl. r19 (12-14): the product name is OpenGirl: title 'OpenGirl Suite', theme label 'OpenGirl' (id pastel unchanged), row text, players get OpenGirl from opengirlviewer.com; the babygirl folder, babygirl.lock and the schema id stay. r18 (12-13): r16: the Play rows become the development build: 'Run Babygirl development build', dev use only, not for everyday play; players get Babygirl from babygirlviewer.com. Row key 'button' = the card's button word. r17: top-level 'persona' (art per theme + caption) and 'hero' (the 4 cards, in order); play_workspace rides the dev-build card as a second button (on_card), hidden until its gate is true. r18: greyed texts that name the missing pinned build (development build, Record, Replay); Run tests' greyed text names the checkout's AGENTS.md (the checkout may be the clone the Suite sits in); 'Open problems and reports' row under Your repo (/open-problems lists open-problem issues from GitHub's public list and builds a prefilled issue link the person submits; it never posts); the Remote Control line names where it really works (the Claude app on a phone, or a browser). Look unchanged."
+  "revision": "r24 (12-16): the rows r23 gave a hidden console (Claude rows, Run) say console false again and no longer pass -FromMenu: the menu now starts console:false scripts with a console that has no window (Refresh too), so they run and nothing flashes. The 14 rows that run open_claude_code.ps1 name exit 3 (Claude Code not found: restart the Suite) and 4; Open Claude Code also names 1 and 2 (its install action). A clean exit 0 on a row that names no meaning for 0 still shows nothing. r23 (12-15): the rows that start a script with no window of its own (Claude rows, Run) now say console true and pass -FromMenu; the script hides that console at once. The menu cannot start a console-less script (it exits 0 and runs nothing). r22 (12-15): the Suite's tool server is renamed to opensuite (the menu schema id stays), no menu change. r21 (12-15): two row texts lose the codename (the dev build's greyed text says 'the lock file', 'Run my build' says 'your own checkout'); Claude Code now runs in the docked terminal in the bottom strip (tools/dock_terminal.ps1), no menu change. r20 (12-14): the pink persona is CaliGirl (Yeuph 22:16Z): theme label 'CaliGirl' (id pastel unchanged); the title is 'OpenSuite' (Suite in the title colour); the viewer is still OpenGirl. r19 (12-14): the product name is OpenGirl: title 'OpenGirl Suite', theme label 'OpenGirl' (id pastel unchanged), row text, players get OpenGirl from opengirlviewer.com; the babygirl folder, babygirl.lock and the schema id stay. r18 (12-13): r16: the Play rows become the development build: 'Run Babygirl development build', dev use only, not for everyday play; players get Babygirl from babygirlviewer.com. Row key 'button' = the card's button word. r17: top-level 'persona' (art per theme + caption) and 'hero' (the 4 cards, in order); play_workspace rides the dev-build card as a second button (on_card), hidden until its gate is true. r18: greyed texts that name the missing pinned build (development build, Record, Replay); Run tests' greyed text names the checkout's AGENTS.md (the checkout may be the clone the Suite sits in); 'Open problems and reports' row under Your repo (/open-problems lists open-problem issues from GitHub's public list and builds a prefilled issue link the person submits; it never posts); the Remote Control line names where it really works (the Claude app on a phone, or a browser). Look unchanged."
 }

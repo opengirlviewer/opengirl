@@ -7126,7 +7126,8 @@ renderAboutDialog gs = do
     nearby <- readIORef (gsNearby gs)
     notifCount <- Seq.length <$> readIORef (gsNotifyHistory gs)
     balance <- readIORef (gsBalance gs)
-    -- [RELEASE] TPV-FIX item 7: "OpenGirl Alpha 6 0.6.0.<n> (<sha>)", the same line the login screen shows.
+    -- [RELEASE] TPV-FIX item 7: the release line from Viewer.Release (product name, alpha name, version, commit),
+    -- the same line the login screen shows.
     releaseLine <- Release.currentReleaseLabel
     return
       [ SetWindowPos 400 150

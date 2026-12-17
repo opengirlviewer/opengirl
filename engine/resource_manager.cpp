@@ -8132,6 +8132,7 @@ std::vector<TextureHandle> ResourceManager::createTextureBatchSync(
 #endif
 
     // Submit with fence (NOT vkQueueWaitIdle which waits for ALL GPU work)
+    const uint32_t oqSeq = _ctx->oneShotWitnessEnd(cmd);   // [OQWIT] begun by beginSingleTimeCommands, ended here
     VK_CHECK(vkEndCommandBuffer(cmd));
     VkFenceCreateInfo fci = {};
     fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
@@ -8169,6 +8170,7 @@ std::vector<TextureHandle> ResourceManager::createTextureBatchSync(
         return handles;
     }
     VK_CHECK(batchSr);
+    _ctx->oneShotWitnessSubmitted(oqSeq);   // [OQWIT] host stamp
     // TXSPLIT: the SECOND synchronous stall of the same family, on the OTHER thread. This
     // one is PIN_RENDER (hs-render, under Renderer_ProcessTextureQueue) and surfaces today
     // only as the shipped gpTexQMs column. UINT64_MAX -- no bound at all, unlike the chunk

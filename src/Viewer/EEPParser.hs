@@ -250,13 +250,17 @@ parseMoonDirection m (sx, sy, sz)
       in slToEngine slX slY slZ
   | otherwise = (negate sx, negate sy, negate sz)
 
--- | Convert SL coordinates (X=East, Y=North, Z=Up) to engine (X=East, Y=Up, Z=South).
+-- | Convert an SL direction (X=East, Y=North, Z=Up) to the engine frame, normalized.
+-- Same axes as the scene and the camera (Viewer.Camera.slToEnginePos):
+-- engine X = -SL Y (south), engine Y = SL Z (up), engine Z = -SL X (west).
+-- [SUNFRAME lane-HPSCENE 2026-12-14] was (slX, slZ, -slY): every EEP sun/moon,
+-- the directional light and the shadows were drawn rotated 90 deg about up.
 {-# INLINE slToEngine #-}
 slToEngine :: Float -> Float -> Float -> (Float, Float, Float)
 slToEngine slX slY slZ =
-  let ex = slX
-      ey = slZ         -- SL Z (up) → engine Y (up)
-      ez = negate slY   -- SL Y (north) → engine -Z (south)
+  let ex = negate slY   -- SL Y (north) → engine -X
+      ey = slZ          -- SL Z (up)    → engine Y (up)
+      ez = negate slX   -- SL X (east)  → engine -Z
       len = sqrt (ex*ex + ey*ey + ez*ez)
   in if len > 0.001
      then (ex / len, ey / len, ez / len)

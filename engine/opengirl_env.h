@@ -10,8 +10,7 @@
  * when the process starts, which that copy does not reach, and file-scope statics in the engine
  * DLL read settings before any Haskell code runs.
  *
- * OPENGIRL_ENV_LEGACY_PREFIX is the one place this header spells the old prefix
- * (tools/name_scrub/ALLOW_LIST.md). C and C++. */
+ * OPENGIRL_ENV_LEGACY_PREFIX is the one place this header spells the old prefix. C and C++. */
 #ifndef OPENGIRL_ENV_H
 #define OPENGIRL_ENV_H
 

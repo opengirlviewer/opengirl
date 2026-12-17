@@ -15,36 +15,22 @@
 # -Command <name>: run the Suite command /<name> as the first prompt; refused (exit 4) here,
 #   before any window opens, unless it is ^[a-z0-9-]{1,40}$ AND a shipped skill (.claude\skills\<name>\SKILL.md).
 # -RemoteControl auto|on|off: passed to claude_launch.ps1 (default auto = the menu toggle's setting, ON by default).
-# EXIT: 0 started, 3 Claude Code not installed, 4 refused command name.
+# EXIT: 0 started, 3 Claude Code not found (not installed, or installed after this Suite started), 4 refused command name.
 param([string]$WinRect = '', [int]$ReserveBottom = 0, [string]$Command = '',
-      [ValidateSet('auto', 'on', 'off')][string]$RemoteControl = 'auto', [switch]$FromMenu)
-# -FromMenu (the menu passes it): this script was given a console window of its own, because the menu cannot start a
-# script without one (a console-less PowerShell exits 0 and runs nothing: found 12-15 on the real exe). Hide it at once.
-if ($FromMenu) {
-  try {
-    Add-Type -Namespace OpenSuite -Name Con -MemberDefinition '[DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow(); [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c); [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(string cls, string title);'
-    $conWin = [OpenSuite.Con]::GetConsoleWindow()
-    [void][OpenSuite.Con]::ShowWindow($conWin, 0)
-    # Windows Terminal as the default terminal (Windows 11): the console sits in a terminal window of another process.
-    # Give this console a title nobody else has, find the Windows Terminal window with that title, hide it.
-    $conTitle = 'opensuite-row-' + [guid]::NewGuid().ToString('N')
-    $Host.UI.RawUI.WindowTitle = $conTitle
-    for ($i = 0; $i -lt 40; $i++) {
-      $hostWin = [OpenSuite.Con]::FindWindowW('CASCADIA_HOSTING_WINDOW_CLASS', $conTitle)
-      if ($hostWin -ne [IntPtr]::Zero) { [void][OpenSuite.Con]::ShowWindow($hostWin, 0); break }
-      Start-Sleep -Milliseconds 25
-    }
-  } catch { }
-}
+      [ValidateSet('auto', 'on', 'off')][string]$RemoteControl = 'auto')
 . (Join-Path $PSScriptRoot 'opengirl_env.ps1')   # [NAME-SCRUB] pre-rename setting names still read
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 function Write-SuiteLog([string]$m) {
   try { [IO.File]::AppendAllText((Join-Path $root '.suite\suite_scripts.log'), ((Get-Date).ToString('s') + ' [open_claude_code] ' + $m + "`r`n")) } catch { }
 }
-if (-not (Get-Command claude -ErrorAction SilentlyContinue)) {
-  Write-Output 'Claude Code is not installed. In PowerShell run:  irm https://claude.ai/install.ps1 | iex'
-  Write-SuiteLog ('command="' + $Command + '": claude is not on PATH, exit 3')
+# Resolve-Claude: this process's PATH, else the registry's PATH, else the installer's folder (a Suite started before
+# the install has a stale PATH; see find_claude.ps1).
+. (Join-Path $PSScriptRoot 'find_claude.ps1')
+if (-not (Resolve-Claude)) {
+  Write-Output 'Claude Code is not installed, or this Suite cannot see it yet. If you just installed it, restart the Suite.'
+  Write-Output 'To install it, in PowerShell run:  irm https://claude.ai/install.ps1 | iex'
+  Write-SuiteLog ('command="' + $Command + '": claude not found (PATH, registry PATH, installer folder), exit 3')
   exit 3
 }
 if ($Command -and ($Command -cnotmatch '^[a-z0-9-]{1,40}$' -or

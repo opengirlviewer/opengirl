@@ -25,6 +25,7 @@
 param([switch]$Gates, [switch]$Text, [switch]$NoLaunch)
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
+. (Join-Path $root 'tools\find_claude.ps1')   # Resolve-Claude, for the claude_on_path gate
 # Write-Host, not Write-Output: Say inside a function must never join its return value ($rt = Ensure-Runtime would turn
 # a failed download into a truthy array, and $null = Ensure-Venv swallowed every line it said).
 function Say([string]$m) { Write-Host ('[suite] ' + $m) }
@@ -32,7 +33,7 @@ $state = Join-Path $root '.suite'; New-Item -ItemType Directory -Force -Path $st
 $lockFile = Join-Path $root 'opengirl.lock'
 # [NAME-SCRUB 2026-12-16] a Suite set up before the project rename has the lock under its old name: still read it.
 if (-not (Test-Path -LiteralPath $lockFile) -and (Test-Path -LiteralPath (Join-Path $root 'babygirl.lock'))) { $lockFile = Join-Path $root 'babygirl.lock' }
-if (-not (Test-Path -LiteralPath $lockFile)) { Say 'FAIL: opengirl.lock is missing. A Suite release comes with one; in a clone of the OpenGirl repo there is only opengirl.lock.example, which has placeholders (see AGENTS.md, Start here)'; exit 3 }
+if (-not (Test-Path -LiteralPath $lockFile)) { Say 'FAIL: opengirl.lock is missing. A Suite release and a clone of the OpenGirl repo both come with one beside start.ps1: restore it (in a clone: git checkout -- suite/opengirl.lock). opengirl.lock.example only shows its shape (see AGENTS.md, Start here)'; exit 3 }
 try { $lock = Get-Content -Raw -LiteralPath $lockFile | ConvertFrom-Json } catch { Say ('FAIL: opengirl.lock is not valid JSON: ' + $_.Exception.Message); exit 3 }
 $installed = Test-Path -LiteralPath (Join-Path $root 'installed.json')
 $runtime = Join-Path $root 'runtime'
@@ -190,7 +191,7 @@ function Write-Gates {
       qc_prebuilt      = [bool]$qcPre
       toolchain_ok     = $toolchain
       qc_ready         = [bool]($qcPre -or ($ws -and $toolchain))
-      claude_on_path   = [bool](Get-Command claude -ErrorAction SilentlyContinue)
+      claude_on_path   = [bool](Resolve-Claude)   # tools\find_claude.ps1: also sees an install newer than this PATH
       mcp_ok           = [bool]((Get-McpPython) -and (Test-Path -LiteralPath (Join-Path $root 'tools\mcp\suite_mcp.py')))
     }
     paths = [ordered]@{ runtimeExe = $runtimeExe; workspaceExe = $wsExe; workspaceRoot = $work }
@@ -302,6 +303,10 @@ $log = Join-Path $state 'suite.log'
 foreach ($f in @($log, (Join-Path $state 'suite_scripts.log'))) {
   try { if ((Test-Path -LiteralPath $f -PathType Leaf) -and (Get-Item -LiteralPath $f).Length -gt 1MB) { Move-Item -Force -LiteralPath $f -Destination ($f + '.old') } } catch { }
 }
+# The Suite keeps its OWN window-layout file. Without this the menu (and every OpenGirl it starts: they inherit it)
+# would rewrite %LOCALAPPDATA%\OpenGirl\imgui_panels.ini, the layout of the person's everyday OpenGirl. A value the
+# person set themselves is left alone.
+if (-not $env:OPENGIRL_IMGUI_INI) { $env:OPENGIRL_IMGUI_INI = Join-Path $state 'imgui_panels.ini' }
 $started = $false
 if ($root -notmatch '[%"]' -and $env:ComSpec) {
   try {

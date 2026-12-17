@@ -26,7 +26,7 @@
 #   buttons' commands itself: no .suite\claude_session.json, no "Press Enter" stop.
 # LOG: one line per start and per exit in .suite\suite_scripts.log (the command line built here, the exit code).
 #   Nothing Claude Code prints or reads is logged.
-# EXIT: Claude Code's own exit code; 3 Claude Code not installed; 4 refused command name.
+# EXIT: Claude Code's own exit code; 3 Claude Code not found (see find_claude.ps1); 4 refused command name.
 param([string]$Command = '', [ValidateSet('auto', 'on', 'off')][string]$RemoteControl = 'auto', [switch]$DryRun,
       [switch]$Docked)
 $ErrorActionPreference = 'Stop'
@@ -43,12 +43,17 @@ function Stop-Here([int]$code) {
   }
   exit $code
 }
-$claude = Get-Command claude -ErrorAction SilentlyContinue
-if (-not $claude) {
-  Write-Output 'Claude Code is not installed. In PowerShell run:  irm https://claude.ai/install.ps1 | iex'
-  Write-SuiteLog 'claude is not on PATH: exit 3'
+# Resolve-Claude (find_claude.ps1): the docked terminal keeps the PATH the Suite had when it started, which can be
+# older than the install.
+. (Join-Path $PSScriptRoot 'find_claude.ps1')
+$claudeExe = Resolve-Claude
+if (-not $claudeExe) {
+  Write-Output 'Claude Code is not installed, or this Suite cannot see it yet. If you just installed it, restart the Suite.'
+  Write-Output 'To install it, in PowerShell run:  irm https://claude.ai/install.ps1 | iex'
+  Write-SuiteLog 'claude not found (PATH, registry PATH, installer folder): exit 3'
   Stop-Here 3
 }
+$claude = [pscustomobject]@{ Source = $claudeExe }   # the rest of this script reads only .Source
 if ($Command -and ($Command -cnotmatch '^[a-z0-9-]{1,40}$' -or
     -not (Test-Path -LiteralPath (Join-Path $root ('.claude\skills\' + $Command + '\SKILL.md')) -PathType Leaf))) {
   Write-Output ('REFUSED: "' + $Command + '" is not a Suite command (see AGENTS.md).')

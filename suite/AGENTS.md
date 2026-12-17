@@ -9,15 +9,27 @@ normal player build from opengirlviewer.com.
   the tests, and do all of it with Claude Code. It runs on Windows 10/11 (PowerShell 5.1, which Windows already has).
 - **Start it:** double-click `Suite.bat` (or run `Suite.bat -Text` in a console for the same menu as numbered lines).
   It runs `start.ps1`, which sets up what is missing and then opens the menu.
-- **What it needs:** `opengirl.lock` (which OpenGirl release it pins; a Suite release comes with one), Git for Windows
+- **Installed with OpenSuite Setup:** a newer Setup installs over the same folder: it replaces the Suite's own files
+  and asks whether to keep your `opengirl\` folder as it is or to rename it and put the new source in (nothing of
+  yours is deleted; silent: kept, `/NEWSOURCE=1` for the rename). Uninstalling removes the Suite's own files
+  (`runtime\`, `python\`, `qc\`, `tools\`, the build caches `opengirl\dist-newstyle\` and
+  `opengirl\engine\build_clang\`) and keeps `opengirl\`, `captures\`, `runs\` and `.suite\`; it asks once whether
+  to delete those too. With no questions: `unins000.exe /VERYSILENT` keeps them, `unins000.exe /VERYSILENT /PURGE=1`
+  deletes the whole folder.
+- **What it needs:** `opengirl.lock` (which OpenGirl release it pins; it is in this folder, in a Suite release and in
+  a clone alike), an internet connection on the first start (it downloads that release once), Git for Windows
   (to make your own checkout), and optionally Python 3.12+ (for the Suite's tools inside Claude Code) and Claude Code
   (for every button except the four direct ones). Building OpenGirl and running the full test gate need the toolchain
   in the OpenGirl checkout's `AGENTS.md` (GHC 9.12.2 and cabal).
 - **From a clone of the OpenGirl repo:** this `suite\` folder is the Suite's source, and it runs in place.
   `start.ps1` uses the clone it sits in as your checkout (it never clones a second copy), and copies the Replay
   script and the capture readers (`tools\replay.ps1`, `tools\readers\`) in from it each start: `EXPORT_MANIFEST.txt`
-  lists them and where they come from. Never edit those copies; edit the originals in the checkout. It still needs a
-  real `opengirl.lock` (which release to pin): `opengirl.lock.example` has placeholders, do not copy it as is.
+  lists them and where they come from. Never edit those copies; edit the originals in the checkout.
+  `opengirl.lock` in this folder pins the latest published release: the first start downloads that release's
+  prebuilt OpenGirl into `runtime\` and checks its sha256. **A clone that is ahead of that release still runs the
+  older, prebuilt OpenGirl from the Suite's buttons**; your own changes need your own build (the checkout's `AGENTS.md` says how).
+  `opengirl.lock.example` only shows the file's shape (placeholders). In the lock, `sha` is the build id of the
+  pinned runtime, not a commit of this repo.
 
 Four buttons run their scripts directly, because they need no planning: **Run OpenGirl development build** (and Run my
 build), **Record**, **Replay** and **Run tests**. Every other button opens **Claude Code** in the terminal at the bottom of the Suite and
@@ -50,20 +62,21 @@ it, for example:
 **The terminal at the bottom** is a plain Windows console that the Suite keeps in its bottom strip
 (`tools\dock_terminal.ps1`). The first Claude button starts Claude Code in it; a button pressed while Claude Code is
 already running there types its command (`/inspect-capture`, ...) into that same session, and nothing else can be sent
-that way. When you close the Suite, an idle terminal closes with it; one that is running Claude Code stays open as a
-normal window, so your session is not lost. To get a separate window from the start instead, put
+that way. When you close the Suite, an idle terminal closes with it; if Claude Code is running there, the Suite asks whether to
+close the terminal too (the session ends) or keep it open as a normal window (the default, so your session is not
+lost; it closes when Claude Code ends). To get a separate window from the start instead, put
 `"docked_terminal": false` in `.suite\settings.json`.
 
 **Logs** (in `.suite\`, on this PC only): `suite.log` is what the menu itself prints, one line per button it starts and
 per exit code; `suite_scripts.log` has one line per Claude button (which route, the command line built, the exit code).
 Neither holds anything Claude Code shows or anything you type.
 
-## Use it from your phone (Remote Control)
+## Use it from another device (Remote Control)
 
-Every Claude Code window the Suite opens can also be reached from the Claude app on your phone (its Code tab) or from
-claude.ai/code on another computer. This is Claude Code's own **Remote Control**: Claude and the Suite commands still
-run **on this PC**, in this folder, with the `opensuite` tools, your recordings and your own git login; the phone only
-shows the session. Nothing is installed on the phone side.
+Every Claude Code window the Suite opens starts with Claude Code's own **Remote Control** on, so the session can be
+reached from another device signed in to your Claude account. Claude and the Suite commands still run **on this PC**,
+in this folder, with the `opensuite` tools, your recordings and your own git login. Which devices and apps can
+connect, and how, is on Anthropic's page below.
 - **Connect:** in the Claude Code window type `/rc`. It shows the session's link and a QR code to scan. The session is
   named `OpenSuite` (or `OpenSuite-<command>` for a command button).
 - **Plans:** a paid Claude subscription, signed in with your Claude account; which plans have it is on Anthropic's
@@ -72,7 +85,7 @@ shows the session. Nothing is installed on the phone side.
 - **This PC stays on**, with the Claude Code window open; close the window and the session ends.
 - Permission questions show up wherever you are driving from. The rules below still hold, and a yes still has to come
   from you in that session.
-- **Recording needs you at the PC.** OpenGirl opens on this PC's screen and you log in there yourself, so a phone
+- **Recording needs you at the PC.** OpenGirl opens on this PC's screen and you log in there yourself, so a remote
   session cannot start a recording on its own.
 - **On by default.** To turn it off, flip the **Remote Control** switch under the Open Claude Code button (in the
   console menu, press R). The setting is kept in `.suite\settings.json`.

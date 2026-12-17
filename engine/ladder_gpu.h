@@ -68,6 +68,10 @@ constexpr bool kBuilderGpu = false;
  * lock and the VRAM arena, so no 10-24 ship without the BoxName 3070 after-load leg (A2); a failing leg sets this false in
  * code, never an opt-in. */
 /* [PIXOFF lane-HPFEED 12-10, Envy] false by the rule above: BoxName 3070 leg b14 (dvPY12 arm M) died in Service::submitWait ~2 frames after [LADDER-PIXGPU] ON (ARMM_VERDICT 08d080b6). */
+/* ⛔ [HANG-HUNT GUARD, Envy 12-15] STAYS false. Every device-lost build in the 12-02..12-14 census (BoxName + Vast RTX 3090) ran with
+ * this TRUE (private compute queue open; builder off in all of them). Do NOT turn it on until the Ampere A/B has run (OFF arm =
+ * master, 75 legs; ON arm = forced-on control that must reproduce). If ON hangs and OFF is clean, the hang is localized to this
+ * queue: it stays false until that cause is named + fixed + passes the same Ampere bar. */
 constexpr bool kPixelGpu = false;
 /* The builder workers' service: lazily created on the first call (pipelines built on the calling worker, never the render
  * thread); nullptr = the CPU path. Thread-safe, lock-free after the first call. */

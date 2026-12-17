@@ -110,7 +110,9 @@ void gqwitNoteOffered(const char* extName);
 // True when VK_AMD_buffer_marker was offered and GQWIT is wanted: enable that extension at device creation.
 bool gqwitEnableMarkerExt();
 // After device creation: allocates + maps the buffer once, prints [GQWIT] ARMED / NOT armed (<why>).
-void initGqwit(VkPhysicalDevice phys, VkDevice device);
+// queueFamilies = every queue family that will mark it (graphics + the builder's compute-only family, for OQWIT
+// below); more than one distinct family = VK_SHARING_MODE_CONCURRENT, so no queue-family ownership is ever implied.
+void initGqwit(VkPhysicalDevice phys, VkDevice device, const uint32_t* queueFamilies = nullptr, uint32_t familyCount = 0);
 bool gqwitArmed();
 // One mark. slot = frame-in-flight slot; frame = the record stamp this frame submits under. Safe when !armed.
 void gqwitMark(VkCommandBuffer cmd, uint32_t slot, uint32_t frame, uint32_t step, bool end, const char* name);
@@ -122,5 +124,32 @@ void gqwitMark(VkCommandBuffer cmd, uint32_t slot, uint32_t frame, uint32_t step
 void dumpGqwit(const char* why);
 // Before vkDestroyDevice.
 void shutdownGqwit();
+
+// --- [OQWIT 2026-12-15, hang-hunt L1] out-of-frame submit witness, same SYSTEM-RAM page as GQWIT --------------------
+// GQWIT names the frame step a lost graphics-queue frame never retired. Work submitted OUTSIDE the frame had no GPU-side
+// witness: the builder's compute-only queue (host stamps only), the decimator weld, the one-shot helper
+// (begin/endSingleTimeCommands) and the texture batch. OQWIT gives each such submitter a LANE. The command buffer's
+// first command writes BEGIN=seq (TOP_OF_PIPE), its last writes END=seq (BOTTOM_OF_PIPE). The host keeps, per lane, a
+// small ring of recorded seqs with site, END-recorded flag and submit time. dumpGqwit prints one [OQWIT] line per used
+// lane: INFLIGHT (BEGIN landed, END did not: that submission was on the GPU at the loss), QUEUED (submitted, its BEGIN
+// never landed), ENDLESS (the host never recorded an END for the begun seq: no claim) or IDLE. Default ON with GQWIT
+// (OPENGIRL_GQWIT=0 turns both off; OPENGIRL_OQWIT=0 turns only this one off). Marks only on the device GQWIT armed on (the builder's selftest device never marks).
+// A lane is meant to have one recording thread at a time; a lane shared by concurrent recorders still names a lane.
+enum : uint32_t {
+    kOqOneShot = 0,     // VulkanContext::begin/endSingleTimeCommands (createTextureBatch ends its own: it marks END itself)
+    kOqWeld = 1,        // mesh_decimate_gpu grid weld (own submit + fence)
+    kOqBuilder0 = 2,    // builder slot i -> kOqBuilder0 + i; slots past the table share the last lane
+    kOqLanes = 16
+};
+// BEGIN mark: call right after vkBeginCommandBuffer. Returns the seq (0 = not marked: pass it on unchanged).
+uint32_t oqwitBegin(VkDevice dev, VkCommandBuffer cmd, uint32_t lane, const char* site, int line);
+// END mark: the last command before vkEndCommandBuffer. No-op for seq 0.
+void oqwitEnd(VkCommandBuffer cmd, uint32_t lane, uint32_t seq);
+// Host stamp after vkQueueSubmit returned VK_SUCCESS for that command buffer. No-op for seq 0.
+void oqwitSubmitted(uint32_t lane, uint32_t seq);
+// [OQWIT PLANT] DIAG ONLY: true exactly once, the first call after OPENGIRL_OQWIT_PLANT armed the lanes (never true when the
+// env is unset). The caller then submits ONE empty one-shot through the real begin/endSingleTimeCommands, so lane 0 is
+// guaranteed a submission inside the plant window even when every product one-shot retired at startup.
+bool oqwitPlantProbeDue();
 
 } // namespace gpufx

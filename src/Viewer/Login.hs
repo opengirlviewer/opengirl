@@ -68,6 +68,7 @@ import LLCoreHttp.Headers
 import LLCoreHttp.BufferArray (bufferToByteString)
 import LLXml.XMLRPC
 import Viewer.LaunchDisposition (LoginConsent(..))
+import Viewer.LaunchManifest (maskAvatarId, maskAvatarName, maskFolderId)
 import Viewer.LoginMachine (MachineIdentity(..), describeMachineIdentity, probeMachineIdentity)
 import Viewer.LoginMfa
   ( MfaSecret, MfaWireNames(..), mfaFieldNameKnown, mfaRequestFields
@@ -372,7 +373,7 @@ loginCredentialsAfterSuccess creds earned =
 loginRequest :: MachineIdentity -> LoginCredentials -> IO (Either LoginError XmlRpcValue)
 loginRequest machine creds = do
   putStrLn $ "[Login] Connecting to " ++ lcLoginURI creds
-  putStrLn $ "[Login] Agent: " ++ lcFirstName creds ++ " " ++ lcLastName creds
+  putStrLn $ "[Login] Agent: " ++ maskAvatarName (lcFirstName creds ++ " " ++ lcLastName creds)
   -- Presence only, never a value.
   let present field = maybe "none" (const "present") (field creds)
       nameState name = if mfaFieldNameKnown name then "known" else "UNKNOWN"
@@ -483,7 +484,7 @@ parseSuccessResponse val = do
        , luInt "sim_port"
        ) of
     (Just agentId, Just sessionId, Just circuitCode, Just simIp, Just simPort) -> do
-      putStrLn $ "[Login] Success! Agent: " ++ uuidToString agentId
+      putStrLn $ "[Login] Success! Agent: " ++ maskAvatarId (uuidToString agentId)
       putStrLn $ "[Login] Sim: " ++ simIp ++ ":" ++ show simPort
       -- Never the value: with the session id it opens the circuit (Envy 11-04).
       putStrLn "[Login] Circuit: <redacted>"
@@ -518,7 +519,7 @@ parseSuccessResponse val = do
           -- It's sent from OpenGirl.hs AFTER the UDP receive loop starts,
           -- to ensure we're already listening when the sim starts streaming objects.
           when (cofId /= nullUUID) $
-            putStrLn $ "[Login] COF folder: " ++ uuidToString cofId
+            putStrLn $ "[Login] COF folder: " ++ maskFolderId (uuidToString cofId)
           putStrLn $ "[Login] Inventory skeleton: " ++ show (length invSkel) ++ " folders"
           pure $ Right SimConnection
             { scAgentId       = agentId

@@ -45,6 +45,7 @@ import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import Data.Time.Format (defaultTimeLocale, formatTime)
 import qualified Data.Vector.Storable as VS
 import Foreign
+import Foreign.C.String (CWString, withCWString)
 import Foreign.C.Types (CInt (..))
 import GHC.Clock (getMonotonicTime)
 import System.Directory (doesDirectoryExist, getModificationTime, listDirectory)
@@ -55,7 +56,9 @@ import Renderer.FFI
   , rendererEndFrame, rendererForwardWndProc, rendererInit, rendererNotifyResize, rendererPrepareFrame
   , rendererRegisterCrashCrumbs, rendererSetEnginePanelVisible, rendererShutdown, rendererTextureToImGuiId )
 import Renderer.Types (RendererConfig (..), TextureHandle)
-import Viewer.ReplayProcess (CreateProcess (..), ProcessHandle, createProcess, getProcessExitCode, proc)
+import Viewer.ReplayProcess
+  ( CreateProcess (..), NoWindowProcess, ProcessHandle, createProcess, getNoWindowExitCode, getProcessExitCode, proc
+  , spawnNoWindow )
 import qualified Viewer.Suite.Render as R
 import Viewer.UIFFI (submitUI)
 import Viewer.UITypes (UIEvent (..))
@@ -111,10 +114,19 @@ runSuite _ _ _ = pure (ExitFailure 1)
 ------------------------------------------------------------------------------------------------------------
 -- State the loop carries (Render reads a 'R.SuiteState' built from it every frame)
 
+-- | A started powershell.exe: its own visible console (@console: true@), or a console with no window ('NoWindow').
+data Child = Visible !ProcessHandle | NoWindow !NoWindowProcess
+
+childExitCode :: Child -> IO (Maybe ExitCode)
+childExitCode (Visible ph) = getProcessExitCode ph
+childExitCode (NoWindow nw) = getNoWindowExitCode nw
+{-# INLINE childExitCode #-}
+
 -- | One started script.
 data Proc = Proc
-  { prRow       :: !Text
-  , prHandle    :: !ProcessHandle
+  { prRow       :: !Text                -- the row whose run line this is (lpRuns key)
+  , prLog       :: !Text                -- the id suite.log names: the row, or the button that pressed it (start_here)
+  , prHandle    :: !Child
   , prOutDir    :: !(Maybe FilePath)    -- rule 9: output_dir, substituted when it started
   , prMinimised :: !Bool                -- rule 21 Q3: this start minimised the window
   }
@@ -125,9 +137,9 @@ data Loop = Loop
   , lpRuns        :: !(Map.Map Text R.RunStatus)
   , lpTicks       :: !(Map.Map Text [Bool])
   , lpProcs       :: ![Proc]
-  , lpRefresh     :: !(Maybe ProcessHandle)                 -- rule 4: start.ps1 -Gates while it runs
+  , lpRefresh     :: !(Maybe Child)                         -- rule 4: start.ps1 -Gates while it runs
   , lpReap        :: ![ProcessHandle]                       -- Explorer windows (Show folder): reaped, never shown
-  , lpPress       :: !(Maybe (Double, SM.Row, SM.Action))   -- rule 17a: run at this time, pressed until then
+  , lpPress       :: !(Maybe (Double, Text, SM.Row, SM.Action))   -- rule 17a: run at this time as <log id>, pressed until then
   , lpToast       :: !(Maybe (Double, Text))                -- rule 17b: until this time
   , lpNotice      :: !(Maybe Text)
   , lpClaudeOpen  :: !(Maybe SM.ClaudeSession)              -- rule 21 Q6, re-checked every second
@@ -229,6 +241,7 @@ runSuite root reserve menu = do
               suiteLoop env runningRef lastRef lp0 `finally` cleanup
               putStrLn "[SUITE] window closed"
               hFlush stdout
+              dockAtExit env
               pure ExitSuccess
   where
     {-# INLINE failed #-}
@@ -300,7 +313,7 @@ tick env now lp0 = do
   lp1 <- reapProcs env lp0
   lp2 <- case lpRefresh lp1 of
     Nothing -> pure lp1
-    Just ph -> getProcessExitCode ph >>= \e -> case e of
+    Just ch -> childExitCode ch >>= \e -> case e of
       Nothing -> pure lp1
       Just code -> do
         (g, s) <- readGatesAndSettings env
@@ -314,7 +327,7 @@ tick env now lp0 = do
                     Just (until', _) | now >= until' -> Nothing
                     t -> t }
   lp4 <- case lpPress lp3 of
-    Just (at, r, a) | now >= at -> startAction env lp3 { lpPress = Nothing } r a
+    Just (at, lid, r, a) | now >= at -> startActionAs env lp3 { lpPress = Nothing } lid r a
     _ -> pure lp3
   if now - lpClaudeAt lp4 < 1
     then pure lp4
@@ -324,7 +337,7 @@ tick env now lp0 = do
 
 reapProcs :: Env -> Loop -> IO Loop
 reapProcs env lp = do
-  polled <- forM (lpProcs lp) $ \p -> (,) p <$> getProcessExitCode (prHandle p)
+  polled <- forM (lpProcs lp) $ \p -> (,) p <$> childExitCode (prHandle p)
   let still = [p | (p, Nothing) <- polled]
       done = [(p, c) | (p, Just c) <- polled]
   runs <- foldM finish (lpRuns lp) done
@@ -340,11 +353,12 @@ reapProcs env lp = do
       when (prMinimised p) $ do
         iconic <- isIconic (evHwnd env)
         when iconic (showWindow (evHwnd env) SW_RESTORE)
-      putStrLn ("[SUITE] row=" ++ T.unpack (prRow p) ++ " exit=" ++ show code)
+      putStrLn ("[SUITE] row=" ++ T.unpack (prLog p) ++ " exit=" ++ show code)
       hFlush stdout
-      -- Rule 9 for rows that name exit codes or an output folder. A row with neither (the Claude Code rows: their
-      -- script returns once the window is up, rule 14) shows nothing after a clean exit, and "exit N" otherwise.
-      let quiet = code == 0 && maybe True (\r -> null (SM.rowExitCodes r) && SM.rowOutputDir r == Nothing) row
+      -- Rule 9 (SM.quietExit): a clean exit shows nothing unless the row names a meaning for 0 or has an output
+      -- folder (the Claude Code rows name only their failures: their script returns once the window is up, rule 14);
+      -- any other exit shows its meaning, else "exit N".
+      let quiet = SM.quietExit row code
       pure (if quiet then Map.delete (prRow p) runs else Map.insert (prRow p) (R.RunDone code summary) runs)
 
 frameState :: Env -> Double -> Int32 -> Int32 -> Loop -> IO (Loop, R.SuiteState)
@@ -360,7 +374,7 @@ frameState env _now cw ch lp0 = do
         { R.ssMenu = menu, R.ssGates = lpGates lp1, R.ssSettings = lpSettings lp1
         , R.ssClientW = fromIntegral cw, R.ssClientH = fromIntegral ch, R.ssReserve = fromIntegral reservePx
         , R.ssDpi = dpi, R.ssPersonaTex = persona, R.ssRuns = lpRuns lp1, R.ssTicks = lpTicks lp1
-        , R.ssPressed = (\(_, r, _) -> SM.rowId r) <$> lpPress lp1
+        , R.ssPressed = (\(_, _, r, _) -> SM.rowId r) <$> lpPress lp1
         , R.ssClaudeOpen = isJust (lpClaudeOpen lp1)
         , R.ssToast = snd <$> lpToast lp1, R.ssNotice = lpNotice lp1 }
   pure (lp1, st)
@@ -407,7 +421,8 @@ onHit env lp hit = case hit of
           Just (r, a) | isJust (lpPress lp) -> pure lp { lpClaudeOpen = Nothing }
                       | otherwise ->
                           pure lp { lpClaudeOpen = Nothing, lpClaudeAt = now
-                                  , lpPress = Just (now + fromIntegral (max 0 (SM.shPressMs sh)) / 1000, r, a) }
+                                  , lpPress = Just ( now + fromIntegral (max 0 (SM.shPressMs sh)) / 1000
+                                                   , SM.shId sh, r, a ) }
           Nothing -> pure lp
   R.HitShowFolder rid -> do
     se <- substEnv env lp Nothing
@@ -428,14 +443,19 @@ onHit env lp hit = case hit of
         Right argv -> do
           started <- spawnPowerShell env False argv
           pure $ case started of
-            Right ph -> lp { lpRefresh = Just ph }
+            Right ch -> lp { lpRefresh = Just ch }
             Left why -> lp { lpNotice = Just why }
   where
     menu = evMenu env
 
 -- | Rules 5-8 and 21 Q3: pick a file when the row asks (cancel = no run), substitute, refuse or start.
 startAction :: Env -> Loop -> SM.Row -> SM.Action -> IO Loop
-startAction env lp r a
+startAction env lp r = startActionAs env lp (SM.rowId r) r
+
+-- | 'startAction' that names @lid@ in suite.log: rule 17a's "New here?" runs the claude row's action, shows on the
+-- claude row, and logs as start_here.
+startActionAs :: Env -> Loop -> Text -> SM.Row -> SM.Action -> IO Loop
+startActionAs env lp lid r a
   | Map.lookup rid (lpRuns lp) == Just R.RunRunning = pure lp          -- rule 8: disabled while it runs
   | otherwise = do
       picked <- case SM.acPick a of
@@ -464,27 +484,38 @@ startAction env lp r a
                   Right ph -> do
                     let minimise = SM.rowMinimise r
                     when minimise (showWindow (evHwnd env) swMinimize)
-                    putStrLn ("[SUITE] row=" ++ T.unpack rid ++ " started script=" ++ T.unpack (SM.acScript a))
+                    putStrLn ("[SUITE] row=" ++ T.unpack lid ++ via ++ " started script=" ++ T.unpack (SM.acScript a))
                     hFlush stdout
                     pure lp { lpRuns = Map.insert rid R.RunRunning (lpRuns lp)
-                            , lpProcs = Proc rid ph (T.unpack . winPath <$> outDir) minimise : lpProcs lp }
+                            , lpProcs = Proc rid lid ph (T.unpack . winPath <$> outDir) minimise : lpProcs lp }
   where
     rid = SM.rowId r
+    via = if lid == rid then "" else " (runs row " ++ T.unpack rid ++ ")"
     refuse why = do
-      putStrLn ("[SUITE] row=" ++ T.unpack rid ++ " refused: " ++ T.unpack why)
+      putStrLn ("[SUITE] row=" ++ T.unpack lid ++ via ++ " refused: " ++ T.unpack why)
       hFlush stdout
       pure lp { lpRuns = Map.insert rid (R.RunRefused why) (lpRuns lp) }
     unknown name = "Not started: ${" <> name <> "} has no value yet (press Refresh)."
 
 -- | Rule 5: @powershell.exe@ with the argv list, cwd @<suiteRoot>@; @console: true@ = its own visible console,
--- @false@ = no console at all.
-spawnPowerShell :: Env -> Bool -> [Text] -> IO (Either Text ProcessHandle)
-spawnPowerShell env console argv = do
-  started <- try (createProcess (proc "powershell.exe" (map T.unpack argv))
-    { cwd = Just (evRoot env), create_new_console = console, detach_console = not console })
-  pure $ case started :: Either IOException (Maybe Handle, Maybe Handle, Maybe Handle, ProcessHandle) of
-    Right (_, _, _, ph) -> Right ph
-    Left e -> Left ("Not started: " <> T.pack (show e))
+-- @false@ = a console with NO window (CREATE_NO_WINDOW, 'spawnNoWindow'): the script runs and nothing flashes.
+-- Never DETACHED: a detached powershell.exe exits 0 and runs nothing (the 12-15 button run on the real exe), which
+-- is how every console:false row, and Refresh, used to do nothing. suite-nowindow-selftest holds both facts.
+spawnPowerShell :: Env -> Bool -> [Text] -> IO (Either Text Child)
+spawnPowerShell env console argv
+  | console = do
+      started <- try (createProcess (proc "powershell.exe" args) { cwd = Just root, create_new_console = True })
+      pure $ case started :: Either IOException (Maybe Handle, Maybe Handle, Maybe Handle, ProcessHandle) of
+        Right (_, _, _, ph) -> Right (Visible ph)
+        Left e -> Left ("Not started: " <> T.pack (show e))
+  | otherwise = do
+      started <- try (spawnNoWindow (Just root) "powershell.exe" args)
+      pure $ case started :: Either IOException NoWindowProcess of
+        Right nw -> Right (NoWindow nw)
+        Left e -> Left ("Not started: " <> T.pack (show e))
+  where
+    root = evRoot env
+    args = map T.unpack argv
 
 swMinimize :: Int32
 swMinimize = 6
@@ -659,6 +690,41 @@ focusClaude cs = do
     _ <- c_SetForegroundWindow h
     pure ()
 
+-- | Closing the Suite (a normal close, after its window is gone): the docked terminal it started. An idle one closes
+-- itself; one still running Claude Code would be left as a window of its own, so ask: Yes closes it (the session
+-- ends), No (the default) keeps it open, and it closes when Claude Code ends. Both answers are logged.
+dockAtExit :: Env -> IO ()
+dockAtExit env = do
+  bytes <- SafeFile.readStrict (suiteDir env </> "dock.json")
+  live <- case bytes >>= SM.decodeDockFile of
+    Nothing -> pure Nothing
+    Just d -> do
+      started <- processStartUtc (SM.dfPid d)
+      pure $ if fmap (T.take 19) started == Just (T.take 19 (SM.dfStartedUtc d)) then Just d else Nothing
+  case (SM.dockOnExit live, live) of
+    (SM.DockAsk, Just d) -> do
+      let con = wordPtrToPtr (fromIntegral (SM.dfConsoleHwnd d))
+      isWin <- (/= 0) <$> c_IsWindow con
+      when isWin $ do
+        yes <- askYesNo "OpenSuite: Claude Code is still running"
+                 ("Claude Code is still running in the Suite's terminal.\n\n"
+                  ++ "Close the terminal too? The Claude Code session ends.\n\n"
+                  ++ "Yes: close it.\nNo: keep it open as its own window. It closes when Claude Code ends.")
+        if yes
+          then do
+            _ <- c_PostMessageW con 0x0010 0 0        -- WM_CLOSE: the console closes, with what runs in it
+            putStrLn "[SUITE] exit: docked terminal running Claude Code, closed (the person said yes)"
+          else putStrLn "[SUITE] exit: docked terminal running Claude Code, left open (the person said no)"
+        hFlush stdout
+    _ -> pure ()
+
+-- | A Yes/No question with no owner window (the Suite window is already gone), on top; No is the default.
+askYesNo :: String -> String -> IO Bool
+askYesNo caption body =
+  withCWString caption $ \c -> withCWString body $ \b ->
+    (== 6) <$> c_MessageBoxW nullPtr b c (0x04 .|. 0x20 .|. 0x100 .|. 0x10000 .|. 0x40000)
+    -- MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST; 6 = IDYES
+
 -- | The client area's top-left in screen pixels (rule 11 @${winRect}@).
 clientOrigin :: HWND -> IO (Int32, Int32)
 clientOrigin hwnd = allocaBytes 8 $ \pt -> do
@@ -666,6 +732,12 @@ clientOrigin hwnd = allocaBytes 8 $ \pt -> do
   pokeByteOff pt 4 (0 :: Int32)
   _ <- c_ClientToScreen hwnd pt
   (,) <$> peekByteOff pt 0 <*> peekByteOff pt 4
+
+foreign import ccall safe "MessageBoxW"
+  c_MessageBoxW :: Ptr () -> CWString -> CWString -> Word32 -> IO Int32
+
+foreign import ccall unsafe "PostMessageW"
+  c_PostMessageW :: HWND -> Word32 -> WordPtr -> IntPtr -> IO Int32
 
 foreign import ccall unsafe "OpenProcess"
   c_OpenProcess :: Word32 -> Int32 -> Word32 -> IO (Ptr ())

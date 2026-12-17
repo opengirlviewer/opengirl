@@ -51,8 +51,10 @@ import Viewer.ReplaySocketByteString (recv, sendAll)
 import Network.URI (parseURI, uriAuthority, uriRegName, uriPort, uriPath, uriQuery,
                     uriScheme)
 import qualified Data.Text as T
+import qualified Viewer.Release as Release  -- the User-Agent names the release ("OpenGirl/0.7.0"), never a hard-coded number
 
 import Audio.Engine (AudioEngine, isAudioShutdown)
+import Viewer.LaunchManifest (redactStreamUrl, redactUrlsIn)
 import Audio.Icy (IcyHeaders(..), icyHeadersFrom, newIcyDemux, icyFeed,
                   parseStreamTitle, icyWireEncode)
 
@@ -154,6 +156,16 @@ streamSpectrumRecomputeCount = fromIntegral <$> c_stream_spectrum_recompute_coun
 musicLog :: String -> IO ()
 musicLog s = hPutStrLn stderr s >> hFlush stderr
 
+-- | One stream response header for the worker log: a Location is an address (scheme +
+-- host only), a cookie or an auth header never prints its value, and any other value has
+-- the addresses inside it cut to scheme + host.
+headerForLog :: String -> String -> String
+headerForLog n v
+  | name == "location" = redactStreamUrl v
+  | name `elem` ["set-cookie", "cookie", "authorization", "www-authenticate"] = "<redacted>"
+  | otherwise = redactUrlsIn v
+  where name = map toLower (filter (/= ' ') n)
+
 -- | The volume the worker last asked the stream for. A sound created after that
 -- request (first connect) starts here, not at a hard-coded level, so a mute set
 -- before the sound exists is never audible.
@@ -211,7 +223,7 @@ startParcelStream engine url = do
     hFlush stdout
     return Nothing
   else do
-    musicLog $ "[MUSIC] Starting stream: " ++ url
+    musicLog $ "[MUSIC] Starting stream: " ++ redactStreamUrl url
     -- This fetch is raw TCP: there is no TLS in it. An https:// parcel URL is
     -- still attempted (the port falls back to 80, and hosts that serve both do
     -- answer there) but say so plainly rather than failing mysteriously.
@@ -243,7 +255,7 @@ startParcelStream engine url = do
 {-# INLINE stopParcelStream #-}
 stopParcelStream :: ParcelStream -> IO ()
 stopParcelStream ps = do
-  musicLog $ "[MUSIC] Stopping stream: " ++ psURL ps
+  musicLog $ "[MUSIC] Stopping stream: " ++ redactStreamUrl (psURL ps)
   hFlush stdout
   -- 1. Signal C-side to stop (makes data source callback output silence)
   c_stream_stop (psSource ps)
@@ -326,7 +338,7 @@ streamLoop engine src soundRef url stopFlag sockRef = do
       unless stopped' $ case result of
         Left e -> do
           rc <- atomicModifyIORef' reconnectCountRef (\k -> (k + 1, k + 1))
-          musicLog $ "[MUSIC] Stream error: " ++ show e ++ " reconnects=" ++ show rc
+          musicLog $ "[MUSIC] Stream error: " ++ redactUrlsIn (show e) ++ " reconnects=" ++ show rc
           hFlush stdout
           interruptibleDelay stopFlag 5000000
           loop
@@ -360,9 +372,9 @@ doRawStream engine src soundRef url stopFlag sockRef = followRedirects url 0 whe
     when (redirCount > maxRedirects) $
       error "[MUSIC] Too many redirects"
     case parseStreamURL currentUrl of
-      Nothing -> error $ "[MUSIC] Bad URL: " ++ currentUrl
+      Nothing -> error $ "[MUSIC] Bad URL: " ++ redactStreamUrl currentUrl
       Just (host, port, path) -> do
-        musicLog $ "[MUSIC] Connecting to " ++ host ++ ":" ++ port ++ path
+        musicLog $ "[MUSIC] Connecting to " ++ host ++ ":" ++ port   -- never the path: it can carry a token
         hFlush stdout
         let hints = defaultHints { addrSocketType = Stream }
         addrs <- getAddrInfo (Just hints) (Just host) (Just port)
@@ -383,7 +395,7 @@ doRawStream engine src soundRef url stopFlag sockRef = followRedirects url 0 whe
               -- source at all on the many stations that publish no stats page.
               let reqBS = BS8.pack $ "GET " ++ path ++ " HTTP/1.0\r\n"
                        ++ "Host: " ++ host ++ "\r\n"
-                       ++ "User-Agent: opengirlH/0.2 (Haskell)\r\n"
+                       ++ "User-Agent: OpenGirl/" ++ T.unpack Release.releaseVersionPrefix ++ " (Haskell)\r\n"
                        ++ "Icy-MetaData: 1\r\n"
                        ++ "Accept: */*\r\n"
                        ++ "Connection: close\r\n"
@@ -400,7 +412,7 @@ doRawStream engine src soundRef url stopFlag sockRef = followRedirects url 0 whe
                                  else "http://" ++ host ++
                                       (if port /= "80" then ":" ++ port else "")
                                       ++ loc
-                    musicLog $ "[MUSIC] Redirect -> " ++ newUrl
+                    musicLog $ "[MUSIC] Redirect -> " ++ redactStreamUrl newUrl
                     hFlush stdout
                     followRedirects newUrl (redirCount + 1)
                 else if statusCode == 200 || statusCode == 0 {- ICY -}
@@ -500,7 +512,7 @@ readHeaders sock = go BS.empty where
                          | l <- drop 1 hdrLines
                          , not (BS.null (BS8.strip l)) ]
             musicLog $ "[MUSIC] Response: " ++ statusLine
-            mapM_ (\(n,v) -> musicLog $ "[MUSIC]   " ++ n ++ ": " ++ v) parsed
+            mapM_ (\(n,v) -> musicLog $ "[MUSIC]   " ++ n ++ ": " ++ headerForLog n v) parsed
             hFlush stdout
             return (code, parsed, body)
         | otherwise -> do

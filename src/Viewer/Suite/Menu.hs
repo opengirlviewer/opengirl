@@ -20,12 +20,13 @@ module Viewer.Suite.Menu
   , Settings, decodeSettings, encodeSettings
   , settingsToggle, settingsSetToggle, settingsTheme, settingsSetTheme
   , ClaudeSession (..), decodeClaudeSession
+  , DockFile (..), decodeDockFile, DockOnExit (..), dockOnExit
     -- * Row rules (2d, 3, 3b) and placement (rule 21 Q2)
   , RowView (..), rowView, greyedTextFor, rowShown
   , Placement (..), rowPlacement, cardSecondRows
     -- * Running (rules 5, 6, 7, 9, 11, 17a)
   , SubstEnv (..), substitute, substituteAll
-  , scriptArgv, optionArgs, exitMeaning, startHereAction
+  , scriptArgv, optionArgs, exitMeaning, quietExit, startHereAction
     -- * Theme (rule 16) and layout (rules 10, 18)
   , themeEngineIndex, reserveBottomPx, reservedRect
   , rowIcon
@@ -40,7 +41,7 @@ import Data.Char (isDigit, toLower)
 import Data.Foldable (toList)
 import Data.List (find)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe, isJust, mapMaybe)
+import Data.Maybe (fromMaybe, isJust, isNothing, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 
@@ -66,7 +67,9 @@ data ThemeOption = ThemeOption { toId :: !Text, toLabel :: !Text } deriving (Eq,
 
 data StartHere = StartHere
   { shLabel :: !Text, shLine :: !Text, shPresses :: !Text, shCommand :: !Text, shPressMs :: !Int
-  , shClipboard :: !Text, shToast :: !Text }
+  , shClipboard :: !Text, shToast :: !Text
+  , shId :: !Text   -- its own id (default start_here): what suite.log names when it runs the @presses@ row
+  }
   deriving (Eq, Show)
 
 -- | Rule 21 Q1: one picture per theme id (paths relative to the suite root) and the caption.
@@ -194,7 +197,8 @@ decodeMenu bs = case decodeObject bs of
       pure StartHere
         { shLabel = label, shLine = fromMaybe "" (fText s "line"), shPresses = presses, shCommand = command
         , shPressMs = maybe 180 fromIntegral (fInt s "press_ms")
-        , shClipboard = fromMaybe "" (fText open "clipboard"), shToast = fromMaybe "" (fText open "toast") }
+        , shClipboard = fromMaybe "" (fText open "clipboard"), shToast = fromMaybe "" (fText open "toast")
+        , shId = fromMaybe "start_here" (fText s "id") }
     persona p = Persona
       { psArt = maybe [] textPairs (fObj p "art")
       , psCaptionLines = fTexts p "caption_lines"
@@ -326,6 +330,35 @@ decodeClaudeSession bs = do
     , csConsoleHwnd = fromMaybe 0 (fInt o "console_hwnd"), csTopHwnd = fromMaybe 0 (fInt o "top_hwnd")
     , csCommand = fromMaybe "" (fText o "command") }
 {-# INLINE decodeClaudeSession #-}
+
+-- | @.suite/dock.json@, written by tools/dock_terminal.ps1 (the docked terminal in the bottom strip). Live is decided
+-- in IO, as for 'ClaudeSession' (pid alive AND its start second == 'dfStartedUtc'). @claude_running@ is true while
+-- Claude Code runs in that terminal; a file without it reads as idle.
+data DockFile = DockFile
+  { dfPid :: !Int, dfStartedUtc :: !Text, dfConsoleHwnd :: !Integer, dfClaudeRunning :: !Bool }
+  deriving (Eq, Show)
+
+decodeDockFile :: BS.ByteString -> Maybe DockFile
+decodeDockFile bs = do
+  o <- decodeObject bs
+  pid <- fInt o "pid"
+  started <- fText o "started_utc"
+  pure DockFile
+    { dfPid = fromIntegral pid, dfStartedUtc = started, dfConsoleHwnd = fromMaybe 0 (fInt o "console_hwnd")
+    , dfClaudeRunning = fromMaybe False (fBool o "claude_running") }
+{-# INLINE decodeDockFile #-}
+
+-- | What closing the Suite does with its docked terminal. An idle terminal closes itself when the Suite window goes;
+-- one running Claude Code would stay as a window of its own, so the Suite asks first ('DockAsk'): close it (the
+-- session ends) or keep it open.
+data DockOnExit = DockLeaveAlone | DockAsk
+  deriving (Eq, Show)
+
+-- | The argument is the dock file only if its terminal is live (checked by the caller).
+dockOnExit :: Maybe DockFile -> DockOnExit
+dockOnExit (Just d) | dfClaudeRunning d && dfConsoleHwnd d /= 0 = DockAsk
+dockOnExit _ = DockLeaveAlone
+{-# INLINE dockOnExit #-}
 
 ------------------------------------------------------------------------------------------------------------
 -- Row rules
@@ -461,6 +494,13 @@ optionArgs a ticks = acArgs a ++ concat [ roArgs o | (o, True) <- zip (acOptions
 exitMeaning :: Row -> Int -> Text
 exitMeaning r code = fromMaybe ("exit " <> T.pack (show code)) (lookup code (rowExitCodes r))
 {-# INLINE exitMeaning #-}
+
+-- | Rule 9: a finished run shows nothing when it exited 0, its row names no meaning for 0 and has no output folder.
+-- So a row may name only its failures (the Claude Code rows name 3 = not found, restart the Suite) and stay quiet
+-- on a clean exit, while a non-zero exit always shows (its meaning, else "exit N").
+quietExit :: Maybe Row -> Int -> Bool
+quietExit row code = code == 0 && maybe True (\r -> isNothing (lookup 0 (rowExitCodes r)) && isNothing (rowOutputDir r)) row
+{-# INLINE quietExit #-}
 
 -- | Rule 17 (a): the row named by @presses@, if live, runs its action (rule 2d's installer included) with
 -- @-Command <command>@ appended. A greyed row = nothing to run.

@@ -23,3 +23,7 @@ import-selftest | ^IMPORT SELFTEST: PASS$
 #   BS.readFile / listDirectory on fixtures) + G5 (pipe read held 2500 ms: SAFE import GC wait 7.8 ms, UNSAFE NEG 2213.4 ms).
 #   Its NEG is planted inside every run (a NEG that does not hold = FAIL): no NEG arg.
 safe-read-selftest | ^safe-read-selftest: PASS \(16 checks\)$
+# proof: the QC of the enrolling commit (AFTER_WED row 42, branch devtools-betagate-registry-r1): rc 0, the PASS line below,
+#   and before it one "PINGUARD PASS G<n> ..." line per gate G1-G5. No network, no engine, < 1 s. Its NEG checks (G3, G5,
+#   P2, HP3 ...) are planted inside every run (a NEG that does not hold = FAIL): no NEG arg.
+beta-gate-selftest | ^BETA-GATE SELFTEST PASS \([0-9]+ checks\)$

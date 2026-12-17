@@ -16,6 +16,7 @@
 #include "thread_ledger.h" /* [r8 DIAG] ThreadLedger_ThisThreadRole */
 
 #include "fidelity_raster.h"
+#include "gpu_forensics.h"   /* [OQWIT] the builder queue's GPU-side submit witness */
 
 #include <windows.h>
 
@@ -448,6 +449,7 @@ struct Slot {
     int pixNSets = 0;
     VkDeviceSize pixAsk[kPixBufs] = {};   /* [L2] this slot's current pix job: per buffer, the largest size it asked for */
     bool inFlight = false;   /* a submission whose fence has not been waited (this slot's thread only; close after the join) */
+    uint32_t oqSeq = 0;      /* [OQWIT 2026-12-15] this slot's GPU-side witness seq (begin -> submitWait); 0 = not marked */
     uint32_t trimSeen = 0;   /* [fix #2 B3] the Service::trimSeq this slot last honoured (this slot's thread only) */
     double cpuMs = 0;        /* under totMu: this slot thread's own CPU time */
     /* [PIXUNION, from Duet item 38] what note_device_lost prints: written by this slot's thread around each submission, read by
@@ -652,6 +654,9 @@ struct Service {
         LG_VK(vkResetCommandBuffer(s.cb, 0));
         VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO }; bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         LG_VK(vkBeginCommandBuffer(s.cb, &bi));
+        /* [OQWIT] BEGIN mark, lane = this slot. Only on the engine's device: the selftest's own device never marks. */
+        const int si = static_cast<int>(&s - slots);
+        s.oqSeq = gpufx::oqwitBegin(dev, s.cb, gpufx::kOqBuilder0 + static_cast<uint32_t>(si), "builder slot", si);
         if (s.qp) vkCmdResetQueryPool(s.cb, s.qp, 0, 2);
     }
     static void barrier(Slot& s, VkPipelineStageFlags src, VkAccessFlags srcA, VkPipelineStageFlags dst, VkAccessFlags dstA) {
@@ -668,6 +673,7 @@ struct Service {
      * waited on the slot's own fence outside any lock. gpuMs = the
      * timestamps' span (-1 without timestamps); wallMs = submit -> fence. */
     void submitWait(Slot& s, double& gpuMs, double& wallMs, int cls, uint32_t items) {
+        gpufx::oqwitEnd(s.cb, gpufx::kOqBuilder0 + static_cast<uint32_t>(&s - slots), s.oqSeq);   /* [OQWIT] END: last command */
         LG_VK(vkEndCommandBuffer(s.cb));
         LG_VK(vkResetFences(dev, 1, &s.fence));
         VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO }; si.commandBufferCount = 1; si.pCommandBuffers = &s.cb;
@@ -693,6 +699,8 @@ struct Service {
             LG_VK(vkQueueSubmit(q, 1, &si, s.fence));
             if (tr) subMs = msSince(t0) - lockMs;
         }
+        gpufx::oqwitSubmitted(gpufx::kOqBuilder0 + static_cast<uint32_t>(&s - slots), s.oqSeq);   /* [OQWIT] host stamp */
+        s.oqSeq = 0;
         s.inFlight = true;
         LG_VK(vkWaitForFences(dev, 1, &s.fence, VK_TRUE, UINT64_MAX));
         s.inFlight = false;

@@ -1,0 +1,12 @@
+{
+  "repo": "https://github.com/opengirlviewer/opengirl.git",
+  "tag": "v0.7.1-alpha",
+  "sha": "7002c43c631f3488b329bbe9ac1da849f54e943a",
+  "release_base": "https://github.com/opengirlviewer/releases/releases/download/v0.7.1-alpha",
+  "assets": {
+    "opengirl-runtime-v0.7.1-alpha.zip": "5e424f4d986d7d9bc06d298c10cfc7bf3592a24744d57b8b4fbce28b8d5ffd38"
+  },
+  "features": {
+    "record_supported": false
+  }
+}

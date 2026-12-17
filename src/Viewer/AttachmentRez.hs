@@ -25,6 +25,7 @@ import LLCommon.UUID (LLUUID, uuidToString, nullUUID, isNull)
 import LLCommon.LLSD (LLSD(..), asInteger, asString, asUUID)
 import LLCommon.LLSDSerialize (deserialize)
 import Viewer.UdpCircuit (UdpConfig, sendRezMultipleAttachments)
+import Viewer.LaunchManifest (maskFolderId)
 -- httpLbsCaptured (2026-08-01): both attachment-inventory caps POSTs were
 -- outside the capture wrapper — the replayed self-avatar "loses her clothes"
 -- because FetchInventoryDescendents2/FetchInventory2 had no canned responses.
@@ -57,7 +58,7 @@ rezAttachmentsFromCOF mgr caps cofFolderId agentId udpCfg = do
   case fetchDescUrl of
     Nothing -> putStrLn "[Attach] No FetchInventoryDescendents2 capability - cannot rez attachments"
     Just descUrl -> do
-      putStrLn $ "[Attach] Fetching COF contents: " ++ uuidToString cofFolderId
+      putStrLn $ "[Attach] Fetching COF contents: " ++ maskFolderId (uuidToString cofFolderId)
       hFlush stdout
       cofItems <- fetchCOFContents mgr descUrl cofFolderId agentId
       putStrLn $ "[Attach] COF has " ++ show (length cofItems) ++ " items"

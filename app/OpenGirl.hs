@@ -4069,7 +4069,7 @@ mainBody = do
               , lcStart     = startLoc
               , lcLoginURI  = "https://login.agni.lindenlab.com/cgi-bin/login.cgi"
               , lcChannel   = "OpenGirl"
-                -- [RELEASE] TPV-FIX item 7: the same 0.5.0.<n> the login screen and About show.
+                -- [RELEASE] TPV-FIX item 7: the same release version (Release.releaseVersion) the login screen and About show.
               , lcVersion   = T.unpack (Release.releaseVersion BuildStamp.commitCount)
                 -- Empty unless the person clicked Agree in the chooser for
                 -- this retry (honoured only beside the handoff marker).
@@ -4245,7 +4245,7 @@ mainBody = do
                     (Just _, _) -> putStrLn "[LOGIN-MFA] trusted value received; no saved profile to keep it on"
                     (Nothing, _) -> pure ()
                   saveCircuitState sc'
-                  putStrLn $ "  Agent ID:   " ++ uuidToString (scAgentId sc')
+                  putStrLn $ "  Agent ID:   " ++ maskAvatarId (uuidToString (scAgentId sc'))
                   putStrLn $ "  Sim:        " ++ scSimIP sc' ++ ":" ++ show (scSimPort sc')
                   let (lx, ly, lz) = scLookAt sc'
                   putStrLn $ "  LookAt:     (" ++ show lx ++ ", " ++ show ly ++ ", " ++ show lz ++ ")"
@@ -11609,12 +11609,12 @@ mainBody = do
                                 , camPanX   = 0, camPanY = 0, camPanZ = 0
                                 }
                               putStrLn $ "[FOCUS-CYCLE] " ++ show (newIdx + 1) ++ "/" ++ show len
-                                      ++ " " ++ uuidToString targetUuid
+                                      ++ " " ++ maskAvatarId (uuidToString targetUuid)
                                       ++ " @ " ++ show engPos
                               hFlush stdout
                             Nothing ->
                               putStrLn $ "[FOCUS-CYCLE] " ++ show (newIdx + 1) ++ "/" ++ show len
-                                      ++ " " ++ uuidToString targetUuid
+                                      ++ " " ++ maskAvatarId (uuidToString targetUuid)
                                       ++ " NOT IN SCENE — try PageDown again or wait for asset"
 
                       -- settleNow is computed AFTER the draw loop (needs skinnedDrawCount).
@@ -19649,7 +19649,7 @@ mainBody = do
                       when (frameCount == 200) $ do
                         putStrLn "[ANIM-DIAG] === Frame 200 diagnostic ==="
                         let myId = ucAgentId udpCfg
-                        putStrLn $ "[ANIM-DIAG] myId=" ++ uuidToString myId
+                        putStrLn $ "[ANIM-DIAG] myId=" ++ maskAvatarId (uuidToString myId)
                         animSt <- readIORef avatarAnimStateRef
                         putStrLn $ animStateKeysLine (map uuidToString (Map.keys animSt))
                         case Map.lookup myId animSt of
@@ -26215,12 +26215,16 @@ mainBody = do
                                  sky = case skyPreset of
                                          -- y 0.05 -> 0.02 (yeuph 2026-07-05 "one sun closer to the
                                          -- horizon"): elev 4.5deg -> 1.8deg, disc's lower limb at the water.
-                                         1 -> baseSky { spSunDirection = ( 0.55, 0.02,  0.32) }  -- Sunrise: at the water, east
-                                         3 -> baseSky { spSunDirection = (-0.55, 0.02, -0.32) }  -- Sunset: at the water, west
+                                         -- [SUNFRAME presets, lane-HPSCENE 2026-12-14, Envy GO] these were tuned
+                                         -- by eye while the sun was drawn in the old (x,z,-y) frame; each vector
+                                         -- is now (old z, old y, -old x) so the same compass azimuth is drawn in
+                                         -- the scene/camera frame: Sunrise az 120, Sunset az 300, moon az 305.
+                                         1 -> baseSky { spSunDirection = ( 0.32, 0.02, -0.55) }  -- Sunrise: at the water, ESE
+                                         3 -> baseSky { spSunDirection = (-0.32, 0.02,  0.55) }  -- Sunset: at the water, WNW
                                          -- Midnight sun placed so the MOON (=-sun) sits BIG and
                                          -- LOW-ish (~26 deg) where people look (yeuph 2026-07-05),
                                          -- not at the zenith.
-                                         4 -> baseSky { spSunDirection = ( 0.50,-0.30,  0.35) }  -- Midnight: moon low WSW
+                                         4 -> baseSky { spSunDirection = ( 0.35,-0.30, -0.50) }  -- Midnight: moon low NW (az 305)
                                          _ -> baseSky
                                  (sx, sy, sz)    = spSunDirection sky
                                  (slR, slG, slB) = spSunlightColor sky
@@ -26238,11 +26242,14 @@ mainBody = do
                              -- harness actually renders. y 0.1 -> 0.015 (normalized elev
                              -- ~11.3deg -> ~1.7deg): yeuph's "one sun closer to the horizon",
                              -- disc's lower limb at the water.
+                             -- [SUNFRAME presets 2026-12-14] same intent-preserving (z, y, -x) remap
+                             -- as the EEP presets above: Sunrise az 127, Midday az 180 el 79,
+                             -- Sunset az 307, moon az 305.
                              (tx, ty, tz) <- case skyPreset of
-                               1 -> pure (0.4, 0.015, 0.3)   -- Sunrise: at the water, east
-                               2 -> pure (0.0, 1.0, 0.2)     -- Midday: high noon
-                               3 -> pure (-0.4, 0.015, -0.3) -- Sunset: at the water, west
-                               4 -> pure (0.5, -0.3, 0.35)   -- Midnight: moon (=-sun) big + low (~26 deg)
+                               1 -> pure (0.3, 0.015, -0.4)  -- Sunrise: at the water, ESE
+                               2 -> pure (0.2, 1.0, 0.0)     -- Midday: high noon
+                               3 -> pure (-0.3, 0.015, 0.4)  -- Sunset: at the water, WNW
+                               4 -> pure (0.35, -0.3, -0.5)  -- Midnight: moon (=-sun) big + low (~26 deg)
                                _ -> readIORef sunDirTargetRef  -- Auto: server-driven
                              oldSky <- readIORef skyParamsRef
                              let (cx, cy, cz) = spSunDirection oldSky

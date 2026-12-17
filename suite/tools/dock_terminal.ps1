@@ -22,8 +22,11 @@
 #       no Claude Code running here  -> tools\claude_launch.ps1 starts it in this console (reply "started")
 #       Claude Code running here     -> "/<command>" + Enter is typed into the session (reply "typed"); an empty
 #                                       command only brings the terminal forward (reply "focused")
-#   - .suite\dock.json = {pid, started_utc, pipe, console_hwnd}, written (tmp + rename) at start and removed at exit.
-#     A file left by a crash is harmless: it is trusted only while <pid> is alive AND started at <started_utc>.
+#   - .suite\dock.json = {pid, started_utc, pipe, console_hwnd, claude_running}, written (tmp + rename) at start and
+#     each time Claude Code starts or ends here, and removed at exit. A file left by a crash is harmless: it is trusted
+#     only while <pid> is alive AND started at <started_utc>.
+#   - Closing the Suite while Claude Code runs here: the Suite asks whether to close this terminal too (the session
+#     ends) or keep it open as its own window (the default; it closes when Claude Code ends).
 #
 # MODES
 #   (none)   client: with -Run, send the request to the live terminal, or start one that runs it at once; without
@@ -210,9 +213,17 @@ $shared = [hashtable]::Synchronized(@{ exit = $false; running = $false; docked =
                                         queue = [Collections.Queue]::Synchronized((New-Object Collections.Queue)) })
 if ($Run) { $shared.running = $true; $shared.queue.Enqueue(@{ command = $Command; rc = $RemoteControl }) }
 
-$j = [ordered]@{ pid = $PID; started_utc = (Get-StartUtc $PID); pipe = $pipe; console_hwnd = $con.ToInt64() }
-[IO.File]::WriteAllText($dockFile + '.tmp', ($j | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding($false)))
-Move-Item -Force -LiteralPath ($dockFile + '.tmp') -Destination $dockFile
+$myStart = Get-StartUtc $PID
+# claude_running: true while Claude Code runs here. The Suite reads it when it closes: an idle terminal closes by
+# itself, a busy one would stay, so the Suite asks the person whether to close it.
+function Write-DockFile([bool]$claudeRunning) {
+  try {
+    $j = [ordered]@{ pid = $PID; started_utc = $myStart; pipe = $pipe; console_hwnd = $con.ToInt64(); claude_running = $claudeRunning }
+    [IO.File]::WriteAllText($dockFile + '.tmp', ($j | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding($false)))
+    Move-Item -Force -LiteralPath ($dockFile + '.tmp') -Destination $dockFile
+  } catch { Write-SuiteLog ('terminal: dock.json not written: ' + $_.Exception.Message) }
+}
+Write-DockFile $false
 Write-SuiteLog ('terminal: up, pid ' + $PID + ', pipe ' + $pipe + ', dockable=' + $dockable)
 
 # Keeps the console over the menu's strip. Its own thread: the main one is busy while Claude Code runs.
@@ -344,8 +355,10 @@ try {
               '-RemoteControl', [string]$req.rc, '-Docked')
     if ($req.command) { $argv += @('-Command', [string]$req.command) }
     $rc = -1
+    Write-DockFile $true
     try { & $ps @argv; $rc = $LASTEXITCODE } catch { Write-Host ('Not started: ' + $_.Exception.Message) }
     $shared.running = $false
+    Write-DockFile $false
     Write-SuiteLog ('terminal: claude_launch command="' + $req.command + '" exit=' + $rc)
     Write-Host ''
     Write-Host ('Claude Code ended (exit ' + $rc + ').')

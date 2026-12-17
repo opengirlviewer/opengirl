@@ -14,6 +14,7 @@
 #include <mutex>
 
 #include "diag_waits.h"   // [GI2 r8 DIAG, throwaway] blocking-call trace (OPENGIRL_LADDER_GPU_TRACE=1)
+#include "gpu_forensics.h"   // [OQWIT] out-of-frame submit witness
 
 namespace {
 
@@ -306,6 +307,7 @@ bool GpuDecimateSystem::decimateRemapExplicit(const SkinnedPBRVertex* verts, uin
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     if (vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) { _weldDead = true; return false; }
+    const uint32_t oqSeq = gpufx::oqwitBegin(_ctx->device, cmd, gpufx::kOqWeld, "weld", static_cast<int>(vertCount));   // [OQWIT] line = vertCount
 
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, _pipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, _pipelineLayout,
@@ -342,6 +344,7 @@ bool GpuDecimateSystem::decimateRemapExplicit(const SkinnedPBRVertex* verts, uin
      * DO NOT replace this with endSingleTimeCommands(): that helper calls vkQueueWaitIdle, which waits
      * for EVERY submission on the graphics queue — including the render thread's in-flight frames — and
      * that is exactly the render-thread interference this path was rewritten to remove. */
+    gpufx::oqwitEnd(cmd, gpufx::kOqWeld, oqSeq);   // [OQWIT] END: the last command
     if (vkEndCommandBuffer(cmd) != VK_SUCCESS) { _weldDead = true; return false; }   /* [fix #2 B6] */
     VkSubmitInfo si = {};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -350,6 +353,7 @@ bool GpuDecimateSystem::decimateRemapExplicit(const SkinnedPBRVertex* verts, uin
 
     VkResult sr = VK_SUCCESS;
     _ctx->withQueue([&] { sr = vkQueueSubmit(_ctx->graphicsQueue, 1, &si, _weldFence); });
+    if (sr == VK_SUCCESS) gpufx::oqwitSubmitted(gpufx::kOqWeld, oqSeq);   // [OQWIT] host stamp
     if (sr != VK_SUCCESS) {
         if (sr == VK_ERROR_DEVICE_LOST) _ctx->deviceLostSeen.store(true, std::memory_order_release);
         _weldDead = (sr == VK_ERROR_DEVICE_LOST);

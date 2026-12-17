@@ -96,7 +96,9 @@ async def suite_replay(capture: str, frame_target: int = 0, pause_at_eof: bool =
 
     Args:
         capture: A capture file name from suite_list_captures (or a full path to a .nrpcap file).
-        frame_target: If above 0, deterministic time and this frame target: the same frame on every run.
+        frame_target: If above 0, deterministic time: plays frame by frame instead of by the clock and stops at
+            this frame, so runs are comparable. Frames are not byte-identical between runs; compare against
+            two runs of the same build first.
         pause_at_eof: Hold the last frame until the timeout (it then still counts as reaching the end).
         timeout_sec: Hard limit in seconds (30 to 86400); the whole viewer process tree is killed at the limit.
     """

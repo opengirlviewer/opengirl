@@ -16,8 +16,7 @@ Contents:
 3. [Engine build](#3-engine-build)
 4. [Viewer build](#4-viewer-build)
 5. [Runtime DLLs](#5-runtime-dlls)
-6. [The clean-room commit hook](#6-the-clean-room-commit-hook)
-7. [The test gate (`qc_local.ps1`)](#7-the-test-gate-qc_localps1)
+6. [The test gate (`qc_local.ps1`)](#6-the-test-gate-qc_localps1)
 
 If your problem is not here, open an issue with the problem form and paste the message you got.
 
@@ -29,7 +28,7 @@ If your problem is not here, open an issue with the problem form and paste the m
 ERROR: Clang not found at {path} (set OPENGIRL_CLANGXX to GHC's mingw clang++.exe)
 ```
 
-Printed by: `build_engine.sh` line 143.
+Printed by: `build_engine.sh` line 144.
 
 Cause: the engine is compiled with the clang that ships inside GHC 9.12.2. The script looks for it at
 `C:/ghcup/ghc/9.12.2/mingw/bin/clang++.exe`. You see this when GHC 9.12.2 is not installed, when a different GHC
@@ -49,13 +48,13 @@ Fix:
 Install the toolchain first (see AGENTS.md in your OpenGirl checkout).
 ```
 
-Printed by: `suite/suite_menu.json` line 362.
+Printed by: `suite/suite_menu.json` line 367.
 
 ```text
 [run-tests] Nothing to run: no OpenGirl checkout with its toolchain, and no prebuilt tests in qc\. See AGENTS.md.
 ```
 
-Printed by: `suite/tools/run_tests.ps1` line 42.
+Printed by: `suite/tools/run_tests.ps1` line 44.
 
 Cause: OpenSuite counts the toolchain as ready only when `ghc --numeric-version` prints exactly `9.12.2`
 and `cabal` is on `PATH`. Another GHC version, or no `ghc` on `PATH` at all, greys out the test button.
@@ -73,7 +72,7 @@ Fix:
 [qc-local] FAIL: cabal is not on PATH
 ```
 
-Printed by: `tools/qc_local.ps1` line 168.
+Printed by: `tools/qc_local.ps1` line 169.
 
 Cause: the test gate runs `cabal` and cannot find it. This is usually a terminal that was open before GHCup was
 installed.
@@ -103,7 +102,7 @@ Fix:
 ERROR: Ninja not found at {path} (set OPENGIRL_NINJA, or put ninja on PATH)
 ```
 
-Printed by: `build_engine.sh` line 148.
+Printed by: `build_engine.sh` line 149.
 
 Cause: the engine build uses Ninja. The script looks at `C:/tools/ninja.exe` first and then on `PATH`.
 
@@ -119,7 +118,7 @@ Fix:
 ERROR: cmake not found on PATH
 ```
 
-Printed by: `build_engine.sh` line 153.
+Printed by: `build_engine.sh` line 154.
 
 Cause: CMake is not installed, or its `bin` folder is not on `PATH` in the Git Bash window you build from.
 
@@ -190,7 +189,7 @@ Fix:
 WARNING: DLL is smaller than expected (<1.5MB). This may be an MSVC build.
 ```
 
-Printed by: `build_engine.sh` line 115.
+Printed by: `build_engine.sh` line 116.
 
 Cause: the engine was compiled by an MSVC-style compiler (MSVC, or a clang that targets MSVC). That DLL has the
 wrong ABI for the viewer and fails at run time, even though the build said it succeeded.
@@ -207,7 +206,7 @@ Fix:
 Note: dist-newstyle build dir not found (run cabal build first)
 ```
 
-Printed by: `build_engine.sh` line 126.
+Printed by: `build_engine.sh` line 127.
 
 Cause: the script also copies the new engine DLL beside the viewer exe, at a path that assumes GHC 9.12.2. You see
 this note when you have not built the viewer yet, or when cabal built it with another GHC version.
@@ -371,13 +370,13 @@ The test gate names the same problem in the first line of `qc_summary.txt`:
 DLL-NOT-FOUND (0xC0000135: the exe never started; a runtime DLL is missing, not a test result)
 ```
 
-Printed by: `tools/qc_local.ps1` line 99.
+Printed by: `tools/qc_local.ps1` line 100.
 
 ```text
 [qc-local] WARNING: libgcc_s_seh-1.dll not found (set OPENGIRL_LIBGCC); openjp2.dll may fail to load (exit 0xC0000135)
 ```
 
-Printed by: `tools/qc_local.ps1` line 222.
+Printed by: `tools/qc_local.ps1` line 231.
 
 Cause: one of the runtime DLLs is not in the repo root, so it is not copied beside the exe. `openjp2.dll` also needs
 `libgcc_s_seh-1.dll`.
@@ -389,69 +388,7 @@ Fix:
    (`C:\Program Files\Git\mingw64\bin`), or wherever `OPENGIRL_LIBGCC` points.
 3. Start the viewer with `run.bat`, which copies the DLLs beside the exe on every launch.
 
-## 6. The clean-room commit hook
-
-The clean-room hook is optional: it runs only in a clone where someone ran `tools\install_cleanroom_hook.ps1`. It
-checks the lines a commit adds, and the commit message, for names that only appear in another viewer's source code.
-
-### The hook refuses a commit
-
-```text
- CLEAN-ROOM CHECK FAILED - LL/Firestorm source material found
-```
-
-Printed by: `tools/cleanroom_check.ps1` line 267.
-
-Cause: an added line or the commit message matches one of the patterns at the top of `tools/cleanroom_check.ps1`. The
-hits are listed just below the banner. Besides symbol and file names from another viewer, one pattern is the full
-English name of the LGPL licence, so a licence header that spells the name out is refused too.
-
-Fix:
-
-1. Rewrite the line in your own words, or describe what you measured instead of how another program works inside.
-2. For a licence note, write the short name `LGPL-2.1` instead of the licence's full name.
-3. If the hit really is fine (for example a document that quotes a licence), add a line
-   `CLEANROOM-OK: <why>` to the commit message. The hits are still printed and kept with the commit, so say why.
-
-### The hook cannot find the checker
-
-```text
-cleanroom hook: no tools/cleanroom_check.ps1 in '{repo}' - REFUSING an unchecked commit.
-```
-
-Printed by: `.githooks/commit-msg` line 19.
-
-Cause: you are committing on a branch that is older than the checker, so `tools/cleanroom_check.ps1` is not in the
-working tree.
-
-Fix: rebase your branch onto the current `master`, or add `CLEANROOM-OK: <why>` to the commit message.
-
-### The hook fails on Linux or macOS
-
-This message comes from the shell, not from our scripts. Our line that causes it: `.githooks/commit-msg` line 23:
-`exec powershell -NoProfile -ExecutionPolicy Bypass -File "$chk" -MessageFile "$1"`.
-
-Cause: the hook runs Windows PowerShell under the name `powershell`. Outside Windows that command usually does not
-exist, so the shell says it is not found and the commit is refused.
-
-Fix: the hook is optional. On that machine, turn it off with `git config --unset core.hooksPath` (or delete the
-`commit-msg` file the installer copied into `.git/hooks`), and run `tools\cleanroom_check.ps1` on Windows before you
-open a pull request.
-
-### The installer will not replace an existing hook
-
-```text
-REFUSING: {hook} already exists. Inspect it and merge by hand, or pass -Force.
-```
-
-Printed by: `tools/install_cleanroom_hook.ps1` line 43.
-
-Cause: your clone already has a `commit-msg` hook, and the installer never overwrites one silently.
-
-Fix: look at the existing hook. If you do not need it, run the installer again with `-Force`; otherwise add the
-clean-room call from `.githooks/commit-msg` to your hook by hand.
-
-## 7. The test gate (`qc_local.ps1`)
+## 6. The test gate (`qc_local.ps1`)
 
 `tools\qc_local.ps1` builds and runs the QuickCheck suite and the source gate. The first line of
 `dist-newstyle\qc-local\qc_summary.txt` is the verdict: `PASS`, `FAIL` or `INCOMPLETE`. Its exit codes: 0 PASS,
@@ -463,7 +400,7 @@ clean-room call from `.githooks/commit-msg` to your hook by hand.
 [qc-local] FAIL: missing {path} (build and deploy the engine: ./build_engine.sh)
 ```
 
-Printed by: `tools/qc_local.ps1` line 173.
+Printed by: `tools/qc_local.ps1` line 174.
 
 Cause: the test suites link the engine. The gate needs `sl-engine-dll.dll` and `openjp2.dll` in the repo root and
 `engine\build-oa1-channel\libsl-engine-dll.dll.a`.
@@ -480,7 +417,7 @@ Fix:
 [qc-local] WARNING: sl-engine-dll.dll is newer than engine\build-oa1-channel\libsl-engine-dll.dll.a; if they do not match, run ./build_engine.sh --copy
 ```
 
-Printed by: `tools/qc_local.ps1` line 176.
+Printed by: `tools/qc_local.ps1` line 177.
 
 Cause: the DLL in the repo root was replaced after the import library was copied, so the two may come from different
 builds.
@@ -493,7 +430,7 @@ Fix: run `./build_engine.sh --copy` from Git Bash (it copies both from the last 
 [qc-local] FAIL: the properties suite did not build
 ```
 
-Printed by: `tools/qc_local.ps1` line 196.
+Printed by: `tools/qc_local.ps1` line 205.
 
 Cause: a compile error in the code or tests, or a toolchain problem from section 1.
 
@@ -506,7 +443,7 @@ the first `error:`. If it is a dependency or toolchain message, check sections 1
 [qc-local] REFUSED: bench lock held: {lock file} : {holder}
 ```
 
-Printed by: `tools/qc_local.ps1` line 135.
+Printed by: `tools/qc_local.ps1` line 136.
 
 Cause: a file named `.bench-lock` in the repo root (or the file `OPENGIRL_BENCH_LOCK` names) says a performance
 measurement is using this machine, and a heavy build would spoil it.
@@ -520,7 +457,7 @@ with `-IgnoreBenchLock`.
 failed properties: {names}
 ```
 
-Printed by: `tools/qc_local.ps1` line 120. It is a line of `qc_summary.txt`.
+Printed by: `tools/qc_local.ps1` line 121. It is a line of `qc_summary.txt`.
 
 Cause: one or more QuickCheck properties failed; their names are on this line.
 
@@ -536,7 +473,7 @@ Fix:
 exit-1-is-the-final-oracle-step (the oracle file is absent by design; it runs after every property group)
 ```
 
-Printed by: `tools/qc_local.ps1` line 102. It appears as the `note=` on the first line of `qc_summary.txt`.
+Printed by: `tools/qc_local.ps1` line 103. It appears as the `note=` on the first line of `qc_summary.txt`.
 
 Cause: the last step of the properties suite reads a data file that is never distributed, so the program exits 1
 after all the property groups have run.
@@ -550,7 +487,7 @@ one that counts.
 [qc-local] FAIL: properties.exe not found under dist-newstyle\qc (run without -NoBuild)
 ```
 
-Printed by: `tools/qc_local.ps1` line 215.
+Printed by: `tools/qc_local.ps1` line 224.
 
 Cause: you ran the gate with `-NoBuild`, but it has never built the suites in `dist-newstyle\qc`.
 

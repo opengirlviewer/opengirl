@@ -7,6 +7,7 @@ import Control.Concurrent (threadDelay)
 import qualified Network.Socket as NS
 import LLCommon.UUID (uuidToString)
 import Viewer.Login
+import Viewer.LaunchManifest (maskAvatarId, maskAvatarName)
 import Viewer.UdpCircuit
 import Viewer.Terrain (newTerrainState)
 
@@ -60,7 +61,7 @@ main = do
 -- Returns True on success.
 doLoginSession :: LoginCredentials -> Int -> IO Bool
 doLoginSession creds seconds = do
-  putStrLn $ "Logging in as " ++ lcFirstName creds ++ " " ++ lcLastName creds ++ "..."
+  putStrLn $ "Logging in as " ++ maskAvatarName (lcFirstName creds ++ " " ++ lcLastName creds) ++ "..."
   result <- login creds
   case result of
     Left err -> do
@@ -77,8 +78,8 @@ doLoginSession creds seconds = do
       return False
     Right sc -> do
       putStrLn "LOGIN SUCCESS!"
-      putStrLn $ "  Agent ID:    " ++ uuidToString (scAgentId sc)
-      putStrLn $ "  Session ID:  " ++ uuidToString (scSessionId sc)
+      putStrLn $ "  Agent ID:    " ++ maskAvatarId (uuidToString (scAgentId sc))
+      putStrLn "  Session ID:  <redacted>"
       putStrLn $ "  Sim:         " ++ scSimIP sc ++ ":" ++ show (scSimPort sc)
       putStrLn $ "  Region:      (" ++ show (scRegionX sc) ++ ", " ++ show (scRegionY sc) ++ ")"
 

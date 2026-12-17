@@ -141,6 +141,7 @@ import Viewer.MeshKey (toMeshKey, fromMeshKey)
 import Viewer.DiskCacheCap (capEffBytes, reserveBytesFor)
 import qualified Viewer.MeshKey as MK
 import qualified Viewer.HudCacheReadProps as HCRP
+import qualified Viewer.LogMaskProperties as LMP   -- log privacy: the stream-address scrubber
 -- READY-DEDUP rung: the distinct raw-slot peek is pinned to 'nub' of the raw peek.
 -- Viewer.SceneFFI's engine foreign imports are already in this binary's link
 -- graph via Viewer.SceneCullFFI; the property calls only the Haskell peeks over a
@@ -2630,7 +2631,7 @@ viewerProperties = do
   let qc name prop = do
         putStrLn $ "  " ++ name ++ "..."
         qcReplay name prop
-  results <- sequence
+  results <- sequence $
     [ qc "rowMajorToM44_identity"       (property prop_rowMajorToM44_identity)
     -- READY-DEDUP rung: distinct raw-slot peek == nub of the raw peek (order kept)
     , qc "peekAvatarTexIdsDistinct_is_nub" prop_peekAvatarTexIdsDistinct_is_nub
@@ -3021,7 +3022,7 @@ viewerProperties = do
     , qc "hudRead_epochBetween"                    HCRP.prop_hudRead_epochBetween
     , qc "hudRead_negctl_epochBetween_noEpoch"     HCRP.prop_hudRead_epochBetween_negctl
     , qc "hudRead_realReader"                      HCRP.prop_hudRead_realReader
-    ]
+    ] ++ [ qc ("logMask_" ++ name) prop | (name, prop) <- LMP.logMaskProperties ]
   let n = length results; p = length (filter id results)
   putStrLn $ "  Viewer: " ++ show p ++ "/" ++ show n ++ " passed"
   return (and results)

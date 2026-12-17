@@ -24,6 +24,7 @@ import Control.Concurrent (threadDelay, forkIO)
 import Data.Time.Clock (getCurrentTime, diffUTCTime, UTCTime)
 import Numeric (showFFloat)
 import qualified Data.Map.Strict as Map
+import Viewer.LaunchManifest (redactStreamUrl, redactUrlsIn)
 
 import Audio.Engine (AudioEngine, initAudioEngine, shutdownAudioEngine,
                      setMasterVolume, audioHasVorbis,
@@ -197,9 +198,9 @@ dispatch as line = case parseCommand (takeWhile (/= '\r') line) of  -- a CRLF pi
           -- Set fade start so the fade-in continues from current volume
           let remaining = fadeInDuration * (1.0 - realToFrac curVol / realToFrac targetVolume)
           writeIORef (asFadeStart as) now
-          hPutStrLn stderr $ "[AudioWorker] Fade-out cancelled, resuming: " ++ url
+          hPutStrLn stderr $ "[AudioWorker] Fade-out cancelled, resuming: " ++ redactStreamUrl url
         else
-          hPutStrLn stderr $ "[AudioWorker] Fade-out in progress, queued: " ++ url
+          hPutStrLn stderr $ "[AudioWorker] Fade-out in progress, queued: " ++ redactStreamUrl url
 
   Just CmdStopStream -> do
     -- Ignore STOP while playing — the sim sends Music="" from adjacent
@@ -287,7 +288,7 @@ dispatch as line = case parseCommand (takeWhile (/= '\r') line) of  -- a CRLF pi
     pure ()
 
   Nothing -> do
-    hPutStrLn stderr $ "[AudioWorker] Unknown: " ++ line
+    hPutStrLn stderr $ "[AudioWorker] Unknown: " ++ redactUrlsIn line
 
 -- | Dedicated timer thread: emit the current spectrum to the viewer at a fixed
 -- ~50 Hz cadence, INDEPENDENT of the stdin command loop. Runs for the life of
@@ -362,7 +363,7 @@ startStream as url = do
     Nothing -> pure ()
   writeIORef (asStream as) Nothing
   -- Start new stream
-  hPutStrLn stderr $ "[AudioWorker] Starting stream: " ++ url
+  hPutStrLn stderr $ "[AudioWorker] Starting stream: " ++ redactStreamUrl url
   mNew <- startParcelStream (asEngine as) url
   writeIORef (asStream as) mNew
   writeIORef (asCurrentURI as) url
@@ -383,7 +384,7 @@ restartIfDead as url = do
   mStr <- readIORef (asStream as)
   alive <- maybe (pure False) streamIsAlive mStr
   when (not alive) $ do
-    hPutStrLn stderr $ "[AudioWorker] PLAY for current URL but stream is dead; restarting: " ++ url
+    hPutStrLn stderr $ "[AudioWorker] PLAY for current URL but stream is dead; restarting: " ++ redactStreamUrl url
     startStream as url
 
 -- | Begin fade-out of current stream.
@@ -441,7 +442,7 @@ tickFade as = do
             setStreamVol as 0.0
             hPutStrLn stderr "[AudioWorker] Fade-out complete → idle"
           else do
-            hPutStrLn stderr $ "[AudioWorker] Fade-out complete → starting: " ++ nextURI
+            hPutStrLn stderr $ "[AudioWorker] Fade-out complete → starting: " ++ redactStreamUrl nextURI
             startStream as nextURI
 
 -- | Set the per-source volume of the currently-active parcel stream (if any).

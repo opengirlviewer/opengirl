@@ -31,7 +31,7 @@ module Viewer.GUI.MessageWiring
   , wireFriendRightsUpdate
   ) where
 
-import Viewer.LaunchManifest (maskAvatarName)
+import Viewer.LaunchManifest (maskAvatarName, maskGroupId)
 import Data.IORef
 import Data.List (isInfixOf, isPrefixOf)
 import Data.Word (Word8, Word32)
@@ -800,7 +800,7 @@ wireChatterBoxInvitation gs logConsole sessionIdStr fromId fromName message dial
     (22, _, _) -> logConsole $ "[TP Offer] ChatterBoxInvitation has invalid UUIDs"
     (26, _, _) -> logConsole $ "[TP Request] ChatterBoxInvitation has invalid UUIDs"
     (_, Nothing, _) -> logConsole $ "[GroupChat] Invitation: bad session UUID: "
-                                  ++ take 8 sessionIdStr
+                                  ++ maskGroupId sessionIdStr
     (_, Just sessionKey, _) -> do
       let groupLabel = T.pack fromName
           -- ChatterBoxInvitation delivers session MESSAGES as well as genuine
@@ -832,7 +832,7 @@ wireChatterBoxInvitation gs logConsole sessionIdStr fromId fromName message dial
         _ <- guiAddToast gs (T.pack $ "[G] " ++ fromName)
                (T.pack (take 80 message)) [] BS.empty dur
         pure ()
-      logConsole $ "[GroupChat] Invitation for session " ++ take 8 sessionIdStr
+      logConsole $ "[GroupChat] Invitation for session " ++ maskGroupId sessionIdStr
                 ++ " from " ++ fromName ++ " (dialog=" ++ show dialogType ++ ")"
 
 {-# INLINE wireChatterBoxSessionStart #-}
@@ -842,19 +842,19 @@ wireChatterBoxSessionStart :: GUIState -> (String -> IO ()) -> String -> Bool ->
 wireChatterBoxSessionStart gs logConsole sessionIdStr success =
   case sessionKeyOf sessionIdStr of
     Nothing -> logConsole $ "[GroupChat] SessionStart: bad session UUID: "
-                         ++ take 8 sessionIdStr
+                         ++ maskGroupId sessionIdStr
     Just sessionKey ->
       if success
         then do
           -- Mark session as active
           modifyIORef' (gsGroupChatSessions gs) $
             Map.adjust (\gc -> gc { gcSessionActive = True }) sessionKey
-          logConsole $ "[GroupChat] Session started: " ++ take 8 sessionIdStr
+          logConsole $ "[GroupChat] Session started: " ++ maskGroupId sessionIdStr
         else do
           -- Session failed — notify via system message in the session
           guiAddGroupIMMessage gs sessionKey "System"
             "Session could not be started." False
-          logConsole $ "[GroupChat] Session start FAILED: " ++ take 8 sessionIdStr
+          logConsole $ "[GroupChat] Session start FAILED: " ++ maskGroupId sessionIdStr
 
 {-# INLINE wireChatterBoxAgentListUpdate #-}
 -- | Wire ChatterBoxSessionAgentListUpdates EQG event → GUIState.
@@ -864,7 +864,7 @@ wireChatterBoxAgentListUpdate :: GUIState -> (String -> IO ())
 wireChatterBoxAgentListUpdate gs logConsole sessionIdStr agents =
   case sessionKeyOf sessionIdStr of
     Nothing -> logConsole $ "[GroupChat] AgentList: bad session UUID: "
-                         ++ take 8 sessionIdStr
+                         ++ maskGroupId sessionIdStr
     Just sessionKey -> applyUpdates sessionKey
   where
     applyUpdates sessionKey = do
@@ -884,7 +884,7 @@ wireChatterBoxAgentListUpdate gs logConsole sessionIdStr agents =
               (agentName <> " left the session.") False
           _ -> pure ()
         ) agents
-      logConsole $ "[GroupChat] Agent list update for session " ++ take 8 sessionIdStr
+      logConsole $ "[GroupChat] Agent list update for session " ++ maskGroupId sessionIdStr
                 ++ ": " ++ show (length agents) ++ " changes"
 
 -- | Wire AvatarPicksReply → GUIState.
