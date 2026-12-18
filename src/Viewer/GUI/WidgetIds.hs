@@ -62,6 +62,7 @@
 -- >             37901-38900 per-row Rename; 38901-39900 per-row Remove (to Trash); 39901 Undo last remove;
 -- >             39902 "Add landmark here"; 39903 Teleport (selected row); 39904 Teleport (selected history row)
 -- > 40000-44999 INVENTORY item-hash (private 5-digit band — H2/§10.1)
+-- > 45000-45999 LANDMARKS: per-row Teleport (lane-GUI 2026-12-17; idx into the rows drawn, landmarkRowSpan wide)
 -- > 1000000000-1099999999 INVENTORY exact item-action registry
 -- > 1100000000-1199999999 INVENTORY exact folder-action registry
 -- > 1200000000-1299999999 PEOPLE exact UUID/action registry (never reused across queries)
@@ -120,6 +121,7 @@ module Viewer.GUI.WidgetIds
   , oldBookmarkRow, oldBookmarkRowBase, oldBookmarkRowSpan, oldBookmarksToggle
   , landmarkRename, landmarkRenameBase, landmarkRemove, landmarkRemoveBase, landmarkUndo, landmarkAddHere
   , landmarkTeleport, tpHistTeleport
+  , landmarkRowTeleport, landmarkRowTeleportBase
   ) where
 
 -- (foldl' comes from Prelude on GHC 9.12 via Data.Foldable.)
@@ -207,6 +209,15 @@ landmarkRemove i = landmarkRemoveBase + i
 {-# INLINE landmarkRow #-}
 landmarkRow :: Int -> Int
 landmarkRow i = landmarkRowBase + i
+
+-- | Owner 2026-12-17: every landmark row carries its own Teleport (the row's name still only selects).
+-- 45000-45999: the free band after the inventory item-hash band (40000-44999); landmarkRowSpan wide.
+landmarkRowTeleportBase :: Int
+landmarkRowTeleportBase = 45000
+
+{-# INLINE landmarkRowTeleport #-}
+landmarkRowTeleport :: Int -> Int
+landmarkRowTeleport i = landmarkRowTeleportBase + i
 
 {-# INLINE oldBookmarkRow #-}
 oldBookmarkRow :: Int -> Int

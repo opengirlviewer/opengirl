@@ -831,7 +831,7 @@ applyAction legacySearch model action = case action of
     Left message -> pure (KeepMenu model { lmError = Just message })
     Right store -> do
       let updated = removeProfile profileId store
-      written <- writeProfileStore loginProfileStorePath updated
+      written <- writeChooserStore model updated
       case written of
         Left storeError -> pure (KeepMenu model
           { lmError = Just (T.pack (renderStoreError storeError)) })
@@ -869,9 +869,17 @@ launchOAuthSetup provider = do
         Left _ -> Left "OAuth setup could not be launched."
 
 currentStore :: LoginMenuModel -> Either Text LoginProfileStore
-currentStore model = case lmStore model of
+currentStore model = case chooserStore model of
   Left storeError -> Left (T.pack (renderStoreError storeError))
   Right store -> Right store
+
+-- | [ROW72] A save from the menu.  Over a store this user may not restrict
+-- (see 'chooserStore') the old folder is moved aside first, kept and never
+-- read; a refused move comes back as the line with the way out.
+writeChooserStore :: LoginMenuModel -> LoginProfileStore -> IO (Either StoreError ())
+writeChooserStore model store = case refusedStorePath model of
+  Nothing -> writeProfileStore loginProfileStorePath store
+  Just _ -> fmap (const ()) <$> saveOverRefusedStore loginProfileStorePath store
 
 findProfile :: Text -> LoginProfileStore -> Either Text LoginProfile
 findProfile profileId store = maybe
@@ -892,7 +900,7 @@ saveEditor model = case activeEditorIntent model of
       case upsertAccountProfile maybeOldId accountName enteredPassword store of
         Left message -> pure (KeepMenu model { lmError = Just message })
         Right (profile, updatedStore) -> do
-          written <- writeProfileStore loginProfileStorePath updatedStore
+          written <- writeChooserStore model updatedStore
           case written of
             Left storeError -> pure (KeepMenu model
               { lmError = Just (T.pack (renderStoreError storeError)) })
@@ -910,7 +918,7 @@ saveEditor model = case activeEditorIntent model of
 activeEditorIntent :: LoginMenuModel -> Maybe EditorIntent
 activeEditorIntent model = case lmScreen model of
   AccountEditor intent -> Just intent
-  ChooseYourHat -> case lmStore model of
+  ChooseYourHat -> case chooserStore model of
     Right store | null (lpsProfiles store) -> Just AddAccount
     _ -> Nothing
   _ -> Nothing
@@ -972,6 +980,9 @@ loadMenuData
         )
 loadMenuData legacySearch = do
   store <- loadProfileStore loginProfileStorePath
+  case store of
+    Left (StoreAclFailure path) -> logRefusedStore path
+    _ -> pure ()
   legacy <- readLegacyCredentialsSearch legacySearch
   pure (store, legacy)
 

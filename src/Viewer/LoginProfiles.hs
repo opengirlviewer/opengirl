@@ -40,6 +40,11 @@ module Viewer.LoginProfiles
   , renderCredentialError
   , loadProfileStore
   , writeProfileStore
+  , refusedStoreLine
+  , renameRefusedLine
+  , isRenameRefusedLine
+  , logRefusedStore
+  , saveOverRefusedStore
   , readLegacyCredentials
   , readLegacyCredentialsSearch
   , resolveCredentialSource
@@ -103,6 +108,7 @@ import Viewer.LaunchDisposition
   ( LaunchDisposition(..), LoginConsent(..), validLoginProfileSelector )
 import Viewer.LoginMfa (MfaSecret, mfaCodeFresh, mfaSecretString, normaliseMfaCode)
 import System.Directory (getModificationTime)
+import System.Directory (doesPathExist, makeAbsolute, renameDirectory)
 import Data.Time.Clock (UTCTime, getCurrentTime)
 import Data.Time.Format.ISO8601 (iso8601Show)
 
@@ -311,6 +317,9 @@ data StoreError
     -- ^ Windows refused to seal a secret (the code is the Win32 error).  The
     -- write is refused and the old file is untouched; there is no plaintext
     -- fallback.
+  | StoreRenameRefused !FilePath
+    -- ^ A store this user may not restrict could not be moved aside (the path
+    -- is the absolute folder).  Nothing moved and nothing was written.
   deriving (Eq, Show)
 
 data CredentialError
@@ -345,6 +354,7 @@ renderStoreError err = case err of
   StoreAtomicReplaceFailure path -> "could not atomically replace profile store at " ++ path
   StoreSealFailure _ ->
     "Windows could not protect the saved password for this user; nothing was saved"
+  StoreRenameRefused path -> T.unpack (renameRefusedLine path)
 
 renderCredentialError :: CredentialError -> String
 renderCredentialError err = case err of
@@ -716,6 +726,107 @@ removeQuietly :: FilePath -> IO ()
 removeQuietly path = do
   _ <- try (removeFile path) :: IO (Either IOException ())
   pure ()
+
+
+-- | [ROW72] The chooser's one line over a saved store this Windows user may
+-- not restrict (a Run as administrator made it).  It names no file and nothing
+-- from inside one.
+refusedStoreLine :: Text
+refusedStoreLine =
+  "Your saved login can't be used: OpenGirl was run as administrator once."
+  <> " Log in again to save it."
+
+-- | [ROW72] The way out when that store cannot be moved aside either.  The
+-- path is the absolute login_profiles folder.
+renameRefusedLine :: FilePath -> Text
+renameRefusedLine folder =
+  renameRefusedLead
+  <> " Rename or delete this folder, then start OpenGirl again: " <> T.pack folder
+
+renameRefusedLead :: Text
+renameRefusedLead =
+  "OpenGirl can't use its saved logins folder (it was made by a Run as administrator)."
+
+-- | True for a line from 'renameRefusedLine', whatever its path.
+isRenameRefusedLine :: Text -> Bool
+isRenameRefusedLine = T.isPrefixOf renameRefusedLead
+
+-- | Log a refused store: absolute path and owner.  Its contents are never read.
+logRefusedStore :: FilePath -> IO ()
+logRefusedStore path = do
+  absolute <- absoluteOr path
+  owner <- pathOwner path
+  putStrLn $ "[LOGIN-STORE] saved login refused (this user may not restrict it; kept, not read): path="
+          ++ absolute ++ " owner=" ++ owner
+  hFlush stdout
+
+-- | [ROW72] Save over a refused store.  Validate first (nothing moves if the
+-- new store is invalid), move the store folder aside to the first free
+-- @<folder>.refused-N@ (never over an existing path, never deleted, never
+-- read), then write the new store at the original path.  Returns the aside.
+-- A refused move leaves everything where it was and writes nothing:
+-- 'StoreRenameRefused' with the absolute folder.
+saveOverRefusedStore :: FilePath -> LoginProfileStore -> IO (Either StoreError FilePath)
+saveOverRefusedStore storePath store = case validateProfileStore store of
+  Left validationError -> pure (Left validationError)
+  Right _ -> do
+    let folder = takeDirectory storePath
+    absolute <- absoluteOr folder
+    owner <- pathOwner folder
+    let refuse reason = do
+          putStrLn $ "[LOGIN-STORE] refused store NOT moved (" ++ reason ++ "): path="
+                  ++ absolute ++ " owner=" ++ owner ++ "; nothing written"
+          hFlush stdout
+          pure (Left (StoreRenameRefused absolute))
+    if takeFileName folder `elem` ["", ".", ".."]
+      then refuse "no store folder of its own"
+      else do
+        aside <- firstFreeAside folder
+        case aside of
+          Nothing -> refuse "no free .refused-N name"
+          Just asidePath -> do
+            moved <- try (renameDirectory folder asidePath) :: IO (Either IOException ())
+            case moved of
+              Left _ -> refuse ("rename to " ++ asidePath ++ " refused")
+              Right () -> do
+                asideAbsolute <- absoluteOr asidePath
+                putStrLn $ "[LOGIN-STORE] refused store moved aside (kept, not read): from="
+                        ++ absolute ++ " to=" ++ asideAbsolute ++ " owner=" ++ owner
+                hFlush stdout
+                written <- writeProfileStore storePath store
+                pure (asidePath <$ written)
+
+-- | The first of @<folder>.refused-1@ .. @-100@ that does not exist.
+firstFreeAside :: FilePath -> IO (Maybe FilePath)
+firstFreeAside folder = go (1 :: Int)
+  where
+    go n
+      | n > 100 = pure Nothing
+      | otherwise = do
+          let candidate = folder ++ ".refused-" ++ show n
+          taken <- doesPathExist candidate
+          if taken then go (n + 1) else pure (Just candidate)
+
+absoluteOr :: FilePath -> IO FilePath
+absoluteOr path = do
+  result <- try (makeAbsolute path) :: IO (Either IOException FilePath)
+  pure (either (const path) id result)
+
+-- | The owner Windows reports for a path, for the log only ("unknown" when it
+-- cannot be asked).
+pathOwner :: FilePath -> IO String
+pathOwner path = do
+  let quoted = "'" ++ concatMap (\c -> if c == '\'' then "''" else [c]) path ++ "'"
+  result <- try (readProcessWithExitCode "powershell"
+      [ "-NoProfile", "-NonInteractive", "-Command"
+      , "(Get-Acl -LiteralPath " ++ quoted ++ ").Owner" ] "")
+    :: IO (Either SomeException (ExitCode, String, String))
+  pure $ case result of
+    Right (ExitSuccess, out, _)
+      | owner <- trim out, not (null owner) -> owner
+    _ -> "unknown"
+  where
+    trim = dropWhile isSpace . reverse . dropWhile isSpace . reverse
 
 
 -- | Restrict the store directory and files to the current Windows user.  The

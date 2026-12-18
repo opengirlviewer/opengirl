@@ -106,6 +106,13 @@ module Viewer.UdpCircuit
   , mapItemAgentLocations
   , mapItemTelehub
   , regionHandleFromGrid
+  -- * Region id -> region handle (Low #309/#310, Landmarks r2)
+  , sendRegionHandleRequest
+  , regionHandleRequestPacket
+  , encodeRegionHandleRequest
+  , decodeRegionHandleRequest
+  , encodeRegionIDAndHandleReply
+  , decodeRegionIDAndHandleReply
   , sendEventInfoRequest
   , sendParcelInfoRequest
   , sendSetStartLocation
@@ -447,6 +454,9 @@ data UdpConfig = UdpConfig
   , ucOnScriptTeleport :: !(IORef (ScriptPrompts.ScriptTeleportMsg -> IO ()))
     -- ^ ScriptTeleportRequest (Low 195) callback: a script's llMapDestination, decoded by
     -- 'ScriptPrompts.parseScriptTeleport' (only offered; the teleport starts on the person's click).
+  , ucOnRegionIDAndHandleReply :: !(IORef (LLUUID -> Word64 -> IO ()))
+    -- ^ RegionIDAndHandleReply (Low 310) callback: region id, region handle, decoded by
+    -- 'decodeRegionIDAndHandleReply' (Landmarks r2: the answer to 'sendRegionHandleRequest').
   }
 
 -- | Create a UdpConfig. Sequence starts at 3 (1=UseCircuitCode, 2=CompleteAgentMovement).
@@ -524,7 +534,8 @@ newUdpConfig sock agentId sessionId circuitCode terrainSt = do
   payPriceCbRef <- newIORef (\_ -> pure ())
   loadUrlCbRef <- newIORef (\_ -> pure ())
   scriptTpCbRef <- newIORef (\_ -> pure ())
-  return $ UdpConfig sockRef agentId sessionId circuitCode seqR acksR camTV ctrlTV bodyYawTV hsRef reqRef ackCntRef lastPktRef aliveTV regionRef waterRef flagsRef accessRef chatCbRef onlineCbRef nearbyCbRef nameReplyCbRef imCbRef pktsRecvRef pktsSentRef bytesRecvRef bytesSentRef objPropsCbRef moneyCbRef scriptDialogCbRef regionHandleRef simStatsCbRef avatarPropsCbRef parcelPropsCbRef appearanceCbRef bakedTexCacheRef soundTrigCbRef animCbRef objAnimCbRef dirEventsCbRef eventInfoCbRef dirPeopleCbRef dirPlacesCbRef mapBlockCbRef mapItemCbRef invUpdateCbRef groupMembersCbRef groupProfileCbRef agentGroupDataCbRef dirGroupsCbRef scriptQuestionCbRef groupRoleDataCbRef groupTitlesCbRef groupNoticesListCbRef grantRightsCbRef tpFinishCbRef tpFailedCbRef tpLocalCbRef killObjCbRef timeMsgCbRef parcelInfoCbRef attachCacheRef selfShelter Nothing terrainSt Nothing Nothing markerHitFlagRef terseMovedRef nudgeYawTV primLightsRef childEventRef childAgentRef health groupNameCbRef payPriceCbRef loadUrlCbRef scriptTpCbRef
+  regionIdHandleCbRef <- newIORef (\_ _ -> pure ())
+  return $ UdpConfig sockRef agentId sessionId circuitCode seqR acksR camTV ctrlTV bodyYawTV hsRef reqRef ackCntRef lastPktRef aliveTV regionRef waterRef flagsRef accessRef chatCbRef onlineCbRef nearbyCbRef nameReplyCbRef imCbRef pktsRecvRef pktsSentRef bytesRecvRef bytesSentRef objPropsCbRef moneyCbRef scriptDialogCbRef regionHandleRef simStatsCbRef avatarPropsCbRef parcelPropsCbRef appearanceCbRef bakedTexCacheRef soundTrigCbRef animCbRef objAnimCbRef dirEventsCbRef eventInfoCbRef dirPeopleCbRef dirPlacesCbRef mapBlockCbRef mapItemCbRef invUpdateCbRef groupMembersCbRef groupProfileCbRef agentGroupDataCbRef dirGroupsCbRef scriptQuestionCbRef groupRoleDataCbRef groupTitlesCbRef groupNoticesListCbRef grantRightsCbRef tpFinishCbRef tpFailedCbRef tpLocalCbRef killObjCbRef timeMsgCbRef parcelInfoCbRef attachCacheRef selfShelter Nothing terrainSt Nothing Nothing markerHitFlagRef terseMovedRef nudgeYawTV primLightsRef childEventRef childAgentRef health groupNameCbRef payPriceCbRef loadUrlCbRef scriptTpCbRef regionIdHandleCbRef
 
 -- | Run the receive loop for the given number of seconds.
 -- Uses SO_RCVTIMEO (30ms) so recv returns on timeout for responsive AgentUpdate.
@@ -1027,6 +1038,7 @@ dispatchMessage cfg _seqNum _flags body
               -- MapLayerReply parser exists.
               409    -> handleMapBlockReply cfg payload      -- Low #409: MapBlockReply
               411    -> handleMapItemReply cfg payload       -- Low #411: MapItemReply
+              310    -> handleRegionIDAndHandleReply cfg payload  -- Low #310: RegionIDAndHandleReply (Landmarks r2)
               367    -> handleGroupMembersReply cfg payload  -- Low #367
               389    -> handleAgentGroupDataUpdate cfg payload  -- Low #389
               387    -> handleAgentDataUpdate cfg payload    -- Low #387 (RLV B2: the active group)
@@ -8238,6 +8250,64 @@ sendMapItemRequest cfg itemType regionHandle = do
         , packU64LE regionHandle
         ]
   sendCounted cfg packet
+
+-- ============================================================
+-- Region id -> region handle: RegionHandleRequest (Low #309) / RegionIDAndHandleReply (Low #310)
+-- ============================================================
+--
+-- Landmarks r2 (lane-GUI 2026-12-17). The live grid's landmark asset names its region by
+-- @region_id@ only (no @region_handle@ line); MapItemRequest wants the handle. The public
+-- message_template.msg (sha8 14A49A24):
+--   :6902 RegionHandleRequest    Low 309 NotTrusted Unencoded  RequestBlock Single { RegionID LLUUID }
+--         (no AgentData block)
+--   :6910 RegionIDAndHandleReply Low 310 Trusted Unencoded     ReplyBlock Single { RegionID LLUUID } { RegionHandle U64 }
+-- The bodies below are what follows the 4-byte message number; U64 is little-endian on the wire.
+
+-- | RegionHandleRequest's body: the region id (16 bytes).
+encodeRegionHandleRequest :: LLUUID -> ByteString
+encodeRegionHandleRequest rid = BS.pack (uuidBytes rid)
+
+-- | The inverse of 'encodeRegionHandleRequest' (QC + gate). Bytes past the block are ignored.
+decodeRegionHandleRequest :: ByteString -> Maybe LLUUID
+decodeRegionHandleRequest body
+  | BS.length body >= 16 = let !rid = LLUUID (BS.copy (BS.take 16 body)) in Just rid
+  | otherwise            = Nothing
+
+-- | RegionIDAndHandleReply's body: region id (16), then the handle (U64 little-endian, 8) = 24 bytes.
+encodeRegionIDAndHandleReply :: LLUUID -> Word64 -> ByteString
+encodeRegionIDAndHandleReply rid h = BS.pack (uuidBytes rid ++ packU64LE h)
+
+-- | Decode RegionIDAndHandleReply's body. Shorter than 24 bytes = Nothing; bytes past the block are
+-- ignored. The id is copied out of the packet buffer and both fields are forced.
+decodeRegionIDAndHandleReply :: ByteString -> Maybe (LLUUID, Word64)
+decodeRegionIDAndHandleReply body
+  | BS.length body >= 24 =
+      let !rid = LLUUID (BS.copy (BS.take 16 body))
+          !h   = getU64LE body 16
+      in Just (rid, h)
+  | otherwise = Nothing
+
+-- | The whole RegionHandleRequest packet: reliable, the given sequence number, no extra header.
+regionHandleRequestPacket :: Word32 -> LLUUID -> ByteString
+regionHandleRequestPacket seq_ rid = BS.append
+  (BS.pack (concat [ [LL_RELIABLE_FLAG], packU32BE seq_, [0], [0xFF, 0xFF, 0x01, 0x35] ]))  -- Low #309
+  (encodeRegionHandleRequest rid)
+
+-- | Send RegionHandleRequest (Low #309): the sim answers with RegionIDAndHandleReply (Low #310),
+-- delivered to 'ucOnRegionIDAndHandleReply'.
+sendRegionHandleRequest :: UdpConfig -> LLUUID -> IO ()
+sendRegionHandleRequest cfg rid = do
+  seq_ <- nextSeq cfg
+  sendCounted cfg (regionHandleRequestPacket seq_ rid)
+
+-- | Handle RegionIDAndHandleReply (Low #310).
+handleRegionIDAndHandleReply :: UdpConfig -> ByteString -> IO ()
+handleRegionIDAndHandleReply cfg payload =
+  case decodeRegionIDAndHandleReply payload of
+    Nothing -> putStrLn $ "[Landmarks] short RegionIDAndHandleReply dropped (" ++ show (BS.length payload) ++ " bytes)"
+    Just (rid, h) -> do
+      cb <- readIORef (ucOnRegionIDAndHandleReply cfg)
+      cb rid h
 
 -- | Handle MapItemReply (Low #411).
 -- AgentData: AgentID(16) + Flags(U32,4)          = 20

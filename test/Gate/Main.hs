@@ -26,7 +26,7 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import Data.Word (Word8, Word32)
+import Data.Word (Word8, Word32, Word64)
 import Data.Int (Int32, Int64)
 import GHC.Clock (getMonotonicTimeNSec)  -- [ELLIE-AUTH r6] a fresh probe stamp for the header row
 import System.Directory
@@ -46,7 +46,7 @@ import System.Directory
 import System.Environment (getArgs, lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode(..), exitFailure)
 import System.FilePath ((</>), makeRelative, takeDirectory, takeExtension, takeFileName)
-import System.IO (hClose, openTempFile)
+import System.IO (IOMode(WriteMode), hClose, openTempFile, withBinaryFile)
 import System.Process (readProcessWithExitCode)
 import System.Timeout (timeout)
 import qualified Network.Socket as Socket
@@ -148,6 +148,7 @@ import Viewer.GUI.PanelState
   )
 import Viewer.GUI.Panels
   ( PanelContext(..)
+  , landmarkPeopleColor
   , applyDock
   , dockBand
   , dockNamedPanel
@@ -178,6 +179,7 @@ import Viewer.GUI.EventHandlers (ViewerActions(..), handleUIEvents, openPayDialo
 import Viewer.PayPrice (decodePayPriceReply)
 import qualified Viewer.PayPrice as PayPrice
 import qualified Viewer.GUI.WidgetIds as WidgetIds
+import qualified Viewer.LandmarkAsset as LA
 import Viewer.GUI.StatusBar (workTopDeferLimit)
 import Viewer.GUI.UnifiedSearch (renderUnifiedSearch, searchSplitterId)
 import Viewer.GUI.PeopleSearch (withPeopleSplitter, peopleSplitterId, peopleDetailDrag)
@@ -206,6 +208,8 @@ import Viewer.UdpCircuit
   , sendTeleportLureRequest
   , sendTeleportOffer
   , createInventoryItemPacket
+  , regionHandleRequestPacket
+  , decodeRegionIDAndHandleReply
   , landmarkCreateBegin
   , landmarkCreateReplied
   , landmarkCreateExpired
@@ -2483,6 +2487,7 @@ loginMenuSuite root = withFreshDirectory "login-menu" $ \directory -> do
       && oauthRuntimeReady (classifyOAuthRuntime (Just "node") (Just "codex")))
   loginScreenAcceptanceSuite validProfile validStore legacyFixture
   profileStoreSuite storeFixture legacyFixture validProfile validStore
+  adminOwnedStoreSuite directory
   legacySearchSuite directory validStore
   kitLaunchSmoke directory
   startLocationFixture
@@ -2930,6 +2935,175 @@ runMenuNegativeControls model = do
     toUpperAscii character
       | character >= 'a' && character <= 'z' = toEnum (fromEnum character - 32)
       | otherwise = character
+
+-- | AFTER_WED row 72 (12-17).  A saved-login store this Windows user may not
+-- restrict -- an elevated process wrote it, so BUILTIN\Administrators owns the
+-- folder and the file, and a normal token has Modify there but no WRITE_DAC --
+-- must not dead-end the login.  The chooser keeps refusing the store (never
+-- read, never shown, never deleted) and offers the normal login form with ONE
+-- plain line.  NEG: fails on 8fe90ec0a, where the chooser drew only "Saved
+-- accounts need attention" with Reload / Exit and no way to log in.
+--
+-- The fixture stands in for the elevated writer with an OWNER RIGHTS ACE: it
+-- replaces the owner's implicit rights with Modify, so read, write and delete
+-- still work and rewriting the DACL does not.  Witnessed 12-17 on BoxName (Medium
+-- IL, owner = the user) and on BoxName over ssh (High IL, owner =
+-- BUILTIN\Administrators): icacls rc 5 on the file and on the folder, read OK,
+-- folder rename OK, cleanup OK.
+adminOwnedStoreSuite :: FilePath -> IO ()
+adminOwnedStoreSuite directory = do
+  let refusedDirectory = directory </> "row72-admin-owned" </> "login_profiles"
+      refusedStore = refusedDirectory </> "creds.txt"
+      sentinelText = "row72-refused-store-sentinel"
+      sentinel = BSC.pack ("{\"schema\":\"" ++ sentinelText ++ "\"}")
+      plainLine = "Your saved login can't be used: OpenGirl was run as administrator once."
+        ++ " Log in again to save it."
+      chooserFor store = renderLoginMenu (initialLoginMenuModel 1920 1080 0
+        store (Left (CredentialLegacyNotFound [])) (gateKeyring OAuthRuntimeReady))
+      occurrences needle haystack = length (filter (needle `isPrefixOf`) (tails haystack))
+      isAccountInput (InputTextPersist widgetId _ _) = widgetId == loginMenuAccountInputId
+      isAccountInput _ = False
+      isPasswordInput (InputPassword widgetId _ _) = widgetId == loginMenuPasswordInputId
+      isPasswordInput _ = False
+      isLoginAction (ColorButtonSized _ label _ _ _ _ _) = label == "Log in"
+      isLoginAction _ = False
+      assertReachesLoginForm label commands = do
+        let witness = show commands
+        gateAssert (label ++ ".login-form")
+          (any isAccountInput commands && any isPasswordInput commands
+            && any isLoginAction commands)
+        gateAssert (label ++ ".one-plain-line") (occurrences plainLine witness == 1)
+        gateAssert (label ++ ".no-dead-end-screen")
+          (not ("Saved accounts need attention" `isInfixOf` witness))
+        gateAssert (label ++ ".no-acl-detail-no-contents")
+          (not ("could not restrict" `isInfixOf` witness)
+            && not (sentinelText `isInfixOf` witness))
+
+  -- The refusal exactly as the chooser receives it.
+  assertReachesLoginForm "adminstore.pure" (chooserFor (Left (StoreAclFailure refusedStore)))
+
+  -- The same refusal from a real store on disk.
+  createDirectoryIfMissing True refusedDirectory
+  BS.writeFile refusedStore sentinel
+  locks <- forM
+    [ (refusedStore, "*S-1-3-4:(M)")
+    , (refusedDirectory, "*S-1-3-4:(OI)(CI)M")
+    ] $ \(path, grant) -> do
+      (code, _, _) <- readProcessWithExitCode "icacls"
+        [path, "/inheritance:r", "/grant:r", grant, "/Q"] ""
+      pure code
+  gateAssert "adminstore.fixture.locked" (all (== ExitSuccess) locks)
+  loaded <- loadProfileStore refusedStore
+  gateAssert "adminstore.fixture.store-refused"
+    (loaded == Left (StoreAclFailure refusedStore))
+  assertReachesLoginForm "adminstore.real" (chooserFor loaded)
+
+  -- Paper for the fix: a plain save cannot go over this store (a write first
+  -- restricts the folder, which needs the right this token lacks), and that
+  -- refusal leaves the store byte for byte as it was.
+  plainSave <- writeProfileStore refusedStore emptyProfileStore
+  gateAssert "adminstore.paper.plain-save-refused"
+    (plainSave == Left (StoreAclFailure refusedDirectory))
+  untouched <- BS.readFile refusedStore
+  gateAssert "adminstore.paper.store-untouched" (untouched == sentinel)
+  putStrLn "ADMIN_STORE NEG PASS chooser=login-form plain-line=1 store=refused,untouched plain-save=refused"
+
+  -- [ROW72 FIX] POS.  Only this refusal is worked around: a damaged store
+  -- still opens on "Saved accounts need attention".
+  let pureModel err = initialLoginMenuModel 1920 1080 0 (Left err)
+        (Left (CredentialLegacyNotFound [])) (gateKeyring OAuthRuntimeReady)
+  gateAssert "adminstore.fix.only-acl-refusal"
+    (chooserStore (pureModel (StoreAclFailure refusedStore)) == Right emptyProfileStore
+      && refusedStorePath (pureModel (StoreAclFailure refusedStore)) == Just refusedStore
+      && chooserStore (pureModel StoreInvalidJSON) == Left StoreInvalidJSON
+      && refusedStorePath (pureModel StoreInvalidJSON) == Nothing)
+  gateAssert "adminstore.fix.way-out-text"
+    (renameRefusedLine "C:\\OpenGirl\\login_profiles"
+      == "OpenGirl can't use its saved logins folder (it was made by a Run as administrator)."
+         <> " Rename or delete this folder, then start OpenGirl again: C:\\OpenGirl\\login_profiles")
+
+  -- A save over the refused store moves its folder aside, byte for byte, and
+  -- writes the new store where it was.
+  (_, newStore) <- case upsertAccountProfile Nothing "Rowtest Resident"
+      "row72-login-password" emptyProfileStore of
+    Left message -> throwIO (GateFailure ("row72 profile construction failed: " ++ T.unpack message))
+    Right result -> pure result
+  let firstAside = refusedDirectory ++ ".refused-1"
+  moved <- saveOverRefusedStore refusedStore newStore
+  gateAssert "adminstore.fix.moved-aside" (moved == Right firstAside)
+  firstAsideBytes <- BS.readFile (firstAside </> "creds.txt")
+  gateAssert "adminstore.fix.aside-kept" (firstAsideBytes == sentinel)
+  reloaded <- loadProfileStore refusedStore
+  reloadedRevealed <- either (const (pure Nothing)) revealProfileStore reloaded
+  gateAssert "adminstore.fix.new-store-loads" (reloadedRevealed == Just newStore)
+
+  -- A second refused store: the next free name; an earlier aside is never
+  -- written over.  The same lock as above, planted fresh.
+  let plantRefused folder = do
+        createDirectoryIfMissing True folder
+        BS.writeFile (folder </> "creds.txt") sentinel
+        forM_
+          [ (folder </> "creds.txt", "*S-1-3-4:(M)")
+          , (folder, "*S-1-3-4:(OI)(CI)M")
+          ] $ \(path, grant) -> do
+            (code, _, _) <- readProcessWithExitCode "icacls"
+              [path, "/inheritance:r", "/grant:r", grant, "/Q"] ""
+            gateAssert ("adminstore.fix.fixture-locked " ++ path) (code == ExitSuccess)
+        planted <- loadProfileStore (folder </> "creds.txt")
+        gateAssert ("adminstore.fix.fixture-refused " ++ folder)
+          (planted == Left (StoreAclFailure (folder </> "creds.txt")))
+      secondDirectory = directory </> "row72-second" </> "login_profiles"
+      earlierAside = secondDirectory ++ ".refused-1"
+      earlierMarker = BSC.pack "row72-earlier-aside"
+  createDirectoryIfMissing True earlierAside
+  BS.writeFile (earlierAside </> "marker.txt") earlierMarker
+  plantRefused secondDirectory
+  movedAgain <- saveOverRefusedStore (secondDirectory </> "creds.txt") newStore
+  gateAssert "adminstore.fix.next-free-name"
+    (movedAgain == Right (secondDirectory ++ ".refused-2"))
+  earlierAfter <- BS.readFile (earlierAside </> "marker.txt")
+  secondAsideBytes <- BS.readFile ((secondDirectory ++ ".refused-2") </> "creds.txt")
+  gateAssert "adminstore.fix.never-over-an-aside"
+    (earlierAfter == earlierMarker && secondAsideBytes == sentinel)
+
+  -- Rename refused: a file held open inside the folder refuses the rename for
+  -- any token (witnessed 12-17 on BoxName, Medium IL, and BoxName over ssh, High IL;
+  -- an ACL without DELETE alone is NOT refused on the elevated token).
+  -- Nothing moves, nothing is written, and the chooser shows the one line
+  -- with the way out while creds.txt and OAuth stay usable.
+  let thirdDirectory = directory </> "row72-rename-refused" </> "login_profiles"
+      thirdStore = thirdDirectory </> "creds.txt"
+  plantRefused thirdDirectory
+  renameRefused <- withBinaryFile (thirdDirectory </> "hold.txt") WriteMode $ \_ ->
+    saveOverRefusedStore thirdStore newStore
+  thirdAbsolute <- Dir.makeAbsolute thirdDirectory
+  gateAssert "adminstore.fix.rename-refused"
+    (renameRefused == Left (StoreRenameRefused thirdAbsolute))
+  nothingMoved <- Dir.doesPathExist (thirdDirectory ++ ".refused-1")
+  thirdAfter <- BS.readFile thirdStore
+  gateAssert "adminstore.fix.rename-refused-untouched"
+    (not nothingMoved && thirdAfter == sentinel)
+  let wayOut = either (T.pack . renderStoreError) (const "") renameRefused
+      legacyResolved = ResolvedCredentials
+        (CredentialFields "Legacy" "Resident" "fixture-legacy-secret")
+        (OriginLegacy (directory </> "legacy.txt"))
+      refusedMenu = (initialLoginMenuModel 1920 1080 0
+        (Left (StoreAclFailure thirdStore)) (Right legacyResolved)
+        (gateKeyring OAuthRuntimeReady)) { lmError = Just wayOut }
+      refusedCommands = renderLoginMenu refusedMenu
+      refusedWitness = show refusedCommands
+      shown line = init (drop 1 (show (T.unpack line)))
+  gateAssert "adminstore.fix.way-out-line-once"
+    (wayOut == renameRefusedLine thirdAbsolute
+      && occurrences (shown wayOut) refusedWitness == 1
+      && occurrences plainLine refusedWitness == 0)
+  gateAssert "adminstore.fix.way-out-keeps-other-logins"
+    ("Continue with existing creds.txt" `isInfixOf` refusedWitness
+      && 60400 `elem` loginMenuWidgetIds refusedCommands
+      && loginMenuActionForEvent refusedMenu (ButtonClicked 60400)
+           == Just (LaunchOAuthSetup ChatGPTOAuth)
+      && not ("Saved accounts need attention" `isInfixOf` refusedWitness))
+  putStrLn "ADMIN_STORE FIX PASS moved-aside=-1,-2 kept=bytes new-store=loads rename-refused=way-out-line,once,creds.txt+oauth"
 
 profileStoreSuite
   :: FilePath
@@ -3610,13 +3784,185 @@ appearsBefore first second source = case
 landmarksSuite :: FilePath -> IO ()
 landmarksSuite root = do
   hits <- landmarksSourceScan root
+  -- r4b: the pure colour rows run FIRST, so their LANDMARKS_COLOR lines print even when a later
+  -- render assert fails (r4 QC 870bdfda7 stopped at the panel fixture before they ran).
+  landmarksColorFixture
   landmarksDerivationFixture
   landmarksPanelFixture
   landmarksCreateFixture
   landmarksC4Fixture
+  landmarksAssetFixture
   putStrLn ("LANDMARKS_GATE PASS scan=" ++ hits
             ++ " derive=folder+subfolders+cycle+decoy render=rows+no-edit+old-section+add-here click=asset+region+add-here viewers=0"
-            ++ " create=bytes+zerocode+cb3+once+timeout")
+            ++ " create=bytes+zerocode+cb3+once+timeout"
+            ++ " row=teleport+order+click population=none+count+pending asset=parse+parse-v2+grid+cache+retry"
+            ++ " region-id=request-bytes+reply-decode+reply-dispatch+short-dropped"
+            ++ " wave=retry-secs+none-3-tries+answered-2nd+partial-not-again+closed-in-wait+two-waves"
+            ++ " color=green-n+red-0+contrast-4.5-3-themes+goth-online-green+clamp+raw-f3-0-1-2+render-exact-3-themes")
+
+-- Landmarks r4 (owner 12-17): the people count in green, a 0 in red, one shade per theme
+-- (landmarkPeopleColor, pure). The backgrounds MIRROR engine/ui_pick_theme.h: palettes[0].body
+-- F7EAF1 (CaliGirl), palettes[1].body F1CA95 (CottageGirl, also checked 10 % darker for its wood
+-- grain), ApplyOriginalGoth n1 = (.086, .086, .094) (GothGirl WindowBg). WCAG 2 contrast >= 4.5:1.
+-- NEG: r3's single 0.2 0.95 0.35 reads 1.28:1 on CaliGirl and 1.03:1 on CottageGirl, and its 0 was green.
+landmarksColorFixture :: IO ()
+landmarksColorFixture = do
+  let lin :: Double -> Double
+      lin v = if v <= 0.04045 then v / 12.92 else ((v + 0.055) / 1.055) ** 2.4
+      luma :: (Double, Double, Double) -> Double
+      luma (r, g, b) = 0.2126 * lin r + 0.7152 * lin g + 0.0722 * lin b
+      contrast a c = (max (luma a) (luma c) + 0.05) / (min (luma a) (luma c) + 0.05)
+      hexC :: Int -> (Double, Double, Double)
+      hexC h = ( fromIntegral (h `div` 65536 `mod` 256) / 255
+               , fromIntegral (h `div` 256 `mod` 256) / 255
+               , fromIntegral (h `mod` 256) / 255 )
+      dbl :: (Float, Float, Float) -> (Double, Double, Double)
+      dbl (r, g, b) = (realToFrac r, realToFrac g, realToFrac b)
+      darker k (r, g, b) = (r * k, g * k, b * k)
+      bgs = [ (0, [hexC 0xF7EAF1]), (1, [hexC 0xF1CA95, darker 0.9 (hexC 0xF1CA95)])
+            , (2, [(0.086, 0.086, 0.094)]) ]
+      isGreen (r, g, b) = g > r && g > b
+      isRed (r, g, b) = r > g && r > b
+      rows = [ (th, n, c, minimum [ contrast c bg | bg <- bl ])
+             | (th, bl) <- bgs, n <- [0, 1, 7, 250 :: Int], let c = dbl (landmarkPeopleColor th n) ]
+      shown = [ (th, n, fromIntegral (round (k * 100) :: Int) / 100 :: Double) | (th, n, _, k) <- rows ]
+  mapM_ (\th -> putStrLn ("LANDMARKS_COLOR contrast theme=" ++ show th ++ " "
+            ++ unwords [ "n=" ++ show n ++ ":" ++ show k | (t', n, k) <- shown, t' == th ])) [0, 1, 2 :: Int]
+  gateAssert ("landmarks.color.contrast-4.5: " ++ show shown)
+    (length rows == 12 && minimum [ k | (_, _, _, k) <- rows ] >= 4.5)
+  gateAssert "landmarks.color.green-n-red-0"
+    (and [ if n == 0 then isRed c else isGreen c | (_, n, c, _) <- rows ])
+  gateAssert "landmarks.color.goth-keeps-online-green" (landmarkPeopleColor 2 7 == (0.2, 1.0, 0.2))
+  gateAssert "landmarks.color.theme-clamps"
+    (landmarkPeopleColor 9 7 == landmarkPeopleColor 2 7 && landmarkPeopleColor (-1) 0 == landmarkPeopleColor 0 0)
+  -- Envy 12-17: raw f[3] 0 (ColorText, wraps) and 1 (ColorTextAtomic) keep their meaning; 2 = atomic +
+  -- exact colour. Same op for all three, through cmdToRaw and cmdsToRaws alike.
+  let three = [ColorText "a" 1 0 0, ColorTextAtomic "b" 1 0 0, ColorTextAtomicExact "c" 1 0 0]
+      f3 r = let (_, _, _, w) = crF r in w
+      viaOne = map cmdToRaw three
+      viaList = cmdsToRaws three
+  putStrLn ("LANDMARKS_COLOR raw-f3 cmdToRaw=" ++ show (map f3 viaOne) ++ " cmdsToRaws=" ++ show (map f3 viaList))
+  gateAssert ("landmarks.color.raw-f3: " ++ show (map f3 viaOne, map f3 viaList))
+    (map f3 viaOne == [0, 1, 2] && map f3 viaList == [0, 1, 2]
+     && all ((== crType (cmdToRaw (ColorText "x" 0 0 0))) . crType) (viaOne ++ viaList))
+
+-- Landmarks P4 (lane-GUI 2026-12-17): the region of a landmark asset record, the map grid a handle
+-- names, the on-disk cache line format, and which failed reads are retried. r2: the live grid's
+-- "version 2" record (region_id + local_pos, NO region_handle line; 12-17 look lmB, 6 of 6) parses to
+-- its region id, and the id -> handle pair (RegionHandleRequest Low 309 / RegionIDAndHandleReply
+-- Low 310) is checked byte for byte against the public template and through the real receive path.
+-- NEG rows: no region line at all, a null / non-UUID region id, a zero handle, trailing junk, a
+-- null / short / non-hex asset id, a reply short of its block.
+landmarksAssetFixture :: IO ()
+landmarksAssetFixture = do
+  let h = 1099511628032256 :: Word64   -- grid (1000, 1001): (256000 << 32) | 256256
+      h2 = 1099511628032000 :: Word64  -- grid (1000, 1000)
+      aid = "1a2b3c4d-0000-4000-8000-00000000abcd" :: T.Text
+      bid = "FFEEDDCC-1111-4111-8111-111111111111" :: T.Text
+      rid = "11111111-2222-3333-4444-555555555555" :: T.Text
+      body = "Landmark version 2\nregion_id 11111111-2222-3333-4444-555555555555\nlocal_pos 128.5 64 22\nregion_handle 1099511628032256\n" :: String
+      -- The live shape: region_id + local_pos, no region_handle line.
+      v2 = "Landmark version 2\nregion_id 11111111-2222-3333-4444-555555555555\nlocal_pos 128.5 64 22\n" :: String
+  gateAssert "landmarks.asset.parse" (LA.parseLandmarkRegion (BSC.pack body) == Just (LA.LmRegionHandle h))
+  gateAssert "landmarks.asset.parse-crlf"
+    (LA.parseLandmarkRegion (BSC.pack (concatMap (\c -> if c == '\n' then "\r\n" else [c]) body)) == Just (LA.LmRegionHandle h))
+  gateAssert ("landmarks.asset.parse-v2: " ++ show (LA.parseLandmarkRegion (BSC.pack v2)))
+    (LA.parseLandmarkRegion (BSC.pack v2) == Just (LA.LmRegionId rid))
+  gateAssert "landmarks.asset.parse-v2-crlf-upper"
+    (LA.parseLandmarkRegion "Landmark version 2\r\nregion_id 11111111-2222-3333-4444-55555555AAAA\r\nlocal_pos 1 2 3\r\n"
+       == Just (LA.LmRegionId "11111111-2222-3333-4444-55555555aaaa"))
+  gateAssert "landmarks.asset.zero-handle-falls-to-id"
+    (LA.parseLandmarkRegion "region_handle 0\nregion_id 11111111-2222-3333-4444-555555555555\n" == Just (LA.LmRegionId rid))
+  gateAssert "landmarks.asset.no-region-line" (LA.parseLandmarkRegion "Landmark version 2\nlocal_pos 1 2 3\n" == Nothing)
+  gateAssert "landmarks.asset.null-region-id"
+    (LA.parseLandmarkRegion "Landmark version 2\nregion_id 00000000-0000-0000-0000-000000000000\nlocal_pos 1 2 3\n" == Nothing)
+  gateAssert "landmarks.asset.bad-region-id" (LA.parseLandmarkRegion "region_id 11111111-2222\n" == Nothing)
+  gateAssert "landmarks.asset.zero-handle" (LA.parseLandmarkRegion "region_handle 0\n" == Nothing)
+  gateAssert "landmarks.asset.junk-handle" (LA.parseLandmarkRegion "region_handle 12x\n" == Nothing)
+  gateAssert ("landmarks.asset.grid: " ++ show (LA.gridOfRegionHandle h)) (LA.gridOfRegionHandle h == (1000, 1001))
+  gateAssert "landmarks.asset.grid-key" (LA.landmarkGridKey (1000, 1001) == "1000,1001")
+  gateAssert "landmarks.asset.valid-id"
+    (LA.validAssetId aid && LA.validAssetId bid
+     && not (LA.validAssetId "00000000-0000-0000-0000-000000000000")
+     && not (LA.validAssetId "1a2b3c4d")
+     && not (LA.validAssetId "1a2b3c4g-0000-4000-8000-00000000abcd"))
+  -- r2 cache: asset -> region (a handle or a region id); an r1 line (asset handle) still reads.
+  let cid = "2b3c4d5e-0000-4000-8000-00000000abcd" :: T.Text
+      cacheText = T.concat [ LA.cacheLine aid (LA.LmRegionHandle h), "not a cache line\n"
+                           , LA.cacheLine bid (LA.LmRegionHandle h2), LA.cacheLine aid (LA.LmRegionHandle 0)
+                           , LA.cacheLine cid (LA.LmRegionId "11111111-2222-3333-4444-55555555AAAA")
+                           , "3c4d5e6f-0000-4000-8000-00000000abcd 00000000-0000-0000-0000-000000000000\n" ]
+      parsed = LA.parseCacheText (BSC.pack (T.unpack cacheText))
+  gateAssert ("landmarks.asset.cache-roundtrip: " ++ show parsed)
+    (parsed == Map.fromList [ (aid, LA.LmRegionHandle h), (T.toLower bid, LA.LmRegionHandle h2)
+                            , (cid, LA.LmRegionId "11111111-2222-3333-4444-55555555aaaa") ])
+  gateAssert "landmarks.asset.retry-classes"
+    (map LA.fetchOutcomeRetries [ LA.LmTransport, LA.LmHttp 503, LA.LmHttp 429, LA.LmHttp 404, LA.LmNoRegion
+                                , LA.LmRegion (LA.LmRegionHandle h), LA.LmRegion (LA.LmRegionId rid) ]
+       == [True, True, True, False, False, False, False])
+  -- r2: the id -> handle pair against the template, bytes laid out by hand (not by our encoder):
+  -- flags, sequence (big-endian), extra-header length, the Low number, then the block. The handle
+  -- is U64 little-endian: low word 256256 = 0x0003E900 first, then 256000 = 0x0003E800.
+  let ridBytes = [0x11, 0x11, 0x11, 0x11, 0x22, 0x22, 0x33, 0x33, 0x44, 0x44, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55]
+      ridU = LLUUID (BS.pack ridBytes)
+      hBytes = [0x00, 0xE9, 0x03, 0x00, 0x00, 0xE8, 0x03, 0x00]
+      replyPkt = BS.pack ([0x00, 0, 0, 0, 9, 0, 0xFF, 0xFF, 0x01, 0x36] ++ ridBytes ++ hBytes)
+  gateAssert "landmarks.region-id.request-bytes"
+    (regionHandleRequestPacket 7 ridU == BS.pack ([0x40, 0, 0, 0, 7, 0, 0xFF, 0xFF, 0x01, 0x35] ++ ridBytes))
+  gateAssert ("landmarks.region-id.reply-decode: " ++ show (decodeRegionIDAndHandleReply (BS.drop 10 replyPkt)))
+    (decodeRegionIDAndHandleReply (BS.drop 10 replyPkt) == Just (ridU, h))
+  gateAssert "landmarks.region-id.reply-short" (decodeRegionIDAndHandleReply (BS.drop 11 replyPkt) == Nothing)
+  -- Through the real receive path: Low 310 reaches the callback once, with the decoded id and handle;
+  -- a packet one byte short of the block never does.
+  gotRef <- newIORef []
+  terrain <- newTerrainState
+  bracket (Socket.socket Socket.AF_INET Socket.Datagram Socket.defaultProtocol) Socket.close $ \sock -> do
+    cfg <- newUdpConfig sock (LLUUID (BS.replicate 16 0x21)) (LLUUID (BS.replicate 16 0x22)) 0 terrain
+    writeIORef (ucOnRegionIDAndHandleReply cfg) $ \r hh -> modifyIORef' gotRef ((uuidToString r, hh) :)
+    handlePacket cfg replyPkt
+    handlePacket cfg (BS.pack ([0x00, 0, 0, 0, 10, 0, 0xFF, 0xFF, 0x01, 0x36] ++ ridBytes ++ take 7 hBytes))
+  got <- readIORef gotRef
+  gateAssert ("landmarks.region-id.reply-dispatch: " ++ show got) (got == [(T.unpack rid, h)])
+  -- r3: the real wave loop with fake effects. A wave with no answer at all is asked again after
+  -- 15 s, then 30 s (3 tries); a wave with any answer is not; a panel closed during the wait stops
+  -- it. Sends are counted per id, every sleep is added up (each try with a missing id polls 5 s).
+  let waveRun answerOnTry closeAtMs ids = do
+        sentRef <- newIORef (Map.empty :: Map.Map T.Text Int)
+        ansRef <- newIORef (Map.empty :: Map.Map T.Text Word64)
+        sleptRef <- newIORef (0 :: Int)
+        let send t = do
+              n <- atomicModifyIORef' sentRef
+                     (\m -> let k = Map.findWithDefault 0 t m + 1 in (Map.insert t k m, k))
+              when (answerOnTry t n) $ modifyIORef' ansRef (Map.insert t 7)
+              pure True
+            sleepMs ms = modifyIORef' sleptRef (+ ms)
+            open = (< closeAtMs) <$> readIORef sleptRef
+        r <- LA.resolveInWaves send sleepMs open (readIORef ansRef) ids
+        sentN <- Map.elems <$> readIORef sentRef
+        slept <- readIORef sleptRef
+        pure (r, sentN, slept)
+      never _ _ = False
+  gateAssert ("landmarks.region-id.wave-retry-secs: " ++ show LA.regionWaveRetrySecs)
+    (LA.regionWaveRetrySecs == [15, 30])
+  w1 <- waveRun never maxBound ["a", "b"]
+  gateAssert ("landmarks.region-id.wave-none-3-tries: " ++ show w1) (w1 == ((6, 2), [3, 3], 60000))
+  w2 <- waveRun (\_ n -> n >= 2) maxBound ["a", "b"]
+  gateAssert ("landmarks.region-id.wave-answered-2nd-try: " ++ show w2) (w2 == ((4, 1), [2, 2], 20000))
+  w3 <- waveRun (\t _ -> t == "a") maxBound ["a", "b"]
+  gateAssert ("landmarks.region-id.wave-partial-not-again: " ++ show w3) (w3 == ((2, 0), [1, 1], 5000))
+  w4 <- waveRun never 10000 ["a", "b"]
+  gateAssert ("landmarks.region-id.wave-closed-in-wait: " ++ show w4) (w4 == ((2, 0), [1, 1], 10000))
+  w5 <- waveRun never maxBound ["a", "b", "c", "d", "e"]
+  gateAssert ("landmarks.region-id.wave-two-waves: " ++ show w5) (w5 == ((15, 4), [3, 3, 3, 3, 3], 120000))
+  -- r1: the first 2 reads of a session are logged; a body's ids never reach the log, lines are
+  -- escaped, at most 120 characters. NEG: an unmasked head would carry the region_id.
+  let logHead = LA.bodyHeadForLog (BSC.pack body)
+  gateAssert ("landmarks.asset.log-head: " ++ BSC.unpack logHead)
+    (logHead == BSC.pack (take 120 "Landmark version 2\\nregion_id <uuid>\\nlocal_pos 128.5 64 22\\nregion_handle 1099511628032256\\n")
+     && not (BSC.isInfixOf "11111111-2222" logHead))
+  gateAssert "landmarks.asset.log-head-cap"
+    (BSC.length (LA.bodyHeadForLog (BSC.replicate 500 'x')) == 120
+     && LA.bodyHeadForLog "a\r\tb\1" == "a\\r\\tb.")
 
 -- Landmarks S3 (2026-11-23): the CreateInventoryItem packet, byte for byte against the public message
 -- template (sha8 1D133208, lines 6834-6852): Low 305, AgentData, then the InventoryBlock in template
@@ -3829,7 +4175,7 @@ landmarksPanelFixture = withFreshDirectory "landmarks-panel" $ \_ -> do
         }
       teleportButtons cmds = [ lbl | Button bid lbl <- cmds, bid == fromIntegral WidgetIds.landmarkTeleport ]
   gateAssert "landmarks.render.no-pick-hint"
-    (hasText "Click a landmark, then Teleport" cmds1 && null (teleportButtons cmds1))
+    (hasText "Teleport goes straight there" cmds1 && null (teleportButtons cmds1))
   handleUIEvents guiState actions "Gate" "Resident" [ButtonClicked 36501]
   tpsClick <- readIORef tpRef
   lmPick <- readIORef (gsLandmarkPick guiState)
@@ -3843,6 +4189,87 @@ landmarksPanelFixture = withFreshDirectory "landmarks-panel" $ \_ -> do
   handleUIEvents guiState actions "Gate" "Resident" [ButtonClicked (fromIntegral WidgetIds.landmarkTeleport)]
   tps <- readIORef tpRef
   gateAssert "landmarks.teleport.asset-id" (tps == [assetB])
+  -- Owner 12-17: every row reads `name [people]  Teleport  Rename  Remove`; each row's own Teleport
+  -- goes by THAT row's asset id at the click. NEG: master drew no per-row Teleport (the band is empty).
+  let rowTeleports cmds = [ (bid, lbl) | ButtonCompact bid lbl <- cmds
+                                       , inBand WidgetIds.landmarkRowTeleportBase WidgetIds.landmarkRowSpan bid ]
+      rowOrder cmds = [ lbl | ButtonCompact _ lbl <- cmds
+                            , any (`T.isInfixOf` lbl) ["##lmt", "##lmr", "##lmx"] ]
+  gateAssert ("landmarks.render.row-teleport: " ++ show (rowTeleports cmds1))
+    (rowTeleports cmds1 == [(45000, "Teleport##lmt0"), (45001, "Teleport##lmt1")])
+  gateAssert ("landmarks.render.row-order: " ++ show (rowOrder cmds1))
+    (rowOrder cmds1 == [ "Teleport##lmt0", "Rename##lmr0", "Remove##lmx0"
+                       , "Teleport##lmt1", "Rename##lmr1", "Remove##lmx1" ])
+  rowTpRef <- newIORef []
+  handleUIEvents guiState (actions { vaTeleportLandmark = \u -> modifyIORef' rowTpRef (u :) })
+    "Gate" "Resident" [ButtonClicked 45000]
+  rowTps <- readIORef rowTpRef
+  rowPick <- readIORef (gsLandmarkPick guiState)
+  gateAssert ("landmarks.click.row-teleport: " ++ show (rowTps, rowPick))
+    (rowTps == [assetA] && rowPick == Just (PickServer "gate-item-a"))
+  -- The live population right beside the landmark's name: a count only when one came back, "[...]"
+  -- while the first is on its way, nothing when unknown (never a made-up 0). Keyed by asset id.
+  -- NEG: master never drew a count for a server landmark (no row has a region, P4 was not built).
+  -- r4: a count is ColorTextAtomicExact (per-theme green / red), "[...]" stays ColorTextAtomic.
+  let popItem c = case c of
+        ColorTextAtomic t _ _ _      -> Just t
+        ColorTextAtomicExact t _ _ _ -> Just t
+        _ -> Nothing
+      popTexts cmds = [ t | Just t <- map popItem cmds, t `elem` ["[7]", "[0]", "[...]"] ]
+      isRowButton rid c = case c of
+        Button b _ -> b == rid
+        ColorButton b _ _ _ _ -> b == rid
+        _ -> False
+      isTooltip c = case c of { Tooltip _ -> True; _ -> False }
+      besideRow rid cmds = case dropWhile (not . isRowButton rid) cmds of
+        (_ : rest) -> case dropWhile isTooltip rest of
+          (SameLine : c : _) -> popItem c
+          _ -> Nothing
+        [] -> Nothing
+  gateAssert ("landmarks.render.population-none: " ++ show (popTexts cmds1)) (null (popTexts cmds1))
+  writeIORef (wmsLandmarkPopulations (gsWorldMap guiState)) (Map.fromList
+    [ (T.pack (uuidToString assetA), LandmarkPopulation (Just 7) Nothing False)
+    , (T.pack (uuidToString assetB), LandmarkPopulation Nothing Nothing True) ])
+  cmdsPop <- render
+  gateAssert ("landmarks.render.population: " ++ show (popTexts cmdsPop, besideRow 36500 cmdsPop, besideRow 36501 cmdsPop))
+    (popTexts cmdsPop == ["[7]", "[...]"]
+     && besideRow 36500 cmdsPop == Just "[7]" && besideRow 36501 cmdsPop == Just "[...]")
+  gateAssert "landmarks.render.population-pending-themed"
+    (length [ () | ColorTextAtomic "[...]" _ _ _ <- cmdsPop ] == 1)
+  -- r4 (owner 12-17): on EACH theme the count is drawn in that theme's green and a 0 in its red,
+  -- exact (the engine skips its remap), brackets kept, one item beside the row.
+  -- NEG: r3 drew ColorTextAtomic 0.2 0.95 0.35 for every count incl. 0 (no exact item at all).
+  -- r4b: the theme is set the way the viewer sets it: the Preferences theme button (19060 + id)
+  -- through handleUIEvents -> renderer_apply_theme, the ENGINE's value. renderAllPanels'
+  -- renderMenuBar re-reads that value every frame (a bare gsUiTheme write was overwritten with the
+  -- stub's 0 there: r4 QC FAIL 870bdfda7). Order 1, 2, 0: 0 is the stub's start, so a click that did
+  -- not stick fails on theme 1; the three rendered pairs must also differ.
+  themeSaved <- readIORef (gsUiTheme guiState)
+  writeIORef (wmsLandmarkPopulations (gsWorldMap guiState)) (Map.fromList
+    [ (T.pack (uuidToString assetA), LandmarkPopulation (Just 7) Nothing False)
+    , (T.pack (uuidToString assetB), LandmarkPopulation (Just 0) Nothing False) ])
+  let clickTheme th = handleUIEvents guiState actions "Gate" "Resident" [ButtonClicked (19060 + fromIntegral th)]
+  colorRows <- mapM (\th -> do
+      clickTheme th
+      cs <- render
+      thAfter <- readIORef (gsUiTheme guiState)
+      pure (th, thAfter, [ (t, (r, g, b)) | ColorTextAtomicExact t r g b <- cs ]
+               , besideRow 36500 cs, besideRow 36501 cs)) [1, 2, 0 :: Int]
+  clickTheme themeSaved
+  mapM_ (\(th, _, exacts, _, _) -> putStrLn ("LANDMARKS_COLOR render theme=" ++ show th ++ " "
+            ++ unwords [ T.unpack t ++ "=" ++ show c | (t, c) <- exacts ])) colorRows
+  gateAssert ("landmarks.render.population-color: " ++ show colorRows)
+    (and [ thAfter == th
+           && exacts == [("[7]", landmarkPeopleColor th 7), ("[0]", landmarkPeopleColor th 0)]
+           && b0 == Just "[7]" && b1 == Just "[0]"
+         | (th, thAfter, exacts, b0, b1) <- colorRows ]
+     && length (group (sort [ exacts | (_, _, exacts, _, _) <- colorRows ])) == 3)
+  writeIORef (wmsLandmarkPopulations (gsWorldMap guiState))
+    (Map.fromList [(T.pack (uuidToString assetA), LandmarkPopulation Nothing Nothing False)])
+  cmdsUnknown <- render
+  gateAssert ("landmarks.render.population-unknown-blank: " ++ show (popTexts cmdsUnknown)) (null (popTexts cmdsUnknown))
+  writeIORef (wmsLandmarkPopulations (gsWorldMap guiState)) Map.empty
+  writeIORef (gsLandmarkPick guiState) (Just (PickServer "gate-item-b"))
   -- G1 (owner 12-13): the panel draws "Add landmark here" and a click queues a save HERE, named after the region.
   gateAssert "landmarks.render.add-here-button"
     ([ lbl | Button bid lbl <- cmds1, bid == fromIntegral WidgetIds.landmarkAddHere ] == ["Add landmark here"])

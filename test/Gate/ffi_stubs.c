@@ -124,7 +124,6 @@ M31_LINK_STUB(renderer_anim_registry_stats)
 M31_LINK_STUB(renderer_anim_unit_run)
 M31_LINK_STUB(renderer_anim_unit_run_batch)
 M31_LINK_STUB(renderer_anim_unit_solve_oracle)
-M31_LINK_STUB(renderer_apply_theme)
 M31_LINK_STUB(renderer_avatar_slot_echo)
 M31_LINK_STUB(renderer_avatar_slot_feed)
 M31_LINK_STUB(renderer_avatar_slot_free)
@@ -212,7 +211,13 @@ M31_LINK_STUB(renderer_get_submit_latency)
 M31_LINK_STUB(renderer_get_texture_resolution)
 M31_LINK_STUB(renderer_get_texture_state)
 M31_LINK_STUB(renderer_get_texture_uuid_count)
-M31_LINK_STUB(renderer_get_theme)
+/* Landmarks r4 (lane-GUI 12-17): the theme is ENGINE-owned. The viewer's theme switch
+ * (EventHandlers, buttons 19060..19062) calls renderer_apply_theme, and renderMenuBar
+ * re-reads renderer_get_theme every frame. One shared value here, so a gate that clicks
+ * a theme sees it stick through renderAllPanels. Starts at 0 = the old link stubs. */
+static int g_gate_theme = 0;
+void renderer_apply_theme(int theme) { g_gate_theme = theme; }
+int renderer_get_theme(void) { return g_gate_theme; }
 M31_LINK_STUB(renderer_get_visible_mesh_hashes)
 float renderer_get_workarea_top(void) { return 0.0f; }
 M31_LINK_STUB(renderer_gpu_cull_set_enabled)

@@ -133,21 +133,33 @@ maskFolderId u = "fld#" ++ logTag u
 -- or a fragment: none of those ever print. Total on any text: the empty string prints
 -- @<none>@; anything that is not @scheme://host[:port]@ followed by @/ ? #@, a
 -- backslash or the end (no scheme, a bad host character, a non-numeric port, an empty
--- host, an IPv6 host without its closing bracket) prints @<unparsed>@. The host is the
--- text after the LAST \@ of the authority, so a password holding an \@ is still dropped.
--- One pass over the address, no allocation beyond the result: cheap enough for the
+-- host, an IPv6 host without its closing bracket) prints @<unparsed>@.
+--
+-- The user name is read CONSERVATIVELY: if an \@ appears after the @://@ and before
+-- any @?@ or @#@, everything up to the LAST such \@ is a user name / password and is
+-- dropped, even past a @/@ or a backslash. A password holding an unescaped @/@
+-- (@http:\/\/alice:12\/34\@host@) or an \@ therefore never prints; the price is that a
+-- path holding an \@ before any query (@http:\/\/host\/a\@b@) prints the text after that
+-- \@ as the host, or @<unparsed>@. (2026-12-18: the BoxName QC of 957f2e6da printed
+-- @icy...:\/\/SECRET@ for @icy...:\/\/SECRET\/SECRET\@...@ under the old
+-- authority-only rule.) One pass to find the host, cheap enough for the
 -- network-message path.
 redactStreamUrl :: String -> String
 redactStreamUrl url0 = case span isSchemeChar url of
   (sch@(c0 : _), ':' : '/' : '/' : rest)
     | isAsciiAlpha c0 ->
-        let authority = takeWhile (`notElem` "/?#\\") rest
-            hostPort  = reverse (takeWhile (/= '@') (reverse authority))
+        let hostPort = takeWhile (`notElem` "/?#\\") (afterLastAt rest rest)
         in if hostPortOk hostPort then sch ++ "://" ++ hostPort else "<unparsed>"
   _ | all isSpace url0 -> "<none>"
     | otherwise -> "<unparsed>"
   where
     url = dropWhile isSpace url0
+    -- The text after the last \@ that comes before any ? or #; all of it when there is none.
+    afterLastAt acc (c : cs)
+      | c == '?' || c == '#' = acc
+      | c == '@'             = afterLastAt cs cs
+      | otherwise            = afterLastAt acc cs
+    afterLastAt acc []       = acc
     isAsciiAlpha c = isAsciiLower c || isAsciiUpper c
     isSchemeChar c = isAsciiAlpha c || isDigit c || c `elem` "+-."
     hostChar c = isAsciiAlpha c || isDigit c || c `elem` "-._"

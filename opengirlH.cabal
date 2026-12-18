@@ -306,6 +306,7 @@ library
                   , Viewer.Volume
                   , Viewer.TextureEntry
                   , Viewer.Capabilities
+                  , Viewer.SeedRetry
                   , Viewer.EventQueue
                   , Viewer.EventQueueManager
                   , Viewer.DevRoot
@@ -486,6 +487,7 @@ library
                   , Viewer.OutfitStore
                   , Viewer.ParcelMusic
                   , Viewer.ParcelMusicCore
+                  , Viewer.LandmarkAsset
                   , Viewer.NameLookup
                   , Viewer.ParcelMusicTap
                   , Viewer.AlertMessage
@@ -2160,6 +2162,21 @@ test-suite sound-fetch-retry
     base >= 4.14 && < 5,
     opengirlH,
     QuickCheck >= 2.14
+  if os(windows)
+    c-sources:       test/Gate/ffi_stubs.c
+    extra-libraries: user32 kernel32 comdlg32 gdi32
+  default-language: Haskell2010
+  ghc-options:      -Wall -rtsopts
+
+test-suite seed-retry
+  import: mpg123-link
+  type:             exitcode-stdio-1.0
+  main-is:          Main.hs
+  hs-source-dirs:   test/SeedRetry
+  build-depends:
+    base >= 4.14 && < 5,
+    opengirlH,
+    containers >= 0.6
   if os(windows)
     c-sources:       test/Gate/ffi_stubs.c
     extra-libraries: user32 kernel32 comdlg32 gdi32

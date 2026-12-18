@@ -158,6 +158,9 @@ data UICmd
   -- Keep the complete label on one line.  If it does not fit after a preceding
   -- item, the engine moves the complete label to the next line before drawing.
   | ColorTextAtomic !Text !Float !Float !Float -- text r g b
+  -- As ColorTextAtomic, but the engine draws THIS colour: the theme's text remap is
+  -- skipped (raw f[3] = 2). The caller picks a shade per theme that reads on it.
+  | ColorTextAtomicExact !Text !Float !Float !Float -- text r g b
   | ProgressBar  !Float !Text                 -- fraction overlayText
   -- Phase 1A widgets (enum 17+)
   | TabBarBegin  !Word32 !Text               -- id label
@@ -608,6 +611,7 @@ cmdToRaw SameLine                = UICmdRaw uiSameLine    0 (0,0,0,0) BS.empty
 cmdToRaw (SameLineAt x)          = UICmdRaw uiSameLine    0 (x,0,0,0) BS.empty
 cmdToRaw (ColorText t r g b)     = UICmdRaw uiColorText   0 (r,g,b,0) (truncText t)
 cmdToRaw (ColorTextAtomic t r g b) = UICmdRaw uiColorText 0 (r,g,b,1) (truncText t)
+cmdToRaw (ColorTextAtomicExact t r g b) = UICmdRaw uiColorText 0 (r,g,b,2) (truncText t)
 cmdToRaw (ProgressBar frac t)    = UICmdRaw uiProgressBar 0 (frac,0,0,0) (truncText t)
 -- Phase 1A widgets
 cmdToRaw (TabBarBegin i t)       = UICmdRaw uiTabBarBegin  i (0,0,0,0) (truncText t)
@@ -706,6 +710,7 @@ cmdsToRaws (c : cs) = case c of
   UITextHang t            -> textRaws uiText (1,0,0,0) t rest
   ColorText t r g b       -> textRaws uiColorText (r,g,b,0) t rest
   ColorTextAtomic t r g b -> textRaws uiColorText (r,g,b,1) t rest
+  ColorTextAtomicExact t r g b -> textRaws uiColorText (r,g,b,2) t rest
   -- [SUITE] only the OpenSuite ops carry long text (a greyed big button's words): head + CONT, gathered by
   -- the engine's Suite dispatch. Every older Kit op keeps cmdToRaw's 127-B cut, byte-identical.
   Kit op wid t a b c'

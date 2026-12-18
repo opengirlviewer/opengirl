@@ -12,6 +12,7 @@ module Viewer.LogMaskProperties
   , prop_streamUrl_keepsOrigin
   , prop_streamUrl_neverLeaks
   , prop_streamUrl_anyText
+  , prop_streamUrl_regressions
   , prop_urlsIn_neverLeaks
   , prop_urlsIn_noAddressUnchanged
   , prop_negctrl_capUrlKeepsUserinfo
@@ -27,7 +28,8 @@ logMaskProperties =
   [ ("streamUrl_keepsOrigin",          property prop_streamUrl_keepsOrigin)
   , ("streamUrl_neverLeaks",           property prop_streamUrl_neverLeaks)
   , ("streamUrl_anyText",              property prop_streamUrl_anyText)
-  , ("urlsIn_neverLeaks",              property prop_urlsIn_neverLeaks)
+  , ("streamUrl_regressions",          property prop_streamUrl_regressions)
+  , ("urlsIn_neverLeaks",             property prop_urlsIn_neverLeaks)
   , ("urlsIn_noAddressUnchanged",      property prop_urlsIn_noAddressUnchanged)
   , ("negctrl_capUrlKeepsUserinfo",    property prop_negctrl_capUrlKeepsUserinfo)
   ]
@@ -91,12 +93,15 @@ piecesG pool = concat <$> listOf (elements pool)
 -- Properties
 
 -- | A well-formed address keeps exactly its scheme, host and port: user name,
--- password, path, query and fragment are gone.
+-- password, path, query and fragment are gone. A tail with an \@ before any @?@ or @#@
+-- is left out: the masker reads everything up to that \@ as a user name on purpose
+-- (see 'redactStreamUrl'), so its host is not this one; 'prop_streamUrl_neverLeaks'
+-- still covers those tails.
 prop_streamUrl_keepsOrigin :: Property
-prop_streamUrl_keepsOrigin = withMaxSuccess 2000 $
+prop_streamUrl_keepsOrigin = withMaxSuccess 50000 $
   forAll schemeG $ \sch -> forAll hostG $ \host -> forAll portG $ \port ->
   forAll (oneof [pure "", userinfoG]) $ \user ->
-  forAll (oneof [pure "", tailG []]) $ \rest ->
+  forAll (oneof [pure "", tailG [] `suchThat` noAtBeforeQuery]) $ \rest ->
     let url = sch ++ "://" ++ user ++ host ++ port ++ rest
     in counterexample url (redactStreamUrl url === sch ++ "://" ++ host ++ port)
 
@@ -104,7 +109,7 @@ prop_streamUrl_keepsOrigin = withMaxSuccess 2000 $
 -- separator, a junk host, a junk port, a leading prefix): the secret word in the user
 -- name, password, path, query or fragment never reaches the output.
 prop_streamUrl_neverLeaks :: Property
-prop_streamUrl_neverLeaks = withMaxSuccess 5000 $
+prop_streamUrl_neverLeaks = withMaxSuccess 50000 $
   forAll (adversarialUrlG [" ", "\t"]) $ \url ->
     let out = redactStreamUrl url
     in counterexample (url ++ "  ->  " ++ out) (not (secret `isInfixOf` out) && shapeOk out)
@@ -114,19 +119,37 @@ prop_streamUrl_neverLeaks = withMaxSuccess 5000 $
 -- \@, @/@, @?@, @#@ or backslash after the @://@, so it cannot hold a user name, a path
 -- or a query.
 prop_streamUrl_anyText :: Property
-prop_streamUrl_anyText = withMaxSuccess 5000 $
+prop_streamUrl_anyText = withMaxSuccess 50000 $
   forAll (oneof [arbitrary, listOf (elements "@:/?#\\[]%. aZ09\233\26085"), adversarialUrlG []]) $ \s ->
     let out = redactStreamUrl s
     in counterexample (s ++ "  ->  " ++ out) (length out >= 0 && shapeOk out)
 
+-- | Fixed cases. The first is the BoxName QC counterexample on 957f2e6da (2026-12-18,
+-- @QC-REPLAY logMask_streamUrl_neverLeaks seed="SMGen 875096727284668597
+-- 15048336092213035001" size=6@): the old rule printed @icy105.160.55.254:\/\/SECRET@.
+-- The generator no longer draws that shape (see 'adversarialUrlG'), so it lives here.
+-- The second is the case the conservative rule is for: a password holding a @/@.
+-- The third: an \@ after the @?@ is query text, not a user name.
+prop_streamUrl_regressions :: Property
+prop_streamUrl_regressions = once $ conjoin
+  [ counterexample (u ++ "  ->  " ++ redactStreamUrl u ++ "  (want " ++ w ++ ")") (redactStreamUrl u == w)
+  | (u, w) <-
+      [ ("  icy105.160.55.254://SECRET/SECRET@\233a/b%2F?k=SECRET", "<unparsed>")
+      , ("http://alice:12/34@stream.example.com:8000/live", "http://stream.example.com:8000")
+      , ("http://stream.example.com:80/p?a=b@c", "http://stream.example.com:80")
+      ]
+  ]
+
 -- | An address inside free text (a raw reply, a request body as 'show' writes it):
--- the secret word never survives, and the text around the address is kept.
+-- the secret word never survives, and the text around the address is kept. Like
+-- 'prop_streamUrl_keepsOrigin', the exact-origin half leaves out tails with an \@
+-- before any @?@ or @#@.
 prop_urlsIn_neverLeaks :: Property
 prop_urlsIn_neverLeaks = withMaxSuccess 3000 $
   forAll textG $ \before -> forAll textG $ \after ->
   forAll schemeG $ \sch -> forAll hostG $ \host -> forAll portG $ \port ->
   forAll (oneof [pure "", userinfoNoStopG]) $ \user ->
-  forAll tailNoStopG $ \rest ->
+  forAll (tailNoStopG `suchThat` noAtBeforeQuery) $ \rest ->
   forAll (elements [(" ", " "), ("\"", "\""), ("\\\"", "\\\""), ("<", ">"), ("(", " )")]) $ \(open, close) ->
     let url  = sch ++ "://" ++ user ++ host ++ port ++ rest
         text = before ++ open ++ url ++ close ++ after
@@ -167,7 +190,21 @@ adversarialUrlG extraTail = do
   host   <- oneof [hostG, piecesG ["h", ".", "-", "[", "]", ":", "::1", "\233", "\26085", " ", "%", "80", "@", "x", "[::1"]]
   port   <- elements ["", ":80", ":", ":abc", ":99999", ":8000", ":-1", ": 80"]
   rest   <- oneof [pure "", tailG extraTail]
-  pure (prefix ++ sch ++ colon ++ user ++ host ++ port ++ rest)
+  let front = prefix ++ sch ++ colon ++ user ++ host ++ port
+  -- A tail whose leading slashes finish a "://" (front ending ":" + "//", or ":/" + "/")
+  -- builds a WELL-FORMED address whose host is the tail's own marker: "icy://SECRET",
+  -- "icy105.160.55.254://SECRET". No masker that prints the host can pass that, so the
+  -- draw is redone (2026-12-18; the one such draw QC found is a fixed case in
+  -- 'prop_streamUrl_regressions').
+  if "://" `isInfixOf` (lastTwo front ++ take 2 rest)
+    then adversarialUrlG extraTail
+    else pure (front ++ rest)
+  where
+    lastTwo s = drop (length s - 2) s
+
+-- | No \@ before the first @?@ or @#@: the masker's user-name rule does not reach into it.
+noAtBeforeQuery :: String -> Bool
+noAtBeforeQuery t = '@' `notElem` takeWhile (`notElem` "?#") t
 
 -- | @<none>@, @<unparsed>@, or @scheme://host[:port]@ whose part after @://@ holds none
 -- of the characters that would start a user name, a path, a query or a fragment.

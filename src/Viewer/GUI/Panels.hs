@@ -8,6 +8,7 @@
 module Viewer.GUI.Panels
   ( renderAllPanels
   , processUIEvents
+  , landmarkPeopleColor
   , PanelContext(..)
   , panelToggleId
   , dockNamedPanel
@@ -6882,14 +6883,36 @@ toolbarTabHeight = stripHeight 16
 toolbarTabFont :: Float -> Float
 toolbarTabFont uiScale = 10 * uiScale
 
+-- | Owner 12-17: the people count beside a landmark reads GREEN, and a 0 reads RED. Drawn with
+-- 'ColorTextAtomicExact', because the engine's theme text remap (UiPick::TextColor) turns any green
+-- into off-white (GothGirl) or blue / brown ink (CaliGirl / CottageGirl). One shade per theme
+-- (0 CaliGirl, 1 CottageGirl, 2 GothGirl; any other value clamps to 0..2 like the engine's Apply),
+-- each >= 4.5:1 (WCAG) on that theme's panel body. GothGirl keeps the old Friends "Online (N)" green
+-- (0.2 1.0 0.2); that green reads 1.2:1 on the light themes, so they get a darker one. Pure; the gate
+-- checks every theme x {0, n} pair's contrast.
+landmarkPeopleColor :: Int -> Int -> (Float, Float, Float)
+landmarkPeopleColor theme n = case (max 0 (min 2 theme), n == 0) of
+  (0, False) -> rgb 0x0E 0x6B 0x26
+  (0, True)  -> rgb 0xB3 0x00 0x1B
+  (1, False) -> rgb 0x08 0x50 0x1A
+  (1, True)  -> rgb 0x8C 0x0A 0x12
+  (_, False) -> (0.2, 1.0, 0.2)
+  (_, True)  -> (1.0, 0.33, 0.33)
+  where rgb r g b = (r / 255, g / 255, b / 255)
+{-# INLINE landmarkPeopleColor #-}
+
 -- | Landmarks panel (Landmarks C1, 2026-11-04): the ACCOUNT's Landmarks folder (from the
 -- inventory tree; a click SELECTS, Teleport goes by the landmark's asset), a collapsed read-only "Old
 -- local bookmarks" section when the old dev-box file exists, and the teleport history.
--- Add / rename / delete / category are C2 (server operations) and are not drawn until then.
--- PIN class: PIN_RENDER. Reads memory only; the folder fetch is handleInventoryEvents' job.
+-- Owner 2026-12-17: every row reads `name [people]  Teleport  Rename  Remove`. The people count is
+-- the landmark population loop's cached map (Viewer.CallbackWiring, keyed by the landmark's asset id).
+-- PIN class: PIN_RENDER. Reads memory only (one IORef read of that map; no network, no new thread);
+-- the folder fetch is handleInventoryEvents' job, the asset reads and counts are the loop's.
 renderLandmarks :: GUIState -> PanelContext -> IO [UICmd]
 renderLandmarks gs ctx = do
   server <- readIORef (gsServerLandmarks gs)
+  lmPops <- readIORef (wmsLandmarkPopulations (gsWorldMap gs))
+  uiTheme <- readIORef (gsUiTheme gs)  -- the people count's shade (landmarkPeopleColor)
   oldBookmarks <- readIORef (gsOldLocalBookmarks gs)
   oldOpen <- readIORef (gsOldBookmarksOpen gs)
   undoEntry <- readIORef (gsLandmarkUndo gs)
@@ -6929,13 +6952,29 @@ renderLandmarks gs ctx = do
       selRow bid label key isSel
         | isSel     = [ColorButton bid ("> " <> label <> key) 0.15 0.55 0.15]
         | otherwise = [Button bid (label <> key), Tooltip "Click to select, then press Teleport"]
+      -- Owner 12-17: the live population beside the landmark. A count only when one came back
+      -- (never a made-up 0); "[...]" while the first count for it is on its way; else nothing.
+      -- Owner 12-17 (r4): the count in green, a 0 in red, per theme; brackets kept, one item.
+      popCmds lm = case Map.lookup (slAssetId lm) lmPops of
+        Just p | Just n <- lmpCount p, (pr, pg, pb) <- landmarkPeopleColor uiTheme n ->
+          [ SameLine, ColorTextAtomicExact ("[" <> T.pack (show n) <> "]") pr pg pb
+          , Tooltip ("People in this landmark's region now: " <> T.pack (show n)
+                     <> " (recounted every 5 minutes while Landmarks is open)") ]
+        Just p | lmpRefreshing p ->
+          [ SameLine, ColorTextAtomic "[...]" 0.45 0.75 1.0
+          , Tooltip "Counting the people in this landmark's region" ]
+        _ -> []
       renderRow (idx, lm) =
         [ TableNextCol ]
         ++ selRow (fromIntegral (W.landmarkRow idx)) (slName lm) ("##lm" <> T.pack (show idx))
              (lmPick == Just (PickServer (slItemId lm)))
+        ++ popCmds lm
         ++ (if T.null (T.strip (slDesc lm)) then [] else [ColorText (slDesc lm) 0.5 0.5 0.5])
         ++
         [ TableNextCol
+        , ButtonCompact (fromIntegral (W.landmarkRowTeleport idx)) ("Teleport##lmt" <> T.pack (show idx))
+        , Tooltip ("Teleport to " <> slName lm)
+        , SameLine
         , ButtonCompact (fromIntegral (W.landmarkRename idx)) ("Rename##lmr" <> T.pack (show idx))
         , SameLine
         , ButtonCompact (fromIntegral (W.landmarkRemove idx)) ("Remove##lmx" <> T.pack (show idx))
@@ -7011,7 +7050,7 @@ renderLandmarks gs ctx = do
         Just name -> [ SameLine, Button (fromIntegral W.landmarkTeleport) "Teleport"
                      , Tooltip ("Teleport to " <> name)
                      , SameLine, ColorText name 0.9 0.8 0.3 ]
-        Nothing -> [ SameLine, ColorText "Click a landmark, then Teleport" 0.5 0.5 0.5 ]
+        Nothing -> [ SameLine, ColorText "Teleport goes straight there" 0.5 0.5 0.5 ]
       histPickCmds = case histPick of
         Just te | te `elem` histList ->
           [ SameLine, Button (fromIntegral W.tpHistTeleport) "Teleport"

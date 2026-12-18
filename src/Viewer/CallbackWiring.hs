@@ -20,10 +20,10 @@ import Data.IORef
 import Data.Word (Word8, Word16, Word32, Word64)
 import Data.Int (Int32)
 import Data.Bits (shiftR, (.&.))
-import Control.Monad (when, unless, forM_, forever)
+import Control.Monad (when, unless, forM, forM_, forever)
 import Control.Exception (evaluate, try, catch, finally, SomeException)
 import Control.Concurrent (forkIO, threadDelay)
-import Control.Concurrent.MVar (MVar, readMVar, withMVar, modifyMVar_)
+import Control.Concurrent.MVar (MVar, readMVar, withMVar, modifyMVar_, newEmptyMVar, putMVar, takeMVar)
 import Control.Concurrent.STM (atomically, readTVar, writeTVar)
 import System.IO (hFlush, stdout)
 import Data.Time.Clock (getCurrentTime, diffUTCTime)
@@ -38,6 +38,7 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as LBS
 import qualified Data.Vector as V
 import qualified Viewer.ReplayHttpClient as HC
+import qualified Viewer.LandmarkAsset as LA
 import qualified Network.HTTP.Types.Status as HT
 import qualified Viewer.NetworkReplay as NetReplay
 import qualified Viewer.GroupNoticeBody as GNB
@@ -160,66 +161,64 @@ recordVacuumAnims (Just seenRef) animIds =
 showF :: Float -> String
 showF x = showFFloat (Just 4) x ""
 
--- | Refresh landmark-region populations only while the Landmarks panel is open.
--- The panel is commonly left open for venue scouting, so an immediate pass plus
--- a five-minute cadence keeps the values useful without turning a UI feature into
--- a background grid sweep. CPU work is a few small Map operations; network work
--- is one paced MapItemRequest per UNIQUE landmark region.
-landmarkPopulationLoop :: UdpConfig -> GUIState -> (String -> IO ()) -> IO ()
-landmarkPopulationLoop udpCfg guiState logInfo = forever $ do
-  let wms = gsWorldMap guiState
-  panels <- readIORef (gsPanelOpen guiState)
-  active <- readIORef (wmsLandmarkPopRefreshActive wms)
-  lastRefresh <- readIORef (wmsLandmarkPopLastRefresh wms)
-  now <- getCurrentTime
-  let panelOpen = Map.findWithDefault False "Landmarks" panels
-      due = case lastRefresh of
-              Nothing -> True
-              Just t  -> diffUTCTime now t >= 300
-  when (panelOpen && due && not active) $ do
-    writeIORef (wmsLandmarkPopRefreshActive wms) True
-    (refreshLandmarkPopulations udpCfg guiState logInfo
-       `catch` \(e :: SomeException) ->
-          logInfo ("[Landmarks] Population refresh failed: " ++ take 200 (show e)))
-      `finally` writeIORef (wmsLandmarkPopRefreshActive wms) False
-  threadDelay 5000000
+-- | Refresh landmark populations only while the Landmarks panel is open (an immediate pass at the
+-- open, then every five minutes; a pass stops early when the panel closes). Landmarks P4
+-- (lane-GUI 2026-12-17): a landmark's region comes from its ASSET (Viewer.LandmarkAsset), read at
+-- most 4 at a time and only for landmarks whose region is not in the on-disk cache yet; then one
+-- paced MapItemRequest per UNIQUE region. Counts are published per landmark asset id
+-- (wmsLandmarkPopulations), which is all the panel reads.
+-- r2 (12-17): a record that names its region by id only (every live-grid landmark) gets its handle
+-- from RegionHandleRequest -> RegionIDAndHandleReply: one request per unique region id, at most 4
+-- outstanding, only while the panel is open, kept in a session map; a region with no reply is asked
+-- again on the next pass. The disk cache keeps asset -> region (handle or id).
+-- PIN class: PIN_SOLE_FORCER(landmark-population loop state). The loop thread is the only reader
+-- and writer of its region cache and unread set; each short asset-read worker forces only its own
+-- HTTP result (a strict FetchOutcome), so no thunk is shared between threads. The published map's
+-- values are strict and forced here before the write. The region-id -> handle session map is
+-- written only by the UDP thread's RegionIDAndHandleReply callback, via atomicModifyIORefForced
+-- (Data.Map.Strict, Word64 values: the stored map holds no thunk), and read only by this loop.
+landmarkPopulationLoop
+  :: UdpConfig -> GUIState -> IORef String -> HC.Manager -> (String -> IO ()) -> IO ()
+landmarkPopulationLoop udpCfg guiState capRef mgr logInfo = do
+  handlesRef <- newIORef Nothing      -- asset id (lower case) -> region; Nothing = disk cache not read yet
+  unreadRef <- newIORef Set.empty     -- assets whose read failed for good this session (404, no region line)
+  detailLeftRef <- newIORef (2 :: Int) -- asset reads still to log in full this session
+  rowsLineRef <- newIORef ""          -- the last "[Landmarks] Rows:" line (logged only when it changes)
+  regionIdsRef <- newIORef Map.empty  -- region id (lower case) -> handle, this session (0 = the sim knows no such region)
+  writeIORef (ucOnRegionIDAndHandleReply udpCfg) $ \rid h ->
+    let !key = T.pack (uuidToString rid)
+    in atomicModifyIORefForced regionIdsRef (\m -> (Map.insert key h m, ()))
+  forever $ do
+    let wms = gsWorldMap guiState
+    panelOpen <- landmarksPanelOpen guiState
+    active <- readIORef (wmsLandmarkPopRefreshActive wms)
+    lastRefresh <- readIORef (wmsLandmarkPopLastRefresh wms)
+    now <- getCurrentTime
+    let due = case lastRefresh of
+                Nothing -> True
+                Just t  -> diffUTCTime now t >= 300
+    when (panelOpen && due && not active) $ do
+      writeIORef (wmsLandmarkPopRefreshActive wms) True
+      (refreshLandmarkPopulations udpCfg guiState capRef mgr handlesRef unreadRef detailLeftRef rowsLineRef
+         regionIdsRef logInfo
+         `catch` \(e :: SomeException) ->
+            logInfo ("[Landmarks] Population refresh failed: " ++ take 200 (show e)))
+        `finally` writeIORef (wmsLandmarkPopRefreshActive wms) False
+    threadDelay 5000000
 
--- | Resolve cached MapBlock rows to the unique landmark names in this pass.
-resolveLandmarkRegions
-  :: WorldMapState
-  -> [(T.Text, T.Text)]
-  -> IO [(T.Text, T.Text, Word16, Word16)]
-resolveLandmarkRegions wms targets = do
-  regions <- Map.elems <$> readIORef (wmsRegions wms)
-  let byName = Map.fromList
-        [ (landmarkRegionKey (mriName r), (mriGridX r, mriGridY r))
-        | r <- regions ]
-  pure
-    [ (key, name, gx, gy)
-    | (key, name) <- targets
-    , Just (gx, gy) <- [Map.lookup key byName] ]
-
--- | Give MapNameReply callbacks up to five seconds to populate wmsRegions.
-waitForLandmarkRegions
-  :: WorldMapState
-  -> [(T.Text, T.Text)]
-  -> Int
-  -> IO [(T.Text, T.Text, Word16, Word16)]
-waitForLandmarkRegions wms targets attempts = do
-  resolved <- resolveLandmarkRegions wms targets
-  if length resolved == length targets || attempts <= 0
-    then pure resolved
-    else threadDelay 100000 >> waitForLandmarkRegions wms targets (attempts - 1)
+landmarksPanelOpen :: GUIState -> IO Bool
+landmarksPanelOpen guiState =
+  Map.findWithDefault False "Landmarks" <$> readIORef (gsPanelOpen guiState)
 
 setLandmarkPopulationRefreshing
-  :: WorldMapState -> [(T.Text, T.Text)] -> IO ()
-setLandmarkPopulationRefreshing wms targets =
+  :: WorldMapState -> [T.Text] -> IO ()
+setLandmarkPopulationRefreshing wms keys =
   atomicModifyIORef' (wmsLandmarkPopulations wms) $ \old ->
     let fresh = Map.fromList
           [ (key, case Map.lookup key old of
                     Just p  -> p { lmpRefreshing = True }
                     Nothing -> LandmarkPopulation Nothing Nothing True)
-          | (key, _) <- targets ]
+          | key <- keys ]
     in (fresh, ())
 
 finishLandmarkPopulationUnknown :: WorldMapState -> T.Text -> IO ()
@@ -227,11 +226,12 @@ finishLandmarkPopulationUnknown wms key =
   atomicModifyIORef' (wmsLandmarkPopulations wms) $ \m ->
     (Map.adjust (\p -> p { lmpRefreshing = False }) key m, ())
 
-finishLandmarkPopulationCount :: WorldMapState -> T.Text -> Int -> IO ()
-finishLandmarkPopulationCount wms key count = do
+finishLandmarkPopulationCounts :: WorldMapState -> [T.Text] -> Int -> IO ()
+finishLandmarkPopulationCounts wms keys !count = do
   now <- getCurrentTime
+  let !p = LandmarkPopulation (Just count) (Just now) False
   atomicModifyIORef' (wmsLandmarkPopulations wms) $ \m ->
-    (Map.insert key (LandmarkPopulation (Just count) (Just now) False) m, ())
+    (foldl' (\acc key -> Map.insert key p acc) m keys, ())
 
 -- | Wait for the matching MapItemReply. Replies carry no request id, so the
 -- refresher deliberately keeps exactly one request in flight. A short settle
@@ -254,12 +254,14 @@ awaitLandmarkPopulation wms key attempts = do
           pure Nothing
       | otherwise -> threadDelay 100000 >> awaitLandmarkPopulation wms key (attempts - 1)
 
+-- | One region's count, published to every landmark asset in that region.
 queryLandmarkPopulation
   :: UdpConfig
   -> WorldMapState
-  -> (T.Text, T.Text, Word16, Word16)
+  -> ((Word16, Word16), [T.Text])
   -> IO Bool
-queryLandmarkPopulation udpCfg wms (key, _name, gx, gy) = do
+queryLandmarkPopulation udpCfg wms ((gx, gy), assets) = do
+  let key = LA.landmarkGridKey (gx, gy)
   writeIORef (wmsLandmarkPopInFlight wms) (Just (key, gx, gy, 0, False))
   sent <- try (sendMapItemRequest udpCfg mapItemAgentLocations
                  (regionHandleFromGrid gx gy))
@@ -270,48 +272,160 @@ queryLandmarkPopulation udpCfg wms (key, _name, gx, gy) = do
       pure Nothing
     Right _ -> awaitLandmarkPopulation wms key 30
   case result of
-    Just count -> finishLandmarkPopulationCount wms key count >> pure True
-    Nothing    -> finishLandmarkPopulationUnknown wms key >> pure False
+    Just count -> finishLandmarkPopulationCounts wms assets count >> pure True
+    Nothing    -> mapM_ (finishLandmarkPopulationUnknown wms) assets >> pure False
+
+-- | Read the given landmark assets, at most 4 at a time; stops between batches when the panel closes.
+readLandmarkAssets
+  :: HC.Manager -> String -> IO Bool -> [T.Text] -> IO [(T.Text, LA.FetchOutcome, LA.FetchDetail)]
+readLandmarkAssets mgr capUrl stillOpen = go
+  where
+    go [] = pure []
+    go ids = do
+      open <- stillOpen
+      if not open
+        then pure []
+        else do
+          let (batch, rest) = splitAt 4 ids
+          vars <- forM batch $ \assetId -> do
+            v <- newEmptyMVar
+            _ <- forkIO $ do
+              r <- try (LA.fetchLandmarkRegion mgr capUrl assetId)
+              (!o, !d) <- either (\(e :: SomeException) -> pure (LA.LmTransport, LA.transportDetail e)) pure r
+              putMVar v (assetId, o, d)
+            pure v
+          done <- mapM takeMVar vars
+          (done ++) <$> go rest
+
+-- | r2: ask the sim for the handles of the given region ids (lower-case UUID text), in waves of at
+-- most 4 (at most 4 outstanding); the replies land in the map via the RegionIDAndHandleReply
+-- callback. r3: the wave loop is 'LA.resolveInWaves' (a wave with no answer at all is asked again
+-- after 15 s, then 30 s); this supplies the UDP send, the sleep and the reads. An id still without
+-- a reply stays out of the map and is asked again on the next pass. Returns (requests sent, waves
+-- asked again).
+resolveRegionHandles :: UdpConfig -> IO Bool -> IORef (Map.Map T.Text Word64) -> [T.Text] -> IO (Int, Int)
+resolveRegionHandles udpCfg stillOpen repliesRef =
+  LA.resolveInWaves send (\ms -> threadDelay (ms * 1000)) stillOpen (readIORef repliesRef)
+  where
+    send t = case uuidFromString (T.unpack t) of
+      Just rid | not (isNull rid) -> do
+        _ <- (try (sendRegionHandleRequest udpCfg rid) :: IO (Either SomeException ()))
+        pure True
+      _ -> pure False
 
 refreshLandmarkPopulations
-  :: UdpConfig -> GUIState -> (String -> IO ()) -> IO ()
-refreshLandmarkPopulations udpCfg guiState logInfo = do
+  :: UdpConfig -> GUIState -> IORef String -> HC.Manager
+  -> IORef (Maybe (Map.Map T.Text LA.LandmarkRegion)) -> IORef (Set.Set T.Text)
+  -> IORef Int -> IORef String
+  -> IORef (Map.Map T.Text Word64)
+  -> (String -> IO ()) -> IO ()
+refreshLandmarkPopulations udpCfg guiState capRef mgr handlesRef unreadRef detailLeftRef rowsLineRef
+                           regionIdsRef logInfo = do
   let wms = gsWorldMap guiState
-  -- Landmarks C1: the account's landmarks. A server landmark has a region only once its
-  -- asset is read (P4), so until then there is nothing to refresh here.
+      lower = T.toLower
+  -- Landmarks C1: the account's landmarks, by asset (several items can share one asset).
   landmarks <- slmRows <$> readIORef (gsServerLandmarks guiState)
-  let targetMap = Map.fromList
-        [ (landmarkRegionKey region, region)
-        | lm <- landmarks
-        , Just region <- [slRegion lm]
-        , not (T.null (T.strip region)) ]
-      targets = Map.toList targetMap
-  setLandmarkPopulationRefreshing wms targets
-  unless (null targets) $ do
-    cached <- resolveLandmarkRegions wms targets
-    let cachedKeys = Map.fromList [(key, ()) | (key, _, _, _) <- cached]
-        unresolved = [ (key, name) | (key, name) <- targets
-                                   , Map.notMember key cachedKeys ]
-    -- Region names are static for the session. Only unresolved names need a
-    -- MapNameRequest; later five-minute passes reuse the cached grid handle.
-    forM_ unresolved $ \(_, name) -> do
-      _ <- try (sendMapNameRequest udpCfg (T.unpack name))
-             :: IO (Either SomeException ())
-      threadDelay 100000
-    resolved <- waitForLandmarkRegions wms targets 50
-    let resolvedKeys = Map.fromList [(key, ()) | (key, _, _, _) <- resolved]
-    forM_ [key | (key, _) <- targets, Map.notMember key resolvedKeys] $
-      finishLandmarkPopulationUnknown wms
-    results <- mapM (\target -> do
-                       ok <- queryLandmarkPopulation udpCfg wms target
-                       threadDelay 100000
-                       pure ok)
-                    resolved
-    let successes = length (filter id results)
-    logInfo $ "[Landmarks] Population refresh: " ++ show successes ++ "/"
-           ++ show (length targets) ++ " regions updated"
-  finishedAt <- getCurrentTime
-  writeIORef (wmsLandmarkPopLastRefresh wms) (Just finishedAt)
+  let assetIds = Set.toAscList (Set.fromList
+        [ slAssetId lm | lm <- landmarks, LA.validAssetId (slAssetId lm) ])
+      badIds = [ slAssetId lm | lm <- landmarks, not (LA.validAssetId (slAssetId lm)) ]
+      isNullId t = not (T.null t) && T.all (\c -> c == '0' || c == '-') t
+      rowsLine = "[Landmarks] Rows: " ++ show (length landmarks) ++ " landmark(s), "
+                 ++ show (length assetIds) ++ " asset(s), " ++ show (length badIds)
+                 ++ " without a valid asset id (null " ++ show (length (filter isNullId badIds))
+                 ++ ", empty " ++ show (length (filter T.null badIds))
+                 ++ ", other " ++ show (length (filter (\t -> not (T.null t) && not (isNullId t)) badIds)) ++ ")"
+  lastRowsLine <- readIORef rowsLineRef
+  when (rowsLine /= lastRowsLine) $ writeIORef rowsLineRef rowsLine >> logInfo rowsLine
+  setLandmarkPopulationRefreshing wms assetIds
+  -- The disk cache is read on the first pass (the panel's first open this session), not at login.
+  cache0 <- readIORef handlesRef >>= \c -> case c of
+    Just m -> pure m
+    Nothing -> do
+      m <- LA.loadLandmarkRegionCache
+      logInfo ("[Landmarks] Region cache: " ++ show (Map.size m) ++ " landmark(s) known")
+      pure m
+  unread <- readIORef unreadRef
+  capUrl <- readIORef capRef
+  let missing = [ a | a <- assetIds, Map.notMember (lower a) cache0, Set.notMember (lower a) unread ]
+  fetched <- if null capUrl || null missing
+               then pure []
+               else readLandmarkAssets mgr capUrl (landmarksPanelOpen guiState) missing
+  let newRegions = [ (lower a, r) | (a, LA.LmRegion r, _) <- fetched ]
+      gaveUp = [ lower a | (a, o, _) <- fetched, not (isRegion o), not (LA.fetchOutcomeRetries o) ]
+      isRegion o = case o of { LA.LmRegion _ -> True; _ -> False }
+      outcomeClass o = case o of
+        LA.LmRegion (LA.LmRegionHandle _) -> "ok-handle"
+        LA.LmRegion (LA.LmRegionId _)     -> "ok-region-id"
+        LA.LmNoRegion  -> "no-region-line"
+        LA.LmHttp st   -> "http-" ++ show st
+        LA.LmTransport -> "no-answer"
+      classes = Map.toList (Map.fromListWith (+) [ (outcomeClass o, 1 :: Int) | (_, o, _) <- fetched ])
+  -- The first 2 reads of a session in full: what the server actually answered (asset id only).
+  detailLeft <- readIORef detailLeftRef
+  let detailed = take detailLeft fetched
+  forM_ detailed $ \(a, o, d) ->
+    logInfo ("[Landmarks] Asset read " ++ T.unpack (lower a) ++ ": " ++ outcomeClass o
+             ++ " " ++ LA.describeFetchDetail d)
+  writeIORef detailLeftRef (detailLeft - length detailed)
+  LA.appendLandmarkRegionCache newRegions
+  let !cache = foldl' (\m (a, r) -> Map.insert a r m) cache0 newRegions
+  writeIORef handlesRef (Just cache)
+  modifyIORef' unreadRef (\s -> foldl' (flip Set.insert) s gaveUp)
+  unless (null fetched) $
+    logInfo ("[Landmarks] Asset reads: " ++ show (length fetched) ++ " of " ++ show (length missing)
+             ++ " " ++ show classes)
+  when (null capUrl && not (null missing)) $
+    logInfo "[Landmarks] Asset reads waiting: no ViewerAsset capability yet"
+  -- r2: region ids -> handles. Only ids with no answer yet this session are asked (a zero answer
+  -- counts as an answer: the sim knows no such region).
+  known0 <- readIORef regionIdsRef
+  let wantIds = Set.toAscList (Set.fromList
+        [ rid | a <- assetIds, Just (LA.LmRegionId rid) <- [Map.lookup (lower a) cache]
+              , Map.notMember rid known0 ])
+  (asked, askedAgain) <- resolveRegionHandles udpCfg (landmarksPanelOpen guiState) regionIdsRef wantIds
+  known <- readIORef regionIdsRef
+  let answers = [ hh | rid <- wantIds, Just hh <- [Map.lookup rid known] ]
+      answered = length answers
+  -- Counts only: like the asset-read lines, no region id or position reaches the log.
+  unless (null wantIds) $
+    logInfo ("[Landmarks] Region handles: " ++ show (length wantIds) ++ " region id(s) to resolve, "
+             ++ show asked ++ " asked (" ++ show askedAgain ++ " wave(s) asked again), "
+             ++ show answered ++ " answered ("
+             ++ show (length (filter (== 0) answers)) ++ " with handle 0), "
+             ++ show (length wantIds - answered) ++ " left for the next pass")
+  -- One MapItemRequest per region; every landmark asset in it gets the count.
+  let handleOf a = case Map.lookup (lower a) cache of
+        Just (LA.LmRegionHandle h) -> Just h
+        Just (LA.LmRegionId rid)   -> case Map.lookup rid known of
+                                        Just h | h /= 0 -> Just h
+                                        _               -> Nothing
+        Nothing                    -> Nothing
+      byGrid = Map.toList (Map.fromListWith (++)
+        [ (LA.gridOfRegionHandle h, [a]) | a <- assetIds, Just h <- [handleOf a] ])
+      noRegion = [ a | a <- assetIds, Nothing <- [handleOf a] ]
+  mapM_ (finishLandmarkPopulationUnknown wms) noRegion
+  let queryAll [] acc = pure (reverse acc)
+      queryAll (target : rest) acc = do
+        open <- landmarksPanelOpen guiState
+        if not open
+          then do
+            mapM_ (finishLandmarkPopulationUnknown wms) (concatMap snd (target : rest))
+            pure (reverse acc)
+          else do
+            ok <- queryLandmarkPopulation udpCfg wms target
+            threadDelay 100000
+            queryAll rest (ok : acc)
+  results <- queryAll byGrid []
+  unless (null assetIds) $ logInfo $ "[Landmarks] Population refresh: " ++ show (length (filter id results)) ++ "/"
+         ++ show (length byGrid) ++ " regions counted (" ++ show (length assetIds) ++ " landmarks, "
+         ++ show (length noRegion) ++ " without a known region)"
+  -- The five-minute clock starts only after a pass over a loaded list with the panel still open: with
+  -- no landmarks loaded yet (no network at all) or the panel closed part way, the next pass comes at
+  -- the loop's next 5 s tick after the panel is open again.
+  stillOpen <- landmarksPanelOpen guiState
+  when (stillOpen && not (null assetIds)) $ do
+    finishedAt <- getCurrentTime
+    writeIORef (wmsLandmarkPopLastRefresh wms) (Just finishedAt)
 
 -- | Wire all 31 ucOn* callbacks on the UdpConfig.
 {-# INLINE wireCallbacks #-}
@@ -1075,8 +1189,11 @@ wireCallbacks ctx = do
   -- No network queries in replay. A normal live viewer gets one lightweight
   -- refresher thread; it sleeps unless the Landmarks panel is open and due.
   replayActive <- NetReplay.isReplayActive
+  -- Its "[Landmarks]" lines go to the viewer log (stdout) as well as the Console: the 12-17
+  -- lmA look drew no populations and its log could not say why.
   unless replayActive $ do
-    _ <- forkIO $ landmarkPopulationLoop udpCfg guiState logConsoleInfo
+    let landmarkLog s = logConsoleInfo s >> putStrLn s >> hFlush stdout
+    _ <- forkIO $ landmarkPopulationLoop udpCfg guiState viewerAssetCapRef (ccHttpMgr ctx) landmarkLog
     pure ()
 
 -- | About Land's name lookups (wireParcelProperties): people over UUIDNameRequest,

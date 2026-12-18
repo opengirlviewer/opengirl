@@ -115,6 +115,7 @@ import LLMessage.RegionHandle (regionHandleFromBinary, gridToRegionHandle)
 import qualified Viewer.UITypes as UIT
 import qualified Viewer.GUI.FilterBox as FB      -- INVSEARCH O2 (lane-DEVFIX 12-06)
 import qualified Viewer.ScriptPrompts as SPr      -- LSL gaps 1 + 2 (lane-DEVTOOLS 12-05): llLoadURL + llTextBox
+import qualified Viewer.UdpCircuit as UC          -- [LANDMARKS r2] (lane-GUI 12-17): the region id -> handle codec
 import qualified Viewer.GUI.WidgetIds as WID
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.Encoding.Error as TEE
@@ -3013,6 +3014,11 @@ viewerProperties = do
     , qc "scriptPrompt_negctl_tpFiniteOnlyFails"   prop_scriptPrompt_negctl_tpFiniteOnlyFails
     , qc "scriptPrompt_replaceWindow"              prop_scriptPrompt_replaceWindow
     , qc "scriptPrompt_negctl_linePerOfferFails"   prop_scriptPrompt_negctl_linePerOfferFails
+    -- [LANDMARKS r2] (lane-GUI 12-17): RegionHandleRequest (Low 309) / RegionIDAndHandleReply (Low 310) bodies
+    , qc "regionHandleRequest_roundTrip"                 prop_regionHandleRequest_roundTrip
+    , qc "regionIDAndHandleReply_roundTrip"              prop_regionIDAndHandleReply_roundTrip
+    , qc "regionIDAndHandleReply_negctl_bigEndianFails"  prop_regionIDAndHandleReply_negctl_bigEndianFails
+    , qc "regionHandleMsgs_shortBodies"                  prop_regionHandleMsgs_shortBodies
     -- [HUDCACHE-RD] (lane-HPSCENE 2026-12-13, Envy A3): the HUD cache's async-read drain check (PIN_SEQ) against an
     -- interleaving model, three cases each with a NEG control that must FAIL, + the real reader on temp files.
     , qc "hudRead_writeBetween"                    HCRP.prop_hudRead_writeBetween
@@ -4709,6 +4715,7 @@ uiItemText (UIT.UIText s)                = Just s
 uiItemText (UIT.UITextHang s)            = Just s
 uiItemText (UIT.ColorText s _ _ _)       = Just s
 uiItemText (UIT.ColorTextAtomic s _ _ _) = Just s
+uiItemText (UIT.ColorTextAtomicExact s _ _ _) = Just s
 uiItemText _                             = Nothing
 
 -- | P2, the crossing is lossless: one joined item per command, a free-text item's bytes arrive
@@ -6746,3 +6753,39 @@ prop_scriptPrompt_replaceWindow = sprWindowRule SPr.stepReplaceWindow
 prop_scriptPrompt_negctl_linePerOfferFails :: Property
 prop_scriptPrompt_negctl_linePerOfferFails =
   expectFailure (sprWindowRule (\_ r w -> (w, if r then Just 1 else Nothing)))
+
+-- ---------------------------------------------------------------------------------------------------
+-- [LANDMARKS r2] (lane-GUI 2026-12-17): the region id -> handle pair, against the public
+-- message_template.msg (sha8 14A49A24) :6902 RegionHandleRequest (Low 309) RequestBlock { RegionID LLUUID }
+-- and :6910 RegionIDAndHandleReply (Low 310) ReplyBlock { RegionID LLUUID } { RegionHandle U64 }.
+
+-- | The request body is the 16-byte region id and decodes back to it.
+prop_regionHandleRequest_roundTrip :: Property
+prop_regionHandleRequest_roundTrip = forAll genUUID16 $ \u ->
+  let body = UC.encodeRegionHandleRequest u
+  in counterexample (show (u, BS.unpack body))
+       (BS.length body == 16 && UC.decodeRegionHandleRequest body == Just u)
+
+rgnReplyRoundTripWith :: (BS.ByteString -> Maybe (LLUUID, Word64)) -> Property
+rgnReplyRoundTripWith dec = forAll ((,) <$> genUUID16 <*> arbitrary) $ \(u, h) ->
+  let body = UC.encodeRegionIDAndHandleReply u h
+  in counterexample (show (u, h, BS.unpack body)) (BS.length body == 24 && dec body == Just (u, h))
+
+-- | The reply body (id, then the U64 handle) is 24 bytes and decodes back to the same id and handle.
+prop_regionIDAndHandleReply_roundTrip :: Property
+prop_regionIDAndHandleReply_roundTrip = rgnReplyRoundTripWith UC.decodeRegionIDAndHandleReply
+
+-- | NEGCTL: reading the handle big-endian must FAIL (the round trip pins the byte order).
+prop_regionIDAndHandleReply_negctl_bigEndianFails :: Property
+prop_regionIDAndHandleReply_negctl_bigEndianFails = expectFailure $ rgnReplyRoundTripWith $ \b ->
+  if BS.length b < 24 then Nothing
+  else Just (LLUUID (BS.take 16 b), BS.foldl' (\acc w -> acc * 256 + fromIntegral w) 0 (BS.take 8 (BS.drop 16 b)))
+
+-- | A body short of its block decodes to Nothing, never a partial id or handle.
+prop_regionHandleMsgs_shortBodies :: Property
+prop_regionHandleMsgs_shortBodies = forAll (choose (0, 23 :: Int)) $ \n ->
+  forAll (vectorOf n arbitrary) $ \ws ->
+    let b = BS.pack ws
+    in counterexample (show ws) $
+         UC.decodeRegionIDAndHandleReply b == Nothing
+         && (n >= 16 || UC.decodeRegionHandleRequest b == Nothing)

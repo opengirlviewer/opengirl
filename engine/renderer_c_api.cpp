@@ -2818,7 +2818,12 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
                 ImGui::SameLine();
             break;
         case UI_COLOR_TEXT: {
-            ImVec4 col=UiPick::TextColor(ImVec4(c.f[0],c.f[1],c.f[2],1));
+            /* f[3] = 2 -> atomic (as 1) AND the exact colour: the theme remap is skipped.
+             * The sender already picked a shade per theme (Landmarks' people count, owner
+             * 12-17: green number, red 0). f[3] = 0 and 1 keep the theme remap. */
+            const bool exactColor = c.f[3] > 1.5f;
+            ImVec4 col=exactColor ? ImVec4(c.f[0],c.f[1],c.f[2],1)
+                                  : UiPick::TextColor(ImVec4(c.f[0],c.f[1],c.f[2],1));
             /* LONG TEXT (2026-12-04): same head + UI_TEXT_CONT gather as UI_TEXT. The
              * draw is TextColored's own body (push Text colour, TextUnformatted, pop)
              * over [tbeg, tend), so a joined item never passes through a "%s" format

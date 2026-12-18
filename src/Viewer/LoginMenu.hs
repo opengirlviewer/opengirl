@@ -28,6 +28,8 @@ module Viewer.LoginMenu
   , loginConsentDeclineButtonId
   , beginProfileLogin
   , beginLegacyLogin
+  , chooserStore
+  , refusedStorePath
   , renderLoginMenu
   , renderPreSession
   , loginMenuActionForEvent
@@ -55,8 +57,11 @@ import Viewer.LoginProfiles
   , LoginProfileStore(..)
   , RejectedLoginSource
   , ResolvedCredentials
-  , StoreError
+  , StoreError(..)
+  , emptyProfileStore
   , formatLoginAccountName
+  , isRenameRefusedLine
+  , refusedStoreLine
   , renderCredentialError
   , renderStoreError
   )
@@ -582,8 +587,23 @@ renderScreen layout model = case lmScreen model of
   ConfirmRemove profileId -> renderRemoveConfirmation layout model profileId
   LoginStarting label source -> renderLoginStarting layout label source
 
+-- | [ROW72] The store the chooser works from.  A saved store this Windows user
+-- may not restrict (a Run as administrator made it) stays on disk unread, and
+-- the chooser starts empty: the login form plus one plain line.  The next
+-- save moves the old folder aside ('Viewer.LoginProfiles.saveOverRefusedStore').
+chooserStore :: LoginMenuModel -> Either StoreError LoginProfileStore
+chooserStore model = case lmStore model of
+  Left (StoreAclFailure _) -> Right emptyProfileStore
+  other -> other
+
+-- | The refused store's path, when the chooser is working around one.
+refusedStorePath :: LoginMenuModel -> Maybe FilePath
+refusedStorePath model = case lmStore model of
+  Left (StoreAclFailure path) -> Just path
+  _ -> Nothing
+
 renderChooser :: LoginLayout -> LoginMenuModel -> [UICmd]
-renderChooser layout model = case lmStore model of
+renderChooser layout model = case chooserStore model of
   Left storeError -> renderStoreFailure layout model storeError
   Right store
     | null (lpsProfiles store) -> renderEmptyState layout model
@@ -593,6 +613,12 @@ renderEmptyState :: LoginLayout -> LoginMenuModel -> [UICmd]
 renderEmptyState layout model =
   eyebrow layout "WELCOME"
   ++ screenTitle layout "Log in to OpenGirl."
+  -- One line only: once a save found the folder cannot be moved, the error
+  -- line with the way out replaces this one.
+  ++ (case refusedStorePath model of
+        Just _ | not (maybe False isRenameRefusedLine (lmError model)) ->
+          [ColorText refusedStoreLine 1.0 0.65 0.73]
+        _ -> [])
   ++ [ UIText "Use your Second Life account name."
      , Spacer (18 * scale)
      ]

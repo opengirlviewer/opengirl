@@ -26,6 +26,7 @@ import Control.Concurrent (forkIO, threadDelay, ThreadId)
 import Control.Exception (finally)
 import Control.Monad (when)
 import Data.Time (UTCTime, NominalDiffTime, getCurrentTime, diffUTCTime)
+import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import GHC.Conc (threadStatus, ThreadStatus(..))
 import System.IO (hFlush, stdout)
 import qualified Data.Map.Strict as Map
@@ -34,9 +35,14 @@ import qualified Viewer.ReplayHttpClient as HC
 
 import Viewer.EventQueue (EQCallback, runEventQueue)
 import Viewer.Capabilities (requestCapabilitiesOnce)
+import Viewer.SeedRetry (SeedRetry(..), SeedRetryEnd(..), runSeedRetry)
 import qualified Viewer.SessionDeath as SD
 import qualified Viewer.CircuitHealth as CH
 import Viewer.TeleportFFI (teleportGetPhase)
+
+-- | Fixed origin for the re-try clock ('srNowSec' only needs differences).
+t0Epoch :: UTCTime
+t0Epoch = posixSecondsToUTCTime 0
 
 -- | Restart bookkeeping for the health checker. One per session.
 data EqgHealthState = EqgHealthState
@@ -45,11 +51,17 @@ data EqgHealthState = EqgHealthState
   , ehWorkerBusy  :: !(IORef Bool)
   , ehTpSince     :: !(IORef (Maybe UTCTime))  -- ^ [TPFIX] first tick that saw TP phase 2..5
   , ehTpLogged    :: !(IORef Word32)           -- ^ [TPFIX] phase last logged as skipped (0 none)
+  , ehUserLines   :: !(IORef [String])         -- ^ lines the seed worker wants shown; the health tick
+                                               --   (render thread) hands them to the user sink
+  , ehRecovered   :: !(IORef (Maybe (Map.Map String String)))
+                                               -- ^ [SEEDRETRY] caps the worker re-fetched; the health tick
+                                               --   applies them to the region on the render thread
   }
 
 newEqgHealthState :: IO EqgHealthState
 newEqgHealthState = EqgHealthState <$> newIORef 0 <*> newIORef Nothing <*> newIORef False
-                                   <*> newIORef Nothing <*> newIORef 0
+                                   <*> newIORef Nothing <*> newIORef 0 <*> newIORef []
+                                   <*> newIORef Nothing
 
 -- | [TPFIX] 2026-11-08 (rowe2 TP 2 hang). While a teleport owns the event queue the health checker
 -- must not restart it: C++ TP phase Pending 2 .. Loading 5 (engine/teleport_handler.h). TeleportFinish
@@ -153,12 +165,15 @@ stopEventQueue eqgStopRef = do
 -- Without EQG, TeleportFinish events are never delivered.
 --
 -- Escalation ladder (restart streak resets after 10min without a death):
---   #1   : refork the cached capsMVar URL (plain thread death).
+--   #1   : refork the cached capsMVar URL (plain thread death). Skipped when capsMVar has
+--          no EventQueueGet at all (a teleport whose fast seed tries all failed): straight to #2.
 --   #2+  : that URL is evidently dead — a WORKER re-POSTs the region's seed cap
---          (single attempts, ~2 s apart) for a fresh EventQueueGet URL. A sim
---          that still owns our agent re-registers the cap; a sim that RELEASED
---          us cannot. The user is warned once when the worker starts, and each
---          failure feeds Viewer.SessionDeath, which ends the session to the
+--          for a fresh EventQueueGet URL (Viewer.SeedRetry: 2 s, then 10 s, then 30 s, for as
+--          long as the region is current; no count limit). A sim that still owns our agent
+--          re-registers the cap; a sim that RELEASED us cannot. The user hears one plain line
+--          once it has failed for 20 s, and one when it works again. On success the fresh caps
+--          are applied to the region (all of them, not only EventQueueGet) on the next tick.
+--          Each failure feeds Viewer.SessionDeath, which ends the session to the
 --          login screen when the grid has evidently dropped us.
 {-# INLINE checkEventQueueHealth #-}
 checkEventQueueHealth :: HC.Manager           -- ^ long-poll manager (EQ loop)
@@ -169,13 +184,23 @@ checkEventQueueHealth :: HC.Manager           -- ^ long-poll manager (EQ loop)
                       -> IORef String         -- ^ current region's seed-cap URL
                       -> [String]             -- ^ cap names for seed re-fetch
                       -> (String -> IO ())    -- ^ user-visible warning sink
+                      -> (Map.Map String String -> IO ())  -- ^ apply re-fetched caps to the region (render thread)
                       -> CH.CircuitHealth
                       -> EqgHealthState
                       -> EQCallback
                       -> IO ()
 checkEventQueueHealth httpMgrLong httpMgrShort eqgTidRef eqgStopRef capsMVar
-                      seedCapRef capNames notifyUser circuitHealth hs eqCb = do
+                      seedCapRef capNames notifyUser applyCaps circuitHealth hs eqCb = do
   tpOwned <- tpGuardTick hs   -- [TPFIX] every tick, so phase entry is timed even while the loop lives
+  recovered <- atomicModifyIORef' (ehRecovered hs) (\m -> (Nothing, m))
+  case recovered of   -- [SEEDRETRY] PIN_RENDER: the caps apply touches renderer/inventory state
+    Just fresh -> do
+      putStrLn $ "[EQG-HEALTH] applying " ++ show (Map.size fresh) ++ " re-fetched caps to the region"
+      hFlush stdout
+      applyCaps fresh
+    Nothing -> pure ()
+  lines' <- atomicModifyIORef' (ehUserLines hs) (\ls -> ([], reverse ls))
+  mapM_ notifyUser lines'
   mTid <- readIORef eqgTidRef
   case mTid of
     Nothing -> pure ()
@@ -208,10 +233,9 @@ checkEventQueueHealth httpMgrLong httpMgrShort eqgTidRef eqgStopRef capsMVar
       writeIORef (ehLastRestart hs) (Just now)
       n <- atomicModifyIORef' (ehRestarts hs) (\k -> (k + 1, k + 1))
       CH.circuitHealthNoteEqgRestart circuitHealth
-      if n < 2
-        then do
-          capsNow <- readMVar capsMVar
-          forkEqg ("Thread dead (" ++ reason ++ "), restart #" ++ show n) n capsNow
+      capsNow <- readMVar capsMVar
+      if n < 2 && Map.member "EventQueueGet" capsNow
+        then forkEqg ("Thread dead (" ++ reason ++ "), restart #" ++ show n) n capsNow
         else spawnCapsWorker n
     forkEqg msg n capsNow =
       case Map.lookup "EventQueueGet" capsNow of
@@ -234,13 +258,35 @@ checkEventQueueHealth httpMgrLong httpMgrShort eqgTidRef eqgStopRef capsMVar
         then pure ()
         else do
           epoch0 <- CH.circuitHealthEpoch circuitHealth
-          notifyUser $ "The connection to the region stopped working (try #"
-                     ++ show n ++ "). Trying to reconnect. If the grid has ended"
-                     ++ " this session, you will go back to the login screen."
-          _ <- forkIO $ capsWorker n epoch0 (0 :: Int)
+          _ <- forkIO $ capsWorker n epoch0
                           `finally` writeIORef (ehWorkerBusy hs) False
           pure ()
-    capsWorker n epoch0 attempt = do
+    -- The schedule and the user lines live in Viewer.Capabilities.runSeedRetry (tested there);
+    -- this wires it to the session.
+    capsWorker n epoch0 = do
+      end <- runSeedRetry SeedRetry
+        { srPost     = do seed <- readIORef seedCapRef
+                          requestCapabilitiesOnce httpMgrShort seed capNames
+        , srSleepUs  = threadDelay
+        , srNowSec   = do t <- getCurrentTime
+                          pure (realToFrac (diffUTCTime t t0Epoch))
+        , srStop     = stopReason epoch0
+        , srOnFail   = \msg -> do
+            SD.noteSeedFail
+            putStrLn ("[EQG-HEALTH] " ++ msg)
+            hFlush stdout
+        , srGotCaps  = \fresh -> do
+            SD.noteSeedOk
+            _ <- swapMVar capsMVar fresh
+            writeIORef (ehRecovered hs) (Just fresh)   -- applied by the next health tick
+            forkEqg "Re-fetched caps from seed (fresh EventQueueGet URL)" n fresh
+        , srTellUser = tellUser
+        }
+      case end of
+        SeedRetryGotQueue  -> pure ()
+        SeedRetryStopped _ -> SD.noteSeedOk   -- region changed / EQG healthy / session ended / TP owns the queue: no span
+    tellUser msg = atomicModifyIORef' (ehUserLines hs) (\ls -> (msg : ls, ()))
+    stopReason epoch0 = do
       epochNow <- CH.circuitHealthEpoch circuitHealth
       fired <- SD.firedReason
       mTid <- readIORef eqgTidRef
@@ -251,27 +297,10 @@ checkEventQueueHealth httpMgrLong httpMgrShort eqgTidRef eqgStopRef capsMVar
           pure (st /= ThreadFinished && st /= ThreadDied)
       seed <- readIORef seedCapRef
       tpOwned <- tpGuardPeek hs   -- [TPFIX] a TP owns the queue: never forkEqg over it
-      let giveUp = epochNow /= epoch0 || eqgRunning || null seed
-                   || fired /= Nothing || attempt >= 150 || tpOwned
-      if giveUp
-        then SD.noteSeedOk   -- region changed / EQG healthy / session ended / TP owns the queue: no span
-        else do
-          r <- requestCapabilitiesOnce httpMgrShort seed capNames
-          case r of
-            Right fresh | Map.member "EventQueueGet" fresh -> do
-              SD.noteSeedOk
-              _ <- swapMVar capsMVar fresh
-              forkEqg "Re-fetched caps from seed (fresh EventQueueGet URL)" n fresh
-            Right _ -> do
-              SD.noteSeedFail
-              putStrLn "[EQG-HEALTH] Seed re-fetch returned no EventQueueGet — sim has released this agent"
-              hFlush stdout
-              retryLater n epoch0 attempt
-            Left e -> do
-              SD.noteSeedFail
-              putStrLn $ "[EQG-HEALTH] Seed re-fetch failed: " ++ e
-              hFlush stdout
-              retryLater n epoch0 attempt
-    retryLater n epoch0 attempt = do
-      threadDelay (if attempt < 30 then 2000000 else 10000000)
-      capsWorker n epoch0 (attempt + 1)
+      pure $ case () of
+        _ | epochNow /= epoch0 -> Just "region changed"
+          | eqgRunning         -> Just "event queue running"
+          | null seed          -> Just "no seed"
+          | fired /= Nothing   -> Just "session ended"
+          | tpOwned            -> Just "teleport owns the queue"
+          | otherwise          -> Nothing

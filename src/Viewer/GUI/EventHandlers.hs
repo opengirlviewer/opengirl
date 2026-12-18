@@ -1964,6 +1964,17 @@ handleUIEvents gs va firstName lastN events = do
         let lm = drawn !! idx
         writeIORef (gsLandmarkPick gs) (Just (PickServer (slItemId lm)))
         guiLogInfo gs $ "[Landmarks] Selected " ++ T.unpack (slName lm)
+    -- Owner 12-17: each landmark row's own Teleport (W.landmarkRowTeleport band, 45000-45999). It
+    -- resolves against the rows drawn last frame like the row click, selects that row, and goes by
+    -- the landmark's asset (the same route as the top Teleport).
+    ButtonClicked bid | bid >= fromIntegral W.landmarkRowTeleportBase
+                      && bid < fromIntegral (W.landmarkRowTeleportBase + W.landmarkRowSpan) -> do
+      drawn <- readIORef (gsLandmarkRowsDrawn gs)
+      let idx = fromIntegral bid - W.landmarkRowTeleportBase
+      when (idx < length drawn) $ do
+        let lm = drawn !! idx
+        writeIORef (gsLandmarkPick gs) (Just (PickServer (slItemId lm)))
+        teleportLandmarkAction gs va lm
     -- SEARCH-TP: Teleport to the selected landmark / old bookmark.
     ButtonClicked bid | bid == fromIntegral W.landmarkTeleport -> do
       pick <- readIORef (gsLandmarkPick gs)

@@ -16032,7 +16032,13 @@ mainBody = do
                           (\msg -> do
                               putStrLn $ "[EQG-FATAL] " ++ msg
                               hFlush stdout
-                              guiLogWarn guiState msg)
+                              guiLogWarn guiState msg
+                              -- [SEEDRETRY] Duet 140: the region-connection line is shown, not only logged
+                              toastDurEq <- readIORef (gsToastDuration guiState)
+                              _ <- guiAddToast guiState (T.pack "Region") (T.pack msg)
+                                     [] BS.empty (max 20 toastDurEq)
+                              pure ())
+                          (\c -> applyAllCapsAndEEP c >> pure ())   -- [SEEDRETRY] re-fetched caps, render thread
                           (ucCircuitHealth udpCfg) eqgHealthState eqCb
 
                       -- === SESSION-DEATH TICK (Viewer.SessionDeath) ===

@@ -405,7 +405,7 @@ worker manager@(Manager scene cfg homeRef _ _ camera _ http _ _ _ _) (Child leas
           ms<-readMVar seed
           forM_ ms $ \url->do
            finished<-newEmptyMVar
-           tid<-forkIO $ ((runChildEQ http url live (\name body->do
+           tid<-forkIO $ ((runChildEQ http region url live (\name body->do
                     let envelope=LLSDMap(M.fromList[("message",LLSDString name),("body",body)])
                     record home lease "eqg"(serializeBinary envelope)
                     kinds<-readIORef eqKinds

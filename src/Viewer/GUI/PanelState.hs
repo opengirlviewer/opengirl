@@ -877,9 +877,11 @@ data WorldMapState = WorldMapState
   , wmsTileFetcher :: !(IORef (Int -> Int -> Int -> IO ()))
     -- ^ Callback to fetch a tile: (tileX, tileY, apiZoom) -> async download
   , wmsLandmarkPopulations :: !(IORef (Map.Map Text LandmarkPopulation))
-    -- ^ Case-folded region name -> last live population result.
+    -- ^ Landmark ASSET id (slAssetId, as received) -> the last live population of its region
+    --   (Landmarks P4, 2026-12-17; it was keyed by region name, which a server landmark never had,
+    --   so no count was ever shown). Written by the population loop, read by the Landmarks panel.
   , wmsLandmarkPopInFlight :: !(IORef (Maybe (Text, Word16, Word16, Int, Bool)))
-    -- ^ Sequential MapItem request: (region key, grid X/Y, accumulated count,
+    -- ^ Sequential MapItem request: (grid key "x,y", grid X/Y, accumulated count,
     --   saw a matching reply). One-at-a-time is intentional because the reply
     --   protocol carries no request id or region handle.
   , wmsLandmarkPopLastRefresh :: !(IORef (Maybe UTCTime))
