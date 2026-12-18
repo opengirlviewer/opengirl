@@ -1,13 +1,27 @@
 -- Pure child-region admission and local-ID namespace. No sockets or scene writes.
 module Viewer.ChildRegionState
  ( Endpoint(..), Offer(..), Lease(..), Registry(..), emptyRegistry, admitOffer
- , retireLease, allocateLocal, reserveHome, translatedPosition, validLease, beginEpoch ) where
+ , retireLease, allocateLocal, reserveHome, translatedPosition, validLease, beginEpoch
+ , endpointFromDotted ) where
 import Data.Word
 import Data.Bits
 import qualified Data.Map.Strict as M
 import qualified Data.Set as S
+import Text.Read(readMaybe)
 
 data Endpoint=Endpoint !Word32 !Word16 deriving(Eq,Ord,Show)
+
+-- | [SEED404] C2 (lane-GUI 2026-12-17): the TeleportFinish sim endpoint ("a.b.c.d", port) in the offer's
+-- encoding (first octet most significant, as LLMessage.ChildRegionOffer builds it and the worker connects
+-- with). Nothing for anything that is not a dotted IPv4 quad or for port 0.
+{-# INLINE endpointFromDotted #-}
+endpointFromDotted :: String -> Word16 -> Maybe Endpoint
+endpointFromDotted host port = do
+ octets<-mapM (\x->readMaybe x::Maybe Int) (split host)
+ if length octets/=4 || any (\n->n<0||n>255) octets || port==0 then Nothing
+  else Just(Endpoint(foldl (\v n->v*256+fromIntegral n) 0 octets) port)
+ where
+ split s=case break (=='.') s of (a,[])->[a];(a,_:b)->a:split b
 data Offer=Offer {offerHandle:: !Word64,offerEndpoint:: !Endpoint} deriving(Eq,Show)
 data Lease=Lease {leaseEpoch:: !Word64,leaseGeneration:: !Word64,leaseOffer:: !Offer} deriving(Eq,Show)
 data Registry=Registry

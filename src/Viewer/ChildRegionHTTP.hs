@@ -66,8 +66,11 @@ isResponseTimeout e = case fromException e of
 -- [SEED404] 2026-12-17 (lane-GUI C1): @region@ (the child's region handle) tags the totals and release lines, and a
 -- release that lands now says so ("released (done=true) region=..."). Before, both lines were anonymous, so a leg
 -- could not tell WHICH child sent a done=true in the window between the TP's connect and its seed reply.
-runChildEQ :: H.Manager -> Word64 -> String -> IO Bool -> (String -> LLSD -> IO ()) -> IO ()
-runChildEQ mgr region seed live publish = do
+-- [SEED404] C2: @retired@ True = this child is the TELEPORT DESTINATION and was retired before the root
+-- connected (Viewer.ChildRegions.retireDestChild). Its queue is the agent's queue at the sim the root is about
+-- to own, so it gets NO done=true (the LL viewer never sends a release to the destination either).
+runChildEQ :: H.Manager -> Word64 -> String -> IO Bool -> IO Bool -> (String -> LLSD -> IO ()) -> IO ()
+runChildEQ mgr region seed live retired publish = do
  let seedOnce = do
       (status,raw)<-post mgr seed "<llsd><array><string>EventQueueGet</string></array></llsd>" 15
       when(status/=200)(ioError(userError("child seed status "++show status)))
@@ -100,13 +103,15 @@ runChildEQ mgr region seed live publish = do
       f<-readIORef failN
       putStrLn("[ChildRegion] child EQ totals: region="++show region++" idleExpiries="++show i++" failures="++show f)
      release=do
-      ack<-readIORef ackRef
-      -- Bounded attempted done=true even on worker cancellation. Errors remain
-      -- operational failures, not a synthetic successful remote release.
-      result<-timeout 5000000 (try(post mgr eq(body ack True)4)::IO(Either SomeException(Int,B.ByteString)))
-      case result of
-       Just(Right(code,_))|code>=200&&code<300->putStrLn("[ChildRegion] child EQ released (done=true) region="++show region++" status="++show code)
-       _->putStrLn("[ChildRegion] queue release unavailable region="++show region)
+      dest<-retired
+      if dest then putStrLn("[ChildRegion] child EQ release skipped (TP destination, no done=true) region="++show region) else do
+       ack<-readIORef ackRef
+       -- Bounded attempted done=true even on worker cancellation. Errors remain
+       -- operational failures, not a synthetic successful remote release.
+       result<-timeout 5000000 (try(post mgr eq(body ack True)4)::IO(Either SomeException(Int,B.ByteString)))
+       case result of
+        Just(Right(code,_))|code>=200&&code<300->putStrLn("[ChildRegion] child EQ released (done=true) region="++show region++" status="++show code)
+        _->putStrLn("[ChildRegion] queue release unavailable region="++show region)
      -- errCount: consecutive transient failures; notFound: consecutive 404s.
      loop errCount notFound=do
       active<-live

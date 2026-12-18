@@ -81,6 +81,7 @@ import Audio.WorkerClient (AudioWorker, workerKill)
 import Audio.SoundCache (ActiveSounds, stopAllActiveSounds)
 import Viewer.Frame.DrawCacheBuilt (invalidateDrawCacheBuilt)
 import Viewer.ILDelete (ilDeleteOn)
+import Viewer.ChildRegions (retireDestChild)  -- [SEED404] C2
 import qualified Control.Monad as ILM
 
 -- ---------------------------------------------------------------------------
@@ -556,6 +557,14 @@ handleLivePendingTeleport ctx = do
     putStrLn "[TP] Phase 1: stopping threads"
     hFlush stdout
     tpHeapLine "1"
+    -- [SEED404] C2 (lane-GUI 2026-12-17, Envy decision 20:45): FIRST, before anything stops, retire the child
+    -- we hold to the DESTINATION sim (an ADJ teleport into an admitted neighbour). The circuit-alive flip below
+    -- starts every child dying, and a child's event queue sends its done=true from a finally as it dies; the
+    -- destination's must never send one (it is the agent's queue at the sim the root is about to own). One
+    -- circuit to the destination, as the LL viewer keeps. v2 (12-18): two IORef writes, the TP does NOT wait for
+    -- the child's worker (v1's 6 s-bounded join ran out on 14/15 TPs: a blocked Windows UDP read); logs retireUs.
+    -- PIN_SEQ(tp-dest-retire < "[TP] Phase 3: connected"): gate row tp_dest_retire (test/Gate/Main.hs).
+    retireDestChild tpSimIp tpSimPort
     -- Stop old recv thread
     atomically $ writeTVar (ucCircuitAlive (tcUdpCfg ctx)) False
     -- Stop old EQG — flag AND async kill. The flag alone is cooperative: a

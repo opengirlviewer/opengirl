@@ -55,6 +55,7 @@ import qualified Network.Socket.ByteString as SocketBS
 import LLCommon.UUID (LLUUID(..), uuidToString, uuidFromString)
 import LLMessage.RegionHandle (gridToRegionHandle)
 import LLMessage.ZeroCoding (setZeroCodingFlag, zeroCodeDecode, zeroCodeEncode)
+import qualified Viewer.ChildRegionState as CRS  -- [SEED404] C2 tp_dest_retire
 import Viewer.CommandSurface
 import Viewer.Ellie
 import Viewer.Ellie.CliOAuth
@@ -324,6 +325,7 @@ gateFailureClass reason
   | "ellie header" `isPrefixOf` reason           = "ELLIE_HEADER"
   | "camera." `isPrefixOf` reason                = "CAMERA"   -- [CAM-CARRY] a camera rule regressed
   | "suite." `isPrefixOf` reason                 = "SUITE"    -- [SUITE] a --suite menu rule regressed
+  | "tp_dest_retire." `isPrefixOf` reason        = "TP_DEST_RETIRE"  -- [SEED404] C2 retire-before-connect
   | otherwise                                    = "HARNESS_PREREQ"
 
 runGate :: Maybe String -> FilePath -> IO ()
@@ -341,6 +343,7 @@ runGate only root = do
   run "login"       (loginMenuSuite root)
   run "tp_offer"    teleportOfferSuite
   run "tp_controls" teleportControlsSuite
+  run "tp_dest_retire" (tpDestRetireSuite root)
   run "alpha_bug"   alphaBugSuite
   run "panels"      (panelSuite root)
   run "landmarks"   (landmarksSuite root)
@@ -652,6 +655,77 @@ teleportOfferSuite = do
   putStrLn "TP_OFFER_GATE PASS udp=Low254/dialog22 ui=persistent+modal accept=Low71/VIA_LURE offer=Low70 eqg=PASS negative=dialog27"
 
 -- Friends / IM teleport-control gate ---------------------------------------
+
+-- [SEED404] C2 (lane-GUI 2026-12-17, Envy GO): the TP's dest-child retire is PIN_SEQ before the root's
+-- connect. Source-order row over handleLivePendingTeleport (comment lines dropped): retireDestChild, then
+-- the circuit-alive flip (it starts every child dying, and a dying child's queue sends done=true from a
+-- finally), then openUdpCircuit, then the "[TP] Phase 3: connected" line; each exactly once. NEG: the same
+-- checker on a copy with the retire moved past the connect line must refuse it. Plus endpointFromDotted,
+-- the TeleportFinish endpoint in the child offer's encoding. The live order (log lines, per TP) is the
+-- oracle reader's row; this row stops a later edit from moving the call.
+tpDestRetireSuite :: FilePath -> IO ()
+tpDestRetireSuite root = do
+  src <- BSC.unpack <$> BS.readFile (root </> "src" </> "Viewer" </> "TeleportHandler.hs")
+  let body = tpLiveBody src
+  gateAssert "tp_dest_retire.body: handleLivePendingTeleport not found in src/Viewer/TeleportHandler.hs"
+    (length body > 2000)
+  forM_ tpRetireMarks $ \m ->
+    gateAssert ("tp_dest_retire.once: " ++ show m ++ " occurs " ++ show (tpOccurrences m body) ++ " times, want 1")
+      (tpOccurrences m body == 1)
+  gateAssert "tp_dest_retire.order: want retireDestChild < circuit-alive flip < openUdpCircuit < Phase 3 connected"
+    (tpRetireOrdered body)
+  let retireCall = concat (take 1 tpRetireMarks)
+      moved = tpRemoveFirst retireCall body ++ "\n" ++ retireCall
+  gateAssert "tp_dest_retire.neg: the order checker accepted a retire placed after the connect line"
+    (tpOccurrences retireCall moved == 1 && not (tpRetireOrdered moved))
+  gateAssert "tp_dest_retire.endpoint: 10.0.0.1:13005"
+    (CRS.endpointFromDotted "10.0.0.1" 13005 == Just (CRS.Endpoint 0x0A000001 13005))
+  gateAssert "tp_dest_retire.endpoint: first octet most significant (216.82.1.2)"
+    (CRS.endpointFromDotted "216.82.1.2" 12035
+       == Just (CRS.Endpoint (216 * 16777216 + 82 * 65536 + 1 * 256 + 2) 12035))
+  gateAssert "tp_dest_retire.endpoint: malformed hosts and port 0 refused"
+    (all (== Nothing) [ CRS.endpointFromDotted h p
+                      | (h, p) <- [ ("10.0.0", 13005), ("10.0.0.1.2", 13005), ("256.0.0.1", 13005)
+                                  , ("10.0.0.-1", 13005), ("sim.example", 13005), ("10.0.0.1", 0) ] ])
+  putStrLn "TP_DEST_RETIRE_GATE PASS order=retire<alive-flip<openUdpCircuit<phase3-connected neg=refused endpoint=3/3"
+
+tpRetireMarks :: [String]
+tpRetireMarks =
+  [ "retireDestChild tpSimIp tpSimPort"
+  , "writeTVar (ucCircuitAlive (tcUdpCfg ctx)) False"
+  , "openUdpCircuit tpSimIp"
+  , "putStrLn \"[TP] Phase 3: connected" ]
+
+-- | handleLivePendingTeleport's body up to the next top-level line, comment lines dropped.
+tpLiveBody :: String -> String
+tpLiveBody src =
+  case break (isPrefixOf "handleLivePendingTeleport ctx = do") (lines src) of
+    (_, start : rest) -> unlines (filter (not . isComment) (start : takeWhile inBody rest))
+    _ -> ""
+  where
+    inBody l = case l of
+      []      -> True
+      (c : _) -> isSpace c || isPrefixOf "--" l
+    isComment l = isPrefixOf "--" (dropWhile isSpace l)
+
+tpOccurrences :: String -> String -> Int
+tpOccurrences m s = length (filter (isPrefixOf m) (tails s))
+
+tpFirstIndex :: String -> String -> Maybe Int
+tpFirstIndex m s = lookup True (zip (map (isPrefixOf m) (tails s)) [0 ..])
+
+tpRetireOrdered :: String -> Bool
+tpRetireOrdered body = case mapM (`tpFirstIndex` body) tpRetireMarks of
+  Just is -> and (zipWith (<) is (drop 1 is))
+  Nothing -> False
+
+tpRemoveFirst :: String -> String -> String
+tpRemoveFirst m = go
+  where
+    go [] = []
+    go t@(c : cs)
+      | isPrefixOf m t = drop (length m) t
+      | otherwise      = c : go cs
 
 -- Render and dispatch the two outbound meanings independently. This stays
 -- entirely in-process: request records ImprovedIM dialog 26, while offer is a

@@ -1,5 +1,5 @@
 {-# LANGUAGE ScopedTypeVariables #-}
-module Viewer.ChildRegions (startChildRegions) where
+module Viewer.ChildRegions (startChildRegions,retireDestChild) where
 import Viewer.ChildScene
 import Viewer.ChildRegionState
 import LLMessage.ChildRegionOffer
@@ -33,10 +33,20 @@ import Control.Exception
 import Control.Monad
 import GHC.Clock(getMonotonicTimeNSec)
 import System.Timeout(timeout)
+import System.IO(hFlush,stdout)
+import System.IO.Unsafe(unsafePerformIO)
 import System.Environment(lookupEnv)
 import Text.Read(readMaybe)
 
-data Child=Child !Lease !(IORef Bool) !(MVar (Maybe String)) !(MVar ()) !(MVar ThreadId)
+data Child=Child !Lease !(IORef Bool) !(MVar (Maybe String)) !(MVar ()) !(MVar ThreadId) !(IORef Bool) !(IORef ChildSocket)
+-- Field 6: [SEED404] C2 retired-as-TP-destination (retireDestChild). True = its EQ sends no done=true.
+-- Field 7: [SEED404] C2 v2b the worker's UDP socket, so retire / drop can CLOSE it (closeChildSocket).
+-- | [SEED404] C2 v2b. A child worker spends its idle time in a blocking UDP read that neither its 100 ms
+-- `timeout` nor a killThread can end on Windows. Closing the socket from another thread ends that read with an
+-- error (the same mechanism UdpCircuit.resetForTeleport R2-05 uses for the root circuit's old recv thread), so
+-- the worker sees its flags and runs its cleanup. SockClosedByUs is sticky: a worker that opens its socket after
+-- a retire / drop closes it at once instead of installing it.
+data ChildSocket=SockNone | SockOpen !N.Socket | SockClosedByUs
 -- The home binding is mutable because a teleport replaces it. The last three refs
 -- are, in order: the admission epoch (bumped on every re-home so no old lease can
 -- be revalidated), and the circuit's region-entry generation this binding was
@@ -126,7 +136,7 @@ startChildRegions _homeHTTP cfg home=do
           when (t - lastW >= 60000000000) $ do
            writeIORef witnessAt t
            cs <- M.elems <$> readIORef children
-           liveN <- length . filter id <$> mapM (\(Child _ alive _ _ _) -> readIORef alive) cs
+           liveN <- length . filter id <$> mapM (\(Child _ alive _ _ _ _ _) -> readIORef alive) cs
            h <- readIORef homeRef
            e <- readIORef epochRef
            (reg, _) <- childSceneSnapshot scene
@@ -161,8 +171,10 @@ startChildRegions _homeHTTP cfg home=do
   mtid <- if replay then pure Nothing else do
    tid <- forkIO $ (managerLoop Nothing `catch` managerFailure)
                    `finally` (shutdown manager `finally` putMVar managerDone ())
+   writeIORef liveManagerRef (Just manager)   -- [SEED404] C2: the TP's retireDestChild reaches it here
    pure (Just tid)
   pure $ mask_ $ do
+   writeIORef liveManagerRef Nothing
    writeIORef active False
    writeIORef(ucChildEvent cfg)(\_ _->pure())
    writeIORef(ucChildAgentWire cfg)(\_->pure())
@@ -172,6 +184,111 @@ startChildRegions _homeHTTP cfg home=do
      _<-forkIO(killThread tid)
      closed<-timeout 12000000(readMVar managerDone)
      when (maybe True (const False) closed)(failIO "child manager shutdown deadline; cleanup unavailable")
+
+-- [SEED404] C2: the session's live (non-replay) manager, for the teleport path. One per session; cleared by
+-- the stop action startChildRegions returns.
+{-# NOINLINE liveManagerRef #-}
+liveManagerRef :: IORef (Maybe Manager)
+liveManagerRef = unsafePerformIO (newIORef Nothing)
+
+-- [SEED404] C2 v2b: process-wide live counts of child workers and child EQ threads (+1 when the thread starts,
+-- -1 in its finally). Printed on every TP's retire / no-child line, so a worker that outlives its home shows as
+-- workers > running (running = children of the current map whose worker has not ended).
+{-# NOINLINE workersLiveRef #-}
+workersLiveRef :: IORef Int
+workersLiveRef = unsafePerformIO (newIORef 0)
+{-# NOINLINE eqLiveRef #-}
+eqLiveRef :: IORef Int
+eqLiveRef = unsafePerformIO (newIORef 0)
+bumpLive :: IORef Int -> Int -> IO ()
+bumpLive ref d = atomicModifyIORef' ref (\n->(n+d,()))
+
+-- | [SEED404] C2 v2b: close a child's UDP socket from outside its worker (retire, drop). Idempotent: the cell
+-- goes to SockClosedByUs first, and network's close invalidates the Socket's fd, so the worker's own bracket
+-- close after this is a no-op (it can never close a reused handle number). True = an open socket was closed.
+closeChildSocket :: IORef ChildSocket -> IO Bool
+closeChildSocket cell = do
+ prev<-atomicModifyIORef' cell (\s->(SockClosedByUs,s))
+ case prev of
+  SockOpen s->do
+   (N.close s) `catchSync` \e->putStrLn("[ChildRegion] child socket close failed: "++take 120 (show e))
+   pure True
+  _->pure False
+
+-- running = children in the map whose worker has not ended (done still empty).
+runningChildren :: [Child] -> IO Int
+runningChildren cs = length . filter id <$> mapM (\(Child _ _ _ done _ _ _)->isEmptyMVar done) cs
+
+-- | [SEED404] C2 (lane-GUI 2026-12-17, Envy decision 20:45; v2 2026-12-18). Called by TP Phase 1 BEFORE
+-- anything is stopped, with the TeleportFinish sim endpoint. If we hold a child to that sim (an ADJ teleport
+-- into an admitted neighbour), retire it now: flag it as the destination (its event queue then sends NO
+-- done=true; that queue is the agent's queue at the sim the root is about to own) and drop its alive flag
+-- (every child send checks it, so the child circuit sends nothing more). Live BoxName 12-17, 24 ADJ child TPs:
+-- dest child stopped before connect 8 OK / 0 fail, after connect 2 OK / 3 fail (every fail = a seed 404 after
+-- the child's queue release).
+-- v2: the TP does NOT wait for the child's worker. v1 joined its done MVar (bounded 6 s); in the sdFix1 oracle
+-- (BoxName 12-18) 14 of 15 joins ran out the full 6 s, and those TPs took 13.6 s (median) against 9.3 s for the
+-- TPs with no child. The wait was NOT the child's EQ long poll (the worker's cleanup already skips that wait
+-- for a retired destination; the cleanup never even started inside the 6 s). It was the worker's UDP recv:
+-- on Windows a socket read blocks until a datagram comes, and the 100 ms `timeout` around it cannot end it
+-- (the same block-until-packet read Viewer.Login M19 and UdpCircuit's receive loop note). The destination
+-- sim sends nothing on the child circuit during the TP, so the worker never saw alive=False in time. The same
+-- oracle passed with the join timed out on 14/15 TPs (seed 404 = 0, EQG caps 24/24): the retired flag, not
+-- the join, is what keeps the done=true away. A watcher thread, off the TP path, reports when the worker leaves.
+-- v2b (Envy's design, 12-18): retire also CLOSES the child's UDP socket (closeChildSocket), so the blocked
+-- read ends with an error, the worker sees its flags and runs its cleanup; dropChildren closes every child's
+-- socket the same way (the other children block in the same read, and the home drop used to wait 10 s on them).
+-- Witness, every TP: "[ChildRegion] dest child retired before root connect region=<h> retireUs=<n> socket=<s>
+-- workers=<w> running=<r> eqThreads=<e> (TP does not wait)", or the no-child line with the same counts; later
+-- "[ChildRegion] dest child worker ended <n> ms after retire region=<h>" or "[ChildRegion] dest child worker
+-- still running 30 s after retire+close region=<h> ...". workers - running = workers that outlived their home.
+-- PIN_SEQ(tp-dest-retire < "[TP] Phase 3: connected"): order-carrying, on the TP thread: two IORef writes,
+-- retired first, then the socket close (one closesocket on a UDP socket: no linger). The counts read IORefs
+-- and MVar emptiness only. The watcher only reads one MVar (): FREE, forces no scene thunks.
+{-# INLINE retireDestChild #-}
+retireDestChild :: String -> Word16 -> IO ()
+retireDestChild simIp simPort = do
+ mm<-readIORef liveManagerRef
+ case mm of
+  Nothing->pure()   -- child regions off, replay, or no session
+  Just(Manager _ _ _ _ ref _ _ _ _ _ _ _)->case endpointFromDotted simIp simPort of
+   Nothing->putStrLn "[ChildRegion] TP destination endpoint not dotted IPv4; nothing retired"
+   Just ep->do
+    xs<-M.toList <$> readIORef ref
+    let counts=do
+         w<-readIORef workersLiveRef
+         r<-runningChildren (map snd xs)
+         e<-readIORef eqLiveRef
+         pure(" workers="++show w++" running="++show r++" eqThreads="++show e)
+    case [(h,c)|(h,c@(Child lease _ _ _ _ _ _))<-xs,offerEndpoint(leaseOffer lease)==ep] of
+     []->do
+      cs<-counts
+      putStrLn("[ChildRegion] TP destination has no child (children="++show(length xs)++cs++"); nothing to retire")
+     ((h,Child _ alive _ done _ retired sock):_)->do
+      t0<-getMonotonicTimeNSec
+      writeIORef retired True   -- FIRST: the child EQ's release (a finally) reads it as the child dies
+      -- Then alive: the worker's sends refuse from here on. No kill: one landing inside the worker's cleanup
+      -- would skip its lease retire, and a kill cannot end the blocked read anyway (it is delivered only when
+      -- the read returns).
+      writeIORef alive False
+      -- Then the socket: the close ends the blocked read, so the worker leaves now, not at its next datagram
+      -- (the destination sim sends none on the child circuit during the TP).
+      closed<-closeChildSocket sock
+      t1<-getMonotonicTimeNSec
+      cs<-counts
+      putStrLn("[ChildRegion] dest child retired before root connect region="++show h
+               ++" retireUs="++show((t1-t0) `div` 1000)++" socket="++(if closed then "closed" else "not-open")
+               ++cs++" (TP does not wait)")
+      void $ forkIO $ do
+       ended<-timeout 30000000(readMVar done)
+       t2<-getMonotonicTimeNSec
+       case ended of
+        Just _->putStrLn("[ChildRegion] dest child worker ended "++show((t2-t0) `div` 1000000)
+                         ++" ms after retire region="++show h)
+        Nothing->putStrLn("[ChildRegion] dest child worker still running 30 s after retire+close region="++show h
+                          ++" (sends refused, no done=true; the home drop retires its lease by epoch)")
+       hFlush stdout
+ hFlush stdout
 
 -- Handle SYNCHRONOUS failures only; an asynchronous one (the shutdown's killThread) still ends the caller.
 catchSync :: IO () -> (SomeException -> IO ()) -> IO ()
@@ -205,15 +322,21 @@ dropChildren (Manager scene _ _ _ ref _ _ _ seeds _ _ readmits)=mask_ $ do
  writeIORef readmits M.empty
  writeIORef seeds M.empty
  xs<-atomicModifyIORef' ref(\m->(M.empty,M.elems m))
- forM_ xs $ \(Child _ alive _ _ _)->writeIORef alive False
+ forM_ xs $ \(Child _ alive _ _ _ _ _)->writeIORef alive False
+ -- [SEED404] C2 v2b: close every child's UDP socket BEFORE the kills and the join. Each worker sits in a
+ -- blocking read that neither its timeout nor the kill below can end on Windows (the kill is delivered only when
+ -- the read returns); the close ends the read, so the worker leaves and the join below does not run out.
+ -- (sdFix1, BoxName 12-18: "still finishing after 10 s" on 24 of 24 TPs; sdBase1 = master: 3 of 3.)
+ forM_ xs $ \(Child _ _ _ _ _ _ sock)->void(closeChildSocket sock)
  -- Signal every worker before joining any; EQ final done polls have a5s bound.
- forM_ xs $ \(Child _ _ _ _ tid)->readMVar tid >>= \t->void(forkIO(killThread t))
+ forM_ xs $ \(Child _ _ _ _ tid _ _)->readMVar tid >>= \t->void(forkIO(killThread t))
  -- A dead session (SessionDeath fired) has nobody left to release the child EQ queues to: the workers only sit in
  -- their release HTTP timeout, which cost 10 s of the dead-session -> login-chooser budget (T1 live 10-01).
  dead<-isJust <$> SD.firedReason
- joined<-timeout (if dead then 1000000 else 10000000)(mapM_ (\(Child _ _ _ done _)->readMVar done) xs)
+ joined<-timeout (if dead then 1000000 else 10000000)(mapM_ (\(Child _ _ _ done _ _ _)->readMVar done) xs)
  -- A worker still finishing after 10 s is waiting on its child EQ long poll, which a kill cannot interrupt
- -- (a blocked socket read on Windows). It is harmless: stopChildScene below empties the registry, so its lease
+ -- (a blocked socket read on Windows; its UDP read is ended by the close above, the HTTP one is not).
+ -- It is harmless: stopChildScene below empties the registry, so its lease
  -- is no longer valid (no insert, no retire can land) and the next home's epoch is newer still. This used to be
  -- a failIO, which escaped managerLoop and ended the manager for the session at the first teleport
  -- (live BoxName 09-30 xM1: "manager operational failure" 10 s after the TP; no child agents after it, so a
@@ -235,11 +358,20 @@ liveEvent manager@(Manager scene cfg homeRef _ ref _ _ _ seeds epochRef _ readmi
      -- Nothing = admit (a live child's duplicate offer comes back fresh=False: no restart); Just = refuse.
      refusal<-case previous of
       Nothing->pure Nothing
-      Just(Child oldLease alive _ done _)->do
+      Just(Child oldLease alive _ done _ destRetired _)->do
        a<-readIORef alive
        valid<-childLeaseActive scene oldLease
        finished<-not <$> isEmptyMVar done
-       if a&&valid then pure Nothing
+       -- [SEED404] C2 v2b: a retired TP destination is never re-admitted. v2b's socket close lets its worker finish
+       -- in ms, so without this a re-offer between the retire and the home drop would open a fresh child (and its
+       -- EQ, with done=true) on the sim the root is taking over. SCOPE = the TP in flight, whatever its outcome:
+       -- TP Phase 1 flips ucCircuitAlive to False on the line right after the retire (gate row tp_dest_retire
+       -- pins that order), so homeLive goes False and the manager's next pass (<= one 100 ms event wait, at most
+       -- one event processed) drops the whole home, retired child included. A later home, after a success or a
+       -- failure, admits fresh children with retired=False. No TP-outcome state machine is needed.
+       wasRetired<-readIORef destRetired
+       if wasRetired then pure(Just "retired TP destination; not re-admitted under this home")
+       else if a&&valid then pure Nothing
        else if valid || not finished then pure(Just "dead child still cleaning up; a later re-offer re-admits it")
        else do
         -- RE-ADMISSION of a dead child (2026-09-30, lane D). e938ead2 refused every re-offer of a dead child
@@ -272,10 +404,12 @@ liveEvent manager@(Manager scene cfg homeRef _ ref _ _ _ seeds epochRef _ readmi
          in (M.delete (offerEndpoint offer) freshSeeds,M.lookup(offerEndpoint offer)freshSeeds)
         alive<-newIORef True
         seed<-newMVar(snd <$> available)
-        done<-newEmptyMVar;tidCell<-newEmptyMVar
-        let child=Child lease alive seed done tidCell
+        done<-newEmptyMVar;tidCell<-newEmptyMVar;retired<-newIORef False;sockCell<-newIORef SockNone
+        let child=Child lease alive seed done tidCell retired sockCell
         readIORef homeRef >>= \h->record h lease "open" B.empty
-        tid<-forkIOWithUnmask $ \unmask->unmask(worker manager child) `finally` putMVar done()
+        -- The +1 runs masked (inherited from mask_), so the -1 in the finally always pairs with it.
+        tid<-forkIOWithUnmask $ \unmask->(bumpLive workersLiveRef 1>>unmask(worker manager child))
+                                          `finally` (bumpLive workersLiveRef (-1)>>putMVar done())
         putMVar tidCell tid
         modifyIORef' ref(M.insert(offerHandle offer)child)
  | name=="EstablishAgentCommunication"=case decodeAgentCommunication value of
@@ -284,7 +418,7 @@ liveEvent manager@(Manager scene cfg homeRef _ ref _ _ _ seeds epochRef _ readmi
      | communicationAgent communication/=ucAgentId cfg->putStrLn "[ChildRegion] rejected communication account mismatch"
      | otherwise->do
       xs<-M.elems <$> readIORef ref
-      let matched=[seed|Child lease _ seed _ _<-xs,offerEndpoint(leaseOffer lease)==communicationEndpoint communication]
+      let matched=[seed|Child lease _ seed _ _ _ _<-xs,offerEndpoint(leaseOffer lease)==communicationEndpoint communication]
       case matched of
        [seed]->modifyMVar_ seed $ \old->case old of
           Nothing->pure(Just(communicationSeed communication))
@@ -302,7 +436,7 @@ liveEvent manager@(Manager scene cfg homeRef _ ref _ _ _ seeds epochRef _ readmi
        _->failIO "child endpoint matched multiple leases"
  | otherwise=pure()
 
-worker manager@(Manager scene cfg homeRef _ _ camera _ http _ _ _ _) (Child lease alive seed _ _)=do
+worker manager@(Manager scene cfg homeRef _ _ camera _ http _ _ _ _) (Child lease alive seed _ _ retired sockCell)=do
  -- The home this lease was admitted under. A re-home kills this worker, so the
  -- binding read here stays the correct capture provenance for its whole life.
  home<-readIORef homeRef
@@ -326,13 +460,24 @@ worker manager@(Manager scene cfg homeRef _ _ camera _ http _ _ _ _) (Child leas
       putStrLn("[ChildRegion] child region="++show region++" ended after "++show((endedAt-bornAt) `div` 1000000000)++" s")
       writeIORef alive False
       mt<-readIORef eqThread
+      dest<-readIORef retired
       forM_ mt $ \(tid,finished)->do
        _<-forkIO(killThread tid)
-       joined<-timeout 6000000(readMVar finished)
-       when(maybe True(const False)joined)(putStrLn "[ChildRegion] EQ cleanup deadline; release unavailable")
+       -- [SEED404] C2: the wait below only lets the done=true release land. A retired TP destination sends
+       -- none, so it does not wait out a long poll that a kill cannot interrupt. (v2: the TP no longer waits on
+       -- this worker's done; retireDestChild's watcher thread reports when it ends.)
+       unless dest $ do
+        joined<-timeout 6000000(readMVar finished)
+        when(maybe True(const False)joined)(putStrLn "[ChildRegion] EQ cleanup deadline; release unavailable")
       retireSceneLease scene lease
       record home lease "close" B.empty
  (bracket (N.socket N.AF_INET N.Datagram N.defaultProtocol) N.close $ \socket->do
+   -- [SEED404] C2 v2b: publish the socket so retire / drop can close it. A retire / drop that came first left
+   -- SockClosedByUs: then this worker does not start (the bracket closes the socket; the catch says why).
+   installed<-atomicModifyIORef' sockCell $ \s->case s of
+    SockClosedByUs->(s,False)
+    _->(SockOpen socket,True)
+   unless installed (failIO "child socket closed by retire/drop before use")
    writeIORef stage "socket-connect"
    N.connect socket(N.SockAddrInet(fromIntegral port)(N.tupleToHostAddress(fromIntegral(ip `shiftR` 24),fromIntegral(ip `shiftR` 16),fromIntegral(ip `shiftR` 8),fromIntegral ip)))
    let transmit packet reliable=do
@@ -405,7 +550,8 @@ worker manager@(Manager scene cfg homeRef _ _ camera _ http _ _ _ _) (Child leas
           ms<-readMVar seed
           forM_ ms $ \url->do
            finished<-newEmptyMVar
-           tid<-forkIO $ ((runChildEQ http region url live (\name body->do
+           -- (C2 v2b: started masked so the eqThreads +1 always pairs with the -1 in its finally.)
+           tid<-mask_ $ forkIOWithUnmask $ \unmask->(bumpLive eqLiveRef 1>>unmask((runChildEQ http region url live (readIORef retired) (\name body->do
                     let envelope=LLSDMap(M.fromList[("message",LLSDString name),("body",body)])
                     record home lease "eqg"(serializeBinary envelope)
                     kinds<-readIORef eqKinds
@@ -419,7 +565,8 @@ worker manager@(Manager scene cfg homeRef _ _ camera _ http _ _ _ _) (Child leas
                       -- the child's own cleanup kills this thread: not a failure worth a line
                       case fromException e of
                        Just (_::SomeAsyncException)->pure()
-                       Nothing->putStrLn("[ChildRegion] child EQ unavailable ("++childEQFailureReason e++"); circuit stopped"))) `finally` putMVar finished()
+                       Nothing->putStrLn("[ChildRegion] child EQ unavailable ("++childEQFailureReason e++"); circuit stopped"))))
+                    `finally` (bumpLive eqLiveRef (-1)>>putMVar finished())
            writeIORef eqThread(Just(tid,finished))
          pendingFull<-S.toList <$> readIORef waitingFull
          unless(null pendingFull)(requestParent pendingFull)
@@ -451,7 +598,13 @@ worker manager@(Manager scene cfg homeRef _ _ camera _ http _ _ _ _) (Child leas
    loop 0)
   `catch` (\(_::SomeException)->do
     whereFailed<-readIORef stage
-    putStrLn("[ChildRegion] stopped region="++show region++" stage="++whereFailed++"; delivery unavailable"))
+    -- [SEED404] C2 v2b: a socket WE closed (retire / drop) ends the read or the next send with an error. That
+    -- is the intended stop, not a delivery failure, so it gets its own line.
+    byUs<-readIORef sockCell
+    case byUs of
+     SockClosedByUs->putStrLn("[ChildRegion] child region="++show region++" socket closed by retire/drop at stage="
+                              ++whereFailed++"; worker leaving (not a failure)")
+     _->putStrLn("[ChildRegion] stopped region="++show region++" stage="++whereFailed++"; delivery unavailable"))
   `finally` cleanup
 
 applyMessage scene lease seqNo message requestMissing accepted = case message of

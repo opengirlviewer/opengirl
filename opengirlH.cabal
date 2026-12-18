@@ -1535,6 +1535,7 @@ executable beta-gate-selftest
   hs-source-dirs:   app src
   other-modules:    OpenGirl.Env Viewer.BetaGate
                     Viewer.BetaVerify
+                    Viewer.Release
                     Viewer.LaunchDisposition
                     Viewer.StrictPublish
                     Viewer.UITypes

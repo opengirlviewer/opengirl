@@ -32,6 +32,7 @@ import qualified GHC.Exts.Heap as H
 
 import Viewer.BetaGate
 import Viewer.BetaVerify
+import Viewer.Release (alphaNumber, releaseName, releaseParts, releaseTag, releaseVersion, releaseVersionPrefix)
 import Viewer.LaunchDisposition (ExistingExit (..), LaunchDisposition (..), LegacyCredentialAvailability (..),
                                  launchNeedsExpiryCheck, resolveLaunchDisposition)
 import Viewer.StrictPublish (atomicWriteIORefForced)
@@ -70,6 +71,24 @@ main = do
   check "V10 epoch -> YYYY.MM.DD.HH.MM UTC" (renderVersion (versionFromEpoch 1796635800) == "2026.12.07.09.30")
   check "V11 build day from epoch" (biDay (buildInfoFromEpoch 1796635800) == fromGregorian 2026 12 7)
   check "V12 staged file name has no path" (stagedFileName (v "2026.12.7.9.30") == "2026.12.07.09.30.exe")
+
+  -- ---------------------------------------------------------------- [RELEASE] the version follows the release tag
+  -- (Envy, v0.7.2 job 2026-12-18) 0.7.1 shipped calling itself 0.7.0. Every name of the release comes from the one
+  -- triple Viewer.Release.releaseParts; these checks fail if a later edit makes any of them a literal again.
+  -- tools/release_version_gate.ps1 ties the triple to the tag an official build is cut for.
+  let (majorPart, minorPart, patchPart) = releaseParts
+      readPart s = case reads (T.unpack s) of
+        [(n, "")] -> Just (n :: Int)
+        _         -> Nothing
+      tagOf p = "v" <> p <> "-alpha"
+  putStrLn ("RELEASE version=" ++ T.unpack releaseVersionPrefix ++ " tag=" ++ T.unpack releaseTag)
+  check "R1 the version prefix is the three release parts"
+    (mapM readPart (T.splitOn "." releaseVersionPrefix) == Just [majorPart, minorPart, patchPart])
+  check "R2 the tag is v<prefix>-alpha" (releaseTag == tagOf releaseVersionPrefix)
+  check "R3 the alpha number is the minor part" (alphaNumber == minorPart)
+  check "R4 the release name is Alpha <minor>" (releaseName == "Alpha " <> T.pack (show minorPart))
+  check "R5 the version is the prefix plus the commit count" (releaseVersion 12 == releaseVersionPrefix <> ".12")
+  check "R6 NEG a 0.7.0 build is not this release (what shipped in 0.7.1)" (tagOf "0.7.0" /= releaseTag)
 
   -- ---------------------------------------------------------------- the gate by date
   let bi = buildInfoFromEpoch 1796635800          -- built 2026-12-07
