@@ -2823,7 +2823,7 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
              * 12-17: green number, red 0). f[3] = 0 and 1 keep the theme remap. */
             const bool exactColor = c.f[3] > 1.5f;
             ImVec4 col=exactColor ? ImVec4(c.f[0],c.f[1],c.f[2],1)
-                                  : UiPick::TextColor(ImVec4(c.f[0],c.f[1],c.f[2],1));
+                                  : UiPick::WindowTextColor(ImVec4(c.f[0],c.f[1],c.f[2],1));
             /* LONG TEXT (2026-12-04): same head + UI_TEXT_CONT gather as UI_TEXT. The
              * draw is TextColored's own body (push Text colour, TextUnformatted, pop)
              * over [tbeg, tend), so a joined item never passes through a "%s" format
@@ -4481,6 +4481,24 @@ void renderer_texture_release_claim(const uint8_t* uuid) {
 
 void renderer_texture_clear_claims(void) {
     Renderer_TextureClearClaims();
+}
+
+// [UPLGATE row 69, 2026-12-17] pending-upload backlog bytes + cap for the Haskell fetch gate. Atomic read only,
+// no lock, any thread (PIN class FREE). NOT stubbed in cbits/imgui_stubs.c on purpose: a stub there shadows the
+// DLL export in the viewer exe (renderer_get_pending_texture_upload_count is such a stub and reads 0 there).
+uint64_t renderer_get_pending_texture_upload_bytes(void) {
+    return Renderer_GetPendingTextureUploadBytes();
+}
+uint64_t renderer_get_pending_texture_upload_bytes_cap(void) {
+    return Renderer_GetPendingTextureUploadBytesCap();
+}
+// [BAKE-OVERCAP] / [UPLREJECT-SRC] row 69 v4 (2026-12-18). Lock-free, any thread (PIN class FREE). Same stub rule
+// as above: link stubs live in test/Gate/ffi_stubs.c only, never in cbits/imgui_stubs.c.
+void renderer_texture_mark_bake(const uint8_t* uuid) {
+    Renderer_MarkTextureBake(uuid);
+}
+uint32_t renderer_get_upload_reject_diag(uint64_t* out, uint32_t n) {
+    return Renderer_GetUploadRejectDiag(out, n);
 }
 
 uint32_t renderer_snapshot_inflight_textures(uint8_t* out_buf, uint32_t max_out) {

@@ -18199,6 +18199,44 @@ static inline bool skGuardC1DeferEnabled() {
 static constexpr uint64_t kSkGuardC1RunMax = 1;   /* K (Envy 12-05): the one-build-late read window, no wider */
 static std::unordered_map<uint32_t, uint64_t> g_skFirstSkip;   /* av -> build of its first skip since its last rebuild */
 static std::unordered_map<uint32_t, uint32_t> g_skC1AtB;       /* THIS backstop only: av -> C1 clause bits (0 = none) */
+/* ═══ [SKGUARD-PART] G2 v3 — B-1 PART WITNESS (lane-HPSCENE 12-19; paper memory/lanes/lane-HPSCENE_G2_LATE_PAPER_2026-12-19.md §3).
+ * GUARD-WINDOW (iii) cannot tell, at a grid backstop B, whether a WALKFOLD-flagged drift on a skipped avatar happened AT B
+ * (signalled on time: the skips were right) or BEFORE B (a stale serve): it keeps no evidence from B-1. The walk fold is a
+ * per-part XOR, so the evidence exists; v3 keeps it for the two builds that need it. On B-1 (post-increment g_skBuildNo %
+ * 240 == 0) and on the grid B that follows, the walk records each candidate part's term (av, objLID) -> XOR of (wf|1)
+ * (shard-local, XOR-merged in the tail like walkFold) and the body-sig loop records (av, meshIdBase) -> XOR of (h|1). At B,
+ * where the C1 window says BLOCKED with clause WALKFOLD only, a body record that differs / was added / was removed between
+ * B-1 (served) and B (fresh) is EXPLAINED iff its part's term (objLID = meshIdBase / 256) entered, left or changed between
+ * B-1 and B. nDiff >= 1 and all explained -> CLEAR (no HIT, no quarantine, no defer: the avatar is rebuilt at B anyway).
+ * Anything else -> the HIT it was, with the unexplained parts named. Non-walk clauses, gap / TP backstops, a missing B-1
+ * witness: today's rule, verbatim. Assumption (prereg): no XOR-fold collision per part or per record over a run (64-bit
+ * FNV-1a, `| 1`). Residual: a part with an UNSIGNALLED change before B that ALSO changes its walk term at B is forgiven.
+ * PIN: capture = FREE (per-part C++ over POD, shard-local, order-free); attribution = PIN_SEQ(skguard) member (reads the
+ * B-1 witness after assembly, before the sig roll; the witness rolls after the guard). No thread, no Haskell thunk.
+ * Default ON; OPENGIRL_SKGUARD_PARTWIT=0 opts out (phase stays 0: no capture, BLOCKED -> HIT verbatim). ═══ */
+static inline bool skGuardPartWitOn(void) {
+    static const bool on = [] { const char* e = og_getenv("OPENGIRL_SKGUARD_PARTWIT"); return !(e && e[0] == '0' && e[1] == '\0'); }();
+    return on;
+}
+using SkPwMap = std::unordered_map<uint32_t, std::unordered_map<uint32_t, uint64_t>>;
+static uint8_t  g_skPwPhase = 0;          /* 0 = none, 1 = B-1 capture, 2 = grid-B capture (production builds only) */
+static uint64_t g_skPwPrevBuild = 0;      /* build no of the kept B-1 witness (0 = none) */
+static uint64_t g_skPwClearCum = 0, g_skPwHitCum = 0, g_skPwSkipCum = 0;
+static SkPwMap  g_skPwTermCur, g_skPwTermPrev;   /* av -> objLID -> XOR of (wf|1) */
+/* G2W3 (Envy GO 12-19): BODY records are keyed by the EXACT owning object, (objectLID << 32) | meshIdBase. v3 joined on
+ * meshIdBase >> 8, but meshIdBase = localId * 256 in uint32 WRAPS for localId >= 2^24 (sim LIDs ~508M in the G2W2 legs), so
+ * the v3 join matched 0 of 4 lookups. The low half keeps one entry per record, as before. */
+using SkPwBodyMap = std::unordered_map<uint32_t, std::unordered_map<uint64_t, uint64_t>>;
+static SkPwBodyMap g_skPwBodyCur, g_skPwBodyPrev;   /* av -> (objectLID<<32 | meshIdBase) -> XOR of (h|1), BODY records */
+static std::unordered_map<uint32_t, uint32_t> g_skPwDropOldCur, g_skPwDropOldPrev;   /* av -> BODY records the OLD range
+                                                 * filter (meshIdBase < 0xFF000000) dropped: report-only count (G2W3 r2) */
+/* [SKGUARD-FILT] G2W3 r2 report-only (Envy 12-19 ~14:37). BODY = record kind (removeRange != 0), no longer the wrapped
+ * meshIdBase range. Per production build that runs the body-sig fold: dropOld = body records the old filter dropped,
+ * elOld = removeRange-0 records the old filter kept. Printed at every backstop with cums. Counters only. */
+static uint32_t g_skFiltDropOld = 0, g_skFiltElOld = 0;
+static uint64_t g_skFiltSigBuild = 0;
+static uint64_t g_skFiltDropOldCum = 0, g_skFiltElOldCum = 0, g_skFiltDropOldAllCum = 0, g_skFiltElOldAllCum = 0;
+static uint64_t g_skAbsentHitCum = 0, g_skAbsentNoCandCum = 0;
 struct SkGuardDeferCounts {
     uint32_t moved = 0, deferred = 0, d1Fail = 0, d2Fail = 0, d2Why[7] = {}, recheckClear = 0,
              recheckHit = 0, redefer = 0, redeferWhy = 0, unresolved = 0, tp = 0;
@@ -18637,6 +18675,15 @@ static inline bool skDirtyGateEnabled() {
  * threshold in ~N builds and skip forever after (P0: draw sets are static at settle);
  * still-settling avatars keep rebuilding until they genuinely stop changing.
  * (The g_skCleanStreak map itself is declared above skDirtyTpClear.) */
+/* [G2FIX A] the walk fold drops the stateless distance-band term (see the fold). ON by default; OPENGIRL_SKDIRTY_FOLDCUT=0
+ * opts out. Read once (function-local static: thread-safe init, the fold runs in the walk shards). */
+static inline bool skFoldCutOn() {
+    static const bool on = [] {
+        const char* e = og_getenv("OPENGIRL_SKDIRTY_FOLDCUT");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    return on;
+}
 static int g_skWarmupN = -1;
 static inline uint32_t skWarmupN() {
     if (g_skWarmupN == -1) {
@@ -18646,6 +18693,19 @@ static inline uint32_t skWarmupN() {
     }
     return (uint32_t)g_skWarmupN;
 }
+/* [G2FIX W1a / W2] (lane-HPSCENE 2026-12-19; paper lane-HPSCENE_G2FIX_HIT_PAPER_2026-12-19.md ADD 1) the warm-up streak no
+ * longer restarts on dirt that is not a change. W1a: a RETURN (a present avatar back in the walk with no prev output sig,
+ * its retention kept, no input clause set, its walk fold new or equal) rebuilds once and KEEPS its streak. W2: a backstop
+ * whose verdict is clean with the backstop bit ignored keeps its streak. Cold arrivals (no streak entry), post-TP (streaks
+ * cleared) and departed avatars (streak erased) still get the full warm-up. ON by default; OPENGIRL_SKDIRTY_W1A=0 /
+ * OPENGIRL_SKDIRTY_W2=0 opt out (each restores the reset verbatim). Read once (function-local static: thread-safe init). */
+static inline bool skEnvNotZero(const char* name) {
+    const char* e = og_getenv(name);
+    return !(e && e[0] == '0' && e[1] == '\0');
+}
+static inline bool skW1aOn() { static const bool on = skEnvNotZero("OPENGIRL_SKDIRTY_W1A"); return on; }
+static inline bool skW2On()  { static const bool on = skEnvNotZero("OPENGIRL_SKDIRTY_W2");  return on; }
+static uint64_t g_skW1aKeepCum = 0, g_skW2KeepCum = 0, g_skStreakResetCum = 0;   /* decision-thread only; [G2W1] reads */
 
 RENDERER_API void engine_avatar_skin_state_set(
     uint32_t avatarLID, const float rootM44[16],
@@ -20517,6 +20577,7 @@ struct SkShardBuf {
     std::unordered_set<uint32_t>          retry;       /* -> g_skDirtyRetryNext */
     std::unordered_set<uint32_t>          matBridge;   /* -> g_skDirtyMatBridge [HOLE-A] */
     std::unordered_map<uint32_t, uint64_t> walkFold;    /* -> g_skDirtyWalkFold, XOR-merged */
+    std::unordered_map<uint64_t, uint64_t> pwTerm;      /* [SKGUARD-PART] (av<<32|objLID) -> g_skPwTermCur, XOR-merged */
     std::unordered_map<uint32_t, uint64_t> ladFold;     /* [CHG4] -> g_skLadFold, XOR-merged */
 
     /* H-a: fold-memo FILL requests. The worker computes the value from LIVE reads and records
@@ -20541,7 +20602,7 @@ struct SkShardBuf {
     void reset() {
         begin = end = 0; used = 0; remote = 0;
         cands.clear(); record.clear();
-        retry.clear(); matBridge.clear(); walkFold.clear(); ladFold.clear(); foldFill.clear();
+        retry.clear(); matBridge.clear(); walkFold.clear(); pwTerm.clear(); ladFold.clear(); foldFill.clear();
         visualR9BuildMask.clear(); ladderCulled.clear();
         seen = a2Surv = 0;
         cNoAvatar = cNotReady = cStaleReg = cNoInvBind = 0;
@@ -20761,6 +20822,20 @@ static constexpr uint32_t kSkGuardC1SrcMask =
     FBR4C1_WHY_BUDGET | FBR4C1_WHY_PIDGATE | FBR4C1_WHY_DECISIONS | FBR4C1_WHY_MATCAP | FBR4C1_WHY_OCCL
     | FBR4C1_WHY_RETRY | FBR4C1_WHY_WALKFOLD;
 
+/* [G2FIX W1a] true iff the avatar's dirt at this build is ONLY its return: the caller has the first clause = NOPREVSIG
+ * (so active, no budget transition, not quarantined, no backstop bit), and every later clause is quiet. The walk fold
+ * may be new (no prev fold: it was not in the last walk) or equal; a fold that MOVED is a change and resets. */
+static bool skW1aReturnOnly(uint32_t av, const SkG2DecisionInput& in) {
+    auto rt = in.retention.find(av);
+    if (rt == in.retention.end() || rt->second.empty()) return false;
+    if (in.dirtyPidGate.count(av) || in.dirtyDecisions.count(av) || in.dirtyMaterial.count(av)
+        || in.dirtyOcclusion.count(av) || in.retryCarry.count(av)) return false;
+    auto cf = in.currentWalkFold.find(av);
+    if (cf == in.currentWalkFold.end()) return false;
+    auto pf = in.previousWalkFold.find(av);
+    return pf == in.previousWalkFold.end() || pf->second == cf->second;
+}
+
 static SkG2DecisionOutput skDecideG2(SkG2DecisionInput in) {
     SkG2DecisionOutput out;
 
@@ -20807,7 +20882,23 @@ static SkG2DecisionOutput skDecideG2(SkG2DecisionInput in) {
                 dirty = false;
         }
         uint32_t& streak = out.nextCleanStreak[candidate.avLID];
-        if (dirty) streak = 0;
+        if (dirty) {
+            /* [G2FIX W1a / W2] keep the streak on dirt that is not a change (see skW1aOn). */
+            bool keep = false, keepW2 = false;
+            if (skW1aOn() || skW2On()) {
+                uint32_t nb = why;
+                bool dirtyNb = true;
+                if (why == FBR4C1_WHY_BACKSTOP) {
+                    nb = 0;
+                    dirtyNb = skAvatarDirtyCore(candidate.avLID, dirtyRefs, /*honourBackstop=*/false, &nb);
+                }
+                if (!dirtyNb) keep = keepW2 = skW2On();
+                else if (nb == FBR4C1_WHY_NOPREVSIG && skW1aOn()) keep = skW1aReturnOnly(candidate.avLID, in);
+            }
+            if (!keep) { streak = 0; ++g_skStreakResetCum; }
+            else if (keepW2) ++g_skW2KeepCum;
+            else ++g_skW1aKeepCum;
+        }
         else {
             ++streak;
             if (streak < in.warmupBuilds) {
@@ -21033,6 +21124,101 @@ static uint8_t  g_foldMemoOracleThisBuild = 0;            /* set per-build in c3
  * A2 FOLD-MEMO: the MESH-DERIVED reads (residency mask + high.vb/high.ib) are served
  * from the MeshEntry-embedded memo when valid (lifecycle-reset on rebuild, so never
  * stale vs the frozen registry the live path reads); per-candidate terms stay live. */
+/* [SKGUARD-PART] v3 attribution (PIN_SEQ(skguard): after assembly, before the sig roll). true = CLEAR. */
+static bool skGuardPartWitness(uint32_t av, uint32_t c1Why, long long c1Run) {
+    const char* skip = nullptr;
+    if (c1Why != (uint32_t)FBR4C1_WHY_WALKFOLD)                   skip = "clause";   /* no per-part evidence */
+    else if (g_skPwPhase != 2 || !(g_skBackstopWhy & 1u))         skip = "notgrid";  /* gap / TP: no B-1 witness */
+    else if (g_skPwPrevBuild == 0 || g_skPwPrevBuild + 1 != g_skBuildNo) skip = "nowit";
+    if (skip) {
+        ++g_skPwSkipCum;
+        printf("[SKGUARD-PART] SKIP av=%u build=%llu run=%lld why=0x%05x reason=%s skipCum=%llu\n",
+               av, (unsigned long long)g_skBuildNo, c1Run, c1Why, skip, (unsigned long long)g_skPwSkipCum);
+        fflush(stdout);
+        return false;
+    }
+    static const std::unordered_map<uint32_t, uint64_t> kEmpty;
+    static const std::unordered_map<uint64_t, uint64_t> kEmptyB;
+    auto get = [av](const SkPwMap& m) -> const std::unordered_map<uint32_t, uint64_t>& {
+        auto it = m.find(av); return it == m.end() ? kEmpty : it->second; };
+    auto getB = [av](const SkPwBodyMap& m) -> const std::unordered_map<uint64_t, uint64_t>& {
+        auto it = m.find(av); return it == m.end() ? kEmptyB : it->second; };
+    const auto& pb = getB(g_skPwBodyPrev);   /* G2W3: key = (objectLID << 32) | meshIdBase */
+    const auto& cb = getB(g_skPwBodyCur);
+    const auto& pt = get(g_skPwTermPrev);
+    const auto& ct = get(g_skPwTermCur);
+    uint32_t nDiff = 0, nExpl = 0, nUnexpl = 0, printed = 0;
+    std::string explList;   /* first 8 explained parts: objLID:entered|left|changed (Envy 12-19: a CLEAR is auditable) */
+    auto check = [&](uint64_t key, const char* side, uint64_t hp, uint64_t hc) {
+        ++nDiff;
+        const uint32_t obj = (uint32_t)(key >> 32);         /* G2W3: EXACT owning objectLID (mid >> 8 wraps at LID >= 2^24) */
+        const uint32_t mid = (uint32_t)key;
+        auto ip = pt.find(obj);
+        auto ic = ct.find(obj);
+        const bool inP = ip != pt.end(), inC = ic != ct.end();
+        const uint64_t tp = inP ? ip->second : 0ull, tc = inC ? ic->second : 0ull;
+        const bool expl = (inP != inC) || (tp != tc);       /* entered, left, or term changed B-1 -> B */
+        if (expl) {
+            if (nExpl < 8) {
+                char t[48];
+                snprintf(t, sizeof t, "%s%u:%s", nExpl ? "," : "", obj, !inP ? "entered" : !inC ? "left" : "changed");
+                explList += t;
+            }
+            ++nExpl;
+            return;
+        }
+        ++nUnexpl;
+        if (printed++ < 16)
+            printf("[SKGUARD-PART] UNEXPL av=%u build=%llu obj=%u mid=%u side=%s inPrev=%d inCur=%d termP=%016llx termC=%016llx recPrev=%016llx recCur=%016llx\n",
+                   av, (unsigned long long)g_skBuildNo, obj, mid, side, inP ? 1 : 0, inC ? 1 : 0,
+                   (unsigned long long)tp, (unsigned long long)tc, (unsigned long long)hp, (unsigned long long)hc);
+    };
+    for (const auto& kv : cb) {
+        auto ip = pb.find(kv.first);
+        if (ip == pb.end())              check(kv.first, "CUR-ONLY", 0ull, kv.second);
+        else if (ip->second != kv.second) check(kv.first, "DIFF", ip->second, kv.second);
+    }
+    for (const auto& kv : pb)
+        if (cb.find(kv.first) == cb.end()) check(kv.first, "PREV-ONLY", kv.second, 0ull);
+    /* [SKGUARD-PART] G2W3 join DIAG (Envy ruling 2a): body records of each side that find their part's term, under the exact
+     * key (matchPrev / matchCur) and under v3's mid >> 8 (matchOld*), plus the first 4 keys of each domain (ctk = term keys,
+     * cbm = mid >> 8, cbo = objectLID) and the eye/lash-inside-BODY counts. Report-only. matchCur > 0 = the join reads terms. */
+    uint32_t mP = 0, mC = 0, mOldP = 0, mOldC = 0;
+    for (const auto& kv : pb) {
+        if (pt.count((uint32_t)(kv.first >> 32))) ++mP;
+        if (pt.count(((uint32_t)kv.first) >> 8)) ++mOldP;
+    }
+    for (const auto& kv : cb) {
+        if (ct.count((uint32_t)(kv.first >> 32))) ++mC;
+        if (ct.count(((uint32_t)kv.first) >> 8)) ++mOldC;
+    }
+    std::string ctk, cbm, cbo;
+    {
+        char t[24];
+        uint32_t k = 0;
+        for (const auto& kv : ct) {
+            if (k++ == 4) break;
+            snprintf(t, sizeof t, "%s%u", ctk.empty() ? "" : ",", kv.first); ctk += t;
+        }
+        k = 0;
+        for (const auto& kv : cb) {
+            if (k++ == 4) break;
+            snprintf(t, sizeof t, "%s%u", cbm.empty() ? "" : ",", ((uint32_t)kv.first) >> 8); cbm += t;
+            snprintf(t, sizeof t, "%s%u", cbo.empty() ? "" : ",", (uint32_t)(kv.first >> 32)); cbo += t;
+        }
+    }
+    auto elOf = [av](const std::unordered_map<uint32_t, uint32_t>& m) -> uint32_t {
+        auto it = m.find(av); return it == m.end() ? 0u : it->second; };
+    const bool clear = nDiff > 0 && nUnexpl == 0;
+    if (clear) ++g_skPwClearCum; else ++g_skPwHitCum;
+    printf("[SKGUARD-PART] %s av=%u build=%llu run=%lld why=0x%05x nPrev=%zu nCur=%zu nDiff=%u nExpl=%u nUnexpl=%u termPrev=%zu termCur=%zu clearCum=%llu hitCum=%llu expl=[%s] matchPrev=%u matchCur=%u matchOldPrev=%u matchOldCur=%u dropOldPrev=%u dropOldCur=%u ctk=[%s] cbm=[%s] cbo=[%s]\n",
+           clear ? "CLEAR" : "HIT", av, (unsigned long long)g_skBuildNo, c1Run, c1Why, pb.size(), cb.size(),
+           nDiff, nExpl, nUnexpl, pt.size(), ct.size(),
+           (unsigned long long)g_skPwClearCum, (unsigned long long)g_skPwHitCum, explList.c_str(),
+           mP, mC, mOldP, mOldC, elOf(g_skPwDropOldPrev), elOf(g_skPwDropOldCur), ctk.c_str(), cbm.c_str(), cbo.c_str());
+    fflush(stdout);
+    return clear;
+}
 static inline void skDirtyFoldCand(const SkCand& c) {
     if (!c.mesh) return;
     /* mesh-derived inputs: {residency mask, high.vb, high.ib}. Serve from the embedded
@@ -21149,14 +21335,21 @@ static inline void skDirtyFoldCand(const SkCand& c) {
      * false src③, it can only stop a true one from cancelling. */
     if (g_fbr4UnionFoldOn) wmix((uint64_t)c.objLID);
     wmix(c.invBindPtr);
-    const float lodBias = c.av ? c.av->lodBias : 1.0f;
-    const float r  = std::max(0.5f, c.mx * 0.5f);
-    const float th = r * LOD_FACTOR;
-    const float d  = c.dist * lodBias;
-    const uint32_t band = d < th / LOD_HIGH_RATIO   ? 0u
-                        : d < th / LOD_MEDIUM_RATIO ? 1u
-                        : d < th / LOD_LOW_RATIO    ? 2u : 3u;
-    wmix(band);
+    /* [G2FIX A] (lane-HPSCENE 12-18) the stateless DISTANCE BAND term is OUT of the fold by default. It had no consumer:
+     * skBuildSlot never draws a distance band (force-ACTIVE high via selectLOD(0.0f, ...); over-budget = selectLowestLOD,
+     * no distance; ladder = the published lane; R7.1 = theta, folded below), and the output signature has no distance
+     * term. So the band only re-dirtied avatars at every camera band crossing (G2 pair: walkOther 0.3119 -> 0 with
+     * CAM_WAVE off; x16 warm-up -> U 0.9999). Opt-out OPENGIRL_SKDIRTY_FOLDCUT=0 restores the old fold, byte-identical. */
+    if (!skFoldCutOn()) {
+        const float lodBias = c.av ? c.av->lodBias : 1.0f;
+        const float r  = std::max(0.5f, c.mx * 0.5f);
+        const float th = r * LOD_FACTOR;
+        const float d  = c.dist * lodBias;
+        const uint32_t band = d < th / LOD_HIGH_RATIO   ? 0u
+                            : d < th / LOD_MEDIUM_RATIO ? 1u
+                            : d < th / LOD_LOW_RATIO    ? 2u : 3u;
+        wmix(band);
+    }
     /* R7.1: the theta-band selection can now emit medium (not just force-high), so fold
      * the stateless selection (no hysteresis -- a slight over-dirty at the dead-zone edge
      * is fine) plus the medium lane's vb/ib, so a band flip or a medium re-mint is visible
@@ -21250,6 +21443,10 @@ static inline void skDirtyFoldCand(const SkCand& c) {
      * accumulation — that is the property that lets this run in a worker at all. */
     if (sb) sb->walkFold[c.avLID] ^= (wf | 1ull);
     else    g_skDirtyWalkFold[c.avLID] ^= (wf | 1ull);
+    if (g_skPwPhase) {   /* [SKGUARD-PART] v3: per-part term, B-1 and grid B only (set before PASS-A dispatch) */
+        if (sb) sb->pwTerm[((uint64_t)c.avLID << 32) | c.objLID] ^= (wf | 1ull);
+        else    g_skPwTermCur[c.avLID][c.objLID] ^= (wf | 1ull);
+    }
     /* #23a src⑩ KEYING BRIDGE (gA/gB legs named both silences mechanically: the change-
      * log capture holds MESH localIds but the union queries the AVATAR LID; AND the L5
      * erase-then-fresh-resolve leaves src⑩b's replaced-entry check with it==end — so a
@@ -23425,6 +23622,7 @@ RENDERER_API void engine_build_skinned_draws_own(
     if (s_g1On  == -1) { const char* e = og_getenv("OPENGIRL_SKDIRTY_G1"); s_g1On  = (e && *e == '1') ? 1 : 0; }
     const bool s_gateOn = skDirtyGateEnabled();
     static uint64_t s_occl9DrainCum = 0, s_occl9MapCum = 0;   /* src⑨ liveness (cumulative, GATE print) */
+    g_skPwPhase = 0;   /* [SKGUARD-PART] set below on production builds only */
     if (intoProduction) {
         if (g_skDirtyTpAllNext) {
             g_skRetainRecs.clear(); g_skSkippedSinceRebuild.clear(); g_skFirstSkip.clear();
@@ -23444,6 +23642,19 @@ RENDERER_API void engine_build_skinned_draws_own(
         g_skBackstop = ((g_skBuildNo % 240) == 0) || g_skDirtyTpAllNext;
         g_skDirtyTpAllNext = false;   /* seam #7: consumed here now (one union-all build per TP) */
         g_skBuildNo++;
+        {   /* [SKGUARD-PART] liveness: the env as read, once */
+            static bool s_pwArmPrinted = false;
+            if (!s_pwArmPrinted) {
+                s_pwArmPrinted = true;
+                printf("[SKGUARD-PART-ARM] partwit=%d g2w3=2 bodyfilt=kind\n", skGuardPartWitOn() ? 1 : 0);
+                fflush(stdout);
+            }
+        }
+        if (skGuardPartWitOn()) {   /* [SKGUARD-PART] v3: B-1 = the build before a grid backstop; B = the grid backstop */
+            if ((g_skBuildNo % 240) == 0)                    g_skPwPhase = 1;
+            else if (g_skBackstop && (g_skBackstopWhy & 1u)) g_skPwPhase = 2;
+            if (g_skPwPhase) { g_skPwTermCur.clear(); g_skPwBodyCur.clear(); g_skPwDropOldCur.clear(); }
+        }
         /* src⑨ drain — EVERY production build (keeps the hook's vector bounded even with
          * P0/G1/gate unarmed; discarded then). Body LID -> avatar LID via the parent walk;
          * a departed body falls back to its own LID (dead LID matches no candidate = harmless). */
@@ -23884,6 +24095,8 @@ RENDERER_API void engine_build_skinned_draws_own(
             for (uint32_t a = 0; a < nOrd; ++a) {
                 const SkShardBuf& sb = g_shardBuf[ord[a]];
                 for (const auto& kv : sb.walkFold) g_skDirtyWalkFold[kv.first] ^= kv.second;
+                for (const auto& kv : sb.pwTerm)   /* [SKGUARD-PART] v3 (empty unless B-1 / grid B) */
+                    g_skPwTermCur[(uint32_t)(kv.first >> 32)][(uint32_t)kv.first] ^= kv.second;
                 for (const auto& kv : sb.ladFold) g_skLadFold[kv.first] ^= kv.second;   /* [CHG4] */
                 for (uint32_t av : sb.retry)
                     (g_shadowSourceBuild ? g_shadowSkinRetry : g_skDirtyRetryNext).insert(av);
@@ -24906,6 +25119,17 @@ RENDERER_API void engine_build_skinned_draws_own(
             }
             g_skCleanStreak = std::move(decisionOutput.nextCleanStreak);
             g_skAvDirty = std::move(decisionOutput.dirtyByAvatar);
+            {   /* [G2FIX W1a / W2] arm banner once, then cumulative keeps / resets every 1200 builds */
+                static bool s_g2w1Banner = false;
+                if (!s_g2w1Banner) {
+                    printf("[G2W1-ARM] w1a=%d w2=%d warmupN=%d\n", skW1aOn() ? 1 : 0, skW2On() ? 1 : 0, g_skWarmupN);   /* raw: never init it here */
+                    s_g2w1Banner = true;
+                }
+                if (g_skBuildNo % 1200 == 0)
+                    printf("[G2W1] build=%llu w1aKeep=%llu w2Keep=%llu reset=%llu\n", (unsigned long long)g_skBuildNo,
+                           (unsigned long long)g_skW1aKeepCum, (unsigned long long)g_skW2KeepCum,
+                           (unsigned long long)g_skStreakResetCum);
+            }
             /* MATNCUT F2 C1: an open deferral's reason at THIS build, with the forced re-check taken out. It is the
              * gate's own predicate on the state the decision just read, with backstop=false and an EMPTY retry
              * carry: the forced RETRY would otherwise shadow WALKFOLD, which comes after it. Pure: it writes only
@@ -26195,7 +26419,7 @@ RENDERER_API void engine_build_skinned_draws_own(
         static uint32_t s_skipWin[120];
         static uint64_t s_g1Builds = 0, s_g1MismHard = 0, s_g1MismTot = 0;
         static uint32_t s_g1Fired = 0;
-        /* [SKDIRTY] G2 GUARD sig: BODY-only (excludes Haskell eye/lash, meshIdBase>=0xFF000000).
+        /* [SKDIRTY] G2 GUARD sig: BODY-only = removeRange != 0 (G2W3 r2; was meshIdBase < 0xFF000000, which wraps).
          * Eye/lash share the avatar's avatarLID with the body but are re-fed FRESH every build
          * (never skipped) — folding them into the guard sig would false-trip on eye/blink/texture
          * churn. The full s_dp0Cur (below) stays eye/lash-inclusive for the P0 stats + legacy
@@ -26227,6 +26451,7 @@ RENDERER_API void engine_build_skinned_draws_own(
         std::unordered_set<uint32_t> retryNow;                    /* skipped units THIS build */
         /* [FBBRK] the 5-digest fold over EVERY emitted record incl. clean/retained ones --
          * the named R4 suspect. Charged separately from the per-avatar reconcile below. */
+        g_skFiltDropOld = 0; g_skFiltElOld = 0; g_skFiltSigBuild = g_skBuildNo;   /* [SKGUARD-FILT] report-only */
         const auto fbBrkFold0 = std::chrono::steady_clock::now();
         for (const auto& rec : g_skinInputs) {
             uint64_t h  = 1469598103934665603ull;                 /* FNV-1a basis: FULL output sig */
@@ -26260,8 +26485,15 @@ RENDERER_API void engine_build_skinned_draws_own(
             s_dp0CurMat[rec.avatarLID]  ^= (hm | 1ull);
             s_dp0CurVis[rec.avatarLID]  ^= (hv | 1ull);
             s_dp0CurMeta[rec.avatarLID] ^= (hx | 1ull);
-            if (rec.meshIdBase < 0xFF000000u) {                   /* G2 guard: BODY records only */
+            /* [SKGUARD-FILT] report-only: what the OLD range filter would have done with this record. */
+            if (rec.removeRange != 0 && rec.meshIdBase >= 0xFF000000u) { ++g_skFiltDropOld; ++g_skFiltDropOldAllCum; }
+            if (rec.removeRange == 0 && rec.meshIdBase <  0xFF000000u) { ++g_skFiltElOld;   ++g_skFiltElOldAllCum; }
+            if (rec.removeRange != 0) {   /* G2 guard: BODY = record kind (G2W3 r2, Envy 12-19) */
                 s_dp0CurBody[rec.avatarLID] ^= (h | 1ull);
+                if (g_skPwPhase) {   /* [SKGUARD-PART] G2W3: exact owner key; BODY records the old filter dropped (report-only) */
+                    g_skPwBodyCur[rec.avatarLID][((uint64_t)rec.objectLID << 32) | rec.meshIdBase] ^= (h | 1ull);
+                    if (rec.meshIdBase >= 0xFF000000u) ++g_skPwDropOldCur[rec.avatarLID];
+                }
                 if (g_skGuardArm && g_skGuardCfAvMoved.count(rec.avatarLID)) {   /* MATNCUT F2: D2 */
                     SkGuardCfAcc& a = s_gdAcc[rec.avatarLID];
                     if (skguard::recSig(rec, A2_MAX_FACES,
@@ -26363,7 +26595,7 @@ RENDERER_API void engine_build_skinned_draws_own(
             if (it == g_skDp0Sig.end()) newAv++;
             if (sigChanged) dirtyAv++;
 
-            /* BODY-scoped sig (excludes Haskell eye/lash, meshIdBase>=0xFF000000). The
+            /* BODY-scoped sig (removeRange != 0, G2W3 r2; was meshIdBase < 0xFF000000). The
              * frozen==clean invariant holds on THIS, not the full sig (eye/lash are re-fed fresh
              * every build). Used by BOTH the guard AND the legacy MISS oracle so neither is
              * polluted by benign eye/lash churn on a skipped body. */
@@ -26428,6 +26660,7 @@ RENDERER_API void engine_build_skinned_draws_own(
                 bool c1Path = false;
                 uint32_t c1Why = 0;
                 long long c1Run = -1;
+                bool pwClear = false;   /* [SKGUARD-PART] v3: BLOCKED drift fully explained by B-1 -> B part terms */
                 if (!gdDefer && skGuardDeferEnabled() && skGuardC1DeferEnabled()) {
                     auto cb = g_skC1AtB.find(av);
                     c1Why = (cb == g_skC1AtB.end()) ? 0u : (cb->second & kSkGuardC1SrcMask);
@@ -26444,6 +26677,7 @@ RENDERER_API void engine_build_skinned_draws_own(
                             printf("[SKGUARD-C1] BLOCKED av=%u build=%llu run=%lld why=0x%05x\n",
                                    av, (unsigned long long)g_skBuildNo, c1Run, c1Why);
                             fflush(stdout);
+                            if (skGuardPartWitOn()) pwClear = skGuardPartWitness(av, c1Why, c1Run);
                         }
                     } else {
                         gdC.c1None++;
@@ -26459,6 +26693,9 @@ RENDERER_API void engine_build_skinned_draws_own(
                     else
                         printf("[SKGUARD-DEFER-AV] DEFER av=%u build=%llu\n", av, (unsigned long long)g_skBuildNo);
                     fflush(stdout);
+                } else if (pwClear) {
+                    /* [SKGUARD-PART] v3 CLEAR: the drift happened AT B and was signalled AT B. No HIT, no quarantine,
+                     * no defer: the backstop already rebuilt the avatar at B. The [SKGUARD-PART] CLEAR line is the record. */
                 } else {
                 g_skGuardHits++;
                 /* fbr4c1: forensics BEFORE the quarantine insert (quarPre is load-bearing —
@@ -26769,6 +27006,33 @@ RENDERER_API void engine_build_skinned_draws_own(
                 }
             }
         }
+        /* [SKGUARD-ABSENT] G2W3 report-only (Envy ruling 4, 12-19). On a backstop every candidate is re-assembled fresh. An
+         * avatar skipped since its last rebuild (served from retention up to here) that HAS a candidate this build but NO fresh
+         * BODY record = "fresh emission empty while retention was served" -> HIT line (counters only: no quarantine, no defer,
+         * no change to the guard). Skipped avatars with NO candidate are counted apart (nocand): the serve loop walks
+         * g_skAvDirty, which the decision fills only from skCands. PIN_SEQ(skguard): reads the pre-update skipped set, after
+         * the guard, before the bookkeeping below. */
+        if (backstop) {
+            uint32_t nAbsHit = 0, nAbsNoCand = 0;
+            for (uint32_t av : g_skSkippedSinceRebuild) {
+                if (s_dp0CurBody.count(av)) continue;
+                if (!g_skAvDirty.count(av)) { ++nAbsNoCand; continue; }
+                ++nAbsHit; ++g_skAbsentHitCum;
+                printf("[SKGUARD-ABSENT] HIT av=%u build=%llu why=0x%x hitCum=%llu\n", av,
+                       (unsigned long long)g_skBuildNo, (unsigned)g_skBackstopWhy, (unsigned long long)g_skAbsentHitCum);
+            }
+            g_skAbsentNoCandCum += nAbsNoCand;
+            printf("[SKGUARD-ABSENT-B] build=%llu why=0x%x skipped=%zu hit=%u nocand=%u hitCum=%llu nocandCum=%llu\n",
+                   (unsigned long long)g_skBuildNo, (unsigned)g_skBackstopWhy, g_skSkippedSinceRebuild.size(), nAbsHit,
+                   nAbsNoCand, (unsigned long long)g_skAbsentHitCum, (unsigned long long)g_skAbsentNoCandCum);
+            g_skFiltDropOldCum += g_skFiltDropOld; g_skFiltElOldCum += g_skFiltElOld;
+            printf("[SKGUARD-FILT] build=%llu why=0x%x sigBuild=%llu dropOld=%u elOld=%u dropOldCum=%llu elOldCum=%llu"
+                   " dropOldAllCum=%llu elOldAllCum=%llu\n",
+                   (unsigned long long)g_skBuildNo, (unsigned)g_skBackstopWhy, (unsigned long long)g_skFiltSigBuild,
+                   g_skFiltDropOld, g_skFiltElOld, (unsigned long long)g_skFiltDropOldCum, (unsigned long long)g_skFiltElOldCum,
+                   (unsigned long long)g_skFiltDropOldAllCum, (unsigned long long)g_skFiltElOldAllCum);
+            fflush(stdout);
+        }
         /* [SKDIRTY] G2 guard bookkeeping — AFTER the guard check above (which read the pre-update
          * skipped-since-rebuild state). A rebuilt avatar clears its flag; a skipped one sets it.
          * On a backstop every candidate is dirty => the set empties (clean slate). Also tallies
@@ -26848,6 +27112,21 @@ RENDERER_API void engine_build_skinned_draws_own(
         g_skDp0SigMeta = s_dp0CurMeta;
         g_skDp0SigBody = s_dp0CurBody;   /* G2 guard: body-only baseline */
         g_skWfPrev = g_skDirtyWalkFold;
+        /* [SKGUARD-PART] v3 witness roll (after the guard): keep B-1 for B; free everything after B. */
+        if (g_skPwPhase == 1) {
+            g_skPwTermPrev.swap(g_skPwTermCur); g_skPwBodyPrev.swap(g_skPwBodyCur); g_skPwDropOldPrev.swap(g_skPwDropOldCur);
+            g_skPwTermCur.clear(); g_skPwBodyCur.clear(); g_skPwDropOldCur.clear();
+            g_skPwPrevBuild = g_skBuildNo;
+        } else if (g_skPwPhase == 2) {
+            printf("[SKGUARD-PART-B] build=%llu wit=%d termAvPrev=%zu termAvCur=%zu bodyAvPrev=%zu bodyAvCur=%zu clearCum=%llu hitCum=%llu skipCum=%llu\n",
+                   (unsigned long long)g_skBuildNo, (g_skPwPrevBuild != 0 && g_skPwPrevBuild + 1 == g_skBuildNo) ? 1 : 0,
+                   g_skPwTermPrev.size(), g_skPwTermCur.size(), g_skPwBodyPrev.size(), g_skPwBodyCur.size(),
+                   (unsigned long long)g_skPwClearCum, (unsigned long long)g_skPwHitCum, (unsigned long long)g_skPwSkipCum);
+            fflush(stdout);
+            g_skPwTermPrev.clear(); g_skPwBodyPrev.clear(); g_skPwTermCur.clear(); g_skPwBodyCur.clear();
+            g_skPwDropOldPrev.clear(); g_skPwDropOldCur.clear();
+            g_skPwPrevBuild = 0;
+        }
         g_skLadFoldPrev = g_skLadFold;                               /* [CHG4] */
         g_skRetryAv.swap(retryNow);
         fbBrkP0Copy = std::chrono::duration<double, std::milli>(

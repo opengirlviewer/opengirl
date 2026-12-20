@@ -18,7 +18,7 @@ Kind, default and audience are worked out from the code by a script, so treat th
 read the code (the **Read in** column) before relying on one. `tools/env_vars_check.py` fails when
 the code reads a variable this file does not list.
 
-Totals: 1558 variables. By audience: Suite / dev scripts 1, dev build only 48, dev scripts 20, launch scripts 1, system / toolchain 19, tests / selftests 40, viewer 1429. By kind: ? 280, opt-in 389, opt-out 551, script input 21, value 317. The three `build script` rows below are listed by hand: they are not in these
+Totals: 1565 variables. By audience: Suite / dev scripts 1, dev build only 48, dev scripts 20, launch scripts 1, system / toolchain 19, tests / selftests 40, viewer 1436. By kind: ? 280, opt-in 389, opt-out 558, script input 21, value 317. The three `build script` rows below are listed by hand: they are not in these
 totals or in **All variables**.
 
 **Renamed 2026-12-16.** Every variable here was renamed to its `OPENGIRL_` name when the project became
@@ -222,6 +222,7 @@ Standard variables, not ours; listed so the checker can tell them apart.
 | `OPENGIRL_BAKE_ANY_SOURCE` | opt-out | on (set 0 to turn off) | viewer | `engine/draw_builder.cpp` |
 | `OPENGIRL_BAKE_CONCURRENCY` | value | built in | viewer | `src/Viewer/TextureCache.hs` |
 | `OPENGIRL_BAKE_INVIS_CULL` | opt-out | on (set 0 to turn off) | viewer | `engine/draw_builder.cpp` |
+| `OPENGIRL_BAKE_OVERCAP` | opt-out | on (set 0 to turn off) | viewer | `engine/texture_manager.cpp` |
 | `OPENGIRL_BANDCACHE_DIR` | ? | - | viewer | `engine/mesh_decode.cpp` |
 | `OPENGIRL_BANDCACHE_MB` | value | 256.0 | viewer | `engine/mesh_decode.cpp` |
 | `OPENGIRL_BANDCACHE_VERIFY` | opt-in | off (set 1 to turn on) | viewer | `engine/mesh_decode.cpp` |
@@ -1262,6 +1263,7 @@ Standard variables, not ours; listed so the checker can tell them apart.
 | `OPENGIRL_SKADD_SIG_NEGCTL` | opt-in | off (set 1 to turn on) | viewer | `engine/draw_builder.cpp` |
 | `OPENGIRL_SKADD_SIG_ORACLE_EVERY` | value | built in | viewer | `engine/draw_builder.cpp` |
 | `OPENGIRL_SKADD_SPLIT_UNITS` | opt-in | off (set 1 to turn on) | viewer | `engine/draw_builder.cpp` |
+| `OPENGIRL_SKDIRTY_FOLDCUT` | opt-out | on (set 0 to turn off) | viewer | `engine/draw_builder.cpp` |
 | `OPENGIRL_SKDIRTY_FOLD_MEMO` | opt-out | on (set 0 to turn off) | viewer | `engine/draw_builder.cpp` |
 | `OPENGIRL_SKDIRTY_FOLD_MEMO_NEGCTL` | opt-in | off (set 1 to turn on) | viewer | `engine/draw_builder.cpp` |
 | `OPENGIRL_SKDIRTY_FOLD_MEMO_ORACLE` | opt-in | off (set 1 to turn on) | viewer | `engine/draw_builder.cpp` |
@@ -1270,11 +1272,14 @@ Standard variables, not ours; listed so the checker can tell them apart.
 | `OPENGIRL_SKDIRTY_P0` | ? | 0 | viewer | `engine/draw_builder.cpp` |
 | `OPENGIRL_SKDIRTY_TOUCH_EVERY` | ? | 4 | viewer | `engine/draw_builder.cpp` |
 | `OPENGIRL_SKDIRTY_TOUCH_HIWATER` | value | 0.90 | viewer | `engine/draw_builder.cpp` |
+| `OPENGIRL_SKDIRTY_W1A` | opt-out | on (set 0 to turn off) | viewer | `engine/draw_builder.cpp` |
+| `OPENGIRL_SKDIRTY_W2` | opt-out | on (set 0 to turn off) | viewer | `engine/draw_builder.cpp` |
 | `OPENGIRL_SKDIRTY_WARMUP` | value | 16 | viewer | `engine/draw_builder.cpp` |
 | `OPENGIRL_SKFILL_SPLIT` | opt-out | on (set 0 to turn off) | viewer | `engine/vk_engine.cpp` |
 | `OPENGIRL_SKGATE_LATCH` | opt-out | on (set 0 to turn off) | viewer | `engine/draw_builder.cpp` |
 | `OPENGIRL_SKGUARD_C1DEFER` | opt-out | on (set 0 to turn off) | viewer | `engine/draw_builder.cpp` |
 | `OPENGIRL_SKGUARD_DEFER` | opt-out | on (set 0 to turn off) | viewer | `engine/draw_builder.cpp` |
+| `OPENGIRL_SKGUARD_PARTWIT` | opt-out | on (set 0 to turn off) | viewer | `engine/draw_builder.cpp` |
 | `OPENGIRL_SKHYDBATCH` | ? | - | viewer | `engine/draw_builder.cpp` |
 | `OPENGIRL_SKHYDPOOL` | ? | - | viewer | `engine/draw_builder.cpp` |
 | `OPENGIRL_SKHYD_NEGCTL` | ? | - | viewer | `engine/draw_builder.cpp` |
@@ -1511,6 +1516,8 @@ Standard variables, not ours; listed so the checker can tell them apart.
 | `OPENGIRL_UPDATE_TEST` | opt-in | off (set 1 to turn on) | dev build only | `src/Viewer/BetaUpdate.hs` |
 | `OPENGIRL_UPDATE_TEST_SIGNER` | value | built in | dev build only | `src/Viewer/BetaUpdate.hs` |
 | `OPENGIRL_UPDATE_VERSION` | value | built in | dev build only | `src/Viewer/BetaUpdate.hs` |
+| `OPENGIRL_UPLREJECT_GATE` | opt-out | on (set 0 to turn off) | viewer | `src/Viewer/TextureCache.hs` |
+| `OPENGIRL_UPLREJECT_HOLD` | opt-out | on (set 0 to turn off) | viewer | `src/Viewer/TextureCache.hs` |
 | `OPENGIRL_VACUUM` | opt-in | off (set 1 to turn on) | viewer | `src/Viewer/AssetVacuum.hs` |
 | `OPENGIRL_VACUUM_AT_FRAME` | value | built in | viewer | `app/OpenGirl.hs` |
 | `OPENGIRL_VACUUM_DIR` | value | the capture's .assets folder | viewer | `src/Viewer/ReplayAssets.hs` (+1 more) |

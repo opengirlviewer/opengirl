@@ -63,6 +63,8 @@
 -- >             39902 "Add landmark here"; 39903 Teleport (selected row); 39904 Teleport (selected history row)
 -- > 40000-44999 INVENTORY item-hash (private 5-digit band — H2/§10.1)
 -- > 45000-45999 LANDMARKS: per-row Teleport (lane-GUI 2026-12-17; idx into the rows drawn, landmarkRowSpan wide)
+-- > 46000-46999 LIBRARY: Inventory-panel Library rows (lane-GUI 2026-12-18; idx into the rows drawn)
+-- > 47000-47009 LIBRARY: the Library item menu (Copy to My Inventory, Copy, Properties, Close)
 -- > 1000000000-1099999999 INVENTORY exact item-action registry
 -- > 1100000000-1199999999 INVENTORY exact folder-action registry
 -- > 1200000000-1299999999 PEOPLE exact UUID/action registry (never reused across queries)
@@ -122,6 +124,9 @@ module Viewer.GUI.WidgetIds
   , landmarkRename, landmarkRenameBase, landmarkRemove, landmarkRemoveBase, landmarkUndo, landmarkAddHere
   , landmarkTeleport, tpHistTeleport
   , landmarkRowTeleport, landmarkRowTeleportBase
+    -- * Library (Inventory panel): rows + the item menu
+  , libRow, libRowBase, libRowSpan
+  , libMenuBase, libMenuSpan, libMenuCopyToInv, libMenuCopy, libMenuProperties, libMenuClose
   ) where
 
 -- (foldl' comes from Prelude on GHC 9.12 via Data.Foldable.)
@@ -218,6 +223,28 @@ landmarkRowTeleportBase = 45000
 {-# INLINE landmarkRowTeleport #-}
 landmarkRowTeleport :: Int -> Int
 landmarkRowTeleport i = landmarkRowTeleportBase + i
+
+-- ---------------------------------------------------------------------------
+-- Library (lane-GUI Library v1, 2026-12-18). One button per Library row drawn in the Inventory
+-- panel; index = position in Viewer.Library.lsRows, written at render time, so a click resolves to
+-- the row drawn that frame (libRowSpan = Viewer.Library.libRowCap). The item menu has its own ids.
+-- 46000-47999 was free (the AvatarEditor's 49960-49980 is the next user above).
+-- ---------------------------------------------------------------------------
+libRowBase, libRowSpan :: Int
+libRowBase = 46000            -- 46000-46999
+libRowSpan = 1000
+
+{-# INLINE libRow #-}
+libRow :: Int -> Int
+libRow i = libRowBase + i
+
+libMenuBase, libMenuSpan, libMenuCopyToInv, libMenuCopy, libMenuProperties, libMenuClose :: Int
+libMenuBase       = 47000     -- 47000-47009
+libMenuSpan       = 10
+libMenuCopyToInv  = 47000
+libMenuCopy       = 47001
+libMenuProperties = 47002
+libMenuClose      = 47003
 
 {-# INLINE oldBookmarkRow #-}
 oldBookmarkRow :: Int -> Int

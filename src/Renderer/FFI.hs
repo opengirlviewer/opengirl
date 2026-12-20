@@ -218,6 +218,10 @@ module Renderer.FFI
   , rendererProcessTextureQueue
   , rendererConsumeDrawGateVisibleUploads
   , rendererGetPendingTextureUploadCount
+  , rendererGetPendingTextureUploadBytes
+  , rendererGetPendingTextureUploadBytesCap
+  , rendererTextureMarkBake
+  , rendererGetUploadRejectDiag
   , rendererGetTextureUUIDCount
   , rendererTextureClearAll
     -- * Selected GPU vendor (texture re-fit vendor gate)
@@ -2124,6 +2128,27 @@ foreign import ccall "renderer_consume_drawgate_visible_uploads"
 
 foreign import ccall "renderer_get_pending_texture_upload_count"
   rendererGetPendingTextureUploadCount :: IO Word32
+
+-- [UPLGATE row 69, 2026-12-17] pending-upload backlog host bytes + the reject cap. One relaxed atomic load in
+-- the engine, no lock, any thread (PIN class FREE). Real DLL exports: do NOT add them to cbits/imgui_stubs.c (a stub
+-- there shadows the export in the viewer exe). M31_LINK_STUB: test/Gate/ffi_stubs.c (cap reads 0 there = gate off).
+foreign import ccall unsafe "renderer_get_pending_texture_upload_bytes"
+  rendererGetPendingTextureUploadBytes :: IO Word64
+
+foreign import ccall unsafe "renderer_get_pending_texture_upload_bytes_cap"
+  rendererGetPendingTextureUploadBytesCap :: IO Word64
+
+-- [BAKE-OVERCAP] row 69 v4 (2026-12-18): mark uuid[16] as a viewer-started avatar bake; the engine then lets it
+-- exceed the backlog cap by its allowance (64 MiB, opt-out OPENGIRL_BAKE_OVERCAP=0). Lock-free CAS insert, any
+-- thread (PIN class FREE). Same stub rule as above: M31_LINK_STUB in test/Gate/ffi_stubs.c only.
+foreign import ccall unsafe "renderer_texture_mark_bake"
+  rendererTextureMarkBake :: Ptr Word8 -> IO ()
+
+-- [UPLREJECT-SRC] row 69 v4: writes up to n Word64 diag fields, returns how many the engine has (13; the m31
+-- stub returns 0). Fields: rc-2 rejects (cap, role-pending, cooldown) x (unmarked, marked bake), backlog peak
+-- bytes, over-cap passes, BC7 cap refusals, marked ids, dropped marks, allowance bytes, cap bytes.
+foreign import ccall unsafe "renderer_get_upload_reject_diag"
+  rendererGetUploadRejectDiag :: Ptr Word64 -> Word32 -> IO Word32
 
 foreign import ccall "renderer_get_texture_uuid_count"
   rendererGetTextureUUIDCount :: IO Word32

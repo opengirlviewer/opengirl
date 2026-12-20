@@ -902,8 +902,9 @@ filterEqg st _msgName v =
   in (st1 { psRedacted = psRedacted st1 + n }, v')
 
 -- | RELEASE: LLSD keys (lower-cased) whose string / URI values are written as they are. The
--- capability names are the 38 our viewer requests from the seed capability (app/OpenGirl.hs
--- @capNames@, master 8e558e57f :4052): a seed response maps each name to its URL. Then the
+-- capability names are the ones our viewer requests from the seed capability (app/OpenGirl.hs
+-- @capNames@; 39 at master 8e558e57f :4052, + FetchLibDescendents2 12-18): a seed response maps
+-- each name to its URL. Then the
 -- event-queue routing keys (seed capability, sim address, voice channel), small enum-like keys
 -- replay branches on, the environment (EEP) frame reference @key_name@, and the glTF material
 -- override fields. NOT kept on purpose: name, desc, music_url, Reason, password (-> tokens).
@@ -914,10 +915,11 @@ releaseLlsdKeepKeys = map lowerKey $
   , "UpdateMaterialAgentInventory", "UpdateMaterialTaskInventory", "RegionObjects", "ViewerBenefits"
   , "LSLSyntax", "MapLayer", "ProductInfoRequest", "UntrustedSimulatorMessage", "InterestList"
   , "ObjectAnimation", "GetObjectCost", "GetObjectPhysicsData", "ResourceCostSelected"
-  , "FetchInventoryDescendents2", "FetchInventory2", "CreateInventoryCategory"
+  , "FetchInventoryDescendents2", "FetchLibDescendents2", "FetchInventory2", "CreateInventoryCategory"
   , "PurgeInventoryDescendents", "MoveInventoryItem", "NewFileAgentInventory", "UpdateInventoryItem"
   , "UpdateInventoryFolder", "InventoryAPIv3", "UpdateAvatarAppearance", "AgentPreferences"
-  , "MapNameRequest", "EnvironmentSettings", "ExtEnvironment", "ParcelPropertiesUpdate" ]
+  , "MapNameRequest", "EnvironmentSettings", "ExtEnvironment", "ParcelPropertiesUpdate"
+  , "UpdateAgentInformation" ]  -- [MATURITY] Duet 139
   ++
   [ "seed-capability", "SeedCapability", "sim-ip-and-port", "channel_uri", "voice_server_url"
   , "type", "action", "method", "transition", "version", "SimAccess", "key_name"

@@ -247,6 +247,7 @@ panelSpecs =
   , transient "InventoryItemProperties" Modal (PlainWindow "Item Properties##inv_props")
   , transient "InventoryItemContext" Overlay (PlainWindow "Item##inv_ctx")
   , transient "InventoryFolderContext" Overlay (PlainWindow "Folder##inv_ctx")
+  , transient "InventoryLibraryContext" Overlay (PlainWindow "Library item##lib_ctx")  -- [LIB] the Library item menu
   , transient "InventoryRename" Modal (PlainWindow "Rename##inv_rename")
   , transient "InventoryGivePicker" Modal (PlainWindow "Give To...##inv_give")
   , transient "RestartWarning" Overlay (PlainWindow "##restart_warn")

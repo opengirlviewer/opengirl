@@ -728,6 +728,13 @@ void Renderer_TextureClearAll();
 uint32_t Renderer_GetTextureUUIDCount();
 uint32_t Renderer_GetTextureResolution(const uint8_t uuid[16]);
 uint32_t Renderer_GetPendingTextureUploadCount();
+// [UPLGATE row 69] pending-upload backlog host bytes (one relaxed atomic load, no lock) and the reject cap.
+uint64_t Renderer_GetPendingTextureUploadBytes();
+uint64_t Renderer_GetPendingTextureUploadBytesCap();
+// [BAKE-OVERCAP] row 69 v4: mark a uuid as a viewer-started avatar bake (cap + 64 MiB allowance), lock-free.
+void     Renderer_MarkTextureBake(const uint8_t uuid[16]);
+// [UPLREJECT-SRC] row 69 v4: rc-2 sources + backlog peak; writes up to n fields, returns the field count.
+uint32_t Renderer_GetUploadRejectDiag(uint64_t* out, uint32_t n);
 
 // C0 (cache-lineage migration): engine-authoritative texture resolved-state.
 // GetTextureState returns 1 (UPLOADED) iff the uuid has a resident GPU handle in

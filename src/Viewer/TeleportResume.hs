@@ -21,7 +21,7 @@ import qualified Viewer.ReplayHttpClient as HC
 
 import LLCommon.UUID (LLUUID, uuidToString, uuidFromString, nullUUID)
 import Viewer.Login (SimConnection(..), openUdpCircuit, sendCompleteAgentMovement,
-                     saveCircuitState)
+                     saveCircuitState, noLibraryLogin)
 import Viewer.Capabilities (requestCapabilities)
 import Viewer.DevRoot (userBaseFile)
 
@@ -115,6 +115,7 @@ resumeFromTeleport httpMgr capNames = do
                 , scInventorySkel = []
                 , scCOFFolderId = nullUUID
                 , scMfaTrusted = Nothing
+                , scLibrary = noLibraryLogin  -- a resumed circuit has no login reply: no Library row
                 }
           saveCircuitState sc
           caps <- requestCapabilities httpMgr seedCap capNames

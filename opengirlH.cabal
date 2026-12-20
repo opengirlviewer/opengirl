@@ -307,6 +307,7 @@ library
                   , Viewer.TextureEntry
                   , Viewer.Capabilities
                   , Viewer.SeedRetry
+                  , Viewer.Maturity
                   , Viewer.EventQueue
                   , Viewer.EventQueueManager
                   , Viewer.DevRoot
@@ -364,6 +365,7 @@ library
                   , Viewer.Frame.DrawEmit
                   , Viewer.Frame.DrawLoop
                   , Viewer.Frame.MeshEviction
+                  , Viewer.Frame.EvictDecide
                   , Viewer.BentoMeta
                   , Viewer.Frame.AvatarResidency
                   , Viewer.AvatarAdmitFFI
@@ -495,6 +497,7 @@ library
                   , Viewer.InventoryDerived
                   , Viewer.InventoryDirty
                   , Viewer.InventoryModel
+                  , Viewer.Library
                   , Viewer.MaterialCache
                   , Viewer.MaterialReplay
                   , Viewer.LegacyMaterialFrame
@@ -744,6 +747,20 @@ executable viscore-selftest
   other-modules:    OpenGirl.Env Viewer.Frame.VisCore
   cxx-sources:      engine/frame_core_vis.cpp
   cxx-options:      -std=c++17 -O2 -DFCVIS_STANDALONE -fno-exceptions -fno-rtti
+  build-depends:
+    base >= 4.14 && < 5,
+    containers,
+    QuickCheck >= 2.14
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1
+
+-- Item 141 (WAVE 12-18): the pure decision half of the mesh-eviction policy (Viewer.Frame.EvictDecide).
+-- Step 0: QuickCheck that pressureOf / gatesOf / tier1BatchN equal verbatim copies of the old
+-- runMeshEvictionPolicy expressions.
+executable evictdecide-selftest
+  main-is:          EvictDecideSelftest.hs
+  hs-source-dirs:   app, src
+  other-modules:    Viewer.Frame.EvictDecide
   build-depends:
     base >= 4.14 && < 5,
     containers,
@@ -1064,6 +1081,27 @@ executable scripttp-selftest
                       engine/build_baseline/Release
   default-language: Haskell2010
   ghc-options:      -Wall -O1 -threaded
+
+-- 2026-12-18 (lane-GUI, Library v1): Viewer.Library, the pure parts. The CopyInventoryItem packet against bytes
+-- hand-built from the verbatim public message template (Low 269 = FF FF 01 0D; NEG: the same check on a packet
+-- carrying 268 must FAIL), the Library login fields (normal / fallback key / missing = no Library), the copy
+-- destination rule, the copy-bit gate and the Library row model. Links opengirlH like outfit-store-selftest
+-- (Viewer.Library's closure is Viewer.InventoryModel's plus the zero-coder).
+executable library-selftest
+  import: mpg123-link
+  main-is:          LibrarySelftest.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    bytestring,
+    containers,
+    opengirlH
+  if os(windows)
+    extra-libraries:  sl-engine-dll openjp2 user32 kernel32 comdlg32 gdi32
+    extra-lib-dirs:   engine/build-oa1-channel
+                      engine/build_baseline/Release
+  default-language: Haskell2010
+  ghc-options:      -Wall
 
 -- 2026-11-04 (lane-OUTFIT): server outfits + inventory W4, the pure parts (Viewer.OutfitStore) QuickChecked: a Save
 -- writes exactly the COF's item-link targets, the Save target rule, the import never plans an unresolved id, the move
@@ -2178,6 +2216,24 @@ test-suite seed-retry
     base >= 4.14 && < 5,
     opengirlH,
     containers >= 0.6
+  if os(windows)
+    c-sources:       test/Gate/ffi_stubs.c
+    extra-libraries: user32 kernel32 comdlg32 gdi32
+  default-language: Haskell2010
+  ghc-options:      -Wall -rtsopts
+
+test-suite maturity-pref
+  import: mpg123-link
+  type:             exitcode-stdio-1.0
+  main-is:          Main.hs
+  hs-source-dirs:   test/MaturityPref
+  build-depends:
+    base >= 4.14 && < 5,
+    opengirlH,
+    bytestring >= 0.10,
+    containers >= 0.6,
+    text >= 1.2,
+    QuickCheck >= 2.14
   if os(windows)
     c-sources:       test/Gate/ffi_stubs.c
     extra-libraries: user32 kernel32 comdlg32 gdi32

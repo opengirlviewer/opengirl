@@ -1534,6 +1534,20 @@ void Renderer_TextureClearFailed() {
 uint32_t Renderer_GetPendingTextureUploadCount() {
     return getTextureManager().getPendingUploadCount();
 }
+// [UPLGATE row 69] one relaxed load of m_pendingUploadBytes; takes no texture_manager lock.
+uint64_t Renderer_GetPendingTextureUploadBytes() {
+    return getTextureManager().getPendingUploadBytes();
+}
+uint64_t Renderer_GetPendingTextureUploadBytesCap() {
+    return TextureManager::pendingUploadBytesCap();
+}
+// [BAKE-OVERCAP] / [UPLREJECT-SRC] row 69 v4: static, lock-free; no texture_manager lock.
+void Renderer_MarkTextureBake(const uint8_t uuid[16]) {
+    TextureManager::markViewerBake(uuid);
+}
+uint32_t Renderer_GetUploadRejectDiag(uint64_t* out, uint32_t n) {
+    return TextureManager::uploadRejectDiag(out, n);
+}
 
 // BUG-1 VRAM-OOM mitigation (BoxName-hardening): default the texture governor's
 // VRAM-budget probe to the REAL device-local heap budget/usage. The TextureManager's

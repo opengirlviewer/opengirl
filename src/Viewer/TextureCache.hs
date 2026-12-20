@@ -74,6 +74,8 @@ module Viewer.TextureCache
     -- 'tcInflightSince' mutation sites. EXCLUSION-ONLY — see the block above
     -- 'texFetchWorkers' before reading anything it prints.
   , textureAllocBracketReadout
+    -- [UPLREJECT-TOTAL] exit-time reject totals by kind (row 69 v3, 2026-12-17).
+  , uplRejectFinal
   ) where
 
 import Control.Monad (when, unless, forever, foldM, forM_)
@@ -105,7 +107,7 @@ import System.FilePath ((</>))
 import qualified Viewer.SafeFile as SF
 import Foreign (ForeignPtr, withForeignPtr, castPtr, Ptr, nullPtr, mallocBytes, copyBytes, free, peekByteOff, alloca, peek, poke, allocaBytes, plusPtr)
 import Foreign.C.Types (CFloat)
-import Foreign.Marshal.Array (withArrayLen)
+import Foreign.Marshal.Array (withArrayLen, allocaArray, peekArray)
 import Data.Bits ((.|.), shiftL, shiftR)
 import Data.Int (Int64, Int32)
 import Data.Word (Word8, Word32, Word64)
@@ -121,7 +123,7 @@ import qualified Network.HTTP.Client.TLS as TLS
 import LLCommon.UUID (LLUUID(..), uuidBytes, uuidToString, isNull, nullUUID)
 import LLImage.OpenJPEG (decodeJ2K, decodeJ2KDiscard)
 import Renderer.Types (defaultVfov)
-import Renderer.FFI (rendererQueueTextureUpload, rendererQueueTextureUploadJ2C, rendererGpuVendorId, rendererGetTextureResolution, rendererTextureMaxRepeat, rendererSnapshotMaxRepeats, rendererGetPendingTextureUploadCount, rendererSnapshotResolvedTextures, rendererSnapshotInFlightTextures, rendererSnapshotResolution, rendererSnapshotPermanentlyDropped, rendererTextureTryClaim, rendererTextureReleaseClaim, rendererTextureClearClaims, rendererTextureMarkFailed, rendererSnapshotFailedTextures, rendererTextureClearFailed, rendererJ2cDrainCompletions, rendererJ2cSubmit, rendererJ2cStats, rendererSetHudPinnedTextures, rendererDrainTextureDiscardEvents, rendererUpdateTextureDistances)
+import Renderer.FFI (rendererGetPendingTextureUploadBytes, rendererGetPendingTextureUploadBytesCap, rendererTextureMarkBake, rendererGetUploadRejectDiag, rendererQueueTextureUpload,rendererQueueTextureUploadJ2C, rendererGpuVendorId, rendererGetTextureResolution, rendererTextureMaxRepeat, rendererSnapshotMaxRepeats, rendererGetPendingTextureUploadCount, rendererSnapshotResolvedTextures, rendererSnapshotInFlightTextures, rendererSnapshotResolution, rendererSnapshotPermanentlyDropped, rendererTextureTryClaim, rendererTextureReleaseClaim, rendererTextureClearClaims, rendererTextureMarkFailed, rendererSnapshotFailedTextures, rendererTextureClearFailed, rendererJ2cDrainCompletions, rendererJ2cSubmit, rendererJ2cStats, rendererSetHudPinnedTextures, rendererDrainTextureDiscardEvents, rendererUpdateTextureDistances)
 import Viewer.HttpThrottle (HttpThrottle, withHttpSlot, httpResponseToOffHeapBS, readFileOffHeap)
 import qualified Viewer.NetworkReplay as NetReplay
 import qualified Viewer.ReplayAssets as RA
@@ -375,6 +377,10 @@ newTextureCache throttle = do
         , tcForceFullRef      = forceFullRef
         , tcBakeInflight      = bakeInflight
         }
+  -- [UPLGATE] force the config CAFs HERE, on the init thread, before any worker exists: the fetch workers and
+  -- hs-render both read them, and no two threads may be the first to force one thunk. Also pins the banner to init.
+  -- v4: uplGateBakeOverCap too (uplGateCap's banner forces it first; the seq keeps that true if the banner moves).
+  uplGateBakeOverCap `seq` uplGateCap `seq` uplRejectHoldOn `seq` pure ()
   -- Spawn the persistent texture-pump workers (= LL per-host download ceiling).
   mapM_ (\_ -> forkIO (texFetchWorker tc)) [1 .. texFetchWorkers]
   -- t3 async-refit (2026-07-04): spawn the dedicated refit-decode pool alongside the fetch
@@ -1415,12 +1421,13 @@ texQPrioWantedRef = unsafePerformIO (newIORef Set.empty)
 -- lookup; the attempts/backoff gate stays the worker-written primitive residual.
 {-# INLINE fetchWanted #-}
 fetchWanted :: Set.Set LLUUID -> Set.Set LLUUID -> Set.Set LLUUID -> Set.Set LLUUID
-            -> Map.Map LLUUID Int -> Map.Map LLUUID Double -> Double -> LLUUID -> Bool
-fetchWanted resolved inflight dropped failedS attemptCounts retryReady now u =
+            -> Map.Map LLUUID Int -> Map.Map LLUUID Double -> Map.Map LLUUID UplHold -> Double -> LLUUID -> Bool
+fetchWanted resolved inflight dropped failedS attemptCounts retryReady uplHold now u =
   not (Set.member u resolved) && not (Set.member u inflight) && not (Set.member u dropped)
   && not (Set.member u failedS
           && ( Map.findWithDefault 0 u attemptCounts >= maxRetries
             || now < Map.findWithDefault 0 u retryReady ))
+  && not (uplHeld uplHold now u)   -- [UPLREJECT-HOLD] a backpressure reject waits out its short hold
   where maxRetries = 8 :: Int  -- C4-fix: lifetime cap (was 3). Safe at 8 now that markFailed
                                -- stamps exponential backoff (~8min total span) so retries
                                -- spread out instead of re-fetching every frame; covers a
@@ -1453,19 +1460,21 @@ prioRequestLapsed tc uuids
       (resolved, inflight, dropped, failedS) <- getFrameSnapshots tc
       attemptCounts <- atomically $ readTVar (tcAttempts tc)
       retryReady <- readIORef (tcRetryReady tc)
+      uplHold <- readIORef uplRejectHoldRef
       sticky <- readIORef (tcStickyRef tc)
       now <- getMonotonicTime
-      let wanted = fetchWanted resolved inflight dropped failedS attemptCounts retryReady now
+      let wanted = fetchWanted resolved inflight dropped failedS attemptCounts retryReady uplHold now
       pure [ u | u <- uuids, not (isNull u), wanted u, claimGate attemptCounts retryReady now u
                , not (QM.stickyHolds now sticky u) ]
   | otherwise = do
       attemptCounts <- atomically $ readTVar (tcAttempts tc)
       retryReady <- readIORef (tcRetryReady tc)
+      uplHold <- readIORef uplRejectHoldRef
       sticky <- readIORef (tcStickyRef tc)
       now <- getMonotonicTime
       let gate u = not (isNull u) && claimGate attemptCounts retryReady now u && not (QM.stickyHolds now sticky u)
           wantedFrom (resolved, inflight, dropped, failedS) =
-            fetchWanted resolved inflight dropped failedS attemptCounts retryReady now
+            fetchWanted resolved inflight dropped failedS attemptCounts retryReady uplHold now
       QM.lapsedPick gate (wantedFrom <$> getFrameSnapshots tc) uuids
 
 -- | [RQ-a] opt-out OPENGIRL_PRIOLAPSE_LAZY=0: 'prioRequestLapsed' takes the snapshot quad first, as before RQ-a.
@@ -1514,8 +1523,9 @@ requestTexturesMode prio tc getTexCap uuids _maxConcurrent = do
   (resolved, inflight, dropped, failedS) <- getFrameSnapshots tc
   attemptCounts <- atomically $ readTVar (tcAttempts tc)
   retryReady <- readIORef (tcRetryReady tc)
+  uplHold <- readIORef uplRejectHoldRef   -- [UPLREJECT-HOLD]
   -- The fetch gate ('fetchWanted', shared with 'prioRequestLapsed').
-  let wanted = fetchWanted resolved inflight dropped failedS attemptCounts retryReady now
+  let wanted = fetchWanted resolved inflight dropped failedS attemptCounts retryReady uplHold now
       needed = filter wanted validUUIDs
   writeIORef (tcGetTexCapRef tc) getTexCap   -- workers read the cap; set before publish
   -- [TEXQ-MERGE] publish (see 'requestTexturesPrio'). stillNeeded = the same filter as 'needed', for items carried
@@ -1878,7 +1888,9 @@ texFetchWorker tc = forever $ do
     pend <- rendererGetPendingTextureUploadCount
     -- J2C-BP: the same pause while the async decode pool is deeper than K (see j2cBpOn).
     poolQ <- if j2cBpOn && j2cAsyncEnabled then j2cPoolQueued else pure 0
-    if pend > 128 || poolQ > j2cBpK
+    -- [UPLGATE] the same pause while the backlog BYTES leave no room for one more decode (see 'uplGateCap').
+    gateClosed <- uplGateWorkerClosed tc
+    if pend > 128 || poolQ > j2cBpK || gateClosed
       then do
         when (poolQ > j2cBpK) $ atomicModifyIORef' j2cBpPauseRef (\x -> (x + 1, ()))
         threadDelay 8000   -- ~8ms; the upload drain runs once per render frame
@@ -1973,7 +1985,8 @@ claimRetryOk tc uuid = do
   -- attempts remaining AND past its backoff. The render publish-filter already excludes
   -- failedNotRetryable before publishing, so this is belt-and-suspenders for the
   -- publish/pop race window. (tcAttempts/tcRetryReady = the downgraded primitive residual.)
-  pure (claimGate attempts retryReady now uuid)
+  uplHold <- readIORef uplRejectHoldRef   -- [UPLREJECT-HOLD] an item queued before the reject waits too
+  pure (claimGate attempts retryReady now uuid && not (uplHeld uplHold now uuid))
 
 -- | The worker's claim test as a pure function ('claimRetryOk'; also read by 'prioRequestLapsed', so a requester
 -- never re-issues an item the workers would refuse: this cap (3) is lower than the publish filter's (8)).
@@ -2166,6 +2179,7 @@ noteUploadSuccess :: TextureCache -> LLUUID -> IO ()
 noteUploadSuccess tc uuid = do
   atomically $ modifyTVar' (tcAttempts tc) (Map.delete uuid)
   modifyIORef' (tcRetryReady tc) (Map.delete uuid)
+  when uplRejectHoldOn $ modifyIORef' uplRejectHoldRef (Map.delete uuid)
 
 -- | Start an async download for one texture.
 -- Download slot (tcDownloads) is freed immediately after J2C data is acquired (HTTP or disk).
@@ -2769,11 +2783,23 @@ requestBakedTextures tc appearanceUrl avatarUuid entries _maxConcurrent = do
       -- but a uuid we forked ourselves must never eat a slot twice.  Filter BEFORE
       -- the take so an in-flight bake does not consume this frame's budget.
       canStart = max 0 (bakeConcurrency - Map.size bakeHeld)
-      toFetch = take canStart [ p | p@(_, u) <- needed, not (Map.member u bakeHeld) ]
+      toFetch0 = take canStart [ p | p@(_, u) <- needed, not (Map.member u bakeHeld) ]
       -- Ensure trailing slash on appearance URL
       baseUrl = if null appearanceUrl then ""
                 else if last appearanceUrl == '/' then appearanceUrl
                 else appearanceUrl ++ "/"
+  -- [UPLGATE] start only the bakes the backlog has room for; a deferred bake waits at most
+  -- 'uplGateBakeBoundSecs'. A deferred bake stays in `needed`, so the caller memo cannot arm and the
+  -- next frame offers it again.
+  toFetch <- uplGateBakes tc now (Map.size bakeHeld) toFetch0
+  -- [UPLREJECT-TOTAL] remember every started bake id, so a later reject can be counted as a bake reject.
+  unless (null toFetch) $
+    atomicModifyIORef' uplBakeIdsRef (\s -> (foldl' (flip Set.insert) s (map snd toFetch), ()))
+  -- [BAKE-OVERCAP] row 69 v4: the same ids go to the engine, which lets a marked bake take the backlog past the
+  -- cap by its allowance (64 MiB; 'uplGateBakeOverCap'). Marked in both gate arms: the allowance is an engine
+  -- rule with its own opt-out (OPENGIRL_BAKE_OVERCAP=0), not part of the Haskell gate. Lock-free FFI, a few
+  -- per frame at most (only started bakes).
+  forM_ toFetch $ \(_, u) -> BS.useAsCString (uuidBytes u) (rendererTextureMarkBake . castPtr)
   -- The C6 proof is emitted at the actual retry offer, not inferred from a
   -- later success.  This check is absent from the default path by the CAF guard.
   when bakedFailOnceEnabled $ do
@@ -2922,7 +2948,8 @@ startDownloadUrl tc uuid url = do
     atomically $ modifyTVar' (tcBakeInflight tc) (Map.delete uuid)
     owned <- readIORef asyncOwned
     if owned
-      then pure ()   -- the pool has it: claim+stamp+count now belong to the drain
+      then uplGateBakePoolAdd uuid   -- the pool has it: claim+stamp+count now belong to the drain.
+                                     -- [UPLGATE] the bake gate still counts it until the drain sees it.
       else do
         rendererTextureReleaseClaim (uuidBytes uuid)             -- C1: free the engine claim
         -- [ALLOCBRACKET] bakeDel — SIBLING delete site (baked-texture sync
@@ -3943,9 +3970,10 @@ decodeAndUploadJ2KCore tc uuid j2cData mAsyncOwned
                 -- now reachable only for genuine backpressure rather than for every
                 -- non-success.)
                 nR <- atomicModifyIORef' texUploadRejectRef (\x -> (x+1, x+1))
+                holdS <- noteBackpressure uuid   -- [UPLREJECT-HOLD]
                 when (nR <= 5 || nR `mod` 100 == 0) $ do
                   putStrLn $ "[TEX-UPLREJECT #" ++ show nR ++ "] " ++ uuidToString uuid
-                           ++ " engine backpressure (backlog/cooldown) — will retry"
+                           ++ " engine backpressure (backlog/cooldown) — will retry" ++ holdS
                   hFlush stdout
               _ -> pure ()   -- 1 and 3 are fully handled inside engineDecodeAndUploadJ2C
       case (tcEngineJ2cAvailable tc, mAsyncTarget) of
@@ -4489,6 +4517,345 @@ noteAsyncTrend tc src frame = do
 texUploadRejectRef :: IORef Int
 texUploadRejectRef = unsafePerformIO (newIORef 0)
 
+-- | [UPLREJECT-HOLD] (AFTER_WED row 69, 2026-12-17). An upload the engine refused for backpressure (return code 2:
+-- backlog cap / role pending / re-fit cooldown) used to be wanted again on the very next publish, because the
+-- reject sites write no retry state and 'fetchWanted' honours 'tcRetryReady' only for engine failed-set members.
+-- With the backlog full that is fetch + decode + reject every pass: 2.7 - 3.5 x the distinct decodes on a storm
+-- leg (memory/lanes/lane-HPSCENE_UPLREJECT_PAPER_2026-12-17.md). Now each reject stamps a short per-texture
+-- "not before" time: 0.5 s, doubling per consecutive reject, capped at 8 s. 'fetchWanted' (the publish filter and
+-- 'prioRequestLapsed') and the worker claim ('claimRetryOk') refuse the texture until it passes;
+-- 'noteUploadSuccess' clears it; a TP clears the map ('clearTextureCache'). It is NOT a failure: no failed-set
+-- mark and no 'tcAttempts' bump, so the lifetime retry cap and the white-bodies rule (a rejected upload is never
+-- recorded as resident) are untouched. The baked requester ('requestBakedTextures') is NOT gated: its count is
+-- bounded by 'bakeConcurrency' and its caller memo keys on 'tcRetryReady' wakes only.
+-- Default ON. Opt-out OPENGIRL_UPLREJECT_HOLD=0 = the old behaviour (also the negative control).
+--
+-- PIN class: FREE data, no thunk domain. Writers = the decode / drain / fetch worker threads at the three reject
+-- sites + 'noteUploadSuccess'; readers = hs-render ('fetchWanted' callers) and the fetch workers
+-- ('claimRetryOk'). Every write is force-THEN-write ('modifyIORef'', or an explicit seq before 'writeIORef') on a
+-- "Data.Map.Strict" map of 'UplHold', whose two fields are strict, so the map spine, the keys and the values are
+-- evaluated by the WRITER before the new map is visible. No reader ever forces a thunk another thread could also
+-- force. This is the 'tcRetryReady' pattern on purpose, NOT 'atomicModifyIORef'' (which installs the new value
+-- before forcing it). The price is a lost update when two writers race, and both losses are harmless here: a lost
+-- stamp is one extra retry, a lost delete is an entry that expires by its own time.
+data UplHold = UplHold !Int !Double   -- ^ consecutive rejects, monotonic-seconds "not before"
+
+{-# NOINLINE uplRejectHoldOn #-}
+uplRejectHoldOn :: Bool
+uplRejectHoldOn = unsafePerformIO $ do
+  v <- lookupEnv "OPENGIRL_UPLREJECT_HOLD"
+  pure (v /= Just "0")
+
+{-# NOINLINE uplRejectHoldRef #-}
+uplRejectHoldRef :: IORef (Map.Map LLUUID UplHold)
+uplRejectHoldRef = unsafePerformIO (newIORef Map.empty)
+
+-- | A hold older than this no longer counts as "consecutive": the next reject starts again at 0.5 s.
+uplHoldStaleSecs :: Double
+uplHoldStaleSecs = 30.0
+
+-- | Is this texture inside its backpressure hold? (Always False with the opt-out: the map stays empty.)
+{-# INLINE uplHeld #-}
+uplHeld :: Map.Map LLUUID UplHold -> Double -> LLUUID -> Bool
+uplHeld m now u = case Map.lookup u m of
+  Just (UplHold _ t) -> now < t
+  Nothing            -> False
+
+-- | Every backpressure reject site calls this once (after its texUploadRejectRef bump): count the reject by
+-- kind for the exit-time [UPLREJECT-TOTAL] line (both arms, no opt-out), then stamp the hold.
+noteBackpressure :: LLUUID -> IO String
+noteBackpressure uuid = do
+  uplRejectNoteKind uuid
+  noteBackpressureHold uuid
+
+-- | Stamp the hold for one backpressure reject. Returns the suffix for the [TEX-UPLREJECT] line, printed in
+-- BOTH arms so a control leg proves which arm it ran.
+noteBackpressureHold :: LLUUID -> IO String
+noteBackpressureHold uuid
+  | not uplRejectHoldOn = pure " hold=OFF (OPENGIRL_UPLREJECT_HOLD=0)"
+  | otherwise = do
+      now <- getMonotonicTime
+      m <- readIORef uplRejectHoldRef
+      let n = case Map.lookup uuid m of
+                Just (UplHold k t) | now - t <= uplHoldStaleSecs -> k + 1
+                _                                                -> 1 :: Int
+          secs = min 8.0 (0.5 * fromIntegral ((2 :: Int) ^ min 5 (n - 1))) :: Double
+          m' = Map.insert uuid (UplHold n (now + secs)) m
+      m' `seq` writeIORef uplRejectHoldRef m'
+      pure (" hold=" ++ show secs ++ "s n=" ++ show n)
+
+-- | [UPLGATE] (AFTER_WED row 69 fix v2, 2026-12-17). Gate on the BACKLOG ITSELF. The per-texture hold above
+-- failed its proof: on a deep storm hundreds of scene textures each paid the hold ramp, and the bakes were not
+-- held at all (BoxName leg uplH3: 11,700 rejects with the hold ON). The cause is upstream of the reject: the fetch
+-- workers and the bake requester start work the engine has no room for. The worker's old entry-count pause
+-- (`pend > 128`) never fires in the viewer exe: 'rendererGetPendingTextureUploadCount' links to the stub in
+-- cbits/imgui_stubs.c there and reads 0. This gate reads the engine's byte counter instead (one relaxed atomic
+-- load, no lock).
+--
+-- Scene textures ('texFetchWorker'): a worker does not pull while
+--   bytes + (inFlight + 1) * 4 MiB > cap - 32 MiB        (and bytes >= cap / 4)
+-- inFlight = 'tcDownloads' (claims not yet finished, the async decode pool included); 4 MiB = the measured mean
+-- backlog entry (uplH3: 512 MB over 127 - 146 entries). The `bytes >= cap / 4` floor means a drifted
+-- 'tcDownloads' can never close the gate over a small backlog: the upload drain always has > 100 MB to work on.
+-- The scene line (480 MiB) sits ABOVE the engine's 90 % [ATLAS-HOLD-STARVE] line (460.8 MiB) on purpose: a stuck
+-- backlog still climbs past 476 MiB, so that yield still fires. Do not lower the line under 90 % of the cap.
+--
+-- Bakes ('requestBakedTextures', hs-render): the top 32 MiB band is theirs, so when room appears bakes go BEFORE
+-- scene textures. A pass starts only the bakes that fit, bakes in flight counted.
+-- v4 (row 69 fix A, 2026-12-18): a bake is metered at 32 MiB (the engine reserves w*h*8 for off-thread
+-- conversion, and the self bakes are 2048: 32 MiB, not the 8 MiB v3 assumed) against cap + the engine's bake
+-- allowance ('uplGateBakeOverCap', 64 MiB: the engine lets a bake the viewer marked exceed the cap by that much,
+-- see [BAKE-OVERCAP] in engine/texture_manager.cpp). At a scene-full backlog (480 - 508 MiB) that is 2 - 3 bakes.
+-- BOUND: a deferred bake waits at most 'uplGateBakeBoundSecs' (2.0 s, plus one frame); then the bound fires.
+-- v3 passed every avatar's bakes ungated on that frame, into a backlog with 4 - 7 MB left (BoxName ybUG3 chain B: every
+-- printed H reject followed a bound fire at pendMB 505 - 508). v4's bound fire passes only what fits under
+-- cap + allowance, bakes in flight counted, so it never sends a bake over cap + 64 MiB; it stays as the clock
+-- reset + the [UPLGATE-BAKE] line. Liveness no longer needs it: below the cap there are always 64 MiB for bakes
+-- alone, and in-flight bakes free their room when they land (pool entries also expire after 30 s).
+-- The bound assumes asset-collect passes less than 'uplGateBakeStreakSecs' apart.
+--
+-- Default ON. Opt-out OPENGIRL_UPLREJECT_GATE=0 = no byte gate (also the negative control). The banner line
+-- "[UPLGATE] on=..." prints once in both arms. The per-texture hold stays as the backstop for what still rejects
+-- (a 2048 texture is 32 MiB, 8 x the estimate).
+--
+-- PIN class: FREE for the engine getter (POD out, any thread). The worker gate runs on the fetch worker threads
+-- and reads only evaluated values: a Word64 from the FFI and the 'tcDownloads' TVar Int ('modifyTVar'' writers).
+-- 'uplGatePauseRef' is written and read by the workers only. The bake gate state ('uplGateBakeRef') is hs-render
+-- only (PIN_RENDER caller), strict fields, written with ($!). No thunk domain is shared across threads.
+{-# NOINLINE uplGateCap #-}
+uplGateCap :: Word64   -- the engine reject cap in bytes; 0 = gate off (opt-out, or no engine cap: the m31 stub)
+uplGateCap = unsafePerformIO $ do
+  v <- lookupEnv "OPENGIRL_UPLREJECT_GATE"
+  cap <- rendererGetPendingTextureUploadBytesCap
+  let on = v /= Just "0" && cap > 4 * uplGateBakeBandBytes
+  putStrLn $ "[UPLGATE] on=" ++ show on ++ " capMB=" ++ show (cap `div` 1048576)
+          ++ " sceneLineMB=" ++ show ((cap - min cap uplGateBakeBandBytes) `div` 1048576)
+          ++ " estMB=" ++ show (uplGateEstBytes `div` 1048576)
+          ++ " bakeEstMB=" ++ show (uplGateBakeEstBytes `div` 1048576)
+          ++ " bakeSceneEstMB=" ++ show (uplGateBakeSceneEstBytes `div` 1048576)
+          ++ " bakeOverCapMB=" ++ show (uplGateBakeOverCap `div` 1048576)
+          ++ " bakeBoundS=" ++ show uplGateBakeBoundSecs
+          ++ " v=4 env=OPENGIRL_UPLREJECT_GATE,OPENGIRL_BAKE_OVERCAP"
+  hFlush stdout
+  pure $! if on then cap else 0
+
+-- | [BAKE-OVERCAP] v4: how far the engine lets a viewer-marked bake take the backlog past the cap (64 MiB; 0 with
+-- OPENGIRL_BAKE_OVERCAP=0, and 0 on the m31 stub, which writes no fields). Read from the engine, so the gate and
+-- the engine cannot disagree. Forced on the init thread (see the seq after the TextureCache record).
+{-# NOINLINE uplGateBakeOverCap #-}
+uplGateBakeOverCap :: Word64
+uplGateBakeOverCap = unsafePerformIO $ do
+  fs <- uplRejectSrcDiag
+  pure $! case drop 11 fs of
+    (v : _) -> v
+    []      -> 0
+
+-- | [UPLREJECT-SRC] v4: the engine's diag fields (see 'rendererGetUploadRejectDiag'); [] on the m31 stub.
+uplRejectSrcDiag :: IO [Word64]
+uplRejectSrcDiag = allocaArray 16 $ \p -> do
+  n <- rendererGetUploadRejectDiag p 16
+  peekArray (min 16 (fromIntegral n)) p
+
+-- | uplGateBakeEstBytes (v4 32 MiB) meters bake ROOM against cap + allowance. uplGateBakeSceneEstBytes (8 MiB,
+-- the v3 value) is what the SCENE line reserves per admitted bake: kept at v3 on purpose, so the scene gate and
+-- the load it admits are exactly v3's (fix A moves bakes above the cap; it does not take room from the scene).
+uplGateEstBytes, uplGateBakeEstBytes, uplGateBakeSceneEstBytes, uplGateBakeBandBytes :: Word64
+uplGateEstBytes          = 4 * 1024 * 1024
+uplGateBakeEstBytes      = 32 * 1024 * 1024
+uplGateBakeSceneEstBytes = 8 * 1024 * 1024
+uplGateBakeBandBytes     = 32 * 1024 * 1024
+
+-- | The longest a deferred bake start waits before one ungated pass.
+uplGateBakeBoundSecs :: Double
+uplGateBakeBoundSecs = 2.0
+
+-- | No deferral for this long = the waiting streak ended; the next deferral starts a new clock.
+uplGateBakeStreakSecs :: Double
+uplGateBakeStreakSecs = 5.0
+
+-- | Scene gate, pure. cap must be > the bake band (guaranteed by 'uplGateCap').
+-- bakeRes (v3, 2026-12-17) = bakes ADMITTED and not yet seen by the completion drain (fetching, or waiting in the
+-- async decode pool; see 'uplGateBakeReserved'). Each is already in 'tcDownloads' at the 4 MiB scene estimate, so
+-- only the difference to the 8 MiB bake estimate is added: the scene now leaves an admitted bake's room free.
+-- Without it (BoxName chain B, 3 of 4 gate-on legs) the scene filled to 491 - 496 MiB while bakes admitted earlier
+-- were still downloading or decoding, and those bakes then hit the engine cap in one burst.
+{-# INLINE uplGateSceneClosed #-}
+uplGateSceneClosed :: Word64 -> Word64 -> Int -> Int -> Bool
+uplGateSceneClosed cap bytes inflight bakeRes =
+  bytes >= cap `div` 4
+  && bytes + (fromIntegral (max 0 inflight) + 1) * uplGateEstBytes
+           + fromIntegral (max 0 bakeRes) * (uplGateBakeSceneEstBytes - uplGateEstBytes)
+     > cap - uplGateBakeBandBytes
+
+-- | How many more bakes fit under `limit`, pure. v4: the caller passes limit = cap + 'uplGateBakeOverCap', and
+-- each bake costs 'uplGateBakeEstBytes' (32 MiB).
+{-# INLINE uplGateBakeRoom #-}
+uplGateBakeRoom :: Word64 -> Word64 -> Int -> Int
+uplGateBakeRoom limit bytes bakeInflight
+  | bytes >= limit = 0
+  | otherwise      = max 0 (fromIntegral ((limit - bytes) `div` uplGateBakeEstBytes) - max 0 bakeInflight)
+
+{-# NOINLINE uplGatePauseRef #-}
+uplGatePauseRef :: IORef Int
+uplGatePauseRef = unsafePerformIO (newIORef 0)
+
+-- | [UPLGATE] v3 (2026-12-17): bakes handed to the engine's async decode pool, by hand-off time. A bake leaves
+-- 'tcBakeInflight' when its fetch worker hands the J2C to the pool (see 'releaseClaimAndAccounting' in the bake
+-- fetch), but its bytes reach the engine backlog only when the pool decodes and queues it. Added on the bake
+-- fetch worker, removed by the completion drain ('drainJ2cCompletions', hs-render), read by both gates. An entry
+-- older than 'uplGateBakePoolStaleSecs' is not counted and is pruned at the next add (a completion lost to a TP
+-- cannot hold room for ever). Empty with the gate off (the add is skipped).
+-- PIN: strict Map (Data.Map.Strict) of an evaluated key to a Double, every write by atomicModifyIORef', so the
+-- value in the IORef is always fully built: no thunk crosses threads.
+{-# NOINLINE uplGateBakePoolRef #-}
+uplGateBakePoolRef :: IORef (Map.Map LLUUID Double)
+uplGateBakePoolRef = unsafePerformIO (newIORef Map.empty)
+
+uplGateBakePoolStaleSecs :: Double
+uplGateBakePoolStaleSecs = 30.0
+
+uplGateBakePoolAdd :: LLUUID -> IO ()
+uplGateBakePoolAdd uuid
+  | uplGateCap == 0 = pure ()
+  | otherwise = do
+      now <- getMonotonicTime
+      atomicModifyIORef' uplGateBakePoolRef $ \m ->
+        (Map.insert uuid now (Map.filter (\t -> now - t <= uplGateBakePoolStaleSecs) m), ())
+
+uplGateBakePoolDone :: LLUUID -> IO ()
+uplGateBakePoolDone uuid = do
+  m <- readIORef uplGateBakePoolRef
+  when (Map.member uuid m) $ atomicModifyIORef' uplGateBakePoolRef (\m' -> (Map.delete uuid m', ()))
+
+uplGateBakePoolCount :: Double -> IO Int
+uplGateBakePoolCount now = do
+  m <- readIORef uplGateBakePoolRef
+  pure $! Map.foldl' (\a t -> if now - t <= uplGateBakePoolStaleSecs then a + 1 else a) (0 :: Int) m
+
+-- | Bakes admitted and not yet seen by the completion drain: fetching ('tcBakeInflight') + in the decode pool.
+uplGateBakeReserved :: TextureCache -> Double -> IO Int
+uplGateBakeReserved tc now = do
+  held <- readTVarIO (tcBakeInflight tc)
+  poolN <- uplGateBakePoolCount now
+  pure $! Map.size held + poolN
+
+-- | [UPLREJECT-TOTAL] (row 69 v3, 2026-12-17). Every backpressure reject counted by kind, printed ONCE at exit
+-- ('uplRejectFinal', called from the loop-exit block in app/OpenGirl.hs), in BOTH arms, no opt-out. The
+-- [TEX-UPLREJECT #n] lines print #1 - #5 and then every 100th, so a reader that classifies those lines compares
+-- a near-complete count (a leg with < 100 rejects) against a 1-in-100 sample (BoxName chain B, paper section 9).
+-- bake = the reject's id was started as an avatar bake fetch this session ('uplBakeIdsRef', added on hs-render
+-- in 'requestBakedTextures'); other = everything else. bake + other = all (the texUploadRejectRef total).
+{-# NOINLINE uplBakeIdsRef #-}
+uplBakeIdsRef :: IORef (Set.Set LLUUID)
+uplBakeIdsRef = unsafePerformIO (newIORef Set.empty)
+
+data UplRejKind = UplRejKind !Int !Int   -- bake, other
+
+{-# NOINLINE uplRejectKindRef #-}
+uplRejectKindRef :: IORef UplRejKind
+uplRejectKindRef = unsafePerformIO (newIORef (UplRejKind 0 0))
+
+uplRejectNoteKind :: LLUUID -> IO ()
+uplRejectNoteKind uuid = do
+  isBake <- Set.member uuid <$> readIORef uplBakeIdsRef
+  atomicModifyIORef' uplRejectKindRef $ \(UplRejKind b o) ->
+    (if isBake then UplRejKind (b + 1) o else UplRejKind b (o + 1), ())
+
+uplRejectFinal :: IO ()
+uplRejectFinal = do
+  n <- readIORef texUploadRejectRef
+  UplRejKind b o <- readIORef uplRejectKindRef
+  ids <- Set.size <$> readIORef uplBakeIdsRef
+  pauses <- readIORef uplGatePauseRef
+  UplBakeGate _ _ _ defers fires <- readIORef uplGateBakeRef
+  putStrLn $ "[UPLREJECT-TOTAL] all=" ++ show n ++ " bake=" ++ show b ++ " other=" ++ show o
+          ++ " bakeIds=" ++ show ids ++ " gate=" ++ show (uplGateCap /= 0) ++ " pauses=" ++ show pauses
+          ++ " bakeDefers=" ++ show defers ++ " boundFires=" ++ show fires
+          ++ " (exit-time totals: every reject counted, both arms)"
+  -- [UPLREJECT-SRC] row 69 v4 (2026-12-18): the engine's side of the same rejects, on its own line so the
+  -- [UPLREJECT-TOTAL] readers keep parsing. Every engine rc 2 by source (cap; the role-pending smaller-refinement
+  -- guard; the downgrade cooldown), each as unmarked/marked, where marked = a viewer-started bake (the same ids as
+  -- bakeIds above). A cache-hit (BC7) refusal is not an rc 2 (the engine decodes the texture instead), so the
+  -- three sources should sum to all= and their marked halves to bake=. peakBytes = the host backlog's highest
+  -- value at any insert; limitBytes = cap + the bake allowance.
+  fs <- uplRejectSrcDiag
+  putStrLn $ case fs of
+    (cu : cm : ru : rm : du : dm : peak : pass : bc7 : marked : drops : over : cap : _) ->
+      "[UPLREJECT-SRC] capRej=" ++ show cu ++ "/" ++ show cm ++ " roleRej=" ++ show ru ++ "/" ++ show rm
+        ++ " cooldownRej=" ++ show du ++ "/" ++ show dm ++ " peakBytes=" ++ show peak
+        ++ " peakMB=" ++ show (peak `div` 1048576) ++ " capBytes=" ++ show cap ++ " overCapBytes=" ++ show over
+        ++ " limitBytes=" ++ show (cap + over) ++ " overCapPass=" ++ show pass ++ " bc7CapRefusals=" ++ show bc7
+        ++ " markedIds=" ++ show marked ++ " markDrops=" ++ show drops
+        ++ " (exit-time, engine; rejects as unmarked/marked-bake)"
+    _ -> "[UPLREJECT-SRC] fields=" ++ show (length fs) ++ " (no engine diag: m31 stub or an older DLL)"
+  hFlush stdout
+
+-- | Fetch-worker side: True = do not pull now (the caller sleeps 8 ms and asks again).
+uplGateWorkerClosed :: TextureCache -> IO Bool
+uplGateWorkerClosed tc
+  | uplGateCap == 0 = pure False
+  | otherwise = do
+      bytes <- rendererGetPendingTextureUploadBytes
+      if bytes < uplGateCap `div` 4
+        then pure False
+        else do
+          inflight <- readTVarIO (tcDownloads tc)
+          bakeRes <- uplGateBakeReserved tc =<< getMonotonicTime
+          let closed = uplGateSceneClosed uplGateCap bytes inflight bakeRes
+          when closed $ do
+            n <- atomicModifyIORef' uplGatePauseRef (\x -> (x + 1, x + 1))
+            when (n == 1 || n `mod` 5000 == 0) $ do
+              putStrLn $ "[UPLGATE] pause #" ++ show n ++ " pendMB=" ++ show (bytes `div` 1048576)
+                      ++ " inflight=" ++ show inflight ++ " bakeRes=" ++ show bakeRes
+              hFlush stdout
+          pure closed
+
+-- | Bake gate state (hs-render only): streak start (0 = none), last deferral time, the frame the bound last
+-- fired on, deferral count, bound-fire count.
+data UplBakeGate = UplBakeGate !Double !Double !Int !Int !Int
+
+{-# NOINLINE uplGateBakeRef #-}
+uplGateBakeRef :: IORef UplBakeGate
+uplGateBakeRef = unsafePerformIO (newIORef (UplBakeGate 0 0 (-1) 0 0))
+
+-- | Bake side: the prefix of this pass's bake starts that the backlog has room for (see the block comment for
+-- the bound). All of them when the gate is off or when they fit. v4: the bound-fire frame passes only the prefix
+-- that fits under cap + 'uplGateBakeOverCap' too (v3 passed all of them there).
+uplGateBakes :: TextureCache -> Double -> Int -> [a] -> IO [a]
+uplGateBakes tc now heldN xs
+  | null xs || uplGateCap == 0 = pure xs
+  | otherwise = do
+      bytes <- rendererGetPendingTextureUploadBytes
+      -- v3: a bake waiting in the async decode pool has left 'tcBakeInflight' (heldN) but its bytes have not
+      -- reached the engine yet; count it too, or the same room is handed out twice.
+      poolN <- uplGateBakePoolCount now
+      let room = uplGateBakeRoom (uplGateCap + uplGateBakeOverCap) bytes (heldN + poolN)
+      if room >= length xs
+        then pure xs
+        else do
+          frameNow <- readIORef (tcRenderFrameRef tc)
+          UplBakeGate since lastDefer fireFrame defers fires <- readIORef uplGateBakeRef
+          let since' = if since <= 0 || now - lastDefer > uplGateBakeStreakSecs then now else since
+          if frameNow == fireFrame
+            then pure (take room xs)
+            else if now - since' >= uplGateBakeBoundSecs
+              then do
+                writeIORef uplGateBakeRef $! UplBakeGate 0 now frameNow defers (fires + 1)
+                putStrLn $ "[UPLGATE-BAKE] bound fire #" ++ show (fires + 1) ++ " f=" ++ show frameNow
+                        ++ " waitedS=" ++ show (now - since') ++ " pendMB=" ++ show (bytes `div` 1048576)
+                        ++ " defers=" ++ show defers
+                        ++ " sent=" ++ show room ++ " want=" ++ show (length xs) ++ " inflight=" ++ show (heldN + poolN)
+                hFlush stdout
+                pure (take room xs)
+              else do
+                writeIORef uplGateBakeRef $! UplBakeGate since' now fireFrame (defers + 1) fires
+                when (defers == 0 || (defers + 1) `mod` 1000 == 0) $ do
+                  putStrLn $ "[UPLGATE-BAKE] defer #" ++ show (defers + 1) ++ " f=" ++ show frameNow
+                          ++ " room=" ++ show room ++ " want=" ++ show (length xs)
+                          ++ " pendMB=" ++ show (bytes `div` 1048576)
+                  hFlush stdout
+                pure (take room xs)
+
 -- | INC-1c: count of engine uploads skipped because the GPU already holds the
 -- texture at equal-or-higher resolution. A NORMAL outcome, not an error, which
 -- is why it needs its own counter and its own wire code: lumping it in with
@@ -4637,6 +5004,7 @@ drainJ2cCompletions tc =
       srcLen <- peekByteOff base 32 :: IO Word32
       let uuid = LLUUID uuidBS
       atomicModifyIORef' j2cCompletionCountRef (\x -> (x + 1, ()))
+      uplGateBakePoolDone uuid   -- [UPLGATE] a bake the pool held is no longer the bake gate's to count
       -- INC-2c: the claim-lifetime test gates BOTH the bookkeeping and the release —
       -- see 'withAsyncClaim' for why a completion that outlived its claim (reaper, or
       -- a TP) must not write residency for a texture that may no longer exist.
@@ -4670,9 +5038,10 @@ drainJ2cCompletions tc =
           -- NO markFailed and NO success bookkeeping: the retry machinery must
           -- still see this texture as not-uploaded so it comes back.
           nR <- atomicModifyIORef' texUploadRejectRef (\x -> (x+1, x+1))
+          holdS <- noteBackpressure uuid   -- [UPLREJECT-HOLD]
           when (nR <= 5 || nR `mod` 100 == 0) $ do
             putStrLn $ "[TEX-UPLREJECT #" ++ show nR ++ "] " ++ uuidToString uuid
-                     ++ " engine backpressure (async, backlog/cooldown) — will retry"
+                     ++ " engine backpressure (async, backlog/cooldown) — will retry" ++ holdS
             hFlush stdout
         _ ->
           -- 0 = decode failed. srcLen is echoed from the submit precisely so this
@@ -4816,10 +5185,11 @@ cpuDecodeAndUploadJ2K tc uuid j2cData discardLvl distSqF allowDowngrade = do
               -- Skip ALL success bookkeeping + the [TEX OK] print; the retry/
               -- re-request machinery sees the texture as still-not-uploaded.
               nR <- atomicModifyIORef' texUploadRejectRef (\x -> (x+1, x+1))
+              holdS <- noteBackpressure uuid   -- [UPLREJECT-HOLD]
               when (nR <= 5 || nR `mod` 100 == 0) $ do
                 putStrLn $ "[TEX-UPLREJECT #" ++ show nR ++ "] " ++ uuidToString uuid
                          ++ " " ++ show w ++ "x" ++ show h
-                         ++ " engine rejected queued upload (backlog/res-skip/cooldown)"
+                         ++ " engine rejected queued upload (backlog/res-skip/cooldown)" ++ holdS
                 hFlush stdout
             else do
               -- C1 (cache-lineage migration): CEUploaded + tcDimensions writes DELETED
@@ -6012,6 +6382,7 @@ clearTextureCache tc = do
   writeIORef (tcFailed tc) 0
   writeIORef (tcInflightSince tc) Map.empty  -- texture pump: clear reaper/backoff state
   writeIORef (tcRetryReady tc) Map.empty
+  writeIORef uplRejectHoldRef Map.empty       -- [UPLREJECT-HOLD] old region's holds are gone
   writeIORef (tcDecodedDiscardRef tc) Map.empty  -- RE-FIT: old region's residency is gone
   writeIORef (tcRefitCooldownRef tc) Map.empty
   writeIORef refitInFlightRef Set.empty          -- t3 async-refit: queued jobs dropped above,

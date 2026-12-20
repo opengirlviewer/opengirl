@@ -35,7 +35,7 @@ import System.IO.Unsafe (unsafePerformIO)
 -- triple of literals on one line: tools/release_version_gate.ps1 reads it from the source at a sha and refuses an
 -- official build whose triple is not the tag it is cut for (remote_build.ps1 -OfficialSha8 needs -ReleaseTag).
 releaseParts :: (Int, Int, Int)
-releaseParts = (0, 7, 2)
+releaseParts = (0, 7, 3)
 {-# INLINE releaseParts #-}
 
 -- | The alpha number = the minor part of 'releaseParts' (7 = "Alpha 7").
@@ -48,24 +48,24 @@ releaseName :: Text
 releaseName = "Alpha " <> T.pack (show alphaNumber)
 {-# INLINE releaseName #-}
 
--- | "0.7.2": major.minor.patch of this release, from 'releaseParts'. The fourth part is the build's commit count.
+-- | "0.7.3": major.minor.patch of this release, from 'releaseParts'. The fourth part is the build's commit count.
 releaseVersionPrefix :: Text
 releaseVersionPrefix =
   let (majorPart, minorPart, patchPart) = releaseParts
   in T.intercalate "." (map (T.pack . show) [majorPart, minorPart, patchPart])
 {-# INLINE releaseVersionPrefix #-}
 
--- | "v0.7.2-alpha": the git tag and the public asset suffix of this release.
+-- | "v0.7.3-alpha": the git tag and the public asset suffix of this release.
 releaseTag :: Text
 releaseTag = "v" <> releaseVersionPrefix <> "-alpha"
 {-# INLINE releaseTag #-}
 
--- | "0.7.2.<n>". A negative count cannot come from git; it is clamped to 0 (= count unknown), never printed.
+-- | "0.7.3.<n>". A negative count cannot come from git; it is clamped to 0 (= count unknown), never printed.
 releaseVersion :: Int -> Text
 releaseVersion n = releaseVersionPrefix <> "." <> T.pack (show (max 0 n))
 {-# INLINE releaseVersion #-}
 
--- | "OpenGirl Alpha 7 0.7.2.<n> (<sha>)": the release line without the flavour. The login request's version
+-- | "OpenGirl Alpha 7 0.7.3.<n> (<sha>)": the release line without the flavour. The login request's version
 -- field takes the version from 'releaseVersion', never from this line.
 releaseLabel :: Int -> String -> Text
 releaseLabel n sha = "OpenGirl " <> releaseName <> " " <> releaseVersion n <> " (" <> T.pack sha <> ")"

@@ -7099,7 +7099,9 @@ panelSuite root = do
   -- first-run updates + RLV questions card).
   -- 2026-12-13 [MAP-DESTINATION]: manifest 89 = + ScriptTeleport (`transient` Modal "Map destination", a script's
   -- llMapDestination offer, ScriptTeleportRequest Low 195).
-  gateAssert ("manifest union count (actual " ++ show (length PanelSpec.panelSpecs) ++ ", expected 89)") (length PanelSpec.panelSpecs == 89)
+  -- 2026-12-18 [LIB]: manifest 90 = + InventoryLibraryContext (`transient` Overlay "Library item", the
+  -- Library item menu of Library v1).
+  gateAssert ("manifest union count (actual " ++ show (length PanelSpec.panelSpecs) ++ ", expected 90)") (length PanelSpec.panelSpecs == 90)
   gateAssert "manifest default/state-key drift"
     (Map.keysSet PanelSpec.defaultPanelState == Set.fromList PanelSpec.panelStateNames)
   gateAssert ("original 43 plus later toggles inventory drift -- missing="

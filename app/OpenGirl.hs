@@ -301,7 +301,7 @@ import LLCommon.UUID (LLUUID(..), uuidToString, uuidFromString, uuidFromBytes, u
 import LLPrimitive.TextureEntry (LLTextureEntry(..), teGetFullbright, teGetTexGen, uniformFaceEntries)
 import Viewer.Capabilities (requestCapabilities)
 import Viewer.DiskCacheCap (initDiskCap, setDiskNoticeSink)
-import Viewer.TextureCache (newTextureCache, setFallbackCap, setRefitVendorGate, setTextureCacheDistMap, pushTextureDistances, setTextureCacheSizeMap, setTextureCacheViewportH, setTextureCacheInFrustumSet, getTextureCacheInFrustumSet, requestTexturesPrio, requestBakedTextures, textureCacheStats, snapshotResolvedTextures, snapshotFailedTextures, clearTextureCache, setSelfBakedTextures, setHudPinnedTextures, setTamClassSets)
+import Viewer.TextureCache (newTextureCache, setFallbackCap, setRefitVendorGate, setTextureCacheDistMap, pushTextureDistances, setTextureCacheSizeMap, setTextureCacheViewportH, setTextureCacheInFrustumSet, getTextureCacheInFrustumSet, requestTexturesPrio, requestBakedTextures, textureCacheStats, snapshotResolvedTextures, snapshotFailedTextures, clearTextureCache, setSelfBakedTextures, setHudPinnedTextures, setTamClassSets, uplRejectFinal)
 import Viewer.MapSharp (initMapSharpHeap)  -- MAT S3: "Sharp material maps" Auto from the heap
 import Viewer.HudCache (HudCache, newHudCache, hudCacheTick, hudCacheClearInjected, hudCachePinnedTextures)
 import Viewer.HudTouchDefer (hudTouchPromoteTick)
@@ -338,6 +338,7 @@ import Viewer.GUI.Panels (renderAllPanels, processUIEvents, PanelContext(..))
 import qualified Viewer.GUI.CrashConsent as CrashConsent
 import qualified Viewer.GUI.FirstRunConsent as FirstRunConsent   -- [TPV-FIX2 item 4] first-run updates + RLV card
 import qualified Viewer.GUI.BetaPref as BetaPref     -- [BETAGATE] Preferences > Network auto-update opt-out
+import qualified Viewer.Maturity as Maturity          -- [MATURITY] Preferences > Privacy content setting (Duet 139)
 import qualified Viewer.BetaUpdate as BetaUpdate     -- [BETAGATE] build expiry (every login) + auto-update (menu only)
 import Viewer.CommandSurface (mkViewerCommandSurface)
 import Viewer.GUI.DJStats (maybePollDJStats)
@@ -352,6 +353,7 @@ import qualified Viewer.LiveScript as LS
 import qualified Viewer.Login as Login
 import Viewer.Inventory (fetchInventoryFolder, moveInventoryItems, createInventoryCategory, purgeInventoryFolder, updateInventoryItem, updateInventoryFolder, postCapability)
 import Viewer.InventoryDirty (notifyInventoryCapChanged)
+import qualified Viewer.Library as Lib
 import qualified Viewer.Inventory as Inv
 import LLCommon.LLSD (LLSD(..))
 import LLCommon.OffHeapGauge (readOffHeapBytes)  -- off-heap byte gauge for the GC budget trigger
@@ -4108,6 +4110,9 @@ mainBody = do
                      , "GetObjectPhysicsData"
                      , "ResourceCostSelected"
                      , "FetchInventoryDescendents2"
+                     -- [LIB] Library browse (lane-GUI 12-18): the Library's folder reads, same body as
+                     -- FetchInventoryDescendents2 with owner_id = the Library owner (SL wiki "Inventory API").
+                     , "FetchLibDescendents2"
                      , "FetchInventory2"
                      , "CreateInventoryCategory"
                      , "PurgeInventoryDescendents"
@@ -4127,6 +4132,10 @@ mainBody = do
                      -- DJ panel parcel music (Viewer.ParcelMusic): the parcel settings write. It
                      -- carries the media block the UDP ParcelPropertiesUpdate cannot (lane-ALPHA 10-24).
                      , "ParcelPropertiesUpdate"
+                     -- [MATURITY] Duet 139: Preferences > Privacy "Content I want to see" posts the account's
+                     -- content setting here (Viewer.Maturity; the Second Life Viewer asks for it too,
+                     -- llviewerregion.cpp:3382).
+                     , "UpdateAgentInformation"
                      ]
       -- Shared TLS managers — BUG-A5-008+A5-009 fix.
       -- httpMgr: high-pool burst-fetch manager (caps + USM + InterestList +
@@ -4347,6 +4356,7 @@ mainBody = do
                   , scInventorySkel = []
                   , scCOFFolderId   = nullUUID
                   , scMfaTrusted    = Nothing
+                  , scLibrary       = Login.noLibraryLogin  -- login-skip: no Library row
                   }
                 -- Path A: populate the caps Map from rsiCapsByName harvested
                 -- by NetworkReplay.synthesizeSessionInfo from HTTP_REQ records
@@ -5044,6 +5054,13 @@ mainBody = do
               Just fetchCapUrl -> writeIORef (invFetchCapUrl invState) fetchCapUrl
               Nothing -> putStrLn "[Inventory] WARNING: FetchInventoryDescendents2 cap not available"
             writeIORef (invRootFolderId invState) (scInventoryRoot sc)
+            -- [LIB] The Linden Library (lane-GUI Library v1, 12-18): root, owner and folder tree from the
+            -- login reply; a folder's contents from FetchLibDescendents2, read only when it is opened. A
+            -- reply with no Library (and replay's login-skip, a TP resume) installs none: no Library row.
+            let libL = scLibrary sc
+            Lib.libInstall (invLib invState) (Login.llRoot libL) (Login.llOwner libL)
+              [ (Login.ifFolderId f, Login.ifParentId f, Login.ifName f, Login.ifTypeDefault f) | f <- Login.llSkel libL ]
+            Lib.libSetCap (invLib invState) (Map.findWithDefault "" "FetchLibDescendents2" caps)
             splashStage StageInventory
             startupPump "inventory"
             let trashFolder = filter (\f -> Login.ifTypeDefault f == 14) (scInventorySkel sc)
@@ -5110,6 +5127,10 @@ mainBody = do
                   -- Update inventory caps (stale after cross-region TP)
                   case Map.lookup "FetchInventoryDescendents2" c of
                     Just url -> writeIORef (invFetchCapUrl invState) url >> notifyInventoryCapChanged
+                    Nothing  -> pure ()
+                  -- [LIB] the Library's reads follow the region too.
+                  case Map.lookup "FetchLibDescendents2" c of
+                    Just url -> Lib.libSetCap (invLib invState) url
                     Nothing  -> pure ()
                   case Map.lookup "InventoryAPIv3" c of
                     Just url -> writeIORef (invAisCapUrl invState) url
@@ -28226,6 +28247,7 @@ mainBody = do
                           (liveEvs ++ uiEvents)
                       CrashConsent.crashConsentOnEvents (liveEvs ++ uiEvents)   -- [CRASHBUNDLE] PIN_RENDER
                       BetaPref.autoUpdateOnEvents (liveEvs ++ uiEvents)   -- [BETAGATE] PIN_RENDER
+                      Maturity.maturityOnEvents httpMgr liveCapsRef (liveEvs ++ uiEvents)   -- [MATURITY] PIN_RENDER
                       FirstRunConsent.firstRunOnEvents rlvStateData (liveEvs ++ uiEvents)   -- [TPV-FIX2] PIN_RENDER
 
                       -- UI event tail (Phase 0F Wave 9: extracted to
@@ -29211,6 +29233,7 @@ mainBody = do
                 shutdownStep "perf-csv-close" PT.perfTraceShutdown
                 BroadcastClient.close (Broadcast.bcClient (gsBroadcast guiState))
                 ouShortTailFinal          -- exit-time FINAL [OU-SHORTTAIL] count (lane C follow-up)
+                uplRejectFinal            -- exit-time [UPLREJECT-TOTAL] reject totals by kind (row 69 v3)
                 stopCrashHeapRefresh
                 -- L4: a DJ closure failure is logged and stamped UNCONFIRMED, never
                 -- reported as a confirmed close; it no longer skips the stamp or the

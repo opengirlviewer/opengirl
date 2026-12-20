@@ -81,6 +81,13 @@ extern "C" int ThreadLedger_TestPrimeCensus();
 extern "C" void ThreadLedger_TestRunCensus(uint64_t, uint64_t, double);
 extern "C" void ThreadLedger_TestCensusStats(ThreadLedgerCensusTestStats*);
 
+/* [G2W1A-MEMO] test-only link stub. libsl-engine-lib.a(renderer_api.cpp.obj) Renderer_Shutdown calls
+ * lod_cheapmed_emit_final (renderer_api.cpp:185/191), which only draw_builder.cpp defines (sl-engine-dll, not the
+ * lib), so sl-engine-tests failed to link. Same no-op stub as tests/ladder_gpu_selftest.cpp:56 and
+ * tests/ladder_pix_nanbin.cpp:40. Not in tests/bridge_stubs.cpp: those two targets also compile bridge_stubs.cpp
+ * and would then define it twice. */
+extern "C" void lod_cheapmed_emit_final() {}
+
 namespace {
 
 int g_passed = 0;

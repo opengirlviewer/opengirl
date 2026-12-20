@@ -249,6 +249,7 @@ import Renderer.FFI
   , rendererTextureResidency
   , engineFramesInFlight   -- FIF-arm audit 2026-07-30: deferred-destroy gap (fifFire)
   )
+import qualified Viewer.Frame.EvictDecide as ED  -- item 141: the pure decision half (FREE)
 import qualified Viewer.Frame.TelPhase as TPH  -- [TELPHASE R5 2026-09-14] diagnostic-cadence de-clustering
 import Renderer.MeshBuffersFFI
   ( c_mesh_cache_drain_pending_tier_transitions
@@ -3980,7 +3981,7 @@ runMeshEvictionPolicy MeshEvictionCtx{..} EvictionFrameInputs{..} = do
   -- entries touched within the last second from eviction even
   -- under atlas pressure; batch shrunk 256→128 to soften
   -- amplitude when min-age gate still admits visibles.
-  let evictMinAge = 60 :: Word64
+  let evictMinAge = ED.evictMinAge  -- 60; one source with Tier-2's ED.prT2MinAge
   -- Phase B refinement (visibility-aware): read the set
   -- populated by the previous frame's render-iter and pass
   -- it as an explicit protect-list to evictOldest. Reset
@@ -5355,21 +5356,35 @@ runMeshEvictionPolicy MeshEvictionCtx{..} EvictionFrameInputs{..} = do
   when evictProfile2On $ modifyIORef' epAtlasStatRef (+ epTicksToMs epAsA epAsB)
   lastEvict <- readIORef mcLastEvictFrameRef
   let frameW = fromIntegral frameCount :: Word64
-      frameDelta = if frameW > lastEvict then frameW - lastEvict else 0
-      cooldownOK = frameDelta >= 30
+      -- Item 141 step 0: the pressure chain below and the fire gate further down now come
+      -- from the pure 'Viewer.Frame.EvictDecide' (FREE). Every name keeps its old binding
+      -- site and meaning; the old expressions live on verbatim in app/EvictDecideSelftest.hs,
+      -- which checks them equal.
+      edPress = ED.PressIn
+        { ED.piVUsed = ausVertexUsedBytes atStats, ED.piVCap = ausVertexCapacity atStats
+        , ED.piIUsed = ausIndexUsedBytes atStats,  ED.piICap = ausIndexCapacity atStats
+        , ED.piVLargest = ausVertexLargestFreeContiguous atStats
+        , ED.piILargest = ausIndexLargestFreeContiguous atStats
+        , ED.piVSmall = ausVertexSmallZoneStarved atStats
+        , ED.piISmall = ausIndexSmallZoneStarved atStats
+        , ED.piVramUseMB = fsVramUsageDeviceMB frameStats
+        , ED.piVramBudMB = fsVramBudgetDeviceMB frameStats
+        , ED.piFrustumN = fpSizeN
+        , ED.piForceMaxLod = forceMaxLodBias }
+      edPr = ED.pressureOf edPress
+      edGates = ED.gatesOf ED.GateIn
+        { ED.giFrame = frameCount, ED.giLastEvict = lastEvict
+        , ED.giCurAtlasFull = curAtlasFull, ED.giPrevAtlasFull = prevAtlasFull
+        , ED.giHeadroomOn = evictVramHeadroomEnabled, ED.giHeadroomFrac = evictVramHeadroomFrac
+        , ED.giPauseYieldOn = evictHeadroomPauseYieldOn, ED.giPumpStopWater = meshPumpStopWater } edPr
+      cooldownOK = ED.gCooldownOK edGates
       -- Session-30 V1.5 Option 3: removed `warmupOK = frameCount >= 900` gate.
       -- The frame-counter warmup was meant to avoid cold-load thrash, but smoke
       -- showed atlas saturates BEFORE frame 900 at FSI cold-load (atlasV%=100
       -- by frame 840). cacheSz>1000 inside the body is sufficient gating —
       -- no candidates to evict if cache <1000 anyway.
-      vCap = ausVertexCapacity atStats
-      iCap = ausIndexCapacity atStats
-      vRatio = if vCap > 0
-               then fromIntegral (ausVertexUsedBytes atStats) / fromIntegral vCap :: Double
-               else 0.0
-      iRatio = if iCap > 0
-               then fromIntegral (ausIndexUsedBytes atStats) / fromIntegral iCap :: Double
-               else 0.0
+      vRatio = ED.prVRatio edPr
+      iRatio = ED.prIRatio edPr
       -- SIZE-CLASS SLABS (2026-06-16): the 0.85 high-water keys on TOTAL used/cap
       -- (contiguity-blind). With slab zones, a fully-consumed LARGE/HUGE building
       -- reservoir reads LOW total yet rejects every new building mesh (no contiguous
@@ -5378,9 +5393,7 @@ runMeshEvictionPolicy MeshEvictionCtx{..} EvictionFrameInputs{..} = do
       -- real "buildings can't load" signal the total ratio misses. largestFree comes
       -- straight from getAtlasUsageStats (now a per-zone MAX, plumbed via
       -- AtlasUsageStats / rendererGetAtlasUsageStats).
-      buildingMeshBytes = 1024 * 1024 :: Word32  -- a contiguous building-mesh slot
-      vLargestFree = ausVertexLargestFreeContiguous atStats
-      iLargestFree = ausIndexLargestFreeContiguous atStats
+      -- buildingMeshBytes (1 MiB), vLargestFree, iLargestFree: now inside ED.pressureOf.
       -- 2026-06-16 TP-regression hardening (adversarial-review fix #3). The
       -- per-zone MAX above is dominated by the empty HUGE building reservoir, so
       -- it CANNOT see a saturated SMALL/MED (avatar/index) zone — which is exactly
@@ -5392,39 +5405,30 @@ runMeshEvictionPolicy MeshEvictionCtx{..} EvictionFrameInputs{..} = do
       -- This only lets eviction FIRE — it still honors the in-view protect set
       -- (extremeProtect = fullProtect), adds no aggression, and on a fully-cold
       -- empty cache finds nothing to evict (the C++ HUGE floor is the cold defense).
-      smallZoneStarved = ausVertexSmallZoneStarved atStats /= 0
-                      || ausIndexSmallZoneStarved atStats /= 0
-      contiguityStarved = vLargestFree < buildingMeshBytes
-                       || iLargestFree < buildingMeshBytes
-                       || smallZoneStarved
+      contiguityStarved = ED.prContigStarved edPr   -- (includes ED.prSmallStarved)
       -- T1 adaptive-quality (2026-06-03): one global lodBias from GPU memory
       -- pressure (max of mesh-atlas vertex/index usage and VRAM usage). Published
       -- via setLodBias for the decode path to pick coarser non-rigged LODs under
       -- pressure, shrinking the resident working set so it fits the atlas.
-      atlasPressure = max vRatio iRatio
-      vramUseMB = fromIntegral (fsVramUsageDeviceMB frameStats) :: Double
+      atlasPressure = ED.prAtlas edPr
+      vramRatio = ED.prVramRatio edPr
+      -- Still read below by vramFastRatio (setTextureVramFast, every pass) and vramFastPct.
       vramBudMB = fromIntegral (fsVramBudgetDeviceMB frameStats) :: Double
-      vramRatio = if vramBudMB > 0 then vramUseMB / vramBudMB else 0.0
-      combinedPressure = max atlasPressure vramRatio
-      pressureBias = (if combinedPressure < 0.75 then 0.0
-                 else if combinedPressure < 0.85 then 0.25
-                 else if combinedPressure < 0.95 then 0.75
-                 else 1.0) :: Float
+      combinedPressure = ED.prCombined edPr
+      -- pressureBias (0 / 0.25 / 0.75 / 1 steps at 0.75 / 0.85 / 0.95): ED.prPressureBias.
       -- Predictive bias (yeuph's progressive "low-first" design): the in-frustum
       -- working-set size predicts atlas overflow BEFORE the atlas fills, so the
       -- initial load burst decodes coarse from the very first mesh instead of going
       -- in at HIGH and discovering the overflow too late (the reactive lag). When the
       -- visible working set exceeds what fits at HIGH (lodFitTarget), coarsen
       -- proportionally. This is the dominant fix; pressureBias is the backstop.
-      lodFitTarget = 2000.0 :: Float
-      -- FP-RELOCATE: the scalar (this feeds 'lodBias', which is published every pass).
+      -- lodFitTarget = 2000; FP-RELOCATE: frustumCount is the scalar 'fpSizeN' (ED.piFrustumN).
+      lodBias = ED.prLodBias edPr
+      pressureBias = ED.prPressureBias edPr       -- read by the mod-600 telemetry line
+      predictiveBias = ED.prPredictiveBias edPr
       frustumCount = fromIntegral fpSizeN :: Float
-      predictiveBias = max 0.0 (min 1.0 ((frustumCount - lodFitTarget) / lodFitTarget))
-      lodBias = if forceMaxLodBias then 1.0 else max pressureBias predictiveBias
-      highWater = 0.85 :: Double
-      targetWater = 0.75 :: Double
-      severeWater = 0.95 :: Double
-      tier1MinAge = 120 :: Word64
+      highWater = ED.highWater
+      targetWater = ED.targetWater
       -- Session-30 V2.0: dynamic min-age under severePressure.
       -- promoteDecodedToGPU seeds lastUsedFrame = currentFrame on freshly-
       -- promoted CEReady entries (anti-flicker invariant per
@@ -5437,8 +5441,8 @@ runMeshEvictionPolicy MeshEvictionCtx{..} EvictionFrameInputs{..} = do
       -- becomes a candidate. Risk: visible-mesh blink during pressure
       -- bursts; bounded by re-decode within 1-2s. Trade per C/ 23:54Z:
       -- "viewer crash >> mesh flicker."
-      tier1MinAgeEff = if severePressure then 1 else tier1MinAge
-      tier2MinAgeEff = if severePressure then 1 else evictMinAge
+      tier1MinAgeEff = ED.prT1MinAge edPr   -- severe ? 1 : 120
+      tier2MinAgeEff = ED.prT2MinAge edPr   -- severe ? 1 : 60 (evictMinAge)
       -- Session-30 V1.5 Option 2 (HISTORICAL): severe-pressure protect-set
       -- bypass. When atlas is >=95% full, evict from the entire CEReady
       -- population (empty protect set) instead of fullProtect. This was
@@ -5457,7 +5461,7 @@ runMeshEvictionPolicy MeshEvictionCtx{..} EvictionFrameInputs{..} = do
       -- Trade-off accepted: under severe pressure, atlas-full = mesh-load
       -- blink (bounded; re-decode within 1-2s) instead of catastrophic
       -- visible-mesh eviction (unbounded).
-      severePressure = vRatio > severeWater || iRatio > severeWater
+      severePressure = ED.prSevere edPr   -- vRatio > 0.95 || iRatio > 0.95
       extremeProtect = fullProtect  -- iter-1b Candidate A: always honor protect-set
       _unusedSeverePressure = severePressure  -- retained for telemetry log lines that read it
   -- EVICTSPLIT leaf 6 'paPub' (FFI + score): the two publish crossings. These are
@@ -5502,23 +5506,19 @@ runMeshEvictionPolicy MeshEvictionCtx{..} EvictionFrameInputs{..} = do
   -- [PUMP-STOP] (lane-PUMP 2026-10-17): the guard YIELDS while the pump is paused on atlas
   -- pressure -- see evictHeadroomPauseYieldOn. 'headroomRaw' is the old predicate, kept for the
   -- witness below so it can say "hold" or "yield".
-  let pumpPaused = atlasPressure >= meshPumpStopWater
-      headroomRaw = evictVramHeadroomEnabled
-                 && vramRatio > 0.0
-                 && vramRatio < evictVramHeadroomFrac
-      evictVramHeadroom = headroomRaw && not (evictHeadroomPauseYieldOn && pumpPaused)
+  let pumpPaused = ED.gPumpPaused edGates
+      headroomRaw = ED.gHeadroomRaw edGates
+      evictVramHeadroom = ED.gHeadroom edGates
       -- The guard WOULD hold but yields to the paused pump. While it does, the grace set and
       -- the AVLOAD off-frustum avatar admit set stay protected even above frustGraceHiWater
       -- (below): the card has room (vramP < 80 %), so their "never OOM" valve is not what is
       -- at stake, and the yield must not open the anti-pop-in sets (owner 10-13: off-screen
       -- avatars are drawn on purpose). Only meshes master also treats as evictable can go.
-      yieldActive = headroomRaw && not evictVramHeadroom
-      tier1Due = cooldownOK
-              && (contiguityStarved
-                  || (not evictVramHeadroom && (vRatio > highWater || iRatio > highWater)))
-      tier2Due = curAtlasFull > prevAtlasFull
-      tierBDue = (frameCount `mod` 60 == 26) && not evictVramHeadroom
-      willEvict = tier1Due || tier2Due || tierBDue
+      yieldActive = ED.gYield edGates
+      tier1Due = ED.gT1Due edGates
+      tier2Due = ED.gT2Due edGates
+      tierBDue = ED.gTBDue edGates
+      willEvict = ED.gWillEvict edGates
       -- The telemetry frames that demand a protect-set SIZE: [ProtectDiag] and
       -- [TAM-WARM-LRU] (mod 600), [ColdDiag] and [PROTECT-MARGIN] (mod 60), tel120
       -- (mod 120). Every cadence is a multiple of 60 so 'mod 60 == 0' alone would
@@ -6614,17 +6614,8 @@ runMeshEvictionPolicy MeshEvictionCtx{..} EvictionFrameInputs{..} = do
                        || (not evictVramHeadroom && (vRatio > highWater || iRatio > highWater)))) $ do
     cacheSz <- readyCacheSize meshCache
     when (cacheSz > 1000) $ do
-      let totalUsed = fromIntegral (ausVertexUsedBytes atStats) + fromIntegral (ausIndexUsedBytes atStats) :: Word64
-          totalCap  = fromIntegral vCap + fromIntegral iCap :: Word64
-          targetBytes = floor (fromIntegral totalCap * targetWater :: Double) :: Word64
-          bytesToFree = if totalUsed > targetBytes then totalUsed - targetBytes else 0
-          avgBytesPerMesh = if cacheSz > 0
-                            then totalUsed `div` fromIntegral cacheSz
-                            else (256 * 1024 :: Word64)
-          n0 = if avgBytesPerMesh > 0
-               then fromIntegral (bytesToFree `div` avgBytesPerMesh) :: Int
-               else 64
-          n  = max 64 (min 1024 n0)
+      -- Item 141 step 0: batch size from the pure 'ED.tier1BatchN' (same arithmetic).
+      let (n, bytesToFree) = ED.tier1BatchN edPress cacheSz
       -- [EVICTPROF2] evictMs: the Tier-1 evictOldest call (LRU heap scan + release thunks).
       epEvA <- queryPerformanceCounter
       (releases, evictedList) <-

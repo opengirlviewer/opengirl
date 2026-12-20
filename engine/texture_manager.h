@@ -352,6 +352,18 @@ public:
     // for the whole map: the render-thread refit/sharpen pass reads this per pass.
     uint32_t snapshotMaxRepeats(uint8_t* out, uint32_t maxOut) const;
     uint32_t getPendingUploadCount();
+    // [UPLGATE row 69, 2026-12-17] Host bytes held by the pending-upload backlog, and its reject cap. ONE relaxed
+    // load of the existing atomic: no lock (the lock-order DAG is untouched), callable from any thread. PIN class
+    // FREE (POD out). The value can be one insert stale; the Haskell gate that reads it only needs "about".
+    uint64_t getPendingUploadBytes() const { return (uint64_t)m_pendingUploadBytes.load(std::memory_order_relaxed); }
+    static constexpr uint64_t pendingUploadBytesCap() { return (uint64_t)kMaxPendingUploadBytes; }
+    // [BAKE-OVERCAP] row 69 v4 (2026-12-18): the viewer marks a uuid as an avatar bake; a marked bake may take the
+    // backlog up to the cap + 64 MiB (opt-out OPENGIRL_BAKE_OVERCAP=0). Lock-free, any thread, PIN class FREE.
+    // [UPLREJECT-SRC] uploadRejectDiag writes up to n u64 fields and returns how many it has (13): rc-2 rejects
+    // by source x {unmarked, marked} (cap, role-pending, cooldown), backlog peak bytes, over-cap passes, BC7 cap
+    // refusals, marked ids, dropped marks, allowance bytes, cap bytes. See the block in texture_manager.cpp.
+    static void     markViewerBake(const uint8_t uuid[16]);
+    static uint32_t uploadRejectDiag(uint64_t* out, uint32_t n);
 
     // --- C0 (cache-lineage migration): engine-authoritative resolved-state query ---
     // The engine's m_textureMap (UUID -> resident GPU handle) is the MORE-CORRECT

@@ -266,6 +266,107 @@ static TexUUID toTexUUID(const uint8_t uuid[16]) {
     return t;
 }
 
+// ---------------------------------------------------------------------------
+// [BAKE-OVERCAP] row 69 v4 (fix A, 2026-12-18). A texture the VIEWER marked as an avatar bake
+// (renderer_texture_mark_bake, called where the Haskell bake gate starts a bake fetch) may take the
+// pending-upload HOST backlog up to kMaxPendingUploadBytes + 64 MiB; everything else still stops at
+// the cap. Why: off-thread conversion reserves w*h*8, so a 2048 bake needs 32 MiB, and on BoxName
+// (ybUG3 chain B) the bake gate released bakes when the scene had already filled the backlog to
+// 505 - 508 MiB, so every one of them came back RejectedBacklog (rc 2) and arrived seconds late.
+// The viewer meters bakes against the same cap + allowance (it reads the allowance through
+// renderer_get_upload_reject_diag), so its gate never sends more bakes than fit. Host RAM only: the
+// same bakes reach VRAM either way. Default ON; opt-out OPENGIRL_BAKE_OVERCAP=0 (allowance 0 = the
+// plain cap, as before v4).
+//
+// The mark set is an insert-only, lock-free open-addressed table of 64-bit uuid keys. NO LOCK is
+// added, so the texture_manager lock-order DAG is untouched. Writer: hs-render (one CAS per started
+// bake). Readers: any upload thread, on the reject paths only. Never cleared, like the Haskell bake-id
+// set it mirrors. Full at 3/4 (12288 ids): later marks are dropped and counted, and an unmarked bake
+// simply gets the plain cap (the pre-v4 behaviour). PIN class FREE (atomics only, any thread).
+//
+// [UPLREJECT-SRC] v4 diag, same block: every RejectedBacklog / RejectedCooldown (= rc 2 in Haskell)
+// counted by source (cap, the role-pending refinement guard, the downgrade cooldown), each split into
+// unmarked / viewer-marked bake; the host backlog peak (an atomic max at every insert); bakes that
+// passed the cap check only by the allowance; cache-hit (BC7) cap refusals. Read once at exit.
+// ---------------------------------------------------------------------------
+namespace {
+constexpr size_t   kViewerBakeSlots  = 16384;                    // power of two
+constexpr uint64_t kViewerBakeMaxIds = kViewerBakeSlots / 4 * 3;
+std::atomic<uint64_t> s_viewerBakeTab[kViewerBakeSlots];          // 0 = empty (static storage: zeroed)
+std::atomic<uint64_t> s_viewerBakeIds{0};
+std::atomic<uint64_t> s_viewerBakeDrops{0};
+
+std::atomic<uint64_t> s_rejCap[2];        // [0] unmarked, [1] viewer-marked bake
+std::atomic<uint64_t> s_rejRole[2];
+std::atomic<uint64_t> s_rejCooldown[2];
+std::atomic<uint64_t> s_pendingPeak{0};
+std::atomic<uint64_t> s_overCapPass{0};
+std::atomic<uint64_t> s_bc7CapRefusals{0};
+
+uint64_t viewerBakeKey(const TexUUID& id) {
+    uint64_t k = id.hash();
+    k ^= k >> 33; k *= 0xff51afd7ed558ccdULL; k ^= k >> 33;     // spread the bits before masking
+    return k ? k : 1;                                            // 0 marks an empty slot
+}
+
+bool isViewerBake(const TexUUID& id) {
+    const uint64_t k = viewerBakeKey(id);
+    size_t s = (size_t)k & (kViewerBakeSlots - 1);
+    for (size_t i = 0; i < kViewerBakeSlots; ++i, s = (s + 1) & (kViewerBakeSlots - 1)) {
+        const uint64_t v = s_viewerBakeTab[s].load(std::memory_order_acquire);
+        if (v == k) return true;
+        if (v == 0) return false;
+    }
+    return false;
+}
+
+uint64_t bakeOverCapBytes() {
+    static const uint64_t v = [] {
+        const char* e = og_getenv("OPENGIRL_BAKE_OVERCAP");
+        return (e && std::strcmp(e, "0") == 0) ? uint64_t(0) : uint64_t(64) * 1024 * 1024;
+    }();
+    return v;
+}
+
+void notePendingPeak(uint64_t after) {
+    uint64_t p = s_pendingPeak.load(std::memory_order_relaxed);
+    while (after > p && !s_pendingPeak.compare_exchange_weak(p, after, std::memory_order_relaxed)) {}
+}
+} // namespace
+
+void TextureManager::markViewerBake(const uint8_t uuid[16]) {
+    if (!uuid) return;
+    const uint64_t k = viewerBakeKey(toTexUUID(uuid));
+    size_t s = (size_t)k & (kViewerBakeSlots - 1);
+    for (size_t i = 0; i < kViewerBakeSlots; ++i, s = (s + 1) & (kViewerBakeSlots - 1)) {
+        uint64_t v = s_viewerBakeTab[s].load(std::memory_order_acquire);
+        if (v == k) return;                                      // already marked
+        if (v == 0) {
+            if (s_viewerBakeIds.load(std::memory_order_relaxed) >= kViewerBakeMaxIds) break;
+            if (s_viewerBakeTab[s].compare_exchange_strong(v, k, std::memory_order_acq_rel)) {
+                s_viewerBakeIds.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            if (v == k) return;                                  // a racing writer marked the same id
+        }
+    }
+    s_viewerBakeDrops.fetch_add(1, std::memory_order_relaxed);
+}
+
+uint32_t TextureManager::uploadRejectDiag(uint64_t* out, uint32_t n) {
+    const uint64_t v[] = {
+        s_rejCap[0].load(std::memory_order_relaxed),      s_rejCap[1].load(std::memory_order_relaxed),
+        s_rejRole[0].load(std::memory_order_relaxed),     s_rejRole[1].load(std::memory_order_relaxed),
+        s_rejCooldown[0].load(std::memory_order_relaxed), s_rejCooldown[1].load(std::memory_order_relaxed),
+        s_pendingPeak.load(std::memory_order_relaxed),    s_overCapPass.load(std::memory_order_relaxed),
+        s_bc7CapRefusals.load(std::memory_order_relaxed), s_viewerBakeIds.load(std::memory_order_relaxed),
+        s_viewerBakeDrops.load(std::memory_order_relaxed), bakeOverCapBytes(),
+        (uint64_t)kMaxPendingUploadBytes };
+    const uint32_t total = (uint32_t)(sizeof(v) / sizeof(v[0]));
+    for (uint32_t i = 0; out && i < n && i < total; ++i) out[i] = v[i];
+    return total;
+}
+
 bool TextureManager::queueUpload(const uint8_t uuid[16], const uint8_t* data,
                                   uint32_t width, uint32_t height,
                                   uint32_t components, int32_t discardLevel,
@@ -305,9 +406,18 @@ TextureManager::queueUploadEx(const uint8_t uuid[16], const uint8_t* data,
     // drain at a crowd cold-load; this map grew to ~13GB. The Haskell caller honors the
     // false return (re-requests later). Downgrades (re-fit, smaller, separately bounded)
     // bypass the cap.
-    if (!allowDowngrade &&
-        m_pendingUploadBytes.load(std::memory_order_relaxed) + reservedSize > kMaxPendingUploadBytes) {
-        return UploadResult::RejectedBacklog;
+    // [BAKE-OVERCAP] row 69 v4: a viewer-marked bake may go up to cap + bakeOverCapBytes() (block at the top of
+    // this file). The mark lookup runs only on this over-cap path and takes no lock.
+    if (!allowDowngrade) {
+        const uint64_t pend = (uint64_t)m_pendingUploadBytes.load(std::memory_order_relaxed);
+        if (pend + reservedSize > (uint64_t)kMaxPendingUploadBytes) {
+            const bool bake = isViewerBake(id);
+            if (!bake || pend + reservedSize > (uint64_t)kMaxPendingUploadBytes + bakeOverCapBytes()) {
+                s_rejCap[bake ? 1 : 0].fetch_add(1, std::memory_order_relaxed);   // [UPLREJECT-SRC]
+                return UploadResult::RejectedBacklog;
+            }
+            s_overCapPass.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 
     // P10E: Skip if we already have this texture at equal or higher resolution on GPU.
@@ -340,7 +450,10 @@ TextureManager::queueUploadEx(const uint8_t uuid[16], const uint8_t* data,
         if (resIt != m_textureResolution.end()) {
             auto role=m_textureRoles.find(id);
             const bool rolePending=role!=m_textureRoles.end() && (role->second.demanded&~role->second.resident)!=0;
-            if(!allowDowngrade && rolePending && newRes<resIt->second)return UploadResult::RejectedBacklog;
+            if(!allowDowngrade && rolePending && newRes<resIt->second){
+                s_rejRole[isViewerBake(id) ? 1 : 0].fetch_add(1, std::memory_order_relaxed);   // [UPLREJECT-SRC] lock-free
+                return UploadResult::RejectedBacklog;
+            }
             if (!allowDowngrade && !rolePending && resIt->second >= newRes) {
                 return UploadResult::SkippedResolution;  // already have equal or higher res on GPU (normal skip)
             }
@@ -362,6 +475,7 @@ TextureManager::queueUploadEx(const uint8_t uuid[16], const uint8_t* data,
                 if (dgIt != m_textureDowngradeFrame.end()) {
                     uint64_t now = m_lastFrameNumber.load(std::memory_order_relaxed);
                     if (now < dgIt->second + cooldown) {
+                        s_rejCooldown[isViewerBake(id) ? 1 : 0].fetch_add(1, std::memory_order_relaxed);   // [UPLREJECT-SRC]
                         return UploadResult::RejectedCooldown;  // still cooling down from a recent downgrade
                     }
                 }
@@ -542,7 +656,7 @@ TextureManager::queueUploadEx(const uint8_t uuid[16], const uint8_t* data,
         const auto previous=m_pendingUploads.find(id);
         if(previous!=m_pendingUploads.end())m_pendingUploadBytes.fetch_sub(previous->second.pixels.size()+previous->second.linearPixels.size()+previous->second.bc7Blocks.size(),std::memory_order_relaxed);
         m_pendingUploads[id] = std::move(upload);
-        m_pendingUploadBytes.fetch_add(storedSize, std::memory_order_relaxed);  // task #20
+        notePendingPeak((uint64_t)m_pendingUploadBytes.fetch_add(storedSize, std::memory_order_relaxed) + storedSize);  // task #20; [UPLREJECT-SRC] peak
     }
     return UploadResult::Queued;
 }
@@ -572,8 +686,19 @@ bool TextureManager::queueUploadBC7(const uint8_t uuid[16],
     // Same admission gate as queueUploadEx: the host backlog cap is what stops 8
     // decode workers outrunning the drain. A cache hit is cheaper to PRODUCE but
     // occupies the same host bytes until it is uploaded, so it must obey it too.
-    if (m_pendingUploadBytes.load(std::memory_order_relaxed) + storedSize > kMaxPendingUploadBytes) {
-        return false;
+    // [BAKE-OVERCAP] row 69 v4: the same allowance for a viewer-marked bake. A refusal here makes the
+    // caller decode normally (queueUploadEx, which reserves w*h*8), so refusing the smaller BC7 copy of a
+    // bake the allowance would admit only moves the bake onto the costlier path.
+    {
+        const uint64_t pend = (uint64_t)m_pendingUploadBytes.load(std::memory_order_relaxed);
+        if (pend + storedSize > (uint64_t)kMaxPendingUploadBytes) {
+            const TexUUID bid = toTexUUID(uuid);
+            if (!isViewerBake(bid) || pend + storedSize > (uint64_t)kMaxPendingUploadBytes + bakeOverCapBytes()) {
+                s_bc7CapRefusals.fetch_add(1, std::memory_order_relaxed);   // [UPLREJECT-SRC]
+                return false;
+            }
+            s_overCapPass.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 
     TexUUID id = toTexUUID(uuid);
@@ -625,7 +750,7 @@ bool TextureManager::queueUploadBC7(const uint8_t uuid[16],
     const auto previous=m_pendingUploads.find(id);
     if(previous!=m_pendingUploads.end())m_pendingUploadBytes.fetch_sub(previous->second.pixels.size()+previous->second.linearPixels.size()+previous->second.bc7Blocks.size(),std::memory_order_relaxed);
     m_pendingUploads[id] = std::move(upload);
-    m_pendingUploadBytes.fetch_add(storedSize, std::memory_order_relaxed);
+    notePendingPeak((uint64_t)m_pendingUploadBytes.fetch_add(storedSize, std::memory_order_relaxed) + storedSize);   // [UPLREJECT-SRC] peak
     return true;
 }
 

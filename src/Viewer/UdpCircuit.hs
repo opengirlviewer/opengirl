@@ -73,6 +73,7 @@ module Viewer.UdpCircuit
   , sendMoveInventoryItem      -- move inventory item(s) to a folder (UDP; W4 delete-to-Trash, cut/paste)
   , sendCreateInventoryItem    -- create an inventory item, e.g. a landmark HERE (UDP Low 305)
   , createInventoryItemPacket  -- the same packet, pure (the m31 gate's byte fixture)
+  , sendCopyInventoryItem      -- [LIB] copy one Library item into our inventory (UDP Low 269)
   , landmarkCreateBegin, landmarkCreateReplied, landmarkCreateExpired  -- landmark creates by CallbackID
   , parseUpdateCreateInventoryItem  -- the Low 267 blocks, pure (the m31 gate's parse fixture)
   , sendAgentAnimation
@@ -222,6 +223,7 @@ import LLMessage.Circuit (pattern LL_ACK_FLAG, pattern LL_RELIABLE_FLAG,
 import LLMessage.ZeroCoding (zeroCodeDecode, zeroCodeEncode, setZeroCodingFlag)
 import Viewer.InventoryBulk (BulkUpdate(..), parseBulkUpdateInventory, bulkStaleFolders)
 import Viewer.InventoryDirty (notifyInventoryDirty)
+import Viewer.Library (copyInventoryItemPacket)
 import LLMessage.InstantMessage (EInstantMessage(IM_GROUP_INVITATION, IM_TASK_INVENTORY_OFFERED, IM_INVENTORY_OFFERED, IM_INVENTORY_ACCEPTED, IM_INVENTORY_DECLINED))
 import Viewer.ParcelMusicTap (noteAlertText, noteParcelRequestPos)
 import Viewer.AlertMessage (decodeAlertMessage, decodeAgentAlertMessage)
@@ -5308,6 +5310,20 @@ sendMoveInventoryItem cfg moves = mapM_ sendBatch (batchList 8 moves)
       putStrLn $ "[UDP] Sent MoveInventoryItem (" ++ show (length batch) ++ " item(s) -> "
                ++ unwords [ take 8 (uuidToString f) | (_, f, _) <- take 1 batch ] ++ "... seq=" ++ show seq_ ++ ")"
       hFlush stdout
+
+-- | [LIB] Send CopyInventoryItem (Low #269 = 0xFFFF010D, Zerocoded): copy ONE Library item into our
+-- inventory (lane-GUI Library v1, 12-18). The bytes are 'Viewer.Library.copyInventoryItemPacket' (pure;
+-- library-selftest checks them against the verbatim public message template). OldAgentID = the
+-- Library owner; NewName = the item's name. The sim answers with BulkUpdateInventory, which the
+-- receive path already merges (the caller also marks the destination folder stale itself).
+sendCopyInventoryItem :: UdpConfig -> Word32 -> LLUUID -> LLUUID -> LLUUID -> String -> IO ()
+sendCopyInventoryItem cfg callbackId oldAgentId oldItemId newFolderId newName = do
+  seq_ <- nextSeq cfg
+  sendCounted cfg (copyInventoryItemPacket (ucAgentId cfg) (ucSessionId cfg) seq_ callbackId
+                                           oldAgentId oldItemId newFolderId newName)
+  putStrLn $ "[UDP] Sent CopyInventoryItem cb=" ++ show callbackId ++ " item=" ++ take 8 (uuidToString oldItemId)
+           ++ " -> " ++ take 8 (uuidToString newFolderId) ++ " seq=" ++ show seq_
+  hFlush stdout
 
 -- | Send CreateInventoryItem (Low #305 = 0xFFFF0131), zerocoded as the public message template marks
 -- it (template sha8 1D133208, lines 6834-6852). The template has NO position field: the simulator

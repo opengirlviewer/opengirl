@@ -101,6 +101,7 @@ import Renderer.FFI (rendererSetSSAOEnabled, rendererSetSSAOQuality,
 import Viewer.GUI.Components (placeWindow)
 import Viewer.GUI.FilterBox (filterBoxCmd, readFilterBox, setFilterBox, rowsOrNoMatches, filterCountText)
 import Viewer.GUI.CrashConsent (crashConsentAllowed, consentIdPref)
+import Viewer.Maturity (maturityRows)   -- [MATURITY] Duet 139: "Content I want to see" (Privacy tab)
 import Viewer.GUI.BetaPref (autoUpdateRows)   -- [BETAGATE] the auto-update opt-out (Network tab)
 import Viewer.MapSharp (MapSharpSetting(..), setMapSharpSetting, mapSharpHeapMB, mapSharpAutoForHeapMB, mapSharpEnvOverride)  -- MAT S3
 import Viewer.GUI.PanelContext (PanelContext(..))
@@ -130,6 +131,7 @@ import qualified Viewer.GUI.PanelSpec as PanelSpec
 import qualified Viewer.Release as Release   -- [RELEASE] TPV-FIX item 7: the About window's version line
 import qualified Viewer.GUI.CameraGuide as CameraGuide
 import qualified Viewer.GUI.WidgetIds as W
+import qualified Viewer.Library as Lib
 import qualified Viewer.GroupNoticeBody as GNB
 import qualified Viewer.ScriptPermissions as SP
 import Viewer.PickDesc (pickDescView)
@@ -3868,6 +3870,7 @@ renderPreferencesInner :: GUIState -> Word32 -> Text -> IO [UICmd]
 renderPreferencesInner gs tabBase tabLabel = do
   crashOn <- crashConsentAllowed
   betaRows <- autoUpdateRows
+  matRows <- maturityRows
   drawDist <- readIORef (gsDrawDistance gs)
   skyPreset <- readIORef (gsSkyPreset gs)
   uiTheme <- readIORef (gsUiTheme gs)
@@ -4072,7 +4075,9 @@ renderPreferencesInner gs tabBase tabLabel = do
            -- Privacy tab
            , TabItem (tabBase + 5) "Privacy" False
            ] ++ (if activeTab == 4 then
-           [ Checkbox 19026 "Busy Mode" busyOn
+           matRows ++
+           [ Separator
+           , Checkbox 19026 "Busy Mode" busyOn
            , ColorText "  Auto-respond to IMs when enabled" 0.5 0.5 0.5
            , Separator
            , Checkbox 19027 "Away Mode" awayOn
@@ -5351,6 +5356,69 @@ renderInventory gs inv winW winH = do
              ++ (if null (rvRows rv) && rvUnfetched rv == 0
                    then [ColorText "(nothing received in this window)" 0.4 0.4 0.4] else [])
              ++ rowCmds Nothing (zip (rvRows rv) rowDates) ++ [ EndChild ]
+  -- [LIB] The Linden Library under the user's tree (lane-GUI Library v1, 12-18): its own rows and button
+  -- band (W.libRow idx = position in the rows drawn, published to lsRows for the click), never in
+  -- invNodes. Hidden while a search or type filter is on (the Library is not searched). PIN_RENDER:
+  -- lsOpen / lsRows / lsCtx are render-thread refs; lsNodes / lsLoading / lsFetched hold only values
+  -- their writers forced (Viewer.Library).
+  let lib = invLib inv
+  libRoot <- readIORef (Lib.lsRoot lib)
+  libNodes <- readIORef (Lib.lsNodes lib)
+  libOpen <- readIORef (Lib.lsOpen lib)
+  libLoading <- readIORef (Lib.lsLoading lib)
+  libFetched <- readIORef (Lib.lsFetched lib)
+  libCtx <- readIORef (Lib.lsCtx lib)
+  let libShown = not searching && typeFilter < 0
+      libRowsAll = if libShown then Lib.libVisibleRows libRoot libNodes libOpen libLoading libFetched else []
+      libIndexed = zip [0 :: Int ..] (take Lib.libRowCap libRowsAll)
+      libRowEntry r = case r of
+        Lib.LibRowFolder _ e _ _ -> Just e
+        Lib.LibRowItem _ e -> Just e
+        Lib.LibRowNote _ _ -> Nothing
+      libRowMap = Map.fromList [ (i, e) | (i, r) <- libIndexed, Just e <- [libRowEntry r] ]
+      libIndent depth = T.pack (replicate (depth * 2) ' ')
+      libRowCmd (i, r) = case r of
+        Lib.LibRowFolder depth e isOpen isLoading ->
+          let name = if depth == 0 then "Library (read-only)" else folderTypeIcon (ieType e) ++ ieName e
+              label = libIndent depth <> T.pack ((if isOpen then "v " else "> ") ++ name ++ (if isLoading then " ..." else ""))
+                      <> "##lf" <> T.pack (ieFolderId e)
+          in Button (fromIntegral (W.libRow i)) label
+             : [ Tooltip "Linden Library: read-only. Copy items into your inventory." | depth == 0 ]
+        Lib.LibRowItem depth e ->
+          [ Button (fromIntegral (W.libRow i))
+              (libIndent depth <> "  " <> T.pack (assetTypeIcon (ieAssetType e)) <> " " <> T.pack (ieName e)
+               <> "##li" <> T.pack (ieItemId e)) ]
+        Lib.LibRowNote depth note -> [ ColorText (libIndent depth <> "  " <> T.pack note) 0.5 0.5 0.5 ]
+      libCmds = concatMap libRowCmd libIndexed
+                ++ [ ColorText "  (more Library rows than can be shown; close a folder)" 0.5 0.5 0.5
+                   | length libRowsAll > Lib.libRowCap ]
+      -- The Library item menu: Copy to My Inventory (into the user's folder of the item's type, else the
+      -- root), Copy (then Paste here on one of the user's folders), Properties (read-only), Close.
+      libDestName e =
+        let dest = Lib.libDestFolder rootKey nodesRaw e
+        in case [ n | InvEntryFolder n f _ <- Map.findWithDefault [] rootKey nodesRaw, f == dest ] of
+             (n : _) -> n
+             [] -> "My Inventory"
+      libCtxPanel = case libCtx of
+        Just e@InvEntryItem{} ->
+          [ FitWindowToContentAt ctxX ctxY winW winH
+          , PanelSpec.panelWindowCommand "InventoryLibraryContext"
+          , ColorText (T.pack (ieName e)) 0.5 0.9 1.0
+          , ColorText "Library item (read-only)" 0.5 0.5 0.5
+          , Separator
+          ] ++ (if Lib.libCopyable e
+                  then [ Button (fromIntegral W.libMenuCopyToInv) "Copy to My Inventory"
+                       , Tooltip (T.pack ("Puts a copy in your " ++ libDestName e ++ " folder"))
+                       , Button (fromIntegral W.libMenuCopy) "Copy (to paste)"
+                       , Tooltip "Then right-click one of your folders and choose Paste here" ]
+                  else [ ColorText "This item can't be copied" 0.8 0.5 0.4 ]) ++
+          [ Button (fromIntegral W.libMenuProperties) "Properties"
+          , Separator
+          , Button (fromIntegral W.libMenuClose) "Close"
+          , EndWindow
+          ]
+        _ -> []
+  writeIORef (Lib.lsRows lib) $! libRowMap
   let viewContent = case activeTab of
         4 -> recvCmds
         1 -> -- Recent view
@@ -5383,7 +5451,7 @@ renderInventory gs inv winW winH = do
                     ]
                   Nothing -> [ ColorButton 13021 "Empty Trash" 0.8 0.2 0.2 ]) ++
           [ BeginChild "##inv_tree" 0 0 False
-          ] ++ rootNodes ++ [ EndChild ]
+          ] ++ rootNodes ++ libCmds ++ [ EndChild ]
   return $ [ PanelSpec.panelWindowCommand "Inventory"
            -- View switcher buttons (no ImGui tabs — avoids event noise)
            , ColorButton 14302 "Browse" (if activeTab == 0 then 0.2 else 0.4) (if activeTab == 0 then 0.7 else 0.4) (if activeTab == 0 then 0.2 else 0.4)
@@ -5400,6 +5468,7 @@ renderInventory gs inv winW winH = do
            ]
         ++ propsPanel
         ++ ctxPanel
+        ++ libCtxPanel
         ++ renamePanel
 
 -- | Render the "Give to..." picker popup when an inventory item is pending give.

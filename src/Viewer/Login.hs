@@ -21,6 +21,9 @@ module Viewer.Login
   , loginRefusalRetiresSecret
   , SimConnection(..)
   , InventoryFolder(..)
+  , LibraryLogin(..)
+  , noLibraryLogin
+  , parseLibraryLogin
     -- * Login
   , login
     -- * Circuit state persistence (crash recovery)
@@ -74,6 +77,7 @@ import LLXml.XMLRPC
 import Viewer.LaunchDisposition (LoginConsent(..))
 import Viewer.LaunchManifest (maskAvatarId, maskAvatarName, maskFolderId)
 import Viewer.LoginMachine (MachineIdentity(..), describeMachineIdentity, probeMachineIdentity)
+import Viewer.Maturity (noteLoginMaturity)
 import Viewer.LoginMfa
   ( MfaSecret, MfaWireNames(..), mfaFieldNameKnown, mfaRequestFields
   , mfaTrustedFromReply, mfaWireNames )
@@ -128,7 +132,21 @@ data SimConnection = SimConnection
   , scInventorySkel :: ![InventoryFolder]  -- ^ Folder tree from login
   , scCOFFolderId   :: !LLUUID             -- ^ Current Outfit Folder UUID (type 46)
   , scMfaTrusted    :: !(Maybe MfaSecret)  -- ^ 30-day trusted value from a two-step sign-in reply
+  , scLibrary       :: !LibraryLogin       -- ^ The Linden Library ('noLibraryLogin' when the reply has none)
   } deriving (Show)
+
+-- | The Linden Library from the login reply (lane-GUI Library v1, 2026-12-18). 'loginOptions' always
+-- asked for these three fields; nothing read them before. A null root = no Library row in the panel.
+data LibraryLogin = LibraryLogin
+  { llRoot  :: !LLUUID            -- ^ inventory-lib-root, first entry's folder_id
+  , llOwner :: !LLUUID            -- ^ inventory-lib-owner, first entry's agent_id
+  , llSkel  :: ![InventoryFolder] -- ^ inventory-skel-lib (the same entry shape as inventory-skeleton)
+  , llKeys  :: !String            -- ^ the inner keys the root / owner entries carried (the [LIB] login line)
+  } deriving (Show)
+
+-- | No Library: replay login-skip, TP resume, or a reply without the fields.
+noLibraryLogin :: LibraryLogin
+noLibraryLogin = LibraryLogin nullUUID nullUUID [] ""
 
 -- | Login error types.
 data LoginError
@@ -509,6 +527,8 @@ parseSuccessResponse val = do
       -- Never the value: with the session id it opens the circuit (Envy 11-04).
       putStrLn "[Login] Circuit: <redacted>"
 
+      -- [MATURITY] Duet 139: what the account may see and its content setting (llstartup.cpp:3958-3972).
+      noteLoginMaturity (lu "agent_access_max") (lu "agent_region_access")
       let secureSession = fromMaybe nullUUID (luUUID "secure_session_id")
           seedCap       = fromMaybe "" (lu "seed_capability")
           regionX       = fromMaybe 0 (luInt "region_x")
@@ -523,6 +543,7 @@ parseSuccessResponse val = do
           invSkel       = parseInventorySkeleton val
           invRoot       = parseInventoryRoot val
           cofId         = findCOFFolder invSkel
+          libLogin      = parseLibraryLogin val
 
       -- The server's own answer on placement: a start it could not honour (a fallback, or a full
       -- region's neighbour) shows here, next to the start we sent.
@@ -541,6 +562,11 @@ parseSuccessResponse val = do
           when (cofId /= nullUUID) $
             putStrLn $ "[Login] COF folder: " ++ maskFolderId (uuidToString cofId)
           putStrLn $ "[Login] Inventory skeleton: " ++ show (length invSkel) ++ " folders"
+          -- [LIB] the Linden Library ids are the same for every account (not private); keys = what the
+          -- root / owner entries carried, so the first live login confirms the parse.
+          putStrLn $ "[LIB] root=" ++ take 8 (uuidToString (llRoot libLogin))
+                     ++ " owner=" ++ take 8 (uuidToString (llOwner libLogin))
+                     ++ " skel=" ++ show (length (llSkel libLogin)) ++ " keys: " ++ llKeys libLogin
           pure $ Right SimConnection
             { scAgentId       = agentId
             , scSessionId     = sessionId
@@ -562,6 +588,7 @@ parseSuccessResponse val = do
             , scInventorySkel = invSkel
             , scCOFFolderId   = cofId
             , scMfaTrusted    = mfaTrustedFromReply mfaWireNames val
+            , scLibrary       = libLogin
             }
 
     _ -> do
@@ -797,8 +824,39 @@ readMaybeFloat s = case reads s of
 -- | Parse inventory-skeleton from login response.
 -- Returns list of InventoryFolder.
 parseInventorySkeleton :: XmlRpcValue -> [InventoryFolder]
-parseInventorySkeleton val =
-  case lookupStruct "inventory-skeleton" val of
+parseInventorySkeleton = parseSkeletonKey "inventory-skeleton"
+
+-- | The Library fields of the login reply. Tolerant: a field that is missing or shaped otherwise gives a
+-- null id / [] (no Library row), never a failed login. The inner key names are read from no live reply
+-- yet (paper risk 1), so an entry whose expected key is absent falls back to its ONLY UUID-valued
+-- string, and 'llKeys' names what each entry carried for the first live login to confirm.
+parseLibraryLogin :: XmlRpcValue -> LibraryLogin
+parseLibraryLogin val = LibraryLogin
+  { llRoot  = firstUuid "inventory-lib-root" "folder_id"
+  , llOwner = firstUuid "inventory-lib-owner" "agent_id"
+  , llSkel  = parseSkeletonKey "inventory-skel-lib" val
+  , llKeys  = unwords [ k ++ "=" ++ innerKeys k | k <- ["inventory-lib-root", "inventory-lib-owner"] ]
+  }
+  where
+    firstEntry k = case lookupStruct k val of
+      Just (RpcArray (e:_)) -> Just e
+      _ -> Nothing
+    firstUuid k name = case firstEntry k of
+      Just e@(RpcStruct m) -> case lookupStruct name e >>= rpcString >>= uuidFromString of
+        Just u -> u
+        Nothing -> case [ u | RpcString s <- Map.elems m, Just u <- [uuidFromString s] ] of
+          [u] -> u
+          _ -> nullUUID
+      _ -> nullUUID
+    innerKeys k = case firstEntry k of
+      Just (RpcStruct m) -> if Map.null m then "{}" else foldr1 (\a b -> a ++ "," ++ b) (Map.keys m)
+      Just _ -> "?"
+      Nothing -> "-"
+
+-- | One skeleton-shaped login field (a list of folder entries) by its key.
+parseSkeletonKey :: String -> XmlRpcValue -> [InventoryFolder]
+parseSkeletonKey key val =
+  case lookupStruct key val of
     Just (RpcArray entries) ->
       [ InventoryFolder fid pid name tdef
       | entry <- entries

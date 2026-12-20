@@ -65,6 +65,17 @@ int main(){
   ImVec4 danger=UiPick::TextColor(ImVec4(1,.1f,.1f,1));
   require(danger.x>danger.y&&danger.x>danger.z,"danger remains red family");
   require(!UiPick::Green(UiPick::TextColor(ImVec4(.1f,.9f,.1f,1))),"green status maps to themed information ink");
+  // Window hint greys (12-18): Goth lifts dim near-neutral greys to its secondary ink's lightness, tint kept;
+  // brighter ones untouched; 0/1 keep TextColor exactly.
+  for(const ImVec4 src:{ImVec4(.3f,.3f,.3f,1),ImVec4(.4f,.4f,.4f,1),ImVec4(.5f,.5f,.5f,1),ImVec4(.6f,.6f,.6f,1),
+                        ImVec4(.3f,.3f,.4f,1),ImVec4(.4f,.4f,.55f,1),ImVec4(.62f,.5f,.6f,1)}){
+   const ImVec4 w=UiPick::WindowTextColor(src),t=UiPick::TextColor(src);
+   if(th!=2){require(ImGui::ColorConvertFloat4ToU32(w)==ImGui::ColorConvertFloat4ToU32(t),"window text = TextColor outside Goth");continue;}
+   for(unsigned base:{p.body,p.well,p.raised,p.input})require(UiPick::Contrast(w,UiPick::Hex(base))>=4.5f,"Goth hint grey contrast on every reading surface");
+   if(UiPick::Luma(t)>=UiPick::Luma(UiPick::Hex(p.secondary)))require(ImGui::ColorConvertFloat4ToU32(w)==ImGui::ColorConvertFloat4ToU32(t),"Goth bright grey untouched");
+   const float dxy=w.x-w.y,dyz=w.y-w.z,sxy=src.x-src.y,syz=src.y-src.z;
+   require(std::fabs(dxy-sxy)<.01f&&std::fabs(dyz-syz)<.01f,"Goth hint lift keeps the tint");
+  }
   for(unsigned base:{p.body,p.well,p.raised,p.input})
     for(int y=0;y<512;y+=4)for(int x=0;x<512;x+=4)
       require(UiPick::Contrast(danger,ImGui::ColorConvertU32ToFloat4(UiPick::Pixel(base,base==p.input,x,y)))>=4.5f,"danger contrast on textured reading surface");

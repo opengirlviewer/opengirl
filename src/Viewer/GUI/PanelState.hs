@@ -258,6 +258,7 @@ import Viewer.Win32 (HWND, getScreenSize, workFractionRect, captureWindowedRect)
 import Data.Int (Int32)
 import Viewer.InventoryModel
 import Viewer.InventoryDerived (InvDerived(..), DerivedNeg(..), fullDerived, stepDerivedWith, derivedWarnings)
+import Viewer.Library (LibraryState, newLibraryState)
 import System.Environment (lookupEnv)
 import Numeric (showFFloat)
 import Viewer.GUI.InventoryRows (BrowseMemo)
@@ -427,6 +428,7 @@ data InventoryState = InventoryState
   , invTrashConfirm :: !(IORef (Maybe Int))       -- ^ W4 Empty Trash: Just n = the confirm is showing for n entries in Trash
   , invRlvGate :: !(IORef (Maybe RLVGate))        -- ^ RLV B1 lock gate (Viewer.RLVLocks): every wear / take-off path asks it; Nothing until OpenGirl installs it
   , invAskNames :: !([LLUUID] -> IO ())           -- ^ Received tab: ask the names of these last owners (set at login to MessageWiring.wireInventoryNames; no-op until then)
+  , invLib :: !LibraryState                       -- ^ [LIB] the Linden Library (Viewer.Library): its own folders / reads / rows, never in invNodes
   }
 
 newInventoryState :: IO InventoryState
@@ -470,6 +472,7 @@ newInventoryState = do
   browseMemo <- newIORef Nothing
   trashConfirm <- newIORef Nothing
   rlvGate <- newIORef Nothing
+  lib <- newLibraryState
   return InventoryState
     { invRootFolderId = root
     , invFetchCapUrl = cap
@@ -512,6 +515,7 @@ newInventoryState = do
     , invTrashConfirm = trashConfirm
     , invRlvGate = rlvGate
     , invAskNames = \_ -> pure ()
+    , invLib = lib
     }
 
 -- | Avatar profile data from AvatarPropertiesReply.
@@ -2052,9 +2056,12 @@ guiAddChatFrom gs from srcUuid msg chatType = do
   now <- getCurrentTime
   let timeStr = T.pack $ formatTime defaultTimeLocale "%H:%M" now
       entry = ChatMessage (T.pack from) (T.pack msg) chatType timeStr (T.pack srcUuid)
-  modifyIORef' (gsChatMessages gs) $ \s ->
+  -- Atomic, like appendLog (W3): this runs on hs-render, on the UDP receive thread, and on worker
+  -- threads (an outfit import's notice; a Library copy's outcome line). A read-then-write raced them
+  -- and could drop a line. Every other writer of this ref is a plain clear (writeIORef).
+  atomicModifyIORef' (gsChatMessages gs) $ \s ->
     let s' = s |> entry
-    in if Seq.length s' > maxChatMessages then Seq.drop 1 s' else s'
+    in (if Seq.length s' > maxChatMessages then Seq.drop 1 s' else s', ())
   -- Scroll-lock bookkeeping. 2026-09-13: arrival no longer sets
   -- gsChatScrollBottom. That one-shot FORCED the pane to the bottom on every
   -- message, which yanked a user who had scrolled up to read back (the LOCK
@@ -2064,7 +2071,7 @@ guiAddChatFrom gs from srcUuid msg chatType = do
   -- you scroll back. The hard jump is kept for the paths that are unambiguous
   -- intent - sending a line, and releasing the lock.
   locked <- readIORef (gsChatScrollLock gs)
-  when locked $ modifyIORef' (gsChatNewSinceLock gs) (+1)
+  when locked $ atomicModifyIORef' (gsChatNewSinceLock gs) (\n -> (n + 1, ()))
   -- Auto-log to file if enabled. [SMALLFILE-WRITER] 2026-11-05: ENQUEUED, never written here. This runs on the UDP
   -- receive thread for every arriving chat line (ucOnChat, CallbackWiring.hs) and on hs-render for the GUI's own
   -- lines; one held append on BoxName's D: froze the receive loop ~100 s and the circuit read it as silence. Same file

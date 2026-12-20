@@ -205,6 +205,9 @@ M31_LINK_STUB(renderer_get_mem_pool_stats)
 float renderer_get_onair_width(void) { return 0.0f; }
 M31_LINK_STUB(renderer_get_particle_source_count)
 M31_LINK_STUB(renderer_get_pending_texture_upload_count)
+/* [UPLGATE row 69] the byte gate reads cap 0 here = gate off. */
+M31_LINK_STUB(renderer_get_pending_texture_upload_bytes)
+M31_LINK_STUB(renderer_get_pending_texture_upload_bytes_cap)
 M31_LINK_STUB(renderer_get_portal_state)
 M31_LINK_STUB(renderer_get_shadow_quality)
 M31_LINK_STUB(renderer_get_submit_latency)
@@ -218,6 +221,8 @@ M31_LINK_STUB(renderer_get_texture_uuid_count)
 static int g_gate_theme = 0;
 void renderer_apply_theme(int theme) { g_gate_theme = theme; }
 int renderer_get_theme(void) { return g_gate_theme; }
+/* [UPLREJECT-SRC] row 69 v4: returns 0 fields here = no engine diag, bake allowance 0. */
+M31_LINK_STUB(renderer_get_upload_reject_diag)
 M31_LINK_STUB(renderer_get_visible_mesh_hashes)
 float renderer_get_workarea_top(void) { return 0.0f; }
 M31_LINK_STUB(renderer_gpu_cull_set_enabled)
@@ -396,6 +401,8 @@ M31_LINK_STUB(renderer_texture_clear_claims)
 M31_LINK_STUB(renderer_texture_clear_failed)
 M31_LINK_STUB(renderer_texture_device_frac)
 M31_LINK_STUB(renderer_texture_live_bytes)
+/* [BAKE-OVERCAP] row 69 v4: no engine here; the mark is dropped. */
+M31_LINK_STUB(renderer_texture_mark_bake)
 M31_LINK_STUB(renderer_texture_mark_failed)
 M31_LINK_STUB(renderer_texture_max_repeat)
 M31_LINK_STUB(renderer_texture_release_claim)

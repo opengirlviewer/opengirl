@@ -88,6 +88,22 @@ inline ImVec4 TextColor(ImVec4 source){
  if(chroma>.15f)return Hex(theme==0?0x314766:theme==1?0x3B2416:0xC5ABDD);
  return Hex(P().text);
 }
+// Window text (UI_COLOR_TEXT). Goth passes source colours through, so the dim hint
+// greys (0.5 / 0.4 / 0.3) drew at 3.8:1 or less on the rendered panel (Envy 12-18,
+// Duet 139 eye-check; bar 4.5:1). In Goth a near-neutral grey is never dimmer than
+// the palette's secondary ink: lift its lightness, keep its tint (every channel moves
+// by the same amount, as CottageContrast does). Other themes: TextColor unchanged.
+inline ImVec4 WindowTextColor(ImVec4 source){
+ ImVec4 c=TextColor(source);
+ if(theme!=2)return c;
+ const float chroma=ImMax(c.x,ImMax(c.y,c.z))-ImMin(c.x,ImMin(c.y,c.z));
+ const float want=Luma(Hex(P().secondary));
+ if(chroma>.15f||Luma(c)>=want)return c;
+ const float d=float(P().secondary>>8&255)/255-(.2126f*c.x+.7152f*c.y+.0722f*c.z);
+ c.x=ImClamp(c.x+d,0.f,1.f);c.y=ImClamp(c.y+d,0.f,1.f);c.z=ImClamp(c.z+d,0.f,1.f);
+ for(int n=0;n<16&&Luma(c)<want;++n){c.x=ImMin(c.x+1.f/255,1.f);c.y=ImMin(c.y+1.f/255,1.f);c.z=ImMin(c.z+1.f/255,1.f);}
+ return c;
+}
 inline ImVec4 ChoicePlate(ImVec4 source,bool labelKnown=false,ImVec4 label=ImVec4()){
  if(Red(source))return Hex(theme==0?0xE7C3CC:theme==1?0x9A3D31:0x5C283A);
  const float hi=ImMax(source.x,ImMax(source.y,source.z)),lo=ImMin(source.x,ImMin(source.y,source.z));

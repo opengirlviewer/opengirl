@@ -1857,6 +1857,13 @@ RENDERER_API uint32_t renderer_snapshot_resolved_textures(uint8_t* out_buf, uint
 RENDERER_API uint8_t  renderer_texture_try_claim(const uint8_t* uuid);
 RENDERER_API void     renderer_texture_release_claim(const uint8_t* uuid);
 RENDERER_API void     renderer_texture_clear_claims(void);
+/* [UPLGATE row 69] pending-upload backlog host bytes (one relaxed atomic load, no lock, any thread) + its cap. */
+RENDERER_API uint64_t renderer_get_pending_texture_upload_bytes(void);
+RENDERER_API uint64_t renderer_get_pending_texture_upload_bytes_cap(void);
+/* [BAKE-OVERCAP] row 69 v4: mark uuid[16] as a viewer-started avatar bake (may exceed the cap by 64 MiB). */
+RENDERER_API void     renderer_texture_mark_bake(const uint8_t* uuid);
+/* [UPLREJECT-SRC] row 69 v4: writes up to n u64 diag fields to out, returns the field count (13). */
+RENDERER_API uint32_t renderer_get_upload_reject_diag(uint64_t* out, uint32_t n);
 RENDERER_API uint32_t renderer_snapshot_inflight_textures(uint8_t* out_buf, uint32_t max_out);
 
 /* C1 review-fix (MAJOR 1): BULK resolution snapshot — one shared_lock over the whole

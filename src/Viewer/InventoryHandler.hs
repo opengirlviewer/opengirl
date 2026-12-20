@@ -55,7 +55,8 @@ import GHC.Clock (getMonotonicTime)
 import Viewer.StrictPublish (casIORefExact)
 import Numeric (showFFloat)
 import qualified Network.HTTP.Client.TLS as TLS
-import Viewer.InventoryDirty (installInventoryHooks)
+import Viewer.InventoryDirty (installInventoryHooks, notifyInventoryDirty)
+import qualified Viewer.Library as Lib
 import System.Environment (lookupEnv)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
@@ -68,7 +69,7 @@ import LLCommon.UUID (LLUUID, uuidToString, uuidFromString, uuidBytes, nullUUID,
 import LLMessage.ZeroCoding (zeroCodeEncode, setZeroCodingFlag)
 import LLMessage.Circuit (pattern LL_RELIABLE_FLAG)
 import Viewer.UdpCircuit (UdpConfig(..), sendInstantMessageBucket, nextSeq, sendUpdateInventoryFolder, sendRemoveInventoryItem, sendMoveInventoryItem, expireDetachedAttachment, udpSendSafe, lookupAttachItemByObject)
-import Viewer.UdpCircuit (sendCreateInventoryItem, landmarkCreateBegin, landmarkCreateExpired)
+import Viewer.UdpCircuit (sendCreateInventoryItem, landmarkCreateBegin, landmarkCreateExpired, sendCopyInventoryItem)
 import Viewer.UITypes (UIEvent(..))
 import Viewer.UIFFI (getLastInputText, getInputBuf, setInputBuf)
 import Viewer.GUI.FilterBox (readFilterBox)
@@ -1159,6 +1160,12 @@ handleInventoryEvents gs inv udpCfg acts caps agentId firstName lastN events = d
       unless (null nonCtxClick) $
         closeCtxMenu
     Nothing -> pure ()
+  -- [LIB] The Library item menu closes on a click that is none of its own buttons or Library rows.
+  libCtx0 <- readIORef (Lib.lsCtx (invLib inv))
+  case libCtx0 of
+    Just _ | any (not . libOwnClick) [ eid | ButtonClicked eid <- events ] ->
+      writeIORef (Lib.lsCtx (invLib inv)) Nothing
+    _ -> pure ()
   -- [INVCAP] FetchInventoryDescendents2 is a REGION capability. invFetchCapUrl is the TP-refreshed
   -- URL (applyAllCaps in OpenGirl.hs rewrites it on every region change), so it comes FIRST; the
   -- `caps` map is only a fallback. This used to read the map first and then WRITE it back over
@@ -1217,6 +1224,46 @@ handleInventoryEvents gs inv udpCfg acts caps agentId firstName lastN events = d
   mapM_ (handleInvEvent actionFrame fetchCapUrl) events
   where
     enh = gsInvEnhanced gs
+    -- [LIB] Library v1 (lane-GUI 12-18): the Library's state, its own clicks, its menu, the copy.
+    lib = invLib inv
+    inLibRows i = i >= W.libRowBase && i < W.libRowBase + W.libRowSpan
+    libOwnClick eid = let i = fromIntegral eid :: Int
+                      in inLibRows i || (i >= W.libMenuBase && i < W.libMenuBase + W.libMenuSpan)
+    -- One menu at a time: opening the Library item menu closes the user's item / folder menu.
+    openLibMenu e pos = do
+      closeCtxMenu
+      writeIORef (Lib.lsCtx lib) (Just e)
+      writeIORef (invCtxMenuPos inv) pos
+    -- ONE sink for every line the person who started a Library copy sees (Envy 12-18): Chat, where
+    -- they are looking, AND the Console, which keeps the record. The copy worker calls it off the
+    -- render thread: guiAddChat's writes are atomic (PanelState), like guiLog's. The line is forced
+    -- whole here, so neither sink (nor the chat-log writer) is handed a thunk the other could force.
+    libSay s = do
+      _ <- evaluate (sum (map fromEnum s))
+      guiAddChat gs "[Library]" s 0
+      guiLog gs ("[Library] " ++ s)
+    -- Copy ONE Library item into one of OUR folders: Lib.libCopyConfirm on a worker says "Copying",
+    -- reads the destination, sends CopyInventoryItem over UDP, reads the destination back until the
+    -- server lists the copy, says "Copied" or "Couldn't confirm" (start and outcome both through
+    -- libSay), and marks the destination stale (the sim's BulkUpdateInventory answer marks it too).
+    -- The copy-bit gate is checked here as well as in the menu. The CallbackID is taken here (render
+    -- thread). Every string the worker gets is forced whole here first (the fetch cap comes from the
+    -- same two places as the frame's fetchCapUrl above: the TP-refreshed ref, else the caps map).
+    libCopyInto e destFid destName
+      | not (Lib.libCopyable e) = libSay ("Not copied: " ++ ieName e ++ " can't be copied")
+      | otherwise = do
+          owner <- readIORef (Lib.lsOwner lib)
+          refCap <- readIORef (invFetchCapUrl inv)
+          let cap | not (null refCap) = refCap
+                  | otherwise = Map.findWithDefault "" "FetchInventoryDescendents2" caps
+          case (uuidFromString (ieItemId e), uuidFromString destFid) of
+            (Just itemU, Just destU) | not (isNull owner) && not (isNull destU) -> do
+              cb <- Lib.libNextCallbackId lib
+              _ <- evaluate (sum (map fromEnum (cap ++ destFid ++ destName ++ ieItemId e ++ ieName e)))
+              void $ forkIO $
+                Lib.libCopyConfirm libSay (sendCopyInventoryItem udpCfg cb owner itemU destU (ieName e))
+                                   notifyInventoryDirty cap agentId destFid destU destName (ieItemId e) (ieName e)
+            _ -> libSay ("Not copied: " ++ ieName e ++ " (the Library or the folder id is unknown)")
     -- The item id of a landmark Remove / Undo entry (always an item; total for safety).
     undoItemId e = case e of
       InvEntryItem{ieItemId = i} -> T.pack i
@@ -1362,6 +1409,48 @@ handleInventoryEvents gs inv udpCfg acts caps agentId firstName lastN events = d
               modifyIORef' (gsLandmarkHidden gs) (Map.delete (undoItemId entry))  -- c4: Undo shows the row again
               moveInvEntries gs udpCfg agentId inv (ToFolder "Landmarks") [entry] parent
             Nothing -> pure ()
+    -- [LIB] Library rows (W.libRow idx = position in the rows drawn last frame, Lib.lsRows): a folder
+    -- row opens / closes it (the first open reads it); an item row opens the Library item menu. The
+    -- menu: Copy to My Inventory, Copy (the clipboard: Paste here on one of OUR folders copies),
+    -- Properties (the read-only properties panel), Close. PIN_RENDER (render thread).
+    handleInvEvent _ _ (ButtonClicked eid)
+      | inLibRows eidI = do
+          rows <- readIORef (Lib.lsRows lib)
+          case Map.lookup (eidI - W.libRowBase) rows of
+            Just InvEntryFolder{ieFolderId = fid} -> Lib.libToggleFolder lib fid
+            Just e@InvEntryItem{} -> getCursorPosF >>= openLibMenu e
+            Nothing -> pure ()
+      | eidI == W.libMenuCopyToInv = do
+          ctx <- readIORef (Lib.lsCtx lib)
+          writeIORef (Lib.lsCtx lib) Nothing
+          rootId <- readIORef (invRootFolderId inv)
+          nodes <- readIORef (invNodes inv)
+          case ctx of
+            Just e@InvEntryItem{}
+              | isNull rootId -> libSay "Not copied: your inventory hasn't loaded yet"
+              | otherwise -> do
+                  let rootKey = uuidToString rootId
+                      dest = Lib.libDestFolder rootKey nodes e
+                      destName = case [ n | InvEntryFolder n f _ <- Map.findWithDefault [] rootKey nodes, f == dest ] of
+                        (n : _) -> n
+                        [] -> "My Inventory"
+                  libCopyInto e dest destName
+            _ -> pure ()
+      | eidI == W.libMenuCopy = do
+          ctx <- readIORef (Lib.lsCtx lib)
+          writeIORef (Lib.lsCtx lib) Nothing
+          case ctx of
+            Just e@InvEntryItem{ieItemId = iid} | Lib.libCopyable e -> do
+              writeIORef (invEClipboard enh) (Just (iid, False))
+              -- Nothing is copied yet (Paste here runs libCopyInto), so the hint says "ready", not "Copied".
+              libSay ("Ready to paste: " ++ ieName e ++ ". Right-click one of your folders and choose Paste here")
+            _ -> pure ()
+      | eidI == W.libMenuProperties = do
+          ctx <- readIORef (Lib.lsCtx lib)
+          writeIORef (Lib.lsCtx lib) Nothing
+          writeIORef (invSelectedItem inv) ctx
+      | eidI == W.libMenuClose = writeIORef (Lib.lsCtx lib) Nothing
+      where eidI = fromIntegral eid :: Int
     handleInvEvent actionFrame' fetchCapUrl (ButtonClicked eid)
       | Just (InventoryFolderAction fid) <- lookupInventoryAction actionFrame' eid = do
           -- Exact folder toggle: the full UUID came from this command frame.
@@ -1710,7 +1799,15 @@ handleInventoryEvents gs inv udpCfg acts caps agentId firstName lastN events = d
           ctx <- readIORef (invContextMenu inv)
           clip <- readIORef (invEClipboard enh)
           nodes <- readIORef (invNodes inv)
+          -- [LIB] a Library item on the clipboard (its Copy) is COPIED into this folder, never moved.
+          libClip <- maybe (pure Nothing) (Lib.libFindItem lib . fst) clip
           case (ctx, clip) of
+            (Just (InvEntryFolder fName fid ftype), Just _) | Just libE <- libClip ->
+              if ftype == 46 || ftype == 14
+                then libSay "Not copied: pick one of your own folders (not Current Outfit or Trash)"
+                else do
+                  writeIORef (invEClipboard enh) Nothing
+                  libCopyInto libE fid fName
             (Just (InvEntryFolder fName fid _), Just (uuid, _)) ->
               case [ e | es <- Map.elems nodes, e <- es, invEntryId e == uuid ] of
                 (entry : _) -> do
@@ -1890,6 +1987,12 @@ handleInventoryEvents gs inv udpCfg acts caps agentId firstName lastN events = d
               writeIORef (invFolderCtx inv) (Just entry)  -- INV-4: "New Folder" (13031) reads invFolderCtx; set it on folder right-click
               writeIORef (invCtxMenuPos inv) (mx, my)
             [] -> guiLogWarn gs $ "[InventoryIdentity] registered folder vanished before right-click: " ++ fid
+      -- [LIB] right-click on a Library item row: its menu at the mouse (v1 has no Library folder menu).
+      | inLibRows (fromIntegral eid) = do
+          rows <- readIORef (Lib.lsRows lib)
+          case Map.lookup (fromIntegral eid - W.libRowBase) rows of
+            Just e@InvEntryItem{} -> openLibMenu e (mx, my)
+            _ -> pure ()
       | otherwise = pure ()
     handleInvEvent _ _ _ = pure ()
     -- (W4: findParentOf / findEntry' / findFolderEntry' went with the optimistic
