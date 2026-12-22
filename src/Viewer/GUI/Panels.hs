@@ -69,14 +69,17 @@ import Data.Time.Clock (getCurrentTime, diffUTCTime, UTCTime(..))
 import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds, posixSecondsToUTCTime)
 import Data.Time.Format (formatTime, defaultTimeLocale)
 import Data.Time.LocalTime (getCurrentTimeZone, utcToZonedTime)
-import Control.Exception (catch, evaluate, SomeException)
-import Viewer.ReplayProcess (rawSystem)
+import Control.Exception (evaluate, try, SomeException)
+import Foreign.C.String (CWString, withCWString)
+import Foreign.C.Types (CInt (..))
+import Foreign.Marshal.Alloc (alloca)
+import Foreign.Storable (peek)
 
 import Viewer.Win32 (setClipboardText)
 import Viewer.Splash (splashSetWindowed, splashWorldWindow)
 import Viewer.ImportApply (clearImportSeen)
 import Foreign.ForeignPtr (withForeignPtr)
-import Foreign.Ptr (castPtr)
+import Foreign.Ptr (Ptr, castPtr)
 import qualified Data.ByteString as BS
 import LLCommon.UUID (LLUUID(..), uuidFromString, uuidBytes, uuidToString)
 import qualified Viewer.BuildPackets as BP                   -- [STEP-A] Attach... list ids
@@ -129,6 +132,7 @@ import Viewer.InventoryDerived (InvDerived(..))
 import Viewer.GUI.InventoryRows
 import qualified Viewer.GUI.PanelSpec as PanelSpec
 import qualified Viewer.Release as Release   -- [RELEASE] TPV-FIX item 7: the About window's version line
+import qualified Viewer.NetworkCapture as NetCap   -- [CAPTURE] the REC badge's state (no GUI import there: no cycle)
 import qualified Viewer.GUI.CameraGuide as CameraGuide
 import qualified Viewer.GUI.WidgetIds as W
 import qualified Viewer.Library as Lib
@@ -800,6 +804,7 @@ renderAllPanels gs ctx = do
         Nothing -> pure []
     , if isOpen "Toolbar" then renderBottomBar gs panels ctx else pure []
     , renderRestartWarning gs winW
+    , renderRecBadge userS winW dockTopY
     ]
   return (map placementCmd placementRequests ++ concat cmds)
 
@@ -1536,8 +1541,15 @@ processUIEvents gs events = mapM_ (Broadcast.handleBroadcastEvent (gsBroadcast g
     handleEvent (ButtonClicked bid) | bid == fromIntegral W.loadUrlOpen = do
       mp <- readIORef (gsLoadURLPrompt gs)
       case mp of
-        Just m | ScriptPrompts.loadUrlOpenable (ScriptPrompts.luURL m) ->
-          openURLInBrowser (T.unpack (ScriptPrompts.luURL m))
+        Just m | ScriptPrompts.loadUrlOpenable (ScriptPrompts.luURL m) -> do
+          let u = T.unpack (ScriptPrompts.luURL m)
+          r <- openURLInBrowser u
+          case r of
+            Right () -> pure ()
+            Left why -> do
+              copied <- setClipboardText u
+              guiAddChat gs "[URL]" ("Could not open the browser (" ++ why ++ ")"
+                                     ++ (if copied then "; the link is copied: " else ". The link: ") ++ u) 0
         _ -> pure ()
       guiClearLoadURL gs
     handleEvent (ButtonClicked bid) | bid == fromIntegral W.loadUrlIgnore = guiClearLoadURL gs
@@ -4660,20 +4672,46 @@ renderTextWithURLsFrom startSameLine txt =
     urlHash :: Text -> Int
     urlHash = abs . T.foldl' (\acc c -> acc * 31 + fromEnum c) 0
 
--- | Open a URL in the system's default browser.
--- On Windows: uses "cmd /c start"; on Linux: would use "xdg-open".
-openURLInBrowser :: String -> IO ()
+-- | ShellExecuteExW "open" on a URL, after AllowSetForegroundWindow (cbits/bg_installer.c).
+-- 0 = handed to the default browser, 1 = not opened (+ GetLastError, hInstApp), 7 = not Windows.
+foreign import ccall safe "bg_open_url"
+  c_openUrl :: CWString -> Ptr Word32 -> Ptr Word32 -> IO CInt
+
+-- | Open a URL in the person's default browser. @Left why@ = it did not open; callers
+-- say so (a log line, a chat line) instead of claiming it did.
+--
+-- M14: chat-sourced URLs are untrusted. The old `cmd /c start "" url` let cmd
+-- interpret shell metacharacters in the URL (&, |, %, ^, ...) => command injection.
+-- So (1) 'isSafeLaunchUrl' validates scheme + rejects any non-printable / space /
+-- quote char (a refused URL is a Left, not a silent no-op), and (2) there is NO shell:
+-- the URL goes to ShellExecuteExW as it is, so URL-legal-but-cmd-special chars
+-- (& and %) are harmless.
+-- 2026-12-20: the launch was rundll32 FileProtocolHandler through the process library,
+-- with every failure caught and dropped. In a real click test on a fleet box it started
+-- no browser at all while the caller logged "opened". ShellExecuteExW starts no child
+-- process of ours (no handle inheritance, no C runtime descriptors) and reports failure.
+openURLInBrowser :: String -> IO (Either String ())
 openURLInBrowser url
-  -- M14: chat-sourced URLs are untrusted. The old `cmd /c start "" url` let cmd
-  -- interpret shell metacharacters in the URL (&, |, %, ^, …) => command injection.
-  -- Fix: (1) validate scheme + reject any non-printable / space / quote char, and
-  -- (2) launch via rundll32 FileProtocolHandler — NO shell, so the URL-legal-but-
-  -- cmd-special chars (& and %) are forwarded verbatim and harmlessly.
-  | isSafeLaunchUrl url =
-      (do _ <- rawSystem "rundll32.exe" ["url.dll,FileProtocolHandler", url]
-          pure ())
-        `catch` \(_ :: SomeException) -> pure ()
-  | otherwise = pure ()
+  | not (isSafeLaunchUrl url) = pure (Left "refused: not a safe http(s)/secondlife link")
+  | otherwise = do
+      r <- try $ withCWString url $ \u -> alloca $ \errP -> alloca $ \instP -> do
+             rc <- c_openUrl u errP instP
+             err <- peek errP
+             inst <- peek instP
+             pure (rc, err, inst)
+      pure $ case r of
+        Left (e :: SomeException) -> Left ("launch threw: " ++ take 160 (show e))
+        Right (0, _, _) -> Right ()
+        Right (7, _, _) -> Left "opening links is not supported on this system"
+        Right (rc, err, inst) -> Left ("Windows error " ++ show err ++ winErrName err
+                                       ++ ", code " ++ show rc ++ ", hInstApp " ++ show inst)
+  where
+    winErrName :: Word32 -> String
+    winErrName 2    = " (file not found)"
+    winErrName 5    = " (access denied)"
+    winErrName 1155 = " (no program is set to open this kind of link)"
+    winErrName 1223 = " (cancelled)"
+    winErrName _    = ""
 
 -- | Accept only http(s)/secondlife URLs built from printable, non-space,
 -- non-quote ASCII (URL-illegal bytes must be percent-encoded upstream). This
@@ -5945,6 +5983,46 @@ renderRestartWarning gs winW = do
                  , ColorText "Teleport to safety now!" 0.9 0.7 0.3
                  , EndWindow
                  ]
+
+-- | [CAPTURE] 2026-12-13 (lane-DEVTOOLS, Envy GO sec 1-4): while a network capture file is open,
+-- a red REC badge sits top-right under the menu bar, so the person at the keyboard always knows
+-- the session is being recorded and whether the privacy filter is on (it is forced on in a
+-- capture-only build; a dev build can opt out). '####' window: no background, no inputs, so the
+-- rect is drawn first and the text sits on it. Builds without BG_CAPTURE answer a constant
+-- Nothing from 'NetCap.captureBadge': the badge never draws there.
+-- Part c (Envy 2026-12-13): when a recording was asked for under Wine (Linux), no file opens and
+-- the same badge slot shows a grey "not supported on Linux yet" note instead, so the person
+-- knows why nothing is recording. Builds without BG_CAPTURE answer False there too.
+renderRecBadge :: Float -> Float -> Float -> IO [UICmd]
+renderRecBadge userS winW topY = do
+  badge <- NetCap.captureBadge
+  blocked <- NetCap.captureRecordBlocked
+  -- [SEAL] fail closed: no seal key for this Windows user = no recording at all (SEAL_SPEC r2 section 2)
+  keyBlocked <- NetCap.captureKeyBlocked
+  sealOn <- maybe False (const True) <$> NetCap.captureSealKey
+  let boxW = 330 * userS
+      boxH = 30 * userS
+      badgeWindow (fr, fg, fb) label =
+        [ SetWindowPosAlways (winW - boxW - 8 * userS) (topY + 6 * userS)
+        , SetWindowSizeAlways boxW boxH
+        , PanelSpec.panelWindowCommand "RecBadge"
+        , DrawRectFilled 0 0 boxW boxH fr fg fb
+        , ColorText label 1.0 0.9 0.9
+        , EndWindow
+        ]
+  pure $ case badge of
+    Nothing
+      | blocked    -> badgeWindow (0.30, 0.30, 0.30) "Recording isn't supported on Linux yet"
+      | keyBlocked -> badgeWindow (0.30, 0.30, 0.30) "Recording unavailable (key store)"
+      | otherwise  -> []
+    Just privacyOn | sealOn ->
+      badgeWindow (0.55, 0.0, 0.0)
+        (if privacyOn then "REC  recording (privacy on, assets sealed)"
+                      else "REC  recording (privacy OFF, assets sealed)")
+    Just privacyOn ->
+      badgeWindow (0.55, 0.0, 0.0)
+        (if privacyOn then "REC  recording (privacy filter on)"
+                      else "REC  recording (privacy filter OFF)")
 
 -- | Render toast notifications stacked from top-right, color-coded by type.
 --

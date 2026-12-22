@@ -209,6 +209,14 @@ readKnobs = do
 -- | Names the arming knob, so it lives in the dev flavor only (tools/devtools_absence_scan.ps1 marker).
 knobsOffLine :: String
 knobsOffLine = "off in this dev build (OPENGIRL_UPDATE_TEST=1 arms it)"
+#elif defined(BG_CAPTURE)
+-- [CAPTURE] capture-only build (OpenSuite, Envy 2026-12-13): the updater is compiled OFF. The public
+-- manifest serves the USER kit, so one auto-update would replace this record build with a user exe.
+-- No env is read and no signer is named here: OpenSuite updates this build.
+readKnobs = pure (Knobs False Nothing Nothing Nothing Nothing Nothing Nothing)
+
+knobsOffLine :: String
+knobsOffLine = "off in this build (updates come through OpenSuite)"
 #else
 -- [OUTBOUND] armed in our release build only (Q2, Envy 12-13: the expiry too); a build from source stays off.
 readKnobs = pure (Knobs Endpoints.releaseBuild Nothing Nothing Nothing Nothing Nothing Nothing)
@@ -713,9 +721,7 @@ betaMenuEvents evs = do
     run rt act = case act of
       ActDismiss -> publish (\x -> x { rtDismissed = True }) >> logLine "line dismissed" >> pure False
       ActOpenUrl u -> do
-        if isAllowedUrl HttpsOnly u
-          then openURLInBrowser (T.unpack u) >> logLine ("opened " ++ T.unpack u)
-          else logLine "link not opened: not https"
+        openLinkLogLine openURLInBrowser u >>= logLine
         pure False
       ActQuit -> logLine "update-only: quit" >> pure True
       ActInstallNow -> case usStaged (rtState rt) of

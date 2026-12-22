@@ -65,12 +65,14 @@ import Foreign.Storable (peekByteOff, pokeByteOff)
 data SecretField
   = FieldPassword
   | FieldMfaTrusted
+  | FieldCaptureSeal  -- [SEAL] the per-user capture seal key (Viewer.CaptureSeal, SEAL_SPEC r2 section 2)
   deriving (Eq, Show)
 
 fieldEntropy :: SecretField -> BS.ByteString
 fieldEntropy field = case field of
   FieldPassword -> BSC.pack "babygirl-login-profiles/v2\0password"
   FieldMfaTrusted -> BSC.pack "babygirl-login-profiles/v2\0mfa_trusted"
+  FieldCaptureSeal -> BSC.pack "babygirl-capture-seal/v1\0key"
 
 innerMagic :: BS.ByteString
 innerMagic = BS.pack [0x42, 0x47, 0x31, 0x00]  -- "BG1\0"

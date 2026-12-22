@@ -2271,15 +2271,17 @@ replayDiskSaveEnabled = unsafePerformIO $ (/= Just "0") <$> lookupEnv "OPENGIRL_
 replayDiskSaveRef :: IORef (Int, Int)
 replayDiskSaveRef = unsafePerformIO (newIORef (0, 0))
 
-noteReplayDiskSave :: IO ()
-noteReplayDiskSave = do
+noteReplayDiskSave :: Bool -> IO ()
+noteReplayDiskSave saveOn = do
   (hits, saved) <- atomicModifyIORef' replayDiskSaveRef $ \(h, s) ->
     let h' = h + 1
-        s' = if replayDiskSaveEnabled then s + 1 else s
+        s' = if saveOn then s + 1 else s
     in h' `seq` s' `seq` ((h', s'), (h', s'))
   when (hits == 1 || hits `mod` 500 == 0) $ do
     putStrLn $ "[REPLAY-DISKSAVE] captureHits=" ++ show hits ++ " saved=" ++ show saved
-            ++ " on=" ++ (if replayDiskSaveEnabled then "1" else "0 (OPENGIRL_REPLAY_DISK_SAVE=0, pre-F1)")
+            ++ " on=" ++ (if saveOn then "1"
+                          else if replayDiskSaveEnabled then "0 (sealed capture: a decrypted body never touches disk)"
+                          else "0 (OPENGIRL_REPLAY_DISK_SAVE=0, pre-F1)")
     hFlush stdout
 
 -- ---------------------------------------------------------------------------
@@ -2498,8 +2500,12 @@ fetchJ2CReplay tc url cls uuid = do
     Just d | BS.length d >= 16 -> do
       -- F1: keep the capture's bytes on disk exactly as the live fetch keeps an HTTP body
       -- (see 'replayDiskSaveEnabled'). Fetch-worker thread, like the live call sites.
-      when replayDiskSaveEnabled $ saveJ2CToDisk tc uuid d
-      noteReplayDiskSave
+      -- [SEAL] Envy 12-18: in a sealed capture's replay a decrypted body never touches disk, so the
+      -- F1 save is off for the whole replay (every asset body of a sealed capture is sealed).
+      sealed <- NetReplay.replayIsSealed
+      let saveOn = replayDiskSaveEnabled && not sealed
+      when saveOn $ saveJ2CToDisk tc uuid d
+      noteReplayDiskSave saveOn
       pure d
     _ -> do
       let cachePath = texDiskCachePath tc uuid

@@ -81,6 +81,7 @@ module Viewer.HudCache
   , hudCacheTick
   , hudCacheClearInjected
   , hudCachePinnedTextures
+  , hudCacheEnabled   -- [SEAL] forced + witnessed by OpenGirl.hs right after a sealed replay opens
   ) where
 
 import Viewer.LaunchManifest (maskUuidsIn)

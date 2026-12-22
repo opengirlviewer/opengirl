@@ -45,6 +45,15 @@ common mpg123-link
   if os(windows)
     extra-libraries: mpg123
     extra-lib-dirs:  libs
+-- [CAPTURE] (Envy 2026-12-13): the record set
+-- ONLY (NetworkCapture writer + NetCapPrivacy, privacy FORCED on, record-end manifest, REC badge, "OpenGirl Record
+-- Build" label, updater OFF). dev-tools implies it (CPP BG_CAPTURE is defined in both). The OpenSuite build is
+--   cabal build exe:opengirl --flags="-dev-tools +capture"   (tools/remote_build_BoxName.ps1 -Flavor capture)
+-- and must pass tools/devtools_absence_scan.ps1 -Capture. The engine stays USER flavour.
+flag capture
+  description: Capture writer only (OpenSuite record build). Implied by dev-tools. Never in a user kit.
+  default:     False
+  manual:      True
 
 library
   other-modules:   Viewer.SelfAppearanceRestore
@@ -249,6 +258,8 @@ library
                   , Viewer.GUI.CameraGuideMarker
                   , Viewer.GUI.ImportDialog
                   , Viewer.Dpapi
+                  , Viewer.CaptureSeal
+                  , Viewer.AssetUrlClass
                   , Viewer.LoginMenu
                   , Viewer.LoginProviderTiles
                   , Viewer.PreSession
@@ -335,6 +346,7 @@ library
                   , Viewer.HttpThrottle
                   , Viewer.NetworkCapture
                   , Viewer.NetworkReplay
+                  , Viewer.ReplaySealGuard
                   , Viewer.ReplayCounts
                   , Viewer.ReplayEgressPolicy
                   , Viewer.ReplayHttpClient
@@ -669,7 +681,11 @@ library
     -- Viewer.Splash decodes assets/opengirl_logo.png (same asset the TP screen
     -- uses). Already an executable dep — no new package is fetched.
     JuicyPixels >= 3.3,
-    ghc-heap
+    ghc-heap,
+    -- [SEAL] Viewer.CaptureSeal: AES-256-GCM-SIV + HMAC-SHA256 + random bytes. crypton 1.1.3 (BSD-3) and
+    -- ram 0.22.0 are already in the build plan through tls (tools/remote_build_freeze.txt): no new package.
+    crypton,
+    ram
   default-language: Haskell2010
   default-extensions: PatternSynonyms
   -- NOTE: -feager-blackholing was TRIED here as the global GHC-blackholing-AV closer but
@@ -680,7 +696,10 @@ library
   ghc-options:      -Wall -O2 -cpp
   if flag(dev-tools)
     cpp-options:    -DBG_DEV_TOOLS
-    -- [NETCAP-PRIVACY] record-time capture filter + offline scrubber: dev flavor only, beside the
+  -- [CAPTURE] the record set: dev-tools implies it (see the capture flag at the top of this file).
+  if flag(dev-tools) || flag(capture)
+    cpp-options:    -DBG_CAPTURE
+    -- [NETCAP-PRIVACY] record-time capture filter + offline scrubber: capture + dev flavors only, beside the
     -- capture writer that uses it (it carries the NRPIDX literal; tools/devtools_absence_scan.ps1).
     exposed-modules: Viewer.NetCapPrivacy
   -- [OUTBOUND] Viewer.Release.Endpoints: see the official flag at the top of this file.
@@ -822,6 +841,71 @@ executable crashbundle-selftest
     hs-source-dirs: src/release-gen
   else
     hs-source-dirs: src/release-stub
+
+-- 2026-12-13 (lane-DEVTOOLS, SEAL gate (b), Envy OK 16:3x): crypton's AES-256-GCM-SIV against two RFC 8452 Appendix C.2
+-- known-answer vectors (encrypt == result, decrypt == plaintext, flipped tag -> Nothing). crypton + ram are already in
+-- tools/remote_build_freeze.txt (crypton ==1.1.3, ram ==0.22.0, via tls), so this adds no package. NEG
+-- --neg-wrong-result flips every expected result (must FAIL). Runs < 1 s. Exit 0 = PASS.
+executable seal-gcmsiv-selftest
+  main-is:          SealGcmSivSelftest.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    bytestring,
+    crypton,
+    ram
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1
+
+-- [SEAL] 2026-12-19 (lane-SUITE, SEAL_SPEC r2): Viewer.CaptureSeal framing against an INDEPENDENT reference
+-- (pyca/cryptography 51.0.1 AESGCMSIV over the same framing): fingerprint, HTTP body, bundle file, empty body; opens;
+-- negatives (flipped byte, other reqId / status / uuid / ext / key, short, no magic); header + ctype; random round
+-- trip; DPAPI key store in a temp LOCALAPPDATA (create, reload, a corrupt key = fail closed and untouched). NEG
+-- --neg-wrong-result flips every expected KAT value (must FAIL). No network, no engine. < 1 s. Exit 0 = PASS.
+-- -threaded (DEVTOOLS re-review N1): without it the safe FFI calls of R3's 8 forkIO key creators serialize, so the
+-- create race is never really run concurrently.
+executable capture-seal-selftest
+  main-is:          CaptureSealSelftest.hs
+  hs-source-dirs:   app src
+  other-modules:    Viewer.CaptureSeal
+                    Viewer.AssetUrlClass
+                    Viewer.DevRoot
+                    Viewer.Dpapi
+  if os(windows)
+    extra-libraries: crypt32
+  build-depends:
+    base >= 4.14 && < 5,
+    bytestring,
+    crypton,
+    directory,
+    filepath,
+    ram,
+    text
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1 -threaded
+
+-- [SEAL] 2026-12-19 (lane-GUI, item 3 replay unseal, SEAL_SPEC r2 section 8): the replay side through the REAL code.
+-- Hand-built NRPCAP files through initReplayFromArgs + lookupReplayHttpResponse with this user's key in a TEMP
+-- LOCALAPPDATA (no key / own / other PC = fp / flipped byte / other reqId / other status / short / another key's body /
+-- a marker under a clear header); lookupBundleAssetIn on a temp bundle (.bgs, clear bundle, renamed uuid / ext, no key,
+-- foreign key, clear fallback, bake.j2c chain, upper-case uuid); storeBundleAsset -> lookup round trip; exact
+-- [REPLAY-SEAL] counter deltas. INVARIANT I1: no served body is ever its stored sealed bytes. NEG --neg-wrong-result
+-- serves absent bodies as stored (the replay before the unseal): must FAIL. No network, no engine. < 1 s. Exit 0 = PASS.
+executable replay-seal-selftest
+  import: mpg123-link
+  main-is:          ReplaySealSelftest.hs
+  hs-source-dirs:   app
+  -- ReplayAssets' one engine import (engine_capture_miss_note), stubbed: never called (no replay-miss path runs).
+  c-sources:        app/replay_seal_selftest_stubs.c
+  build-depends:
+    base >= 4.14 && < 5,
+    bytestring,
+    directory,
+    filepath,
+    process,
+    opengirlH
+  default-language: Haskell2010
+  ghc-options:      -Wall -threaded
 
 -- 2026-11-06 (lane-HP, Envy [52ff6f] ruling (3)): PIN_SOLE_FORCER queue writes (Viewer.QueueForce) for
 -- mcLodNeededQueue, mcShadowNeededQueue, tcEnvironmentQueue and tcRefitQueue. Per queue: the written list holds no
@@ -1473,6 +1557,9 @@ executable opengirl
   -- [DEVTOOLS] see the dev-tools flag at the top of this file.
   if flag(dev-tools)
     cpp-options:    -DBG_DEV_TOOLS
+  -- [CAPTURE] see the capture flag at the top of this file (BuildStamp's flavor line).
+  if flag(dev-tools) || flag(capture)
+    cpp-options:    -DBG_CAPTURE
 
 -- LOGQ R1 (lane-MAT 2026-10-30): engine/logq.cpp linked standalone + the Haskell half (app/Logq.hs) + the real
 -- Viewer.ReplayProcess. Gates (a)-(c) + PREREG AMENDMENT A2-A5 + Envy (e); every case has a negative control.
@@ -1600,13 +1687,15 @@ executable beta-gate-selftest
 -- with DEFAULT flags: (a) every Viewer.Release.Endpoints value is empty and releaseBuild is False; (b) the update
 -- plan (Viewer.BetaGate.updatePlan) is NoFetch for every armed x answer combination; (c) the crash upload target is
 -- KeepLocal; P1-P5 positive controls (planted URLs DO plan a fetch / an upload). --negative-control plants the
--- endpoints: exactly the six endpoint checks must fail (rc 1, NEG=FIRED). With -f official (a) fails by design.
+-- endpoints: exactly the six endpoint checks must fail (rc 1, NEG=FIRED). With -f official (cpp BG_OFFICIAL) it
+-- runs the official checks O1/O2/OB/OC instead of (a)-(c); P1-P5 + NEG unchanged.
 -- No network, no engine. Runs < 1 s. Exit 0 = PASS.
 executable outbound-gate-selftest
   main-is:          OutboundGateSelftest.hs
   hs-source-dirs:   app src
   other-modules:    OpenGirl.Env Viewer.BetaGate
                     Viewer.CrashBundle
+                    Viewer.Release
                     Viewer.Release.Endpoints
                     Viewer.UITypes
   build-depends:
@@ -1622,6 +1711,7 @@ executable outbound-gate-selftest
   ghc-options:      -Wall -O1
   if flag(official)
     hs-source-dirs: src/release-gen
+    cpp-options:    -DBG_OFFICIAL
   else
     hs-source-dirs: src/release-stub
 
@@ -2585,6 +2675,7 @@ executable netcap-privacy-selftest
                     Viewer.NetCapPrivacy
                     Viewer.NetworkCapture
                     Viewer.NetworkReplay
+                    Viewer.ReplaySealGuard
                     Viewer.ReplayCounts
                     Viewer.MaterialReplay
                     LLCommon.LLSD
@@ -2593,6 +2684,13 @@ executable netcap-privacy-selftest
                     LLMessage.ZeroCoding
                     LLMessage.Circuit
                     LLMessage.Host
+                    Viewer.AssetUrlClass
+                    Viewer.CaptureSeal
+                    Viewer.DevRoot
+                    Viewer.Dpapi
+  -- [SEAL] r2: the capture writer imports Viewer.CaptureSeal (crypton + ram, DPAPI through crypt32).
+  if os(windows)
+    extra-libraries: crypt32
   build-depends:
     base >= 4.14 && < 5,
     aeson >= 2.0,
@@ -2600,9 +2698,12 @@ executable netcap-privacy-selftest
     binary >= 0.8,
     bytestring >= 0.10,
     containers >= 0.6,
+    crypton,
     deepseq >= 1.4,
     directory >= 1.3,
+    filepath,
     pureMD5 >= 2.1,
+    ram,
     stm >= 2.5,
     text >= 1.2,
     time >= 1.9,
@@ -2613,6 +2714,96 @@ executable netcap-privacy-selftest
   default-extensions: PatternSynonyms
   ghc-options:      -Wall -O1 -cpp
   -- [DEVTOOLS] drives the real capture writer, which exists only in the dev flavor.
-  cpp-options:      -DBG_DEV_TOOLS
+  -- [CAPTURE] dev-tools implies capture (NetworkCapture #errors on BG_DEV_TOOLS without BG_CAPTURE).
+  cpp-options:      -DBG_DEV_TOOLS -DBG_CAPTURE
   if !flag(dev-tools)
     buildable: False
+
+-- 2026-12-19 (lane-SUITE, Envy GO 00:3x requirement 1, [RELEASE-FILTER]): the capture-only build's capture writer calls
+-- the Duet-77 RELEASE (deny-by-default) privacy filters. Compiled -DBG_CAPTURE ONLY, so Viewer.NetworkCapture here IS
+-- the capture-only writer (privacy forced, seal ON; the DPAPI key in a temp LOCALAPPDATA). Per class (no-layout
+-- datagram, hover text, object / group / parcel / calling-card names, an unknown LLSD string, an unknown avatar
+-- NameValue key, JSON and asset bodies, a sealed asset fetch): the release form through the REAL writer, and the SAME
+-- input through the internal filters still clear (a NEG per class, every run). NetCapSynth sessions: no secret in any
+-- output file, every bake body sealed. NEG --neg-internal: the leak search reads the internal filters' output (must
+-- FAIL). No network, no engine. Exit 0 = PASS. Built by the capture and dev flavours (its own cpp-options decide what
+-- it tests); not in tools/selftest_registry.txt because user pins cannot build it: run it as a -Targets extra.
+executable capture-release-selftest
+  main-is:          CaptureReleaseSelftest.hs
+  hs-source-dirs:   app, src
+  other-modules:    NetCapSynth
+                    Viewer.NetCapPrivacy
+                    Viewer.NetworkCapture
+                    LLCommon.LLSD
+                    LLCommon.LLSDSerialize
+                    LLCommon.UUID
+                    LLMessage.ZeroCoding
+                    LLMessage.Circuit
+                    LLMessage.Host
+                    Viewer.AssetUrlClass
+                    Viewer.CaptureSeal
+                    Viewer.DevRoot
+                    Viewer.Dpapi
+  if os(windows)
+    extra-libraries: crypt32
+  -- [12-19 pin fix] LLCommon.UUID needs uuid + pureMD5 + binary, NetworkCapture base64-bytestring (same bounds as
+  -- netcap-privacy-selftest); the a48e659c5 capture pin failed this target on the hidden packages.
+  build-depends:
+    base >= 4.14 && < 5,
+    aeson >= 2.0,
+    base64-bytestring >= 1.0,
+    binary >= 0.8,
+    bytestring >= 0.10,
+    containers >= 0.6,
+    crypton,
+    deepseq >= 1.4,
+    directory >= 1.3,
+    filepath,
+    pureMD5 >= 2.1,
+    ram,
+    text >= 1.2,
+    time >= 1.9,
+    uuid >= 1.3,
+    vector >= 0.12,
+    QuickCheck >= 2.14
+  default-language: Haskell2010
+  default-extensions: PatternSynonyms
+  ghc-options:      -Wall -O1 -cpp -threaded
+  cpp-options:      -DBG_CAPTURE
+  if !flag(capture) && !flag(dev-tools)
+    buildable: False
+
+-- 2026-12-20 (Duet item 153): the recorder's RELEASE UDP filter checked over the whole public message
+-- template (tools/recfilter_gate/data/message_template.msg): a unique value planted in every LLUUID and
+-- Variable field of all 484 messages, each run through Viewer.NetCapPrivacy.filterUdpRelease from a fresh
+-- state; every plant must be swapped or its record dropped, except the rows of
+-- tools/recfilter_gate/exceptions.tsv. POS + two mocks that must fail; exit 0 = PASS. Run from the repo
+-- root. NEG arms (mutated filter): sh tools/recfilter_gate/run_gate.sh. Not built on Windows yet.
+executable recfilter-gate-selftest
+  main-is:          RecfilterGateSelftest.hs
+  hs-source-dirs:   app, src
+  other-modules:    Viewer.NetCapPrivacy
+                    LLCommon.LLSD
+                    LLCommon.LLSDSerialize
+                    LLCommon.UUID
+                    LLMessage.ZeroCoding
+                    LLMessage.Circuit
+                    LLMessage.Host
+                    LLMessage.MessageTemplate
+                    LLMessage.MessageTemplateParser
+                    LLMessage.TemplateMessageBuilder
+  build-depends:
+    base >= 4.14 && < 5,
+    base64-bytestring >= 1.0,
+    binary >= 0.8,
+    bytestring >= 0.10,
+    containers >= 0.6,
+    deepseq >= 1.4,
+    pureMD5 >= 2.1,
+    text >= 1.2,
+    time >= 1.9,
+    uuid >= 1.3,
+    vector >= 0.12
+  default-language: Haskell2010
+  default-extensions: PatternSynonyms
+  ghc-options:      -Wall -O1

@@ -179,6 +179,10 @@ releaseStamp = $(do
 buildFlavor :: String
 #ifdef BG_DEV_TOOLS
 buildFlavor = "dev canary=BG_DEVTOOLS_BUILD"
+#elif defined(BG_CAPTURE)
+-- [CAPTURE] the OpenSuite record build (-f -dev-tools +capture): no canary literal; the absence
+-- scan's -Capture mode tells it apart by markers (writer present, every dev marker absent).
+buildFlavor = "capture"
 #else
 buildFlavor = "user"
 #endif
@@ -199,7 +203,7 @@ ignoredDevEnvLine = pure Nothing
 ignoredDevEnvLine = do
   set <- concat <$> mapM armed devOnlyEnvSuffixes
   pure (if null set then Nothing
-        else Just ("[BUILD] flavor=user ignored dev env: " ++ drop 1 (concatMap (',' :) set)))
+        else Just ("[BUILD] flavor=" ++ buildFlavor ++ " ignored dev env: " ++ drop 1 (concatMap (',' :) set)))
   where
     armed s = do
       let n = "OPENGIRL_" ++ s
@@ -214,7 +218,12 @@ devOnlyEnvSuffixes =
   , "GEOMETRY_ORACLE_DIR", "GEOMETRY_ORACLE_SCHEDULED_MARKERS", "HDR_CAPTURE"
   , "LIVE_SCRIPT", "MARKER_ANCHOR_UUIDS", "MARKER_CONTROL_UUIDS", "MARKER_EXTRACTION_ONLY"
   , "MARKER_MIN_OSCILLATING_THRESHOLD", "MARKER_OUTPUT_DIR", "MARKER_SUBSAMPLE_K"
-  , "NETCAPTURE_PATH", "OBJECT_ID_CAPTURE_DIR", "ORACLE_CHORD", "PALDUMP_IDS", "PALDUMP_OUT"
+#ifndef BG_CAPTURE
+    -- [CAPTURE] the capture build honours NETCAPTURE_PATH; the user build ignores it
+  , "NETCAPTURE_PATH"
+#endif
+    -- [CAPTURE] the privacy opt-out is a dev knob: capture builds force privacy ON, user builds have no writer
+  , "NETCAP_PRIVACY", "OBJECT_ID_CAPTURE_DIR", "ORACLE_CHORD", "PALDUMP_IDS", "PALDUMP_OUT"
     -- [DEVTOOLS] the descriptor-radius probe (Viewer.RadiusProbe, dev flavor only; TPV-FIX item 2)
   , "RADIUS_PROBE", "RADIUS_PROBE_CENSUS_SEC", "RADIUS_PROBE_PHASES", "RADIUS_PROBE_POP_MIN"
   , "RADIUS_PROBE_SEC", "RADIUS_PROBE_THROTTLE_SEC", "RADIUS_PROBE_WARMUP_SEC"

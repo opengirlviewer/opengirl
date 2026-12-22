@@ -256,6 +256,11 @@ panelSpecs =
   -- and the DJ panel's own phase label is not on screen; broadcast state opens it, not a
   -- panel toggle, so it is a transient overlay like Toast and RestartWarning.
   , transient "BroadcastBadge" Overlay (PlainWindow "##dj_live")
+  -- 2026-12-13 [CAPTURE] (lane-DEVTOOLS): the REC badge (Panels.renderRecBadge, called from
+  -- renderAllPanels every build). It shows while a network capture file is open; capture state
+  -- opens it, not a panel toggle. '####' = no background, no inputs (the engine's 4-hash rule):
+  -- it never takes a click from the world or a panel under it.
+  , transient "RecBadge" Overlay (PlainWindow "####rec_badge")
   -- 2026-12-05 [M31-CRASHCONSENT] (lane-DEVTOOLS): the crash-report consent window
   -- (Viewer.GUI.CrashConsent.consentWindow, drawn in-world while consent is unasked). It
   -- emitted its window outside PanelSpec since CRASHBUNDLE (12-03); consent state opens it,

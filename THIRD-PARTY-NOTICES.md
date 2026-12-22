@@ -897,3 +897,17 @@ update and collision plane layouts (`src/Viewer/UdpCircuit.hs`). We thank both p
   under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/legalcode).
 - The persona sheets (`suite/art/personas/`): made with ChatGPT (OpenAI), directed by Yeuph. These are
   AI-generated images. Licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/legalcode).
+
+---
+
+## Test data: the Second Life message template (Linden Research, Inc.; not shipped)
+
+`tools/recfilter_gate/data/message_template.msg` is Linden Lab's public UDP message template, copied
+unchanged from https://github.com/secondlife/viewer (`scripts/messages/message_template.msg`, commit
+6ecec6386d172cf074d7b5ee7cf7ce41a4f3f7d7); `tools/recfilter_gate/data/NOTICE.md` is its source note. It is
+used only by the recorder-filter selftest (`app/RecfilterGateSelftest.hs`) and is in no OpenGirl program.
+
+```
+message_template.msg: Copyright Linden Research, Inc.
+Licensed under the GNU Lesser General Public License, version 2.1.
+```

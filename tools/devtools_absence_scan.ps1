@@ -5,17 +5,28 @@
 #
 # WHAT: byte search (ASCII and UTF-16LE) of every .exe and .dll under <Dir> (opengirl.exe, the worker exes, sl-engine-dll.dll,
 # anything else in the kit) for marker strings that only the dev-tool code carries.
+#   CAP markers  - string literals inside the capture WRITER (cabal flag capture or dev-tools -> CPP BG_CAPTURE): the
+#                  capture-only (OpenSuite record) flavor and the dev flavor carry them, a user kit never does.
 #   DEV markers  - string literals inside the dev-only code (file suffixes, env names, log tags, the canary BG_DEVTOOLS_BUILD).
 #   GONE markers - the throwaway diagnostics that were DELETED outright (no flavor may carry them).
+#   REC markers  - the record build's own identity (Yeuph ruling 2026-12-20): the login channel OpenGirlDev, compiled ONLY under
+#                  BG_CAPTURE without BG_DEV_TOOLS (app/OpenGirl.hs [REC-CHANNEL]). The capture-only kit MUST carry it; a user
+#                  kit and a dev kit never do (both sign in as OpenGirl). So a record exe that says OpenGirl, or a user exe
+#                  that says OpenGirlDev, fails its pin. Scanned as 'penGirlDev' (GHC peels the first char; see the marker).
 #   NOT markers  - OPENGIRL_NETCAPTURE_PATH (old name BABYGIRL_NETCAPTURE_PATH) and NRPCAP: the replay READER uses both and stays in user builds on purpose.
+#                  OPENGIRL_SCOUT too: the automation-launch classifier (LaunchDisposition) reads it in every flavor, so the
+#                  Scout row uses a knob name only the dev block carries. RadiusProbe has NO row: its only dev-guarded
+#                  literal (the arm env) is a prefix of its knob / log literals, which every flavor compiles (2026-12-13).
 #
 # MODES:
-#   default     user-kit check: every DEV and GONE marker must be ABSENT. Exit 1 on any hit.
-#   -ExpectAll  dev-kit POSITIVE CONTROL: every DEV marker must be PRESENT (in some binary) and every GONE marker absent.
+#   default     user-kit check: every CAP, DEV, GONE and REC marker must be ABSENT. Exit 1 on any hit.
+#   -Capture    capture-only kit (2026-12-13): every CAP and REC marker PRESENT, every DEV and GONE marker ABSENT.
+#   -ExpectAll  dev-kit POSITIVE CONTROL: every CAP and DEV marker must be PRESENT (in some binary), every GONE and REC marker absent.
 #               Required next to every user scan: a scan that finds nothing in both kits proves nothing.
 #   -HaskellOnly  only the Haskell-side markers (use while the engine stage is not built yet; the packet must say so).
+#   -Capture and -ExpectAll together = usage error (exit 2).
 #
-# RELEASE STAMP (default mode only; TPV-FIX, Envy ruling 2026-12-07: a release kit never ships n = 0): every viewer exe
+# RELEASE STAMP (default and -Capture modes, not -ExpectAll; TPV-FIX, Envy ruling 2026-12-07: a release kit never ships n = 0): every viewer exe
 #   must carry ONE "BG_RELEASE_STAMP n=<count> git=full" literal (app/BuildStamp.hs; the 4th part of 0.5.0.<n>) with
 #   n >= 1. n=0, git=shallow / none, two different stamps, or no stamp in an exe that has the "[RELEASE] " code = REFUSE,
 #   exit 1, FAIL verdict (make_friend_kit and make_friend_setup stop on it). No stamp AND no "[RELEASE] " code = an exe
@@ -28,12 +39,13 @@
 #   are never printed, not even in an error: output names keys and counts only. Keys (the generator's schema,
 #   tools/release_endpoints_gen.ps1): update_manifest_url, crash_upload_url, crash_upload_key; an unknown key = REFUSE.
 #
-# Usage:  powershell -NoProfile -File tools/devtools_absence_scan.ps1 -Dir <kit dir> [-ExpectAll] [-HaskellOnly]
+# Usage:  powershell -NoProfile -File tools/devtools_absence_scan.ps1 -Dir <kit dir> [-Capture | -ExpectAll] [-HaskellOnly]
 #         powershell -NoProfile -File tools/devtools_absence_scan.ps1 -Source|-Official <exe or dir> -Endpoints <json>
-# Exit:   0 PASS, 1 FAIL, 2 usage (no dir / no binaries / bad endpoints file).
+# Exit:   0 PASS, 1 FAIL, 2 usage (no dir / no binaries / -Capture with -ExpectAll / bad endpoints file).
 # PURE ASCII ONLY (PS 5.1).
 param(
   [string]$Dir,
+  [switch]$Capture,
   [switch]$ExpectAll,
   [switch]$HaskellOnly,
   [string]$Source,
@@ -41,10 +53,11 @@ param(
   [string]$Endpoints
 )
 $ErrorActionPreference = 'Stop'
+if ($Capture -and $ExpectAll) { Write-Output 'USAGE: -Capture and -ExpectAll are different kits; pass one'; exit 2 }
 
 if ($Source -or $Official) {
   if ($Source -and $Official) { Write-Output 'USAGE: -Source and -Official are two runs, never one'; exit 2 }
-  if ($Dir -or $ExpectAll -or $HaskellOnly) { Write-Output 'USAGE: -Source / -Official take no -Dir / -ExpectAll / -HaskellOnly'; exit 2 }
+  if ($Dir -or $Capture -or $ExpectAll -or $HaskellOnly) { Write-Output 'USAGE: -Source / -Official take no -Dir / -Capture / -ExpectAll / -HaskellOnly'; exit 2 }
   if (-not $Endpoints) { Write-Output 'USAGE: -Endpoints <release endpoints json> is required'; exit 2 }
   if (-not (Test-Path -LiteralPath $Endpoints -PathType Leaf)) { Write-Output 'USAGE: the -Endpoints file does not exist'; exit 2 }
   $obMode = $(if ($Source) { 'source' } else { 'official' })
@@ -98,9 +111,13 @@ if (-not $Dir) { Write-Output 'USAGE: -Dir <kit dir> (or -Source / -Official <ex
 
 # Each marker: the literal, its class, which side of the tree compiles it, and where it lives (for the reader of a FAIL).
 $Markers = @(
-  @{ M = '.meshfetch.jsonl';             C = 'DEV';  S = 'hs';     W = 'NetworkCapture writer' },
-  @{ M = '.rendermaterials.jsonl';       C = 'DEV';  S = 'hs';     W = 'NetworkCapture writer' },
-  @{ M = 'NRPIDX';                       C = 'DEV';  S = 'hs';     W = 'NetworkCapture index magic' },
+  @{ M = '.meshfetch.jsonl';             C = 'CAP';  S = 'hs';     W = 'NetworkCapture writer' },
+  @{ M = '.rendermaterials.jsonl';       C = 'CAP';  S = 'hs';     W = 'NetworkCapture writer' },
+  @{ M = 'NRPIDX';                       C = 'CAP';  S = 'hs';     W = 'NetworkCapture index magic' },
+  @{ M = '[NetCap] seal: bodies_sealed='; C = 'CAP'; S = 'hs';    W = 'NetworkCapture seal writer close line (SEAL r2)' },
+  @{ M = 'OPENGIRL_SCOUT_SWEEP_MS';      C = 'DEV';  S = 'hs';     W = 'Scout knob env (Scout.hs dev block)' },
+  @{ M = 'OPENGIRL_UPDATE_TEST_SIGNER';  C = 'DEV';  S = 'hs';     W = 'BetaUpdate dev knob (test signer)' },
+  @{ M = 'OPENGIRL_UPDATE_MANIFEST_URL'; C = 'DEV';  S = 'hs';     W = 'BetaUpdate dev knob (manifest URL)' },
   @{ M = 'annotation_v1';                C = 'DEV';  S = 'hs';     W = 'AnnotationTool / AnnotationOracle schema' },
   @{ M = '[Annotate]';                   C = 'DEV';  S = 'hs';     W = 'AnnotationTool / ObjectPicking log tag' },
   @{ M = 'OPENGIRL_ANNOTATIONS_PATH';    C = 'DEV';  S = 'hs';     W = 'AnnotationTool output path env' },
@@ -129,7 +146,12 @@ $Markers = @(
   @{ M = '[TEWire]';                     C = 'GONE'; S = 'hs';     W = 'A7 deleted (TextureEntry)' },
   @{ M = 'OPENGIRL_TE_WIRE_DUMP';        C = 'GONE'; S = 'hs';     W = 'A7 deleted (TextureEntry)' },
   @{ M = '[MeshUV]';                     C = 'GONE'; S = 'hs';     W = 'A7 deleted (MeshCache)' },
-  @{ M = 'OPENGIRL_MESH_UV_DUMP';        C = 'GONE'; S = 'both';   W = 'A7 / B6 deleted (MeshCache, mesh_decode)' }
+  @{ M = 'OPENGIRL_MESH_UV_DUMP';        C = 'GONE'; S = 'both';   W = 'A7 / B6 deleted (MeshCache, mesh_decode)' },
+  # REC marker is 'penGirlDev', NOT 'OpenGirlDev': GHC -O2 peels the first Char off a string literal stored in a strict
+  # String field (LoginCreds.lcChannel is !String), so the exe holds 'O' : "penGirlDev" and never the whole word (the
+  # login URL beside it is stored as "ttps://login.agni..." the same way). Witness: capture pin 624f16f3 (12-20) has
+  # "penGirlDev" and zero "OpenGirlDev". 'penGirlDev' matches both the peeled and the unpeeled form.
+  @{ M = 'penGirlDev';                   C = 'REC';  S = 'hs';     W = 'record-build login channel OpenGirlDev, first char peeled by GHC (OpenGirl.hs [REC-CHANNEL], capture flavor only)' }
 )
 if ($HaskellOnly) { $Markers = @($Markers | Where-Object { $_.S -ne 'engine' }) }
 
@@ -177,7 +199,7 @@ foreach ($b in $bins) {
   $text = $null
 }
 
-$mode = $(if ($ExpectAll) { 'DEV positive control (-ExpectAll)' } else { 'USER kit absence' }) + $(if ($HaskellOnly) { ', Haskell markers only' } else { '' })
+$mode = $(if ($ExpectAll) { 'DEV positive control (-ExpectAll)' } elseif ($Capture) { 'CAPTURE kit (-Capture)' } else { 'USER kit absence' }) + $(if ($HaskellOnly) { ', Haskell markers only' } else { '' })
 Write-Output ('[DEVTOOLS-SCAN] dir=' + $Dir + ' mode=' + $mode + ' binaries=' + $bins.Count + ' markers=' + $Markers.Count)
 $binLines | ForEach-Object { Write-Output $_ }
 Write-Output ''
@@ -185,7 +207,8 @@ Write-Output ('  {0,-32} {1,-5} {2,-6} {3,-5} {4}' -f 'marker', 'class', 'side',
 $fail = 0
 foreach ($mk in $Markers) {
   $h = $hits[$mk.M]
-  $ok = if ($mk.C -eq 'GONE') { $h.Count -eq 0 } elseif ($ExpectAll) { $h.Count -gt 0 } else { $h.Count -eq 0 }
+  # GONE: absent everywhere. REC: present in -Capture only. -ExpectAll: CAP + DEV present. -Capture: CAP present, DEV absent. User: CAP + DEV absent.
+  $ok = if ($mk.C -eq 'GONE') { $h.Count -eq 0 } elseif ($mk.C -eq 'REC') { if ($Capture) { $h.Count -gt 0 } else { $h.Count -eq 0 } } elseif ($ExpectAll) { $h.Count -gt 0 } elseif ($Capture -and $mk.C -eq 'CAP') { $h.Count -gt 0 } else { $h.Count -eq 0 }
   if (-not $ok) { $fail++ }
   Write-Output ('  {0,-32} {1,-5} {2,-6} {3,-5} {4}' -f $mk.M, $mk.C, $mk.S, $(if ($ok) { 'ok' } else { 'FAIL' }), $(if ($h.Count) { ($h | Select-Object -Unique) -join ' ' } else { '-' }) + $(if (-not $ok) { '   <- ' + $mk.W } else { '' }))
 }

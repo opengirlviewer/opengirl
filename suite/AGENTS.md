@@ -93,9 +93,25 @@ connect, and how, is on Anthropic's page below.
 
 ## Record and Replay: what a recording keeps
 
-- **Recordings are sealed to you.** The capture build encrypts the asset bodies in a recording (AES-GCM) with a key
-  that Windows protects for the Windows user who recorded it (DPAPI). The recording replays on that machine, for that
-  user; copied anywhere else it cannot be opened. The privacy filter (chat, IMs, names) runs on top of that.
+- **Asset files in a recording are sealed to you.** The OpenSuite record build encrypts each downloaded texture, mesh,
+  animation, baked avatar texture, sound, material, landmark, clothing item, body part, gesture and environment setting
+  before writing it (AES-256-GCM-SIV), and every file in the `.assets` folder, with a key that Windows protects for the
+  Windows user who recorded it (DPAPI, kept in `%LOCALAPPDATA%\OpenGirl\capture_seal.key`, or `%LOCALAPPDATA%\Babygirl\`
+  on an install from before the rename). On that machine, for that user, the recording replays complete. The rest of
+  the recording (what happened, where, which objects and asset IDs, and the session's access links) is not encrypted:
+  share a capture only after that session has logged out.
+- **Only the record build seals.** A recording made with the development build is not sealed at all, so the Suite's
+  Record command refuses any OpenGirl that is not the record build.
+- **On another PC, or as another Windows user, it plays without its textures and meshes.** The session itself
+  (movement, objects, the sequence of events) still replays, but every sealed asset counts as missing; the replay's
+  last line says how many. Fetching those assets again from the grid is a later feature, not in this release.
+- **What it protects, and what it does not:** copying a recording to another computer does not hand over the asset
+  files; it does list their IDs, and most can be downloaded from Second Life by ID. Anyone, or any program, running as
+  your Windows user, and administrators of this PC, can open the sealed files. It protects the asset files at rest; it
+  is not DRM, and it does not detect tampering. The privacy filter (chat, IMs, names) runs on top of it.
+- **In the OpenSuite record build, no key means no recording.** If Windows cannot open or create the key, OpenGirl
+  records nothing at all (the badge reads "Recording unavailable (key store)"); it never records assets in the clear
+  instead.
 - **On Linux under Wine, recording is off.** Wine only imitates Windows' per-user protection, so a recording could not
   be sealed there. The Record button reads "Recording isn't supported on Linux yet", and any command that would record
   says the same. The development build still runs on Linux.

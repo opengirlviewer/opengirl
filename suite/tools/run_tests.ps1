@@ -1,8 +1,10 @@
 # tools/run_tests.ps1 - "Run tests" (OpenSuite menu; the MCP tool suite_run_tests). PURE ASCII.
 #
 # MODE (auto):
-#   SOURCE    the checkout (opengirl\, or the clone this Suite sits in; .suite\gates.json names it) and GHC 9.12.2 +
-#             cabal are on PATH: <checkout>\tools\qc_local.ps1, the
+#   SOURCE    the checkout (opengirl\, or the clone this Suite sits in; .suite\gates.json names it) has its engine
+#             built (the three files qc_local needs: sl-engine-dll.dll, openjp2.dll and
+#             engine\build-oa1-channel\libsl-engine-dll.dll.a) and GHC 9.12.2 + cabal are on PATH:
+#             <checkout>\tools\qc_local.ps1, the
 #             full gate (builds the suites, runs properties + the m31 gate, compiles every other suite; the first run
 #             builds everything and is long).
 #   PREBUILT  otherwise, when qc\properties.exe exists (the installed Suite): qc\qc_local.ps1 -PrebuiltDir qc, the
@@ -32,16 +34,25 @@ function Test-Toolchain {
   try { return (([string](& $ghc.Source --numeric-version)).Trim() -eq '9.12.2') } catch { return $false }
 }
 
+# The engine build qc_local's source mode needs (its preconditions; without them it stops with exit 3). A toolchain
+# on PATH with no engine build is the prebuilt case, not the source case.
+function Test-EngineBuild {
+  foreach ($f in @('sl-engine-dll.dll', 'openjp2.dll', 'engine\build-oa1-channel\libsl-engine-dll.dll.a')) {
+    if (-not (Test-Path -LiteralPath (Join-Path $work $f) -PathType Leaf)) { return $false }
+  }
+  return $true
+}
+
 # $Mode is a ValidateSet parameter: it cannot hold '' (assigning it is a terminating error). The choice is $pick.
 $pick = $Mode
 if ($pick -eq 'auto') {
   $pick = ''
-  if ((Test-Path -LiteralPath $srcQc) -and (Test-Toolchain)) { $pick = 'source' }
+  if ((Test-Path -LiteralPath $srcQc) -and (Test-EngineBuild) -and (Test-Toolchain)) { $pick = 'source' }
   elseif (Test-Path -LiteralPath (Join-Path $preDir 'properties.exe') -PathType Leaf) { $pick = 'prebuilt' }
 }
 $rc = 3
 if (-not $pick) {
-  Write-Output '[run-tests] Nothing to run: no OpenGirl checkout with its toolchain, and no prebuilt tests in qc\. See AGENTS.md.'
+  Write-Output '[run-tests] Nothing to run: no OpenGirl checkout with its engine built and its toolchain, and no prebuilt tests in qc\. See AGENTS.md.'
 } else {
   $script = $(if ($pick -eq 'source') { $srcQc } else { $preQc })
   if (-not (Test-Path -LiteralPath $script -PathType Leaf)) {

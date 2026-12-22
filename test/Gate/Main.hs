@@ -7101,7 +7101,9 @@ panelSuite root = do
   -- llMapDestination offer, ScriptTeleportRequest Low 195).
   -- 2026-12-18 [LIB]: manifest 90 = + InventoryLibraryContext (`transient` Overlay "Library item", the
   -- Library item menu of Library v1).
-  gateAssert ("manifest union count (actual " ++ show (length PanelSpec.panelSpecs) ++ ", expected 90)") (length PanelSpec.panelSpecs == 90)
+  -- 2026-12-14 [CAPTURE]: manifest 91 = + RecBadge (`transient` Overlay "####rec_badge", the REC
+  -- badge shown while a network capture is written). A transient adds no state key.
+  gateAssert ("manifest union count (actual " ++ show (length PanelSpec.panelSpecs) ++ ", expected 91)") (length PanelSpec.panelSpecs == 91)
   gateAssert "manifest default/state-key drift"
     (Map.keysSet PanelSpec.defaultPanelState == Set.fromList PanelSpec.panelStateNames)
   gateAssert ("original 43 plus later toggles inventory drift -- missing="

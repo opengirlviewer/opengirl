@@ -65,6 +65,18 @@ module Viewer.NetworkReplay
     -- * HTTP response cache
   , lookupReplayHttpResponse
   , lookupReplayMaterialResponse
+    -- * [SEAL] replay unseal (SEAL_SPEC r2 section 8)
+  , ReplaySeal(..)
+  , clearReplaySeal
+  , replaySealOf
+  , openCannedBody
+  , sealedBodyOffHeap
+  , getReplaySeal
+  , replayIsSealed
+  , noteSealOutcome
+  , replaySealCounts
+  , replaySealSummary
+  , otherPcSentence
   , replayCapturedUrlStatuses
     -- * Baked-avatar-texture (appearance service) base URL
   , bakeBaseOfUrl
@@ -78,7 +90,7 @@ module Viewer.NetworkReplay
 import Viewer.LaunchManifest (maskAvatarId)
 import Control.Concurrent.MVar
 import Control.Concurrent.STM
-import Control.Exception (SomeException, try)
+import Control.Exception (SomeException, try, evaluate)
 import Control.Monad (when, unless)
 import Data.Char (isHexDigit)
 import Data.IORef
@@ -97,9 +109,12 @@ import System.IO
 import System.Environment (lookupEnv)
 import System.IO.Unsafe (unsafePerformIO)
 import Foreign.Marshal.Alloc (mallocBytes, finalizerFree)
-import Foreign.Ptr (Ptr)
+import Foreign.Ptr (Ptr, castPtr)
+import Foreign.Marshal.Utils (copyBytes)
 import qualified Data.ByteString.Internal as BSI
+import qualified Data.ByteString.Unsafe as BSU
 import Foreign.ForeignPtr (newForeignPtr)
+import LLCommon.OffHeapGauge (trackOffHeapSite, OffHeapSite(..))
 
 import Data.Bits (testBit, (.&.))
 import qualified LLCommon.LLSD as LLSD
@@ -108,6 +123,8 @@ import LLMessage.Circuit (pattern LL_ACK_FLAG, pattern LL_PACKET_ID_SIZE)
 import LLMessage.ZeroCoding (zeroCodeDecode)
 import Viewer.ReplayCounts (RecKind (..), PosCounts (..), zeroCounts, advanceCounts, prefixCounts)
 import qualified Viewer.MaterialReplay as MR
+import qualified Viewer.CaptureSeal as CS
+import qualified Viewer.ReplaySealGuard as RSG
 
 -- ============================================================
 -- Format constants (mirror NetworkCapture v1)
@@ -203,7 +220,32 @@ data ReplayState = ReplayState
   , replEqgQueue        :: !(TQueue (String, LLSD.LLSD))
   , replSessionInfo     :: !ReplayedSessionInfo
   , replRunStartNsRef   :: !(IORef (Maybe Word64))
+  , replSeal            :: !ReplaySeal                 -- [SEAL] header flags + the key, built once at load
   }
+
+-- | [SEAL] What the capture header says (byte 25) and the key this replay opens with.
+-- Built ONCE in 'loadCapture': DPAPI runs there, never at serve time. Fully forced before the
+-- 'ReplayState' is published (strict fields), so serve threads only read evaluated values.
+-- 'Left' 'CS.SealNoKey' / 'CS.SealFp' = this Windows user has no key / another key: every
+-- sealed body of this replay is ABSENT.
+data ReplaySeal = ReplaySeal
+  { rsealBodies :: !Bool                              -- ^ header byte 25 bit0: asset bodies sealed
+  , rsealBundle :: !Bool                              -- ^ header byte 25 bit1: vacuum bundle sealed
+  , rsealKey    :: !(Either CS.SealErr CS.SealKey)
+  }
+
+-- | A clear capture: nothing sealed, no key ever loaded.
+clearReplaySeal :: ReplaySeal
+clearReplaySeal = ReplaySeal False False (Left CS.SealNoKey)
+
+-- | Pure: the seal state for header flags + header fingerprint + this user's key. A key whose
+-- fingerprint differs from the header's is 'CS.SealFp' (another PC / Windows account); the AEAD
+-- tag would also refuse it, this only names the reason for the counter.
+{-# INLINE replaySealOf #-}
+replaySealOf :: Bool -> Bool -> BS.ByteString -> Either CS.SealErr CS.SealKey -> ReplaySeal
+replaySealOf bodies bundle capFp ek = ReplaySeal bodies bundle $ case ek of
+  Right k | CS.sealKeyFingerprint k /= capFp -> Left CS.SealFp
+  _                                          -> ek
 
 {-# NOINLINE replaySingleton #-}
 replaySingleton :: MVar (Maybe ReplayState)
@@ -380,6 +422,7 @@ loadCapture s = do
       _circFlg  = readWord32LE bytes 20
   unless (ver == formatVersion) $
     ioError (userError $ "unsupported version " ++ show ver)
+  seal <- loadReplaySeal bytes
   -- Walk records starting at offset 32
   recs <- walkRecords bytes 32
   let recVec   = V.fromList (reverse recs)
@@ -395,7 +438,9 @@ loadCapture s = do
   materialConsumed <- newIORef Map.empty
   let exactResult=MR.buildExactIndex
         [(rid,method,url,body)|RrHttpReq _ _ rid method url body<-V.toList recVec]
-        [(rid,st,ct,body)|RrHttpResp _ _ rid st ct body<-V.toList recVec]
+        -- [SEAL] a sealed body is never a material reply: kept out of the exact index, so this
+        -- path can never hand out ciphertext either.
+        [(rid,st,ct,body)|RrHttpResp _ _ rid st ct body<-V.toList recVec, not (CS.isSealedCtype ct)]
   exact <- case exactResult of
     Right index -> pure index
     Left why -> putStrLn ("[MAT-REPLAY] exact index refused: "++why) >> pure Map.empty
@@ -417,7 +462,83 @@ loadCapture s = do
     , replEqgQueue        = eqgQ
     , replSessionInfo     = sessInfo
     , replRunStartNsRef   = runStart
+    , replSeal            = seal
     }
+
+-- | [SEAL] Header bytes 25-29 -> the seal state. A clear capture never touches the key store.
+-- A sealed one loads this user's key ONCE ('CS.cachedSealKey' False: replay never creates a
+-- key) and prints one line, with the plain other-PC sentence when the key is missing / foreign.
+--
+-- Any flag set (r3, lane-GUI 2026-12-19, Envy 23:5x + DEVTOOLS L1 / L3):
+--   * L1: bits 2-7 are a layout this build does not know: everything counts as sealed and the key
+--     reads as 'CS.SealShort' (nothing opens, counted as tag), named on the load line.
+--   * L3: 'CS.markLoadedBundleSealed' (bit0 OR bit1: a bodies-only capture's dev vacuum would
+--     otherwise store the opened HTTP bodies clear into the new bundle).
+--   * (1) the engine's disk caches that store opened data are switched OFF in the C runtime's
+--     environment, and read back through the C runtime's getenv; any mismatch REFUSES the replay
+--     (the caller exits: a sealed replay never runs with those caches on).
+--   * (1b) the viewer's HUD cache (OPENGIRL_HUDCACHE=0) is switched OFF in the PROCESS environment
+--     (GHC setEnv, the block Viewer.HudCache reads with lookupEnv) and read back the same way; any
+--     mismatch REFUSES the replay (Envy 12-19 01:3x, DEVTOOLS G5 POS on e8969965: 2 hudcache .bin
+--     written during a sealed replay). OpenGirl.hs then forces HudCache.hudCacheEnabled (witness).
+--   * (2) the disk guard is armed: files new under cache\\ + hudcache\\ are deleted at the end.
+-- PIN class: FREE (replay open, before the frame loop; the result is forced here).
+loadReplaySeal :: BS.ByteString -> IO ReplaySeal
+loadReplaySeal bytes = case CS.sealHeader bytes of
+  Just (bodies0, bundle0, capFp) | flags /= 0 -> do
+    let unknown = flags .&. 0xFC
+        bodies = bodies0 || unknown /= 0
+        bundle = bundle0 || unknown /= 0
+    ek <- if unknown /= 0 then pure (Left CS.SealShort) else CS.cachedSealKey False
+    rs <- evaluate (replaySealOf bodies bundle capFp ek)
+    putStrLn $ "[REPLAY-SEAL] capture sealed: bodies=" ++ b01 bodies ++ " bundle=" ++ b01 bundle
+            ++ " key=" ++ (if unknown /= 0 then "refused" else either sealErrWord (const "ok") (rsealKey rs))
+            ++ (if unknown /= 0
+                  then "  <-- header flags 0x" ++ hex2 flags ++ ": bits 2-7 are a layout this build"
+                       ++ " cannot open; nothing sealed is served"
+                  else either (const ("  <-- " ++ otherPcSentence)) (const "") (rsealKey rs))
+    CS.markLoadedBundleSealed
+    backs <- RSG.applySealCacheOffEnv (RSG.sealCacheOffEnv True)
+    let bad = RSG.sealReadBackBad backs     -- the refuse decision; selftest R0 / R1 drive it
+    unless (null bad) $ do
+      putStrLn $ "[REPLAY-SEAL] REFUSED: the engine disk caches could not be switched off for this sealed"
+              ++ " replay (C runtime read-back: " ++ unwords bad ++ "); it does not run with them on"
+      hFlush stdout
+      ioError (userError "sealed replay refused: engine disk caches not off (see [REPLAY-SEAL] REFUSED)")
+    putStrLn $ "[REPLAY-SEAL] engine disk caches off for this replay: "
+            ++ unwords [k ++ "=" ++ v | (k, v, _) <- backs] ++ " (C runtime read-back ok)"
+    pbacks <- RSG.applySealProcOffEnv (RSG.sealProcOffEnv True)
+    let badP = RSG.sealReadBackBad pbacks   -- the refuse decision; selftest R0 / R1 drive it
+    unless (null badP) $ do
+      putStrLn $ "[REPLAY-SEAL] REFUSED: the viewer disk caches could not be switched off for this sealed"
+              ++ " replay (process env read-back: " ++ unwords badP ++ "); it does not run with them on"
+      hFlush stdout
+      ioError (userError "sealed replay refused: viewer disk caches not off (see [REPLAY-SEAL] REFUSED)")
+    putStrLn $ "[REPLAY-SEAL] viewer disk caches off for this replay: "
+            ++ unwords [k ++ "=" ++ v | (k, v, _) <- pbacks] ++ " (process env read-back ok)"
+    guardLine <- RSG.replaySealDiskBegin
+    putStrLn guardLine
+    hFlush stdout
+    pure rs
+  _ -> pure clearReplaySeal
+  where
+    flags = if BS.length bytes > 25 then BS.index bytes 25 else 0
+    b01 b = if b then "1" else "0"
+    hex2 w = [hexC (w `div` 16), hexC (w `mod` 16)]
+    hexC n = "0123456789abcdef" !! fromIntegral n
+
+sealErrWord :: CS.SealErr -> String
+sealErrWord e = case e of
+  CS.SealNoKey -> "nokey"
+  CS.SealFp    -> "fp"
+  CS.SealTag   -> "tag"
+  CS.SealShort -> "short"
+
+-- | The plain sentence Envy's condition (1) requires on the replay's own output (12-18).
+otherPcSentence :: String
+otherPcSentence =
+  "this recording was made on another PC or Windows account: its textures and meshes are sealed"
+  ++ " to that account, so it plays WITHOUT them. Expected, not a bug."
 
 readFileBS :: FilePath -> IO BS.ByteString
 readFileBS path = withBinaryFile path ReadMode $ \h -> do
@@ -1370,9 +1491,92 @@ lookupReplayHttpResponse url = do
                  in if i >= nEntries
                       then (consumed, i)                          -- past end: don't bump
                       else (Map.insert url (i + 1) consumed, i)
+        -- [SEAL] the ONE place a canned body leaves the capture, and the only one holding the
+        -- reqId the AAD needs: a sealed body comes out opened (marker stripped) or not at all.
         case drop idx entries of
-          ((_rid, status, ctype, body) : _) -> pure (Just (status, ctype, body))
-          []                                -> pure Nothing
+          ((rid, status, ctype, body) : _) -> case openCannedBody (replSeal s) rid status ctype body of
+            Nothing -> pure (Just (status, ctype, body))
+            Just (Right (!ct', !pt)) -> do
+              pt' <- sealedBodyOffHeap SiteHttpBody pt
+              noteSealOutcome (Right ())
+              pure (Just (status, ct', pt'))
+            Just (Left e) -> noteSealOutcome (Left e) >> pure Nothing
+          [] -> pure Nothing
+
+-- | [SEAL] One canned response through the seal (pure; the selftest's seam).
+--   * 'Nothing': no @x-bg-sealed=1@ marker, a clear body: serve it exactly as stored.
+--   * @Just (Right (ctype, plaintext))@: opened with the record's reqId + status, marker stripped.
+--   * @Just (Left e)@: ABSENT. Ciphertext is never returned. A marker in a capture whose header
+--     does not say "bodies sealed" is malformed ('CS.SealShort').
+-- PIN class: FREE (strict bytes in and out; forcing the 'Either' runs the AEAD).
+{-# INLINE openCannedBody #-}
+openCannedBody :: ReplaySeal -> Word32 -> Word16 -> BS.ByteString -> BS.ByteString
+               -> Maybe (Either CS.SealErr (BS.ByteString, BS.ByteString))
+openCannedBody rs rid status ctype body
+  | not (CS.isSealedCtype ctype) = Nothing
+  | not (rsealBodies rs)         = Just (Left CS.SealShort)
+  | otherwise = Just $ case rsealKey rs of
+      Left e  -> Left e
+      Right k -> fmap (\pt -> (CS.stripSealedCtype ctype, pt)) (CS.openHttpBody k rid status body)
+
+-- | [SEAL] An opened body comes out of crypton pinned on the GHC heap, while every clear canned
+-- body is a slice of the off-heap capture buffer and every bundle read is off-heap too. Copy the
+-- plaintext into C malloc, charged to the gauge, so a sealed replay keeps the same heap profile
+-- as a clear one. PIN class: FREE (serve threads; one malloc + memcpy).
+sealedBodyOffHeap :: OffHeapSite -> BS.ByteString -> IO BS.ByteString
+sealedBodyOffHeap site b
+  | BS.null b = pure BS.empty
+  | otherwise = do
+      let n = BS.length b
+      buf <- mallocBytes n :: IO (Ptr Word8)
+      BSU.unsafeUseAsCString b $ \src -> copyBytes buf (castPtr src) n
+      fp <- trackOffHeapSite site n n buf
+      pure $! BSI.fromForeignPtr fp 0 n
+
+-- | [SEAL] Counters, per SERVE ATTEMPT (a uuid asked twice counts twice), so the proof bars are
+-- identities: POS opened == sealed, NEG absent == sealed. absent = nokey + fp + tag; a malformed
+-- body ('CS.SealShort') counts as tag.
+data SealCounts = SealCounts !Int !Int !Int !Int !Int   -- sealed opened nokey fp tag
+
+{-# NOINLINE sealCountsRef #-}
+sealCountsRef :: IORef SealCounts
+sealCountsRef = unsafePerformIO (newIORef (SealCounts 0 0 0 0 0))
+
+-- | Count one sealed body: 'Right' = opened, 'Left' = absent for that reason.
+noteSealOutcome :: Either CS.SealErr () -> IO ()
+noteSealOutcome r = atomicModifyIORef' sealCountsRef $ \(SealCounts s o n f t) ->
+  let c' = case r of
+        Right ()          -> SealCounts (s + 1) (o + 1) n f t
+        Left CS.SealNoKey -> SealCounts (s + 1) o (n + 1) f t
+        Left CS.SealFp    -> SealCounts (s + 1) o n (f + 1) t
+        Left _            -> SealCounts (s + 1) o n f (t + 1)
+  in (c', ())
+
+-- | (sealed, opened, nokey, fp, tag).
+replaySealCounts :: IO (Int, Int, Int, Int, Int)
+replaySealCounts = do
+  SealCounts s o n f t <- readIORef sealCountsRef
+  pure (s, o, n, f, t)
+
+-- | The end-of-run line, and whether the other-PC case happened (nokey + fp > 0). A clear
+-- capture prints @sealed=0@. The other-PC sentence rides the line itself (Envy condition 1).
+replaySealSummary :: IO (String, Bool)
+replaySealSummary = do
+  (s, o, n, f, t) <- replaySealCounts
+  let otherPc = n + f > 0
+  pure ( "[REPLAY-SEAL] sealed=" ++ show s ++ " opened=" ++ show o ++ " absent=" ++ show (n + f + t)
+           ++ " (nokey=" ++ show n ++ " fp=" ++ show f ++ " tag=" ++ show t ++ ")"
+           ++ (if otherPc then "  <-- " ++ otherPcSentence else "")
+       , otherPc )
+
+-- | This replay's seal state ('clearReplaySeal' when no replay is loaded).
+getReplaySeal :: IO ReplaySeal
+getReplaySeal = withReplayState clearReplaySeal (pure . replSeal)
+
+-- | True when the capture header marks bodies or bundle sealed. Gates every replay disk write
+-- of a served body (Envy 12-18: a decrypted body never touches disk during a replay).
+replayIsSealed :: IO Bool
+replayIsSealed = (\r -> rsealBodies r || rsealBundle r) <$> getReplaySeal
 
 -- No fallback to the generic URL/FIFO path. Missing old request bodies are
 -- explicit misses, including a headerless candidate against a headered capture.

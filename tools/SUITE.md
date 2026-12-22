@@ -56,6 +56,8 @@ build B with the same `-FrameTarget`; compare the two screenshots (run the viewe
 windowed for those: a fullscreen replay can save a black image, see the replay_bench
 page); run the slow-frame tools on the two perf CSVs to see which phase moved.
 
+The OpenSuite record build identifies itself to Second Life as OpenGirlDev.
+
 ## The tools
 
 **Capture readers** (`.nrpcap`; Python 3 standard library, any OS)
@@ -91,8 +93,9 @@ A `.nrpcap` records the session's traffic. A privacy filter is on by default: ch
 instant-message text are emptied, and names and avatar ids become stand-ins
 (`OPENGIRL_NETCAP_PRIVACY=0` turns it off; the recorder prints which one it used). The
 filter does not look at free text elsewhere (object names, hover text, notecards, group
-and inventory names), and a capture still holds region and parcel data and server
-addresses. A `.rdc` holds full textures from the frame. **Do not share a capture you
+and inventory names), and a capture still holds region and parcel data, server
+addresses, and the session's access links: share a capture only after that session has
+logged out. A `.rdc` holds full textures from the frame. **Do not share a capture you
 did not make, and do not share yours without checking it first.** The readers here do
 not print chat; an unfiltered file contains it.
 

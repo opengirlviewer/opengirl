@@ -66,11 +66,13 @@ module Viewer.BetaGate
     -- * Clicks
   , BetaAction (..)
   , betaActionsFor
+  , openLinkLogLine
   , idLineLink
   , idLineDismiss
   , idGateInstall
   , idGatePage
   , idGateQuit
+  , idGateUrlText
   , betaIdMin
   , betaIdMax
     -- * The state file, downloads and the install at the next start
@@ -110,6 +112,7 @@ import Data.Word (Word32)
 import GHC.Generics (Generic)
 import Text.Read (readMaybe)
 
+import Viewer.Release (releaseStage)
 import Viewer.UITypes (UICmd (..), UIEvent (..))
 
 -- ---------------------------------------------------------------------------------------------------------------
@@ -500,12 +503,13 @@ betaLineWindowTitle = "##hs_betaline"
 betaGateWindowTitle = "##hs_betagate"
 
 -- | Widget ids: 62000-62019, a band no other surface uses (login menu 60000-60999, import window 61000-61999).
-idLineLink, idLineDismiss, idGateInstall, idGatePage, idGateQuit, betaIdMin, betaIdMax :: Word32
+idLineLink, idLineDismiss, idGateInstall, idGatePage, idGateQuit, idGateUrlText, betaIdMin, betaIdMax :: Word32
 idLineLink = 62000
 idLineDismiss = 62001
 idGateInstall = 62010
 idGatePage = 62011
 idGateQuit = 62012
+idGateUrlText = 62013   -- the download page as read-only, copyable text (no click meaning)
 betaIdMin = 62000
 betaIdMax = 62019
 
@@ -519,7 +523,7 @@ betaMenuCommands vw vh mv = case surfaceFor mv of
     , BeginWindow "##hs_betaline"
     ] ++ lineBody kind ++
     [ SameLine
-    , TextButton idLineDismiss "Dismiss" 0.6 0.6 0.6
+    , Button idLineDismiss "Dismiss"
     , EndWindow ]
   SurfaceUpdateOnly reason ->
     [ FitWindowCentredAt (vw / 2) (vh / 2) vw vh
@@ -528,26 +532,29 @@ betaMenuCommands vw vh mv = case surfaceFor mv of
     , UIText (heading reason)
     , ColorText (detail reason) 0.75 0.75 0.75
     , Separator
-    ] ++ progressPart ++ buttons ++ [ EndWindow ]
+    ] ++ progressPart ++ buttons ++ pageAsText ++ [ EndWindow ]
   where
-    link label = TextButton idLineLink label 0.55 0.75 1.0
+    -- 2026-12-20: real buttons, not text links (a text link did not read as clickable).
+    link label = Button idLineLink label
     lineBody kind = case kind of
       LineNotice d ready ->
-        [ ColorText ("This beta expires on " <> renderDate d <> "." <> stagedTail ready) 0.9 0.85 0.6 ]
+        [ ColorText ("This " <> stage <> " expires on " <> renderDate d <> "." <> stagedTail ready) 0.9 0.85 0.6 ]
         ++ [ c | not ready, c <- [SameLine, link "Update here"] ]
       LineGrace d lastDay ready ->
-        [ ColorText ("This beta expired on " <> renderDate d <> " and stops after " <> renderDate lastDay <> "."
+        [ ColorText ("This " <> stage <> " expired on " <> renderDate d <> " and stops after " <> renderDate lastDay <> "."
                       <> stagedTail ready) 1.0 0.7 0.45 ]
         ++ [ c | not ready, c <- [SameLine, link "Update here"] ]
       LineUpdated v notes nurl ->
         [ ColorText ("Updated to " <> renderVersion v <> (if T.null notes then "." else ": " <> notes)) 0.7 0.9 0.7 ]
         ++ [ c | Just _ <- [nurl], c <- [SameLine, link "What changed"] ]
       LineNewBeta v ->
-        [ ColorText ("A new beta is available: " <> renderVersion v <> ".") 0.8 0.85 0.95, SameLine, link "Get it" ]
+        [ ColorText ("A new " <> stage <> " is available: " <> renderVersion v <> ".") 0.8 0.85 0.95, SameLine, link "Get it" ]
+    -- The stage word comes from ONE place (Viewer.Release.releaseStage): a beta build flips that value, not this text.
+    stage = releaseStage
     stagedTail ready = if ready then " The update installs next time you start OpenGirl." else ""
-    heading (PastGrace _) = "This beta has ended."
+    heading (PastGrace _) = "This " <> stage <> " has ended."
     heading (BelowOldestAllowed _) = "This version of OpenGirl needs an update."
-    detail (PastGrace lastDay) = "It stopped after " <> renderDate lastDay <> ". Install the new beta to keep using OpenGirl."
+    detail (PastGrace lastDay) = "It stopped after " <> renderDate lastDay <> ". Install the new " <> stage <> " to keep using OpenGirl."
     detail (BelowOldestAllowed v) = "Version " <> renderVersion v <> " or newer is required. Install the update to keep using OpenGirl."
     staged = case mvProgress mv of
       ProgressStaged _ -> mvAutoUpdate mv
@@ -562,6 +569,15 @@ betaMenuCommands vw vh mv = case surfaceFor mv of
     buttons =
       [ c | staged, c <- [Button idGateInstall "Install update now", SameLine] ]
       ++ [ Button idGatePage "Open the download page", SameLine, Button idGateQuit "Quit" ]
+    -- 2026-12-20: the page's address as text under the buttons, so a browser that never opens strands nobody.
+    -- Read-only and copyable (Ctrl+C) when it fits the engine's 127-byte copy box; a longer address is shown
+    -- whole as plain text instead of cut short in the box.
+    page = mvPage mv
+    pageAsText =
+      [ ColorText "If the button does not open your browser, copy this address into it:" 0.75 0.75 0.75
+      , if BS.length (TE.encodeUtf8 page) <= 127
+          then SelectableText idGateUrlText page 0 30
+          else ColorText page 0.55 0.75 1.0 ]
 {-# INLINE betaMenuCommands #-}
 
 -- ---------------------------------------------------------------------------------------------------------------
@@ -600,6 +616,19 @@ betaActionsFor mv = mapMaybe act
       _ -> Nothing
     act _ = Nothing
 {-# INLINE betaActionsFor #-}
+
+-- | One 'ActOpenUrl': open it with the given launcher and return the line to log, which says "opened" ONLY when
+-- the launcher reported success. The launcher is a parameter so the selftest can hand in one that fails
+-- (2026-12-20: the caller logged "opened <url>" after a launch that started nothing, so the log hid the bug).
+openLinkLogLine :: Monad m => (String -> m (Either String ())) -> Text -> m String
+openLinkLogLine launch u
+  | not (isAllowedUrl HttpsOnly u) = pure "link not opened: not https"
+  | otherwise = do
+      r <- launch (T.unpack u)
+      pure $ case r of
+        Right () -> "opened " ++ T.unpack u
+        Left why -> "link not opened: " ++ why ++ " (" ++ T.unpack u ++ ")"
+{-# INLINE openLinkLogLine #-}
 
 -- ---------------------------------------------------------------------------------------------------------------
 -- State file, downloads, install at the next start

@@ -55,12 +55,12 @@ module Viewer.AssetVacuum
   , runAssetVacuum
   ) where
 
--- [DEVTOOLS] The vacuum (manifest + bulk fetch + store) exists only in the dev flavor
--- (cabal -f +dev-tools -> BG_DEV_TOOLS). The user flavor keeps the same exports: both
+-- [DEVTOOLS] The vacuum (manifest + bulk fetch + store) exists only in the capture + dev flavors
+-- (cabal -f +capture or -f +dev-tools -> BG_CAPTURE). The user flavor keeps the same exports: both
 -- switches are constant False and runAssetVacuum is a no-op, which is exactly the
 -- ordinary-session answer of the dev build (no OPENGIRL_VACUUM, no capture active).
 
-#ifdef BG_DEV_TOOLS
+#ifdef BG_CAPTURE
 import           Control.Concurrent      (forkIO, threadDelay)
 import           Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import           Control.Exception       (SomeException, try)
@@ -74,7 +74,9 @@ import qualified Data.ByteString.Lazy    as LBS
 import qualified Data.Map.Strict         as Map
 import qualified Data.Set                as Set
 import           System.Directory        (createDirectoryIfMissing)
+#ifdef BG_DEV_TOOLS
 import           System.Environment      (lookupEnv)
+#endif
 import           System.IO               (hFlush, stdout)
 import           System.IO.Unsafe        (unsafePerformIO)
 import qualified Viewer.ReplayHttpClient     as HC
@@ -92,7 +94,7 @@ import qualified Viewer.NetworkReplay    as NetReplay
 -- activation
 -- ---------------------------------------------------------------------------
 
-#ifndef BG_DEV_TOOLS
+#ifndef BG_CAPTURE
 {-# INLINE vacuumEnabled #-}
 vacuumEnabled :: Bool
 vacuumEnabled = False
@@ -100,7 +102,34 @@ vacuumEnabled = False
 {-# INLINE autoVacuumEnabled #-}
 autoVacuumEnabled :: Bool
 autoVacuumEnabled = False
+#elif !defined(BG_DEV_TOOLS)
+-- [CAPTURE] capture-only build (OpenSuite, Envy 2026-12-13): no env is read. The live/replay
+-- tool mode (OPENGIRL_VACUUM) stays dev-only; the recording-end phase always runs.
+-- [SEAL] SEAL_SPEC r2 section 7 (owner 2026-12-13 14:47, SEALED RECORDINGS, superseding the 14:43
+-- manifest-only rule): the bundle DOES get the asset bytes, but every entry is SEALED to this
+-- Windows user ('ReplayAssets.storeBundleAsset' writes <uuid>.<ext>.bgs and never a clear name in
+-- this build; with no seal key it writes nothing).
+{-# INLINE vacuumEnabled #-}
+vacuumEnabled :: Bool
+vacuumEnabled = False
+
+{-# INLINE autoVacuumEnabled #-}
+autoVacuumEnabled :: Bool
+autoVacuumEnabled = True
+
+-- | The one switch for the capture-only build's recording end: True = sealed bytes into the bundle.
+{-# INLINE vacuumFetchesBytes #-}
+vacuumFetchesBytes :: Bool
+vacuumFetchesBytes = True
+
+{-# INLINE vacuumLanes #-}
+vacuumLanes :: Int
+vacuumLanes = 8
 #else
+-- | Dev flavor: the vacuum fetches into the bundle, byte-for-byte as before the capture flag.
+{-# INLINE vacuumFetchesBytes #-}
+vacuumFetchesBytes :: Bool
+vacuumFetchesBytes = True
 
 -- | @OPENGIRL_VACUUM=1@. Tool mode — see the module header for why this one is
 -- allowed to default off.
@@ -166,7 +195,7 @@ data VacuumInputs = VacuumInputs
 emptyVacuumInputs :: VacuumInputs
 emptyVacuumInputs = VacuumInputs [] [] [] [] [] "" "" "" ""
 
-#ifndef BG_DEV_TOOLS
+#ifndef BG_CAPTURE
 {-# INLINE runAssetVacuum #-}
 runAssetVacuum :: VacuumInputs -> IO ()
 runAssetVacuum _ = pure ()
@@ -232,34 +261,45 @@ runAssetVacuumBody inputs = do
               ++ classBreakdown items ++ ")"
       hFlush stdout
       writeManifest items
-      -- Skip what the bundle already holds so a re-run is cheap and resumable.
-      -- Presence check only ('bundleHas'), never a read: reading each entry to
-      -- decide whether to skip it would pull the entire bundle through memory.
-      present <- mapM (\w -> do
-                          ok <- bundleHas (wiClass w) (wiUuid w)
-                          pure (if ok then Left () else Right w)) items
-      let todo = [ w | Right w <- present ]
-          have = length items - length todo
-      putStrLn $ "[VACUUM] " ++ show have ++ " already in bundle, "
-              ++ show (length todo) ++ " to fetch"
-      hFlush stdout
-      unless (null todo) $ fetchAll todo
-      okN     <- readIORef vacOkRef
-      failN   <- readIORef vacFailRef
-      byteN   <- readIORef vacBytesRef
-      unobtN  <- readIORef vacUnobtainableRef
-      putStrLn $ "[VACUUM] done: fetched=" ++ show okN
-              ++ " failed=" ++ show failN
-              ++ " grid-unobtainable=" ++ show unobtN
-              ++ " bytes=" ++ show byteN
-              ++ " already-present=" ++ show have
-      when (failN > 0) $
-        putStrLn $ "[VACUUM] " ++ show (failN - unobtN)
-                ++ " assets are a genuine bundle shortfall and "
-                ++ show unobtN ++ " were already refused during the capture "
-                ++ "(grid-side unobtainable — their [REPLAY-MISS] lines are expected "
-                ++ "and cannot be closed from this end). All are listed above."
-      hFlush stdout
+      -- [CAPTURE] + [SEAL] a capture-only build fetches the bytes and seals every bundle entry to
+      -- this Windows user (SEAL_SPEC r2 section 7): creators' assets never sit in a bundle in the clear.
+      if vacuumFetchesBytes
+        then fetchMissing items
+        else do
+          putStrLn "[VACUUM] manifest only: this build fetches no asset bytes (replay pre-fetches from the manifest)"
+          hFlush stdout
+
+-- | The fetch phase: skip what the bundle already holds, bulk-fetch the rest, summarise.
+fetchMissing :: [WorkItem] -> IO ()
+fetchMissing items = do
+  -- Skip what the bundle already holds so a re-run is cheap and resumable.
+  -- Presence check only ('bundleHas'), never a read: reading each entry to
+  -- decide whether to skip it would pull the entire bundle through memory.
+  present <- mapM (\w -> do
+                      ok <- bundleHas (wiClass w) (wiUuid w)
+                      pure (if ok then Left () else Right w)) items
+  let todo = [ w | Right w <- present ]
+      have = length items - length todo
+  putStrLn $ "[VACUUM] " ++ show have ++ " already in bundle, "
+          ++ show (length todo) ++ " to fetch"
+  hFlush stdout
+  unless (null todo) $ fetchAll todo
+  okN     <- readIORef vacOkRef
+  failN   <- readIORef vacFailRef
+  byteN   <- readIORef vacBytesRef
+  unobtN  <- readIORef vacUnobtainableRef
+  putStrLn $ "[VACUUM] done: fetched=" ++ show okN
+          ++ " failed=" ++ show failN
+          ++ " grid-unobtainable=" ++ show unobtN
+          ++ " bytes=" ++ show byteN
+          ++ " already-present=" ++ show have
+  when (failN > 0) $
+    putStrLn $ "[VACUUM] " ++ show (failN - unobtN)
+            ++ " assets are a genuine bundle shortfall and "
+            ++ show unobtN ++ " were already refused during the capture "
+            ++ "(grid-side unobtainable — their [REPLAY-MISS] lines are expected "
+            ++ "and cannot be closed from this end). All are listed above."
+  hFlush stdout
 
 -- | Work items derived from the capture's own recorded HTTP requests.
 --

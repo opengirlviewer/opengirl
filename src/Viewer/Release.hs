@@ -12,6 +12,7 @@
 -- lives in the executable on purpose (BuildStamp's comment: a new commit must never rebuild this library).
 module Viewer.Release
   ( releaseParts
+  , releaseStage
   , alphaNumber
   , releaseName
   , releaseVersionPrefix
@@ -38,14 +39,21 @@ releaseParts :: (Int, Int, Int)
 releaseParts = (0, 7, 3)
 {-# INLINE releaseParts #-}
 
+-- | THE stage word, lower case: "alpha" now. The first beta build flips this ONE value (Envy 2026-12-20): the
+-- release name ("Alpha 7"), the tag suffix ("-alpha") and every person-facing stage word in the update window
+-- (Viewer.BetaGate) follow from it. beta-gate-selftest asserts the window's text uses it and never the other word.
+releaseStage :: Text
+releaseStage = "alpha"
+{-# INLINE releaseStage #-}
+
 -- | The alpha number = the minor part of 'releaseParts' (7 = "Alpha 7").
 alphaNumber :: Int
 alphaNumber = let (_, minorPart, _) = releaseParts in minorPart
 {-# INLINE alphaNumber #-}
 
--- | "Alpha 7".
+-- | "Alpha 7": 'releaseStage' capitalised + the minor part.
 releaseName :: Text
-releaseName = "Alpha " <> T.pack (show alphaNumber)
+releaseName = T.toTitle releaseStage <> " " <> T.pack (show alphaNumber)
 {-# INLINE releaseName #-}
 
 -- | "0.7.3": major.minor.patch of this release, from 'releaseParts'. The fourth part is the build's commit count.
@@ -57,7 +65,7 @@ releaseVersionPrefix =
 
 -- | "v0.7.3-alpha": the git tag and the public asset suffix of this release.
 releaseTag :: Text
-releaseTag = "v" <> releaseVersionPrefix <> "-alpha"
+releaseTag = "v" <> releaseVersionPrefix <> "-" <> releaseStage
 {-# INLINE releaseTag #-}
 
 -- | "0.7.3.<n>". A negative count cannot come from git; it is clamped to 0 (= count unknown), never printed.
@@ -74,9 +82,14 @@ releaseLabel n sha = "OpenGirl " <> releaseName <> " " <> releaseVersion n <> " 
 -- | [DEVBUILD] (Envy, owner ruling 2026-12-13) What a dev-flavour exe (cabal -f +dev-tools -> BG_DEV_TOOLS) says
 -- about itself wherever a person reads its name: the release line under the login card, Help > About, and both
 -- window titles. The user (player) flavour is built -f -dev-tools, carries no capture code, and shows nothing here.
+-- [CAPTURE] 2026-12-13 (lane-DEVTOOLS, Envy GO): a capture-only (OpenSuite record) exe (cabal -f -dev-tools +capture
+-- -> BG_CAPTURE without BG_DEV_TOOLS) carries the capture writer, so it says so too; its own updater is compiled out
+-- ('Viewer.BetaUpdate'), so it also says where updates come from.
 flavorSuffix :: Text
-#ifdef BG_DEV_TOOLS
+#if defined(BG_DEV_TOOLS)
 flavorSuffix = " - development build, dev use only"
+#elif defined(BG_CAPTURE)
+flavorSuffix = "  OpenGirl Record Build (updates come through OpenSuite)"
 #else
 flavorSuffix = ""
 #endif

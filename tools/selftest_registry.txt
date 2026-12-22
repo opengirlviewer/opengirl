@@ -27,3 +27,30 @@ safe-read-selftest | ^safe-read-selftest: PASS \(16 checks\)$
 #   and before it one "PINGUARD PASS G<n> ..." line per gate G1-G5. No network, no engine, < 1 s. Its NEG checks (G3, G5,
 #   P2, HP3 ...) are planted inside every run (a NEG that does not hold = FAIL): no NEG arg.
 beta-gate-selftest | ^BETA-GATE SELFTEST PASS \([0-9]+ checks\)$
+# proof: OWED (lane-DEVTOOLS 2026-12-13, SEAL gate (b)): this branch's first BoxName pin must print the PASS line with NEG=FIRED;
+#   its build.log cite replaces this line before the land ask. Vectors: RFC 8452 Appendix C.2, file sha8 58a52cbb (verbatim, awk).
+# proof: devtools-nb-user-f97e54a5 BoxName build 2026-12-13 17:32:06 (exe 58689D30 dll 8442332B), rc 0, first compile of this
+#   selftest: selftests line seal-gcmsiv-selftest=PASS,NEG=FIRED(rc 1) (remote_build -Status read 2026-12-13 18:12).
+#   Vectors: RFC 8452 Appendix C.2 (2 cases), file sha8 58a52cbb (verbatim, awk).
+seal-gcmsiv-selftest | ^SEAL-GCMSIV-SELFTEST PASS 2/2$ | --neg-wrong-result | app\SealGcmSivSelftest.hs | ^SEAL-GCMSIV-SELFTEST FAIL
+# proof: lanesuite-nb-user-c16ea0fa BoxName build 2026-12-19 00:19:20 (exe 79D1A48C dll 21AC278C), registry step: rc 0,
+#   CAPTURE-SEAL-SELFTEST PASS 56/56 (build.log:10484), NEG --neg-wrong-result rc 1 "FAIL 6 of 56 (NEG run: expected)"
+#   (:10543); status line capture-seal-selftest=PASS,NEG=FIRED(rc 1). Re-run on BoxName from extra\ (E84DBD24): same.
+#   KAT source: pyca/cryptography 51.0.1 AESGCMSIV.
+capture-seal-selftest | ^CAPTURE-SEAL-SELFTEST PASS [0-9]+/[0-9]+$ | --neg-wrong-result | app\CaptureSealSelftest.hs | ^CAPTURE-SEAL-SELFTEST FAIL
+# proof: lanegui-nb-4b827606 BoxName build 2026-12-19 02:22:51 (exe 1F51CEEA dll 5FB89E46, extra exe 4069B26E), rc 0
+#   (branch lanegui-replay-unseal-r3-2026-12-19 @ 4b8276064): build.log:2639 "ok   G0 fixture: two directory links made
+#   (junction / junction)", :2650 "ok   G5", :2671 "REPLAY-SEAL-SELFTEST PASS 79/79"; NEG :2813 "FAIL 21 of 79" incl.
+#   I1 G2 M2 A1 D1 R1 H1, :2816 rc=1; pin_manifest selftests replay-seal-selftest=PASS,NEG=FIRED(rc 1). BoxName rerun
+#   (dispatcher, non-elevated): PASS 79/79 with "ok   G0 ... (junction / junction)" + "ok   G5"; NEG rc 1, FAIL 21 of 79
+#   incl. the same seven. Runtime pin for the G5 POS re-run (DEVTOOLS, BoxName sealg2b, PASS 02:17): lanegui-nb-638193d0
+#   (exe 37C0FC44, 75/75; 4b8276064 only adds R0/R1/H0/H1 and moves the two refuse decisions into pure functions with
+#   byte-identical lines). READ RULE: a box that cannot make directory links prints "SKIP G0" and does not run G5 (G3's junction
+#   half vacuous); the PASS regex still matches there. A pin's BoxName run MUST show "ok   G0" + "ok   G5": "SKIP G0" on
+#   BoxName = FAIL. (Superseded: lanegui-nb-e8969965, PASS 72/72, before the HUD-cache gate; lanegui-nb-6ef6559a, PASS
+#   50/50, before the r3 sweep guard + marker owner tests.)
+replay-seal-selftest | ^REPLAY-SEAL-SELFTEST PASS [0-9]+/[0-9]+$ | --neg-wrong-result | app\ReplaySealSelftest.hs | ^REPLAY-SEAL-SELFTEST FAIL
+# proof: OWED (lane-DEVTOOLS 2026-12-20, Envy: RELEASE_GATE_1227 row T2): this commit's dev pin AND one official-flavour
+#   pin must each print their mode's PASS line with NEG=FIRED(rc 1); their build.log cites replace this line before the land ask.
+#   The mode comes from -f official (BG_OFFICIAL), never from the endpoint values, so a user pin can only pass the source line.
+outbound-gate-selftest | ^\[OUTBOUND\] PASS(: this build names no server of ours and plans no call to one| \(official\): release endpoints armed; armed \+ yes fetches the manifest)$ | --negative-control | app\OutboundGateSelftest.hs | ^NEG=FIRED \(

@@ -17,7 +17,7 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import Data.Either (isLeft, isRight)
 import Data.IORef
-import Data.List (nub)
+import Data.List (isInfixOf, isPrefixOf, nub)
 import Data.Maybe (isJust, isNothing)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -32,7 +32,7 @@ import qualified GHC.Exts.Heap as H
 
 import Viewer.BetaGate
 import Viewer.BetaVerify
-import Viewer.Release (alphaNumber, releaseName, releaseParts, releaseTag, releaseVersion, releaseVersionPrefix)
+import Viewer.Release (alphaNumber, releaseName, releaseParts, releaseStage, releaseTag, releaseVersion, releaseVersionPrefix)
 import Viewer.LaunchDisposition (ExistingExit (..), LaunchDisposition (..), LegacyCredentialAvailability (..),
                                  launchNeedsExpiryCheck, resolveLaunchDisposition)
 import Viewer.StrictPublish (atomicWriteIORefForced)
@@ -80,13 +80,15 @@ main = do
       readPart s = case reads (T.unpack s) of
         [(n, "")] -> Just (n :: Int)
         _         -> Nothing
-      tagOf p = "v" <> p <> "-alpha"
-  putStrLn ("RELEASE version=" ++ T.unpack releaseVersionPrefix ++ " tag=" ++ T.unpack releaseTag)
+      tagOf p = "v" <> p <> "-" <> releaseStage
+  putStrLn ("RELEASE version=" ++ T.unpack releaseVersionPrefix ++ " tag=" ++ T.unpack releaseTag
+            ++ " stage=" ++ T.unpack releaseStage)
   check "R1 the version prefix is the three release parts"
     (mapM readPart (T.splitOn "." releaseVersionPrefix) == Just [majorPart, minorPart, patchPart])
-  check "R2 the tag is v<prefix>-alpha" (releaseTag == tagOf releaseVersionPrefix)
+  check "R2 the tag is v<prefix>-<stage>" (releaseTag == tagOf releaseVersionPrefix)
   check "R3 the alpha number is the minor part" (alphaNumber == minorPart)
-  check "R4 the release name is Alpha <minor>" (releaseName == "Alpha " <> T.pack (show minorPart))
+  check "R4 the release name is <Stage> <minor>" (releaseName == T.toTitle releaseStage <> " " <> T.pack (show minorPart))
+  check "R7 the stage word is one lower-case word" (not (T.null releaseStage) && T.all (\c -> c >= 'a' && c <= 'z') releaseStage)
   check "R5 the version is the prefix plus the commit count" (releaseVersion 12 == releaseVersionPrefix <> ".12")
   check "R6 NEG a 0.7.0 build is not this release (what shipped in 0.7.1)" (tagOf "0.7.0" /= releaseTag)
 
@@ -305,6 +307,58 @@ main = do
   check "A10 renderDate" (renderDate (fromGregorian 2027 3 6) == "6 March 2027")
   check "A11 a narrow window still has a sane width" (any (\c -> case c of SetWindowSizeAlways w _ -> w >= 240; _ -> False)
                                                      (betaMenuCommands 200 300 notice))
+
+  -- ---------------------------------------------------------------- 2026-12-20: the "Get it" link that opened nothing
+  -- The caller logged "opened <url>" whatever the launch did, so a launch that started no browser looked fine in the
+  -- log. openLinkLogLine takes the launcher, so a failing one is injected here. Monad = Maybe: a launcher that
+  -- answers Nothing turns the whole result into Nothing, which shows whether it ran at all.
+  let page = defaultDownloadPage
+      failingL, okL, notCalled :: String -> Maybe (Either String ())
+      failingL _ = Just (Left "Windows error 2 (file not found), code 1, hInstApp 2")
+      okL _ = Just (Right ())
+      notCalled _ = Nothing
+      -- today's (pre-fix) caller: launch, ignore the answer, log "opened"
+      todaysShape :: (String -> Maybe (Either String ())) -> T.Text -> Maybe String
+      todaysShape launch u = launch (T.unpack u) >> pure ("opened " ++ T.unpack u)
+      saysNotOpened r = case r of
+        Just l -> "link not opened: Windows error 2" `isPrefixOf` l && T.unpack page `isInfixOf` l
+        Nothing -> False
+  check "L1 a failing launcher logs 'link not opened' + why + the url" (saysNotOpened (openLinkLogLine failingL page))
+  check "L2 a launcher that worked logs 'opened <url>'" (openLinkLogLine okL page == Just ("opened " ++ T.unpack page))
+  check "L3 a non-https link is refused before any launch" (openLinkLogLine notCalled "http://opengirlviewer.com/"
+                                                             == Just "link not opened: not https")
+  check "L4 NEG: today's shape with the same failing launcher fails L1 (it says opened)"
+        (not (saysNotOpened (todaysShape failingL page)) && todaysShape failingL page == Just ("opened " ++ T.unpack page))
+  -- The update-only window shows the page's address as copyable text (a dead launcher strands nobody); every
+  -- surface uses real buttons, not text links.
+  let pageBoxes cs = [ (i, t) | SelectableText i t _ _ <- cs ]
+  forM_ (zip [0 :: Int ..] views) $ \(k, view) -> do
+    let cs = betaMenuCommands 1280 720 view
+        tag = "U[" ++ show k ++ "] "
+    check (tag ++ "real buttons, no text links") (null [ () | TextButton {} <- cs ])
+    check (tag ++ "update-only shows the page as copyable text; a line does not")
+          (pageBoxes cs == (if surfaceIsModal (surfaceFor view) then [(idGateUrlText, mvPage view)] else []))
+  let longPage = "https://opengirlviewer.com/" <> T.replicate 120 "a"
+      longCs = betaMenuCommands 1280 720 (mv gEnd) { mvPage = longPage }
+  check "U1 an address over 127 bytes is shown whole as text, not cut short in the copy box"
+        (null (pageBoxes longCs) && any (\c -> case c of ColorText t _ _ _ -> t == longPage; _ -> False) longCs)
+  check "U2 the default page fits the copy box" (BS.length (TE.encodeUtf8 defaultDownloadPage) <= 127)
+  check "U3 a click on the address box means nothing" (null (betaActionsFor (mv gEnd) [ButtonClicked idGateUrlText]))
+  -- The stage word comes from Viewer.Release.releaseStage (Envy 12-20: a beta build flips ONE value). B1: the line
+  -- uses it. B2 NEG: no window text over the whole grid says the OTHER stage word, so a hard-coded literal fails.
+  check "B1 the new-version line uses the stage word" (any (\c -> case c of ColorText t _ _ _ -> ("A new " <> releaseStage <> " is available") `T.isInfixOf` t; _ -> False)
+                                                        (betaMenuCommands 1280 720 (mv gN) { mvAutoUpdate = False }))
+  let otherStage = if releaseStage == "alpha" then "beta" else "alpha"
+      wordsOf t = T.words (T.map (\c -> if c >= 'A' && c <= 'Z' then toEnum (fromEnum c + 32) else if c >= 'a' && c <= 'z' then c else ' ') t)
+      personTexts cs = [ t | c <- cs, t <- case c of
+                                             UIText x -> [x]
+                                             ColorText x _ _ _ -> [x]
+                                             Button _ x -> [x]
+                                             _ -> [] ]
+      saysOther cs = any (\t -> otherStage `elem` wordsOf t) (personTexts cs)
+  check "B2 NEG no window text says the other stage word" (not (any (saysOther . betaMenuCommands 1280 720) views))
+  check "B3 the stage word itself is said (B2 reads real text)" (any (\vw -> releaseStage `elem` concatMap wordsOf (personTexts (betaMenuCommands 1280 720 vw))) views)
+  check "B4 POS plant: B2's reader catches a hard-coded other word" (saysOther [ColorText ("This " <> T.toTitle otherStage <> " expires.") 1 1 1])
 
   -- ---------------------------------------------------------------- state file
   let st = Staged (v "2027.1.10.12.0") goodSha 123456 "Faster login." (Just "https://updates.example.invalid/beta/notes") 1

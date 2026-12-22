@@ -154,7 +154,8 @@ runSession dir s = do
         Just r -> do
           check "replay: own agent id = M(self) from the first AgentMovementComplete"
                 (rAgent r == Just (vId (privView m) (agId (sSelf s))))
-          check "replay: session id unchanged" (rSess r == Just (sSess s))
+          -- [SESSION-ID] 12-19 (Envy): the session id is a secret now, so replay sees its stand-in
+          check "replay: session id = its stand-in M(session)" (rSess r == Just (vId (privView m) (sSess s)))
           check "replay: UDP records delivered = expected filtered records" (rUdp r == [ p | CRecv p <- priv ])
           check "replay: event-queue records delivered = expected" (rEqg r == [ (n, b) | CEqg n b <- priv ])
           check "replay: each filtered URL answers with its expected body"

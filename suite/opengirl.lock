@@ -1,12 +1,12 @@
 {
   "repo": "https://github.com/opengirlviewer/opengirl.git",
-  "tag": "v0.7.3-alpha",
-  "sha": "96e17743b3867c51d91a23f04705813bff1252e6",
-  "release_base": "https://github.com/opengirlviewer/releases/releases/download/v0.7.3-alpha",
+  "tag": "v0.7.3.1-alpha",
+  "sha": "2036e29bc45ac02d34a3ca7fc739b9ab39480cd9",
+  "release_base": "https://github.com/opengirlviewer/releases/releases/download/v0.7.3.1-alpha",
   "assets": {
-    "opengirl-runtime-v0.7.3-alpha.zip": "89f9123dbbcd8446b4e8f1a60c721a76c4ba665e04eaf9dced523ff0fe97b1f0"
+    "opengirl-runtime-v0.7.3.1-alpha.zip": "4510906eeee87776d0ce9ec819dbd14225fdecc6adda5072288e5854be066b60"
   },
   "features": {
-    "record_supported": false
+    "record_supported": true
   }
 }

@@ -4867,8 +4867,14 @@ urlClicked gs va bid = do
           | "http://" `isPrefixOf` lower || "https://" `isPrefixOf` lower -> do
               note ("url=" ++ u ++ " -> browser")
               unless replayOn $ do
-                guiAddChat gs "[URL]" ("Opening: " ++ u) 0
-                openURLInBrowser u
+                r <- openURLInBrowser u
+                case r of
+                  Right () -> guiAddChat gs "[URL]" ("Opening: " ++ u) 0
+                  Left why -> do
+                    note ("url=" ++ u ++ " -> browser FAILED: " ++ why)
+                    copied <- vaCopyToClipboard va u
+                    guiAddChat gs "[URL]" ("Could not open the browser (" ++ why ++ ")"
+                                           ++ (if copied then "; the link is copied: " else ". The link: ") ++ u) 0
           | otherwise -> do
               note ("url=" ++ u ++ " -> clipboard")
               unless replayOn $ do

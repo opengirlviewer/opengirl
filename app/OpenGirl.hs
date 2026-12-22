@@ -80,6 +80,8 @@ import Viewer.EnvironmentSettings (EnvironmentSettings, defaultEnvironmentFetchS
 import qualified Viewer.PoolSizing as PS   -- C3: the ONE sizing authority
 import qualified Viewer.NetworkCapture as NetCap
 import qualified Viewer.NetworkReplay as NetReplay
+import qualified Viewer.ReplaySealGuard as RSG
+import qualified Viewer.CaptureSeal as CS   -- [SEAL] loadedBundleSealed: the HUD-cache witness below
 import qualified Viewer.ReplayEgressPolicy as ReplayEgress
 import qualified Viewer.CircuitHealth as CH
 import qualified Viewer.SessionDeath as SD
@@ -303,7 +305,7 @@ import Viewer.Capabilities (requestCapabilities)
 import Viewer.DiskCacheCap (initDiskCap, setDiskNoticeSink)
 import Viewer.TextureCache (newTextureCache, setFallbackCap, setRefitVendorGate, setTextureCacheDistMap, pushTextureDistances, setTextureCacheSizeMap, setTextureCacheViewportH, setTextureCacheInFrustumSet, getTextureCacheInFrustumSet, requestTexturesPrio, requestBakedTextures, textureCacheStats, snapshotResolvedTextures, snapshotFailedTextures, clearTextureCache, setSelfBakedTextures, setHudPinnedTextures, setTamClassSets, uplRejectFinal)
 import Viewer.MapSharp (initMapSharpHeap)  -- MAT S3: "Sharp material maps" Auto from the heap
-import Viewer.HudCache (HudCache, newHudCache, hudCacheTick, hudCacheClearInjected, hudCachePinnedTextures)
+import Viewer.HudCache (HudCache, newHudCache, hudCacheTick, hudCacheClearInjected, hudCachePinnedTextures, hudCacheEnabled)
 import Viewer.HudTouchDefer (hudTouchPromoteTick)
 import Viewer.BentoMeta (BentoOps(..), bentoFullWalk, bentoIncrWalk)   -- RUNG C3
 import Viewer.MeshCache (genMemoEnabled, genMemoSnapStats, MeshBuffersH, newMeshCache, requestMeshes, meshCacheStats, snapshotMeshCache, lookupMesh, lookupMeshWithSnapshot, getAndResetLookupCount, peekMesh, getAndResetPeekCount, selectLODBuffers, clearMeshCache, touchMesh, touchMeshSet, peekTouchedSet, flushTouches, evictOldest, runHostAtlasEvictCheck, readyCacheSize, setRenderFrame, reconstructSkinInfo, mbGetIndexCount, mbGetIsRigged, mbGetSubmeshRanges, mbGetSkinInfo, mbGetSkinJointCount, buildPalettePairsFromSkinPtr, extractJointPosOverridesFromSkinPtr, tierCounts, gpuSkinSplitEnabled, warmMembers, getFrustumResidentSet, drainBufferSwapped, resetBufferSwapped, drainSkinnedRedispatch, drainNonRiggedRedispatch, drainMeshReadyUuids, drainReadyFanOwners, journalFixStats, journalFixCost, prepareSkMaterialEvents, evictDeltaEnabled, evictOracleOn, meshCacheKnownUuids)
@@ -3866,13 +3868,40 @@ mainBody = do
   let replayModeRequested = "--replay-mode" `elem` args
                          || "--replay-test-mode" `elem` args
       replayTestMode      = "--replay-test-mode" `elem` args
+  -- [SEAL] (2a) a sealed replay that died before its end sweep left a marker: sweep its cache files
+  -- now, before this process writes any (cwd = exeDir since mainBody's setCurrentDirectory) and
+  -- before a sealed replay of our own arms a new marker below. Worker processes exited above.
+  RSG.replaySealStaleSweep
   when replayModeRequested $ do
     -- --replay-test-mode implies --replay-mode for capture loading; flag
     -- normalisation: pass synthetic "--replay-mode" if only test-mode set.
     let argsForReplay = if "--replay-mode" `elem` args
                           then args
                           else "--replay-mode" : args
+    -- [SEAL] ORDERING CONTRACT (Envy 23:5x, DEVTOOLS C1): a sealed capture switches the engine's
+    -- disk caches off HERE, inside initReplayFromArgs (NetworkReplay.loadReplaySeal), through the C
+    -- runtime's environment: OPENGIRL_TAM_BC7 / OPENGIRL_LADDER / OPENGIRL_STATIC_LADDER /
+    -- OPENGIRL_LADDER_HOT = 0. The engine reads each ONCE and caches it (TAM at rendererInit, the
+    -- ladder ones at first use). NO ENGINE CALL MAY READ THESE BEFORE THIS LINE: moving rendererInit,
+    -- a mesh create or a ladder tick above it switches the caches back on for sealed replays. The
+    -- read-back refuses the replay on a mismatch; the end sweep (RSG.replaySealDiskEnd) is the net.
     replayActive0 <- NetReplay.initReplayFromArgs argsForReplay
+    -- [SEAL] (1b) WITNESS (Envy 12-19 01:3x, G5 POS on e8969965 = 2 hudcache .bin): a sealed capture set
+    -- OPENGIRL_HUDCACHE=0 in loadReplaySeal (process env, read back there). HudCache.hudCacheEnabled reads
+    -- it ONCE; force it HERE, before the frame loop's first HUD-cache tick. False = no hudcache\ file is
+    -- read or written this run. True = something forced it before the env was set: refuse, as the engine
+    -- read-back does. NO HUD-CACHE TICK MAY MOVE ABOVE initReplayFromArgs.
+    sealedLoaded <- CS.loadedBundleSealed
+    -- The two lines live in RSG.sealHudCacheWitness (selftest H0 / H1 drive both arms).
+    when (replayActive0 && sealedLoaded) $
+      case RSG.sealHudCacheWitness hudCacheEnabled of
+        Left refusedLine -> do
+          putStrLn refusedLine
+          hFlush stdout
+          ioError (userError "sealed replay refused: HUD cache still on (see [REPLAY-SEAL] REFUSED)")
+        Right witnessLine -> do
+          putStrLn witnessLine
+          hFlush stdout
     if replayActive0
       then do
         if replayTestMode
@@ -4070,7 +4099,16 @@ mainBody = do
               , lcPassword  = cfPassword fields
               , lcStart     = startLoc
               , lcLoginURI  = "https://login.agni.lindenlab.com/cgi-bin/login.cgi"
+                -- [REC-CHANNEL] (Yeuph ruling 2026-12-20): the OpenSuite record build (-f -dev-tools +capture,
+                -- CPP BG_CAPTURE without BG_DEV_TOOLS) signs in as channel OpenGirlDev; the user build and our dev
+                -- build stay OpenGirl. Chosen at compile time, and this field is the ONLY OpenGirlDev string literal
+                -- in the program: tools/devtools_absence_scan.ps1 (REC row) requires it in a capture pin and
+                -- forbids it in user and dev pins, so a record exe that loses it (or a user exe that gains it) fails.
+#if defined(BG_CAPTURE) && !defined(BG_DEV_TOOLS)
+              , lcChannel   = "OpenGirlDev"
+#else
               , lcChannel   = "OpenGirl"
+#endif
                 -- [RELEASE] TPV-FIX item 7: the same release version (Release.releaseVersion) the login screen and About show.
               , lcVersion   = T.unpack (Release.releaseVersion BuildStamp.commitCount)
                 -- Empty unless the person clicked Agree in the chooser for
@@ -15104,11 +15142,17 @@ mainBody = do
                            -- the count without having to grep for it.
                            do bundleN <- RA.bundleServeCount
                               missN   <- RA.replayMissTotal
+                              -- [SEAL] sealed bodies this PC could not open are misses too; the
+                              -- vacuum advice would be wrong for them, so name the real cause.
+                              (sealLine, sealOtherPc) <- NetReplay.replaySealSummary
                               putStrLn $ "[REPLAY-ASSETS] bundle-served=" ++ show bundleN
                                       ++ " local-misses=" ++ show missN
                                       ++ (if missN == 0
                                             then "  (HERMETIC)"
-                                            else "  <-- NOT hermetic; run this capture once with OPENGIRL_VACUUM=1 (dev build)")
+                                            else if sealOtherPc
+                                              then "  <-- assets sealed to another PC / Windows account: see [REPLAY-SEAL]"
+                                              else "  <-- NOT hermetic; run this capture once with OPENGIRL_VACUUM=1 (dev build)")
+                              putStrLn sealLine
                            -- ASSET VACUUM (OPENGIRL_VACUUM=1, tool mode): post-EOF
                            -- phase. Enumerates every asset this session referenced,
                            -- writes <capture>.assets.manifest, and bulk-fetches the
@@ -29241,7 +29285,11 @@ mainBody = do
                 djClosure <- DjShutdownBoundary.closeAtShutdown shutdownStamp
                                (BroadcastClient.closeAndWait (Broadcast.bcClient (gsBroadcast guiState)))
                                finishSession
-                writeIORef djClosureRef djClosure))
+                writeIORef djClosureRef djClosure)
+              -- [SEAL] (2) + (2b): a sealed replay's end sweep runs LAST, after finishSession's cleanup
+              -- (rendererShutdown joins the engine's writer threads; swDrainFinal lands the queued
+              -- hudcache writes), so a late write is counted and deleted too. No-op for anything else.
+              `finally` RSG.replaySealDiskEnd)
 
             -- Dead session (Viewer.SessionDeath): cleanup has run; hand the reason
             -- to the login chooser (exit 7 + red banner), or exit 8 for launches

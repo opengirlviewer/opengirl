@@ -14,12 +14,25 @@
 # GATE: this script reads .suite\gates.json itself, the same gates the menu greys the Record row on
 # and suite_start_recording refuses on, so running it directly can never start a recording the menu shows greyed.
 # No gates.json, or one that cannot be read, = refused (deny by default).
-# EXIT: 0 started, 3 refused (not in this release / not on this platform / no gates yet / no exe / low disk / bad venue
-# name / already recording), 5 not confirmed at the PC.
+# RECORD BUILD ONLY (seal review M3, 2026-12-20): only the OpenSuite record build seals what it records. The development
+# build records everything in the clear, and the user build has no recorder. The exe's own bytes tell the three apart,
+# before anything starts (Get-ExeFlavor). Anything but the record build, or an exe that cannot be read, = refused.
+# EXIT: 0 started, 3 refused (not in this release / not on this platform / no gates yet / no exe / not the record build /
+# low disk / bad venue name / already recording), 5 not confirmed at the PC. Selftest: tools/record_test.ps1.
 param([Parameter(Mandatory = $true)][string]$Exe, [string]$Venue = '')
 function Confirm-AtPc([string]$text) {
   # WScript.Shell Popup: 4 Yes/No + 32 question + 256 No is the default + 4096 on top of other windows; 6 = Yes
   try { return [int]((New-Object -ComObject WScript.Shell).Popup($text, 120, 'OpenSuite: start a recording?', 4388)) } catch { return -1 }
+}
+function Get-ExeFlavor([string]$path) {
+  # 'dev' / 'capture' / 'user' / 'unreadable'. The same markers as the project's tools/devtools_absence_scan.ps1:
+  # BG_DEVTOOLS_BUILD is the dev build's canary (dev only); the seal writer's close line is in the record build and the
+  # dev build, never in the user build. Latin-1 maps each byte to one char, so an ordinal IndexOf is an exact byte search.
+  try { $bytes = [IO.File]::ReadAllBytes($path) } catch { return 'unreadable' }
+  $text = [Text.Encoding]::GetEncoding(28591).GetString($bytes); $bytes = $null
+  if ($text.IndexOf('BG_DEVTOOLS_BUILD', [StringComparison]::Ordinal) -ge 0) { return 'dev' }
+  if ($text.IndexOf('[NetCap] seal: bodies_sealed=', [StringComparison]::Ordinal) -ge 0) { return 'capture' }
+  return 'user'
 }
 . (Join-Path $PSScriptRoot 'opengirl_env.ps1')   # [NAME-SCRUB] pre-rename setting names still read
 $ErrorActionPreference = 'Stop'
@@ -30,6 +43,14 @@ if (-not $gates) { Write-Output 'The Suite has not checked this release yet: sta
 if ($gates.record_platform_ok -eq $false) { Write-Output 'Recording isn''t supported on Linux yet.'; exit 3 }
 if ($gates.record_supported -ne $true) { Write-Output 'Recording isn''t in this release yet.'; exit 3 }
 if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { Write-Output ('No OpenGirl exe at ' + $Exe + '. Run OpenSuite again to repair it.'); exit 3 }
+$flavor = Get-ExeFlavor $Exe
+if ($flavor -ne 'capture') {
+  Write-Output ('[record] REFUSED: ' + $(switch ($flavor) {
+    'dev'   { 'this OpenGirl is a development build. It would record everything in the clear, asset files included.' }
+    'user'  { 'this OpenGirl has no recorder (it is the user build).' }
+    default { 'could not read ' + $Exe + ' to check which build it is.' } }) + ' Recording needs the OpenSuite record build.')
+  exit 3
+}
 if ($env:OPENGIRL_NETCAPTURE_PATH) { Write-Output 'A recording is already set up in this environment; refusing to start a second one.'; exit 3 }
 
 $capDir = Join-Path $root 'captures'
@@ -42,7 +63,8 @@ if (-not $Venue) { $Venue = Read-Host 'One word for where you are recording (e.g
 if ($Venue -notmatch '^[A-Za-z0-9-]{1,32}$') { Write-Output 'Please use one word: letters, digits or a dash, up to 32 characters.'; exit 3 }
 $cap = Join-Path $capDir ($Venue + '_' + (Get-Date -Format 'yyyyMMdd_HHmm') + '.nrpcap')
 $ans = Confirm-AtPc ("OpenGirl is about to open on this screen with its recorder on (venue: " + $Venue + ").`n`n" +
-  "You log in yourself, and the session is recorded on this PC (chat, IMs and names filtered out).`n`n" +
+  "You log in yourself, and the session is recorded on this PC (chat, IMs and names filtered out; textures and meshes sealed to this Windows user).`n`n" +
+  "This recording holds your session's access links: share it only after you log out.`n`n" +
   "Press Yes only if you are at this PC and you asked for this recording.")
 if ($ans -ne 6) { Write-Output '[record] Not started: nobody confirmed at the PC (the box on its screen was answered No, or not answered in 2 minutes).'; exit 5 }
 

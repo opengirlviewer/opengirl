@@ -12,6 +12,15 @@
  *   ShellExecuteExW, not CreateProcess: an installer that asks for administrator rights must get the normal UAC
  *   prompt, which CreateProcess cannot show (it fails with ERROR_ELEVATION_REQUIRED). No shell, no command
  *   interpreter: the path and parameters go to Windows as they are. COM is initialised for the call as Windows asks.
+ *
+ * int bg_open_url(url, &err, &hinst)   (2026-12-20, the "Get it" link that opened nothing)
+ *   0  handed to the person's default browser
+ *   1  not opened; *err = GetLastError() (0 if Windows set none), *hinst = SHELLEXECUTEINFOW.hInstApp (<= 32 = error)
+ *   7  not supported on this OS (non-Windows build)
+ *   ShellExecuteExW "open" on the URL itself: no child process of ours, no inherited handles, no C runtime file
+ *   descriptors, no command interpreter. The old path (rundll32 through the process library) started no browser
+ *   in a real click test and the failure was swallowed. AllowSetForegroundWindow(ASFW_ANY) first: the click came from our window,
+ *   so the browser it starts may take the foreground instead of opening behind the viewer.
  */
 #include <stdint.h>
 #include <wchar.h>
@@ -76,6 +85,27 @@ int bg_launch_installer(const wchar_t *path, const wchar_t *params, const wchar_
     return 0;
 }
 
+int bg_open_url(const wchar_t *url, uint32_t *err, uint32_t *hinst)
+{
+    *err = 0;
+    *hinst = 0;
+    AllowSetForegroundWindow(ASFW_ANY);
+    HRESULT co = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    SHELLEXECUTEINFOW sei;
+    ZeroMemory(&sei, sizeof sei);
+    sei.cbSize = sizeof sei;
+    sei.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+    sei.lpVerb = L"open";
+    sei.lpFile = url;
+    sei.nShow = SW_SHOWNORMAL;
+    BOOL ok = ShellExecuteExW(&sei);
+    DWORD e = ok ? 0 : GetLastError();
+    *hinst = (uint32_t)(uintptr_t)sei.hInstApp;
+    if (SUCCEEDED(co)) CoUninitialize();
+    if (!ok) { *err = (uint32_t)e; return 1; }
+    return 0;
+}
+
 #else
 
 int bg_other_instances(void) { return -1; }
@@ -84,6 +114,14 @@ int bg_launch_installer(const wchar_t *path, const wchar_t *params, const wchar_
 {
     (void)path; (void)params; (void)dir;
     *err = 0;
+    return 7;
+}
+
+int bg_open_url(const wchar_t *url, uint32_t *err, uint32_t *hinst)
+{
+    (void)url;
+    *err = 0;
+    *hinst = 0;
     return 7;
 }
 

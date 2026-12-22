@@ -173,12 +173,14 @@ xorId a b = BS.pack (BS.zipWith xor a b)
 learnOrder :: Ev -> [Id]
 learnOrder e = case e of
   EFrame _                 -> []
-  EAmc _ s _ _             -> [s]
+  -- [SESSION-ID] 12-19: the SessionID beside the AgentID is learned too (AgentData{AgentID, SessionID});
+  -- an incoming IM carries a null SessionID, which is never learned
+  EAmc _ s ss _            -> [s, ss]
   EChatAgent _ a _ _       -> [agId a, agId a]
   EChatObj _ _ _ o _ _     -> [o]
-  EChatViewer _ s _ _      -> [s]
+  EChatViewer _ s ss _     -> [s, ss]
   EImIn _ a s _ _ _        -> [agId a, s, xorId (agId a) s]
-  EImOut _ me _ to _ _     -> [agId me, agId to, xorId (agId me) (agId to)]
+  EImOut _ me ss to _ _    -> [agId me, ss, agId to, xorId (agId me) (agId to)]
   ENameReq _ ids           -> ids
   ENameReply _ as          -> map agId as
   EAgentData _ a _ _       -> [agId a]
@@ -310,7 +312,7 @@ render :: View -> Ev -> [Call]
 render v e = case e of
   EFrame n -> [CFrame n]
   EAmc f s ss fill ->
-    [CRecv (datagram f (low 250 <> bs (vId v s) <> bs ss <> bs fill <> v2 "Sim\0"))]
+    [CRecv (datagram f (low 250 <> bs (vId v s) <> bs (vId v ss) <> bs fill <> v2 "Sim\0"))]
   EChatAgent f a txt fill ->
     [CRecv (datagram f (low 139 <> v1 (z (vFull v a)) <> bs (vId v (agId a)) <> bs (vId v (agId a))
                         <> B.word8 1 <> B.word8 1 <> B.word8 1 <> bs (BS.take 12 fill) <> v2 (z (vText v txt))))]
@@ -318,14 +320,14 @@ render v e = case e of
     [CRecv (datagram f (low 139 <> v1 (z (vObjSay v oname)) <> bs o <> bs (vId v owner)
                         <> B.word8 2 <> B.word8 1 <> B.word8 1 <> bs (BS.take 12 fill) <> v2 (z (vText v txt))))]
   EChatViewer f s ss txt ->
-    [CSend (datagram f (low 80 <> bs (vId v s) <> bs ss <> v2 (z (vText v txt)) <> B.word8 1 <> B.word32LE 0))]
+    [CSend (datagram f (low 80 <> bs (vId v s) <> bs (vId v ss) <> v2 (z (vText v txt)) <> B.word8 1 <> B.word32LE 0))]
   EImIn f a s txt bucket fill ->
     [CRecv (datagram f (low 254 <> bs (vId v (agId a)) <> bs (BS.replicate 16 0)
                         <> B.word8 0 <> bs (vId v s) <> B.word32LE 1 <> bs (BS.take 16 fill) <> bs (BS.take 12 (BS.drop 16 fill))
                         <> B.word8 0 <> B.word8 0 <> bs (vId v (xorId (agId a) s)) <> B.word32LE 0
                         <> v1 (z (vFull v a)) <> v2 (z (vText v txt)) <> v2 (bucketV bucket)))]
   EImOut f me ss to txt fill ->
-    [CSend (datagram f (low 254 <> bs (vId v (agId me)) <> bs ss
+    [CSend (datagram f (low 254 <> bs (vId v (agId me)) <> bs (vId v ss)
                         <> B.word8 0 <> bs (vId v (agId to)) <> B.word32LE 1 <> bs (BS.take 16 fill) <> bs (BS.take 12 (BS.drop 16 fill))
                         <> B.word8 0 <> B.word8 0 <> bs (vId v (xorId (agId me) (agId to))) <> B.word32LE 0
                         <> v1 (z (vFull v me)) <> v2 (z (vText v txt)) <> v2 "\0"))]
@@ -339,7 +341,9 @@ render v e = case e of
                         <> v1 (z (vTitle v a)) <> bs (BS.take 16 fill) <> bs (BS.take 8 (BS.drop 16 fill))
                         <> v1 (vGroup v (z ("grp" <> BS8.pack (show (BS.unpack grp)))))))]
   EObjAvatar f a fill ->
-    let nv = "FirstName STRING RW SV " <> vFirst v a <> "\nLastName STRING RW SV " <> vLast v a
+    -- [G4] DisplayName first, as the sim sends it (sealG2 real recording, 2026-12-19)
+    let nv = "DisplayName STRING RW DS " <> vDisp v a
+             <> "\nFirstName STRING RW SV " <> vFirst v a <> "\nLastName STRING RW SV " <> vLast v a
              <> "\nTitle STRING RW SV " <> vTitle v a <> "\0"
     in [CRecv (datagram f (high 12 <> bs (BS.take 8 fill) <> B.word16LE 0 <> B.word8 1
                            <> objBlock (vId v (agId a)) 47 nv "" (BS.replicate 16 0) fill))]
@@ -457,6 +461,9 @@ secrets s =
       , ("agent id (binary)", agId a), ("agent id (text)", idText False (agId a))
       , ("agent id (TEXT)", idText True (agId a)) ]
     | a <- sSelf s : sOthers s ]
+  -- [SESSION-ID] 12-19: a live credential while the session runs; it must not survive in any form
+  ++ [ ("session id (binary)", sSess s), ("session id (text)", idText False (sSess s))
+     , ("session id (TEXT)", idText True (sSess s)) ]
   ++ concatMap evSecrets (sEvents s)
   where
     evSecrets e = case e of

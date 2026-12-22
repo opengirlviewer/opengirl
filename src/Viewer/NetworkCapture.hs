@@ -24,6 +24,10 @@ module Viewer.NetworkCapture
     initCaptureFromEnv
   , closeCaptureSingleton
   , isCaptureActive
+  , captureBadge
+  , captureRecordBlocked
+  , captureKeyBlocked
+  , captureSealKey
     -- * Frame marker
   , captureFrameMarker
     -- * Stream capture
@@ -41,16 +45,23 @@ module Viewer.NetworkCapture
   , httpMethodTag
   ) where
 
--- [DEVTOOLS] The capture WRITER exists only in the dev flavor (cabal -f +dev-tools ->
--- BG_DEV_TOOLS). The user flavor compiles the same exports as no-op stubs at the end of
+-- [DEVTOOLS] The capture WRITER exists only in the capture + dev flavors (cabal -f +capture or
+-- -f +dev-tools -> BG_CAPTURE). The user flavor compiles the same exports as no-op stubs at the end of
 -- this file: no capture file is ever opened, OPENGIRL_NETCAPTURE_PATH is not read here.
 -- Every caller sees the "capture inactive" answers it already handles for ordinary sessions.
+-- [CAPTURE] (Envy 2026-12-13) a capture-only build (OpenSuite) forces the privacy filter ON: no
+-- opt-out env is read; OPENGIRL_NETCAP_PRIVACY stays a dev-flavor knob.
 
-#ifndef BG_DEV_TOOLS
+#if defined(BG_DEV_TOOLS) && !defined(BG_CAPTURE)
+#error "dev-tools implies capture: opengirlH.cabal must define BG_CAPTURE whenever it defines BG_DEV_TOOLS"
+#endif
+
+#ifndef BG_CAPTURE
 import Data.Word (Word8, Word16, Word32, Word64)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import qualified LLCommon.LLSD as LLSD
+import qualified Viewer.CaptureSeal as CS
 #else
 import Control.Concurrent.MVar
 import Control.Exception (SomeException, SomeAsyncException, try, mask_, evaluate, fromException, throwIO)
@@ -65,6 +76,7 @@ import qualified Data.ByteString.Builder as B
 import qualified Data.ByteString.Lazy as LBS
 import qualified Data.Aeson as Aeson
 import System.Environment (lookupEnv)
+import System.FilePath (takeFileName)
 import System.IO
   ( Handle, IOMode(WriteMode), openBinaryFile, hClose, hFlush
   , hSetBuffering, BufferMode(..), stdout
@@ -74,9 +86,18 @@ import System.IO.Unsafe (unsafePerformIO)
 import qualified LLCommon.LLSD as LLSD
 import qualified LLCommon.LLSDSerialize as LLSDS
 import qualified Viewer.NetCapPrivacy as Priv
+import Data.Bits ((.|.))
+import qualified Data.Map.Strict as Map
+import qualified Data.Set as Set
+import qualified Viewer.CaptureSeal as CS
+import Viewer.AssetUrlClass (isSealedAssetUrl)
+#if defined(mingw32_HOST_OS)
+import Foreign.C.String (CString, CWString, withCString, withCWString)
+import Foreign.Ptr (FunPtr, Ptr, nullFunPtr, nullPtr)
+#endif
 #endif
 
-#ifdef BG_DEV_TOOLS
+#ifdef BG_CAPTURE
 -- ============================================================
 -- Format constants
 -- ============================================================
@@ -119,7 +140,7 @@ httpMethodTag m = case BS8.unpack m of
 -- replay time even when responses arrive out of issue order.
 type HttpReqId = Word32
 
-#ifdef BG_DEV_TOOLS
+#ifdef BG_CAPTURE
 data CaptureState = CaptureState
   { csHandle       :: !Handle
   , csIdxHandle    :: !Handle
@@ -138,6 +159,14 @@ data CaptureState = CaptureState
   , csMaterialHandle :: !Handle            -- RenderMaterials request metadata only
   , csCapturePath  :: !FilePath              -- for log/diagnostic
   , csPrivacy      :: !(Maybe (IORef Priv.PrivState))  -- Nothing = OPENGIRL_NETCAP_PRIVACY=0
+    -- [SEAL] capture-only builds: the user's seal key (Nothing = dev build, clear bodies), the reqIds
+    -- whose URL classifies as an asset (their response body is sealed), and counters for the close line.
+  , csSeal         :: !(Maybe CS.SealKey)
+  , csSealReqs     :: !(IORef (Set.Set Word32))
+  , csSealCount    :: !(IORef (Int, Int))          -- (bodies sealed, plaintext bytes)
+    -- [RELEASE-FILTER] datagrams the privacy filter dropped, per message number ("High 5", "Low 300",
+    -- "undecodable"), for the close line. Message numbers only: no payload byte is kept.
+  , csDropTypes    :: !(IORef (Map.Map String Int))
   }
 
 -- | Global singleton. Nothing => capture inactive (all calls no-op).
@@ -145,20 +174,99 @@ data CaptureState = CaptureState
 captureSingleton :: MVar (Maybe CaptureState)
 captureSingleton = unsafePerformIO (newMVar Nothing)
 
+-- | [CAPTURE] 2026-12-13 the REC badge's answer, kept OUTSIDE 'captureSingleton' so the render
+-- thread never waits on a capture write ('captureRenderMaterialsRequest' holds the singleton
+-- across a row write). Written only at open and close. Nothing = not recording; Just p =
+-- a capture file is open, p = the privacy filter is on.
+{-# NOINLINE captureBadgeRef #-}
+captureBadgeRef :: IORef (Maybe Bool)
+captureBadgeRef = unsafePerformIO (newIORef Nothing)
+
+-- | [CAPTURE] REC badge state (one IORef read, never blocks): Nothing = not recording,
+-- Just privacyOn while a capture file is open.
+captureBadge :: IO (Maybe Bool)
+captureBadge = readIORef captureBadgeRef
+
+-- | [SEAL] the key this process seals with ("Viewer.CaptureSeal".writerSealKey, set at capture open,
+-- never cleared). Nothing = not sealing (no capture opened, or a dev build). One IORef read.
+captureSealKey :: IO (Maybe CS.SealKey)
+captureSealKey = CS.writerSealKey
+
+-- | [SEAL] True once a recording was asked for and refused because the seal key store could not
+-- be opened (fail closed: a capture-only build never writes asset bodies in the clear).
+{-# NOINLINE captureKeyBlockedRef #-}
+captureKeyBlockedRef :: IORef Bool
+captureKeyBlockedRef = unsafePerformIO (newIORef False)
+
+-- | [SEAL] see 'captureKeyBlockedRef'. One IORef read (the REC badge).
+captureKeyBlocked :: IO Bool
+captureKeyBlocked = readIORef captureKeyBlockedRef
+
+-- | [CAPTURE] 2026-12-13 part c (Envy; owner: block recording for Linux users for now). True once
+-- 'initCaptureFromEnv' was asked to record (OPENGIRL_NETCAPTURE_PATH set) and refused because the
+-- viewer runs under Wine. Written once, at init; read by the REC badge to say why nothing records.
+{-# NOINLINE captureBlockedRef #-}
+captureBlockedRef :: IORef Bool
+captureBlockedRef = unsafePerformIO (newIORef False)
+
+-- | [CAPTURE] True when a recording was asked for but refused under Wine (Linux). One IORef read.
+captureRecordBlocked :: IO Bool
+captureRecordBlocked = readIORef captureBlockedRef
+
+-- | [CAPTURE] Is this process running under Wine? Wine identifies itself with an extra ntdll
+-- export, @wine_get_version@ (its documented self-identification route); Windows' own ntdll has
+-- no such export, and ntdll is mapped into every Windows process. Dev builds only: the test knob
+-- OPENGIRL_NETCAP_FAKE_WINE=1 answers True, so the refusal path can be proven on a Windows box.
+runningUnderWine :: IO Bool
+runningUnderWine = do
+#ifdef BG_DEV_TOOLS
+  fake <- lookupEnv "OPENGIRL_NETCAP_FAKE_WINE"
+  if fake == Just "1" then pure True else wineExportPresent
+#else
+  wineExportPresent
+#endif
+
+wineExportPresent :: IO Bool
+#if defined(mingw32_HOST_OS)
+wineExportPresent =
+  withCWString "ntdll.dll" $ \dllName -> do
+    hMod <- c_GetModuleHandleW dllName
+    if hMod == nullPtr
+      then pure False
+      else withCString "wine_get_version" $ \procName -> do
+        fn <- c_GetProcAddress hMod procName
+        pure (fn /= nullFunPtr)
+
+foreign import ccall unsafe "GetModuleHandleW"
+  c_GetModuleHandleW :: CWString -> IO (Ptr ())
+
+foreign import ccall unsafe "GetProcAddress"
+  c_GetProcAddress :: Ptr () -> CString -> IO (FunPtr ())
+#else
+wineExportPresent = pure False
+#endif
+
 -- ============================================================
 -- Lifecycle
 -- ============================================================
 
 -- | Read OPENGIRL_NETCAPTURE_PATH; if set, open capture file and start
 -- writing. Idempotent — second invocation with capture already open is
--- a no-op (logs a warning).
+-- a no-op (logs a warning). [CAPTURE] part c: under Wine (Linux) no file is opened at all; the
+-- refusal is printed once and 'captureRecordBlocked' turns True for the REC badge.
 initCaptureFromEnv :: IO ()
 initCaptureFromEnv = do
   mPath <- lookupEnv "OPENGIRL_NETCAPTURE_PATH"
   case mPath of
     Nothing   -> pure ()
     Just path -> do
-      modifyMVar_ captureSingleton $ \cur -> case cur of
+      wine <- runningUnderWine
+      if wine
+        then do
+          putStrLn "[NetCap] Recording isn't supported on Linux yet (Wine detected): no capture file opened"
+          hFlush stdout
+          writeIORef captureBlockedRef True
+        else modifyMVar_ captureSingleton $ \cur -> case cur of
         Just _  -> do
           putStrLn "[NetCap] WARN: initCaptureFromEnv called twice; ignoring"
           hFlush stdout
@@ -173,10 +281,25 @@ initCaptureFromEnv = do
             Right s -> do
               putStrLn $ "[NetCap] Active: writing to " ++ path
               hFlush stdout
+              writeIORef captureBadgeRef (Just (maybe False (const True) (csPrivacy s)))
               pure (Just s)
 
 openCaptureImpl :: FilePath -> IO CaptureState
 openCaptureImpl path = do
+  -- [SEAL] SEAL_SPEC r2 section 2: the key comes FIRST, before any file exists. A capture-only
+  -- build that cannot get it refuses the whole recording (fail closed, never clear bodies);
+  -- dev builds keep clear bodies (the fleet's replay oracles and audits read them).
+#ifdef BG_DEV_TOOLS
+  let mSeal = Nothing :: Maybe CS.SealKey
+#else
+  ek <- CS.loadOrCreateSealKey
+  mSeal <- case ek of
+    Right k -> pure (Just k)
+    Left why -> do
+      writeIORef captureKeyBlockedRef True
+      throwIO (userError ("recording unavailable (" ++ why ++ "): sealed recordings need this Windows user's key, and nothing is ever recorded in the clear"))
+#endif
+  CS.setWriterSealKey mSeal   -- the badge + the record-end bundle (AssetVacuum -> storeBundleAsset) read it
   h <- openBinaryFile path WriteMode
   hSetBuffering h (BlockBuffering (Just (1024 * 1024)))  -- 1 MB buffer
   hIdx <- openBinaryFile (path ++ ".idx") WriteMode
@@ -186,11 +309,22 @@ openCaptureImpl path = do
   hMaterial <- openBinaryFile (path ++ ".rendermaterials.jsonl") WriteMode
   hSetBuffering hMaterial LineBuffering
   startNs <- nowNs
+#ifdef BG_DEV_TOOLS
   privOn <- Priv.privacyOnFromEnvValue <$> lookupEnv "OPENGIRL_NETCAP_PRIVACY"
   privRef <- if privOn then Just <$> newIORef Priv.emptyPrivState else pure Nothing
   putStrLn $ if privOn
     then "[NetCap] privacy filter ON: chat/IM text and names dropped, agent ids replaced (OPENGIRL_NETCAP_PRIVACY=0 opts out)"
     else "[NetCap] privacy filter OFF (OPENGIRL_NETCAP_PRIVACY=0): this capture holds chat, IM text, names and agent ids"
+#else
+  -- [CAPTURE] capture-only build: privacy is FORCED on, no env is read (Envy 2026-12-13).
+  let privOn = True
+  privRef <- Just <$> newIORef Priv.emptyPrivState
+  putStrLn "[NetCap] privacy filter ON (forced in this build, RELEASE deny-by-default): chat/IM text and names dropped, agent ids replaced, other text tokened, hover text empty, unknown datagrams dropped"
+#endif
+  case mSeal of
+    Nothing -> pure ()
+    Just k -> putStrLn ("[NetCap] seal ON: asset bodies + the asset bundle are encrypted to this Windows user (key "
+                        ++ concatMap hex2 (BS.unpack (CS.sealKeyFingerprint k)) ++ "); another PC or user cannot open them")
   hFlush stdout
   -- Write file header (32 bytes)
   let hdr = LBS.toStrict $ B.toLazyByteString $ mconcat
@@ -199,7 +333,9 @@ openCaptureImpl path = do
         , B.word64LE startNs                          -- 8
         , B.word32LE 0                                -- 4 (CircuitFlags=0)
         , B.word8 (if privOn then 1 else 0)           -- reserved[0]: 1 = privacy-filtered (v1); replay ignores it
-        , B.byteString (BS.replicate 7 0)             -- 7 reserved
+          -- [SEAL] bytes 25-31: seal flags (bit0 bodies, bit1 bundle), key fingerprint (4), 0, 0;
+          -- a clear capture keeps 7 zero bytes (Viewer.CaptureSeal.sealHeaderTail)
+        , B.byteString (CS.sealHeaderTail ((\k -> (CS.sealFlagBodies .|. CS.sealFlagBundle, k)) <$> mSeal))
         ]
   BS.hPut h hdr
   -- Write index header (16 bytes)
@@ -216,13 +352,19 @@ openCaptureImpl path = do
   s4 <- newIORef 0
   s5 <- newIORef 0
   rid <- newIORef 1
+  sealReqs <- newIORef Set.empty
+  sealCount <- newIORef (0, 0)
+  dropTypes <- newIORef Map.empty
   lk  <- newMVar ()
   meshLk <- newMVar ()
   meshSinceFlush <- newIORef 0
   LBS.hPutStr hMesh $ Aeson.encode (Aeson.object
     [ "record_type" Aeson..= ("mesh_fetch_ledger_header" :: String)
     , "schema" Aeson..= ("opengirl-mesh-fetch-ledger-v1" :: String)
-    , "capture" Aeson..= path
+    -- [SIDECAR-PATH] 2026-12-20 (lane-SUITE; Fable privacy audit L1, Envy GO 08:4x): the capture's FILE NAME
+    -- only. The full path named the folder, and a Suite under C:\Users\<name>\ put the Windows account
+    -- name in clear beside every recording. Only reader: tools/nrpcap_avatar_audit.py (record_type + schema).
+    , "capture" Aeson..= takeFileName path
     ]) <> "\n"
   hFlush hMesh
   pure $ CaptureState
@@ -243,7 +385,15 @@ openCaptureImpl path = do
     , csMaterialHandle = hMaterial
     , csCapturePath = path
     , csPrivacy = privRef
+    , csSeal = mSeal
+    , csSealReqs = sealReqs
+    , csSealCount = sealCount
+    , csDropTypes = dropTypes
     }
+
+hex2 :: Word8 -> String
+hex2 w = [hexDigit (w `div` 16), hexDigit (w `mod` 16)]
+  where hexDigit d = "0123456789abcdef" !! fromIntegral d
 
 -- | Flush + close singleton. Safe to call on shutdown even if capture
 -- was never active.
@@ -251,6 +401,7 @@ closeCaptureSingleton :: IO ()
 closeCaptureSingleton = modifyMVar_ captureSingleton $ \cur -> case cur of
   Nothing -> pure Nothing
   Just s  -> do
+    writeIORef captureBadgeRef Nothing
     _ <- try (mask_ $ do
       hFlush (csHandle s)
       hClose (csHandle s)
@@ -267,6 +418,18 @@ closeCaptureSingleton = modifyMVar_ captureSingleton $ \cur -> case cur of
                 ++ " values_redacted=" ++ show (Priv.psRedacted st)
                 ++ " udp_dropped=" ++ show (Priv.psDropped st)
                 ++ " bodies_cleared=" ++ show (Priv.psBodiesCleared st)
+                ++ " tokens_issued=" ++ show (Priv.psTokensIssued st)
+                ++ " assets_stripped=" ++ show (Priv.psAssetsStripped st)
+                ++ " filters=" ++ writerFilterSet
+        dts <- readIORef (csDropTypes s)
+        putStrLn $ "[NetCap] privacy: udp_dropped_types="
+                ++ (if Map.null dts then "none"
+                    else unwords [ k ++ "=" ++ show n | (k, n) <- Map.toList dts ])
+    case csSeal s of
+      Nothing -> pure ()
+      Just _ -> do
+        (nSealed, nBytes) <- readIORef (csSealCount s)
+        putStrLn $ "[NetCap] seal: bodies_sealed=" ++ show nSealed ++ " plaintext_bytes=" ++ show nBytes
     putStrLn $ "[NetCap] Closed: " ++ csCapturePath s
     hFlush stdout
     pure Nothing
@@ -352,6 +515,87 @@ isAsyncEx e = maybe False (const True) (fromException e :: Maybe SomeAsyncExcept
 forceBS :: BS.ByteString -> ()
 forceBS b = BS.length b `seq` ()
 
+-- | [RELEASE-FILTER] 2026-12-19 (Envy GO 00:3x, lane-SUITE; sealG2 G4: the capture-only build
+-- called the INTERNAL filters, allow-by-default, udp_dropped=0). Which privacy filters this
+-- flavour's writer calls:
+--   * capture-only build (OpenSuite record build, BG_CAPTURE without BG_DEV_TOOLS): the Duet-77
+--     RELEASE filters, DENY BY DEFAULT (Viewer.NetCapPrivacy: no-layout datagrams off the allow list
+--     dropped, kept text -> txt#N tokens, hover text empty, non-LLSD / non-asset HTTP bodies empty).
+--     One exception, at the call site in 'captureHttpResp': a SEALED asset response keeps the
+--     internal body filter (the bytes stay, then the seal encrypts them).
+--   * dev flavour (fleet / dev-tools recordings): the INTERNAL filters, unchanged.
+-- Proof: capture-release-selftest (compiled -DBG_CAPTURE only) writes the same planted input
+-- through this writer and through the internal filters.
+writerFilterUdp :: Priv.PrivState -> BS.ByteString -> (Priv.PrivState, Maybe BS.ByteString)
+-- writerFilterEqg: Nothing = drop the event ([GROUP-ID] 12-19 / [EQ-ALLOW] 12-20: the release flavour
+-- keeps only 'Priv.releaseEqgAllowNames' minus 'Priv.releaseEqgDropNames'; the internal flavour never
+-- drops an event).
+writerFilterEqg :: Priv.PrivState -> String -> LLSD.LLSD -> (Priv.PrivState, Maybe LLSD.LLSD)
+writerFilterHttpBody :: Priv.PrivState -> BS.ByteString -> BS.ByteString -> (Priv.PrivState, BS.ByteString)
+-- writerFilterHttpUrl: [ASSET-ID] 12-21 the release flavour also tokens a landmark_id= value (own inventory).
+writerFilterHttpUrl :: Priv.PrivState -> String -> (Priv.PrivState, String)
+writerFilterSet :: String
+#ifdef BG_DEV_TOOLS
+writerFilterUdp      = Priv.filterUdp
+writerFilterEqg st n b = fmap Just (Priv.filterEqg st n b)
+writerFilterHttpBody = Priv.filterHttpBody
+writerFilterHttpUrl  = Priv.filterHttpUrl
+writerFilterSet      = "internal"
+#else
+writerFilterUdp      = Priv.filterUdpRelease
+writerFilterEqg      = Priv.filterEqgReleaseM
+writerFilterHttpBody = Priv.filterHttpBodyRelease
+writerFilterHttpUrl  = Priv.filterHttpUrlRelease
+writerFilterSet      = "release"
+#endif
+
+-- | [CHILD-REGION] 2026-12-19 (lane-SUITE; Envy GO 23:1x): one EQ record through this flavour's
+-- filters. A child-region record (a neighbour region's raw datagram or child event, wrapped) first
+-- has its payload filtered by the SAME UDP / EQ filters as a top-level record
+-- ('Priv.filterChildRecordWith'); a payload the UDP filter drops drops the whole record. Then the
+-- record itself goes through the EQ filter as before. Nothing = drop the record.
+writerFilterEqgRecord :: Priv.PrivState -> String -> LLSD.LLSD -> (Priv.PrivState, Maybe LLSD.LLSD)
+writerFilterEqgRecord st0 msgName body =
+  case Priv.filterChildRecordWith writerFilterUdp writerFilterEqg st0 msgName body of
+    (st1, Nothing)    -> (st1, Nothing)
+    (st1, Just body1) -> writerFilterEqg st1 msgName body1
+
+-- | [CHILD-REGION] Count a dropped child-region record: under "child_" + its datagram's message number
+-- for "recv" / "sent", else "child_other" (caller holds the write lock).
+noteDroppedChild :: CaptureState -> LLSD.LLSD -> IO ()
+noteDroppedChild s body = case body of
+  LLSD.LLSDMap m
+    | Just (LLSD.LLSDString a) <- Map.lookup "action" m, a `elem` ["recv", "sent"]
+    , Just (LLSD.LLSDBinary p) <- Map.lookup "payload" m -> noteDroppedUdpAs "child_" s p
+  _ -> noteDroppedUdpAs "child_other_" s BS.empty
+
+-- | [GROUP-ID] 2026-12-19: count a dropped top-level event-queue event under "eqg_" + its name (caller
+-- holds the write lock). The release flavour drops every event off 'Priv.releaseEqgAllowNames' (and
+-- 'Priv.releaseEqgDropNames'); the close line's
+-- udp_dropped_types then shows e.g. eqg_AgentGroupDataUpdate=1 (the G4 mechanism witness on real data).
+noteDroppedEqg :: CaptureState -> String -> IO ()
+noteDroppedEqg s name = do
+  let key = "eqg_" ++ map (\c -> if c == ' ' then '_' else c) name
+  r <- tryAny (evaluate (length key))
+  case r of
+    Right _ -> atomicModifyIORef' (csDropTypes s) (\m -> (Map.insertWith (+) key 1 m, ()))
+    Left _  -> pure ()
+
+-- | [RELEASE-FILTER] Count one dropped datagram under its message number (caller holds the write
+-- lock). Only the number is kept, so the close line can list the dropped TYPES.
+noteDroppedUdp :: CaptureState -> BS.ByteString -> IO ()
+noteDroppedUdp = noteDroppedUdpAs ""
+
+noteDroppedUdpAs :: String -> CaptureState -> BS.ByteString -> IO ()
+noteDroppedUdpAs pfx s pkt = do
+  let key = (pfx ++) $ case Priv.splitUdp pkt >>= Priv.decodeMsgNum . Priv.upBody of
+        Just (mn, _) -> map (\c -> if c == ' ' then '_' else c) (show mn)
+        Nothing      -> "undecodable"
+  r <- tryAny (evaluate (length key))
+  case r of
+    Right _ -> atomicModifyIORef' (csDropTypes s) (\m -> (Map.insertWith (+) key 1 m, ()))
+    Left _  -> pure ()
+
 writeIdxEntry :: CaptureState -> Word32 -> Word64 -> IO ()
 writeIdxEntry s frameNum byteOffset =
   withMVar (csWriteLock s) $ \_ -> do
@@ -413,9 +657,11 @@ captureUdp tag selectSeq pkt = do
   case m of
     Nothing -> pure ()
     Just s  -> withWriteM s $ do
-      mPkt <- join <$> privStep s (Just pkt) (maybe () forceBS) (\st -> Priv.filterUdp st pkt)
+      mPkt <- join <$> privStep s (Just pkt) (maybe () forceBS) (\st -> writerFilterUdp st pkt)
       case mPkt of
-        Nothing -> pure Nothing   -- dropped by the privacy filter (fail closed)
+        Nothing -> do             -- dropped by the privacy filter (fail closed)
+          noteDroppedUdp s pkt
+          pure Nothing
         Just pkt' -> do
           seqN <- nextSeq (selectSeq s)
           d    <- deltaNs (csStartNs s)
@@ -444,9 +690,13 @@ captureEqgEvent msgName body = do
   case m of
     Nothing -> pure ()
     Just s  -> withWriteM s $ do
-      mBody <- privStep s body rnf (\st -> Priv.filterEqg st msgName body)
+      mBody <- join <$> privStep s (Just body) (maybe () rnf) (\st -> writerFilterEqgRecord st msgName body)
       case mBody of
-        Nothing -> pure Nothing
+        Nothing -> do
+          if msgName `elem` Priv.childRecordNames
+            then noteDroppedChild s body
+            else noteDroppedEqg s msgName   -- [GROUP-ID] close line: eqg_<name>=N
+          pure Nothing
         Just body' -> do
           let nameBs = BS8.pack msgName
               bodyBs = LLSDS.serializeBinary body'
@@ -488,14 +738,22 @@ captureHttpReqAlloc method url body = do
 captureHttpReqOn :: CaptureState -> BS.ByteString -> String -> BS.ByteString -> IO HttpReqId
 captureHttpReqOn s method url body = do
   reqId <- atomicModifyIORef' (csNextReqId s) (\n -> (n + 1, n))
+  -- [SEAL] SEAL_SPEC section 4 (+ r2 M1): an asset URL (texture / mesh / animation / bake, and every
+  -- other ?<kind>_id= asset fetch: sound, material, landmark ...; AssetUrlClass.isSealedAssetUrl, read
+  -- on the URL as issued) marks this reqId: its response body is sealed in 'captureHttpResp'.
+  -- Caps / LLSD / event traffic stays clear.
+  case csSeal s of
+    Just _ | isSealedAssetUrl url ->
+      atomicModifyIORef' (csSealReqs s) (\m -> (Set.insert reqId m, ()))
+    _ -> pure ()
   withWriteM s $ do
     -- The URL is filtered (agent ids in bake paths / ids= queries); a dropped request still
     -- returns its reqId, and its response then pairs with nothing at replay (same as a miss).
     -- rnf, not length: every Char of the filtered URL is forced inside the try, so the
     -- BS8.pack below cannot throw outside it.
     mUrlBody <- privStep s (url, body) (\(u, b) -> rnf u `seq` forceBS b) $ \st0 ->
-      let (st1, url') = Priv.filterHttpUrl st0 url
-          (st2, body') = Priv.filterHttpBody st1 BS.empty body
+      let (st1, url') = writerFilterHttpUrl st0 url
+          (st2, body') = writerFilterHttpBody st1 BS.empty body
       in (st2, (url', body'))
     case mUrlBody of
       Nothing -> pure Nothing
@@ -564,17 +822,38 @@ captureHttpResp reqId status ctype body
       case m of
         Nothing -> pure ()
         Just s  -> withWriteM s $ do
-          mBody <- privStep s body forceBS (\st -> Priv.filterHttpBody st ctype body)
+          -- [SEAL] take this reqId out of the seal set FIRST, so a response the privacy filter drops
+          -- does not leave it behind (r2 review L1).
+          mKey <- case csSeal s of
+            Nothing -> pure Nothing
+            Just k -> atomicModifyIORef' (csSealReqs s) $ \m ->
+              if Set.member reqId m then (Set.delete reqId m, Just k) else (m, Nothing)
+          -- [RELEASE-FILTER] a SEALED asset response keeps its bytes (the internal filter leaves an asset
+          -- body as it is) and is then encrypted below; every other response takes the writer's filter
+          -- (capture-only build: release, which would EMPTY an asset body).
+          let filt = case mKey of
+                Just _  -> Priv.filterHttpBody
+                Nothing -> writerFilterHttpBody
+          mBody <- privStep s body forceBS (\st -> filt st ctype body)
           case mBody of
             Nothing -> pure Nothing
-            Just body' -> do
+            Just body0 -> do
+              -- [SEAL] after the privacy filter, inside the same write lock (SEAL_SPEC section 4/5):
+              -- an asset response's body = nonce || ct || tag and its content type gains
+              -- "; x-bg-sealed=1". The record layout is unchanged.
+              (ctype', body') <- case mKey of
+                Nothing -> pure (ctype, body0)
+                Just k -> do
+                  sealed <- CS.sealHttpBody k reqId status body0
+                  atomicModifyIORef' (csSealCount s) (\(n, b) -> ((n + 1, b + BS.length body0), ()))
+                  pure (CS.markSealedCtype ctype, sealed)
               seqN <- nextSeq (csSeqHttpResp s)
               d    <- deltaNs (csStartNs s)
               let hdrBs = LBS.toStrict $ B.toLazyByteString $ mconcat
                     [ B.word16LE status
                     , B.word32LE reqId
-                    , B.word16LE (fromIntegral (BS.length ctype))
-                    , B.byteString ctype
+                    , B.word16LE (fromIntegral (BS.length ctype'))
+                    , B.byteString ctype'
                     ]
               pure $ Just $ LBS.toStrict $ B.toLazyByteString $ mconcat
                 [ B.word8 tagHttpResp
@@ -650,6 +929,22 @@ closeCaptureSingleton = pure ()
 {-# INLINE isCaptureActive #-}
 isCaptureActive :: IO Bool
 isCaptureActive = pure False
+
+{-# INLINE captureBadge #-}
+captureBadge :: IO (Maybe Bool)
+captureBadge = pure Nothing
+
+{-# INLINE captureRecordBlocked #-}
+captureRecordBlocked :: IO Bool
+captureRecordBlocked = pure False
+
+{-# INLINE captureKeyBlocked #-}
+captureKeyBlocked :: IO Bool
+captureKeyBlocked = pure False
+
+{-# INLINE captureSealKey #-}
+captureSealKey :: IO (Maybe CS.SealKey)
+captureSealKey = pure Nothing
 
 {-# INLINE captureFrameMarker #-}
 captureFrameMarker :: Word32 -> IO ()
