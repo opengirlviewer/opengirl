@@ -100,6 +100,8 @@ connect, and how, is on Anthropic's page below.
   on an install from before the rename). On that machine, for that user, the recording replays complete. The rest of
   the recording (what happened, where, which objects and asset IDs, and the session's access links) is not encrypted:
   share a capture only after that session has logged out.
+- **The record build signs in as OpenGirlDev.** That is the name it gives Second Life at login; the normal OpenGirl
+  viewer signs in as OpenGirl.
 - **Only the record build seals.** A recording made with the development build is not sealed at all, so the Suite's
   Record command refuses any OpenGirl that is not the record build.
 - **On another PC, or as another Windows user, it plays without its textures and meshes.** The session itself

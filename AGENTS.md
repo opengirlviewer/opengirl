@@ -11,9 +11,8 @@ still say Babygirl; it is the same project.
 **Getting Claude Code** (if that is your agent): install it with Anthropic's own installer, in PowerShell
 `irm https://claude.ai/install.ps1 | iex` (code.claude.com/docs/en/setup). It needs a paid Claude plan or an Anthropic
 Console account. Claude Code uses Git Bash when Git for Windows is installed and PowerShell without it; building the
-viewer needs Git either way (section 2). OpenSuite is the `suite\` folder of this repository. Its one-click
-start comes with the next update's installer; until then a clone needs a real `opengirl.lock` first (`suite\AGENTS.md`
-says so; without it `suite\Suite.bat` stops with a FAIL line). Its "Install Claude Code" button runs exactly that command in a window you can watch, after you say
+viewer needs Git either way (section 2). OpenSuite is the `suite\` folder of this repository. Start it
+with `suite\Suite.bat`, or install it with OpenSuite Setup from the releases page. Its "Install Claude Code" button runs exactly that command in a window you can watch, after you say
 yes; the Suite never ships its own copy. OpenSuite is not affiliated with or endorsed by Anthropic. In OpenSuite, four
 buttons run their scripts directly (Run OpenGirl development build / Run my build, Record, Replay, Run tests); most of
 the others open Claude Code and run one of the Suite's own commands. The Suite's `AGENTS.md` says what each one does.
@@ -132,8 +131,9 @@ run.bat
 - **Prebuilt release binaries** (the release assets, also in the Suite's `runtime\` folder): the engine DLL, its
   shaders and the runtime DLLs, built from one tag, sha256 in the release notes. They are for running without
   building.
-- The capture tools (recorder, asset vacuum) exist only in a build with the cabal flag `dev-tools` (off by default).
-  User builds never contain them, and `tools/devtools_absence_scan.ps1` checks the binaries for that.
+- The recorder exists only in builds with the cabal flag `capture` (the OpenSuite record build) or `dev-tools` (the
+  development build, which also has the other capture tools). Both flags are off by default. User builds never contain
+  a recorder, and `tools/devtools_absence_scan.ps1` checks the binaries for that.
 - **Gate:** before you ask anyone to test, the build succeeds and section 3's QC command exits 0. No broken builds on
   the main branch.
 
@@ -153,7 +153,7 @@ every suite compiled. It uses its own build dir (`dist-newstyle\qc`) so it never
 
 ## 4. Replay: the offline bench
 
-There is no sample capture yet, and recording needs the dev-tools build (**Record** below). In **Command Prompt**:
+There is no sample capture yet, and recording needs the record build (**Record** below). In **Command Prompt**:
 ```
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\replay.ps1 -Capture my.nrpcap
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\replay.ps1 -Capture my.nrpcap -FrameTarget 1500 -PauseAtEof -TimeoutSec 300
@@ -166,14 +166,27 @@ The first line plays the capture offline and keeps the logs; the second renders 
 - `-FrameTarget N` plays the recording frame by frame instead of by the clock, and stops at frame N, so runs are
   comparable. Byte-identical frames between two runs are not proven yet: run the same build twice first, and count
   only a difference larger than that. That frame is your A/B unit. `-PauseAtEof` holds it until the timeout.
-- **Assets:** a replay is hermetic only with the capture's bundle `<capture>.assets\`. A dev-build recording writes it
+- **Assets:** a replay is hermetic only with the capture's bundle `<capture>.assets\`. The recorder writes it
   when the recording ends. Without it `replay.ps1` refuses, and `-AllowNoAssets` runs anyway (misses are logged as
   `[REPLAY-MISS]`).
 - Output (`dist-newstyle\replay-local\...`): viewer logs, `replay.perf.csv` (per-frame phase timings) and
   `replay_summary.txt`. Exit 0 means EOF was reached cleanly.
-- **Record** (the dev-tools build; how to build and launch it for recording: coming): the recorder writes the file
-  that `OPENGIRL_NETCAPTURE_PATH` names, for example `C:\captures\my.nrpcap`. A **privacy filter** is on by default:
-  chat and IM text are emptied, names and avatar UUIDs become stable stand-ins ("Avatar P0003"). **Its limits:** free
+- **Record:** the easy way is the **Record** button in OpenSuite, which comes with the record build. To build that
+  yourself, run `run.bat` once (it puts the DLLs and shaders beside the exe), then in the same clone:
+  ```
+  cabal build exe:opengirl --flags="-dev-tools +capture"
+  ```
+  This replaces the normal exe in the same folder; the next plain build or `run.bat` puts the normal one back. Start the
+  exe with `OPENGIRL_NETCAPTURE_PATH` set to the file to write, for example `C:\captures\my.nrpcap`, log in yourself,
+  and quit normally to finish the recording. The folder must exist. (These source steps are read from the code and not
+  yet tested from a fresh clone.)
+- **Login name:** the record build signs in to Second Life as **OpenGirlDev**. The user build and the development build
+  sign in as **OpenGirl**.
+- **What a recording keeps:** in the record build the **privacy filter** is always on: chat and IM text are emptied,
+  names and avatar UUIDs become stable stand-ins ("Avatar P0003"), and downloaded asset files are encrypted before they
+  are written. The rest is not encrypted, and it holds the session's access links: share a recording only after that
+  session has logged out. `suite/AGENTS.md` has the details. A development build does not encrypt the asset files. **The
+  filter's limits:** free
   text outside the known carriers (object names, hover text, notecards, group and inventory names) is not inspected,
   and a filtered replay is consistent but not byte-identical to the unfiltered session. **Never publish a capture of
   other people without their consent.** Known issue: a filtered capture can replay with some avatars missing.

@@ -13,8 +13,8 @@ Babygirl is the project's former name. You may still see it in a few identifiers
 
 ## The three friends
 
-OpenSuite is the `suite\` folder of this repository. Its one-click start comes with the next update's installer; until
-then a clone needs a real `opengirl.lock` first (`suite\AGENTS.md`). Its three friends: CaliGirl, CottageGirl, GothGirl.
+OpenSuite is the `suite\` folder of this repository. Start it with `suite\Suite.bat`, or install it with
+OpenSuite Setup from the releases page (`suite\AGENTS.md` says more). Its three friends: CaliGirl, CottageGirl, GothGirl.
 
 ## Quick start (Windows x64)
 
@@ -45,8 +45,9 @@ Stuck? See `TROUBLESHOOTING.md`.
 
 ## Record, replay, measure
 
-There is no sample capture yet, and recording needs the dev-tools build (the cabal flag `dev-tools`; `run.bat` builds
-the normal flavor, which has no recorder). How to build and launch it for recording: coming.
+There is no sample capture yet, and recording needs the record build. The easy way is the **Record** button in OpenSuite,
+which comes with that build. `run.bat` builds the normal flavor, which has no recorder; to build the record build yourself,
+see `AGENTS.md` §4. It signs in to Second Life as **OpenGirlDev**; the normal viewer signs in as **OpenGirl**.
 
 - Chat, IMs and names are filtered at record time (see `AGENTS.md` §4 for the filter's limits).
 - `powershell -NoProfile -ExecutionPolicy Bypass -File tools\replay.ps1 -Capture C:\captures\my.nrpcap -FrameTarget 1500`
