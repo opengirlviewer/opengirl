@@ -123,6 +123,8 @@ run.bat
 - After an engine build, `git status` stays clean: `sl-engine-dll.dll`, its import lib, `engine/build_clang/` (the CMake
   build directory) and the compiled shaders in `shaders/` are build output, and `.gitignore` ignores them. Never commit
   them: the release assets carry the prebuilt copies.
+- **Known issue, GHC runtime:** builds from source currently use GHC's stock runtime, which can freeze and slowly use more
+  memory. The release downloads have the fix. A fix for source builds is coming.
 - **Runtime DLLs:** what you build loads third-party DLLs at run time (OpenJPEG, mpg123, the LLVM and GCC runtimes);
   the repository does not carry them. `tools\fetch_runtime_dlls.ps1` takes them from the release zip pinned in
   `tools/runtime_dlls.txt`, checks every sha256, and puts them in the repo root, where `run.bat` stages them. It stops

@@ -41,6 +41,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\qc_local.ps1
    window to close after a good one), so it is for a person at the keyboard; agents build as `AGENTS.md` section 2 says.
 6. `qc_local.ps1`: the full QC gate; exit 0 = PASS.
 
+Known issue: builds from source currently use GHC's stock runtime, which can freeze and slowly use more
+memory. The release downloads have the fix. A fix for source builds is coming.
+
 Stuck? See `TROUBLESHOOTING.md`.
 
 ## Record, replay, measure
