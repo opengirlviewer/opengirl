@@ -157,7 +157,11 @@
           "gates": [
             "workspace_built"
           ],
-          "greyed_text": "Build your checkout first (Run tests builds it).",
+          "greyed_text": "Build your checkout first (its AGENTS.md, section 2).",
+          "exit_codes": {
+            "3": "Not started: build your checkout first (its AGENTS.md, section 2).",
+            "4": "Not started: your build lacks the engine, a DLL or the shaders (AGENTS.md, section 2)."
+          },
           "action": {
             "script": "tools/play.ps1",
             "args": [
@@ -188,7 +192,8 @@
             "script": "tools/record.ps1",
             "args": [
               "-Exe",
-              "${runtimeExe}"
+              "${runtimeExe}",
+              "-Hold"
             ],
             "console": true
           },
@@ -197,8 +202,10 @@
           "minimise_while_running": true,
           "exit_codes": {
             "0": "Recording finished.",
+            "1": "Nothing recorded: OpenGirl closed before a login.",
             "3": "Not started (see the window for why).",
-            "5": "Not started: nobody pressed Yes on this PC."
+            "5": "Not started: nobody pressed Yes on this PC.",
+            "6": "Recorded, but without its asset folder: Replay cannot play it."
           },
           "greyed_text_by_gate": {
             "record_platform_ok": "Recording isn't supported on Linux yet.",
@@ -208,7 +215,7 @@
         {
           "id": "replay",
           "label": "Replay a capture",
-          "line": "Play a recording offline: no login, no network; logs and frame timings saved.",
+          "line": "Play a recording offline: no login, no network. None yet? Record one, or press Make a test capture.",
           "state": "live",
           "gates": [
             "runtime_ok"
@@ -219,7 +226,8 @@
               "-Capture",
               "${picked}",
               "-Exe",
-              "${runtimeExe}"
+              "${runtimeExe}",
+              "-Hold"
             ],
             "console": true,
             "pick": {
@@ -330,7 +338,7 @@
           "id": "synth",
           "exit_codes": {"3": "Claude Code not found. If you just installed it, restart the Suite.", "4": "Not a Suite command (see AGENTS.md)."},
           "label": "Make a test capture",
-          "line": "Claude builds a small synthetic recording for testing the readers.",
+          "line": "Claude builds a tiny recording, no login: try Replay with it.",
           "state": "live",
           "kind": "claude",
           "command": "/make-test-capture",
@@ -367,7 +375,9 @@
           "greyed_text": "Install the toolchain first (see AGENTS.md in your OpenGirl checkout).",
           "action": {
             "script": "tools/run_tests.ps1",
-            "args": [],
+            "args": [
+              "-Hold"
+            ],
             "console": true
           },
           "output_dir": "${suiteRoot}/runs/tests",
@@ -614,5 +624,5 @@
     }
   ],
   "default_greyed_text": "Needs Claude Code: press Install Claude Code first.",
-  "revision": "r24 (12-16): the rows r23 gave a hidden console (Claude rows, Run) say console false again and no longer pass -FromMenu: the menu now starts console:false scripts with a console that has no window (Refresh too), so they run and nothing flashes. The 14 rows that run open_claude_code.ps1 name exit 3 (Claude Code not found: restart the Suite) and 4; Open Claude Code also names 1 and 2 (its install action). A clean exit 0 on a row that names no meaning for 0 still shows nothing. r23 (12-15): the rows that start a script with no window of its own (Claude rows, Run) now say console true and pass -FromMenu; the script hides that console at once. The menu cannot start a console-less script (it exits 0 and runs nothing). r22 (12-15): the Suite's tool server is renamed to opensuite (the menu schema id stays), no menu change. r21 (12-15): two row texts lose the codename (the dev build's greyed text says 'the lock file', 'Run my build' says 'your own checkout'); Claude Code now runs in the docked terminal in the bottom strip (tools/dock_terminal.ps1), no menu change. r20 (12-14): the pink persona is CaliGirl (Yeuph 22:16Z): theme label 'CaliGirl' (id pastel unchanged); the title is 'OpenSuite' (Suite in the title colour); the viewer is still OpenGirl. r19 (12-14): the product name is OpenGirl: title 'OpenGirl Suite', theme label 'OpenGirl' (id pastel unchanged), row text, players get OpenGirl from opengirlviewer.com; the babygirl folder, babygirl.lock and the schema id stay. r18 (12-13): r16: the Play rows become the development build: 'Run Babygirl development build', dev use only, not for everyday play; players get Babygirl from babygirlviewer.com. Row key 'button' = the card's button word. r17: top-level 'persona' (art per theme + caption) and 'hero' (the 4 cards, in order); play_workspace rides the dev-build card as a second button (on_card), hidden until its gate is true. r18: greyed texts that name the missing pinned build (development build, Record, Replay); Run tests' greyed text names the checkout's AGENTS.md (the checkout may be the clone the Suite sits in); 'Open problems and reports' row under Your repo (/open-problems lists open-problem issues from GitHub's public list and builds a prefilled issue link the person submits; it never posts); the Remote Control line names where it really works (the Claude app on a phone, or a browser). Look unchanged."
+  "revision": "r25 (12-22, first use by a stranger): Record and Replay pass -Hold, so their console waits for Enter when they stop with a message (it closed at once before); Record names exit 1 (closed before a login) and 6 (no asset folder); Run my build names 3 and 4 and its greyed text no longer says Run tests builds it (it does not); Replay says where a first recording comes from. r24 (12-16): the rows r23 gave a hidden console (Claude rows, Run) say console false again and no longer pass -FromMenu: the menu now starts console:false scripts with a console that has no window (Refresh too), so they run and nothing flashes. The 14 rows that run open_claude_code.ps1 name exit 3 (Claude Code not found: restart the Suite) and 4; Open Claude Code also names 1 and 2 (its install action). A clean exit 0 on a row that names no meaning for 0 still shows nothing. r23 (12-15): the rows that start a script with no window of its own (Claude rows, Run) now say console true and pass -FromMenu; the script hides that console at once. The menu cannot start a console-less script (it exits 0 and runs nothing). r22 (12-15): the Suite's tool server is renamed to opensuite (the menu schema id stays), no menu change. r21 (12-15): two row texts lose the codename (the dev build's greyed text says 'the lock file', 'Run my build' says 'your own checkout'); Claude Code now runs in the docked terminal in the bottom strip (tools/dock_terminal.ps1), no menu change. r20 (12-14): the pink persona is CaliGirl (Yeuph 22:16Z): theme label 'CaliGirl' (id pastel unchanged); the title is 'OpenSuite' (Suite in the title colour); the viewer is still OpenGirl. r19 (12-14): the product name is OpenGirl: title 'OpenGirl Suite', theme label 'OpenGirl' (id pastel unchanged), row text, players get OpenGirl from opengirlviewer.com; the babygirl folder, babygirl.lock and the schema id stay. r18 (12-13): r16: the Play rows become the development build: 'Run Babygirl development build', dev use only, not for everyday play; players get Babygirl from babygirlviewer.com. Row key 'button' = the card's button word. r17: top-level 'persona' (art per theme + caption) and 'hero' (the 4 cards, in order); play_workspace rides the dev-build card as a second button (on_card), hidden until its gate is true. r18: greyed texts that name the missing pinned build (development build, Record, Replay); Run tests' greyed text names the checkout's AGENTS.md (the checkout may be the clone the Suite sits in); 'Open problems and reports' row under Your repo (/open-problems lists open-problem issues from GitHub's public list and builds a prefilled issue link the person submits; it never posts); the Remote Control line names where it really works (the Claude app on a phone, or a browser). Look unchanged."
 }

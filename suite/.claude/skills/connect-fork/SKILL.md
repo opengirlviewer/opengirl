@@ -5,8 +5,11 @@ argument-hint: [fork URL]
 ---
 # /connect-fork
 Connect `opengirl\` to the person's own GitHub fork.
-- **Needs first:** Git, the GitHub app for the command line (`gh`), and the person signed in to GitHub with `gh auth
+- **Needs first:** Git, the GitHub app for the command line (`gh`; missing: offer `winget install --id GitHub.cli
+  --exact`), and the person signed in to GitHub with `gh auth
   login` themselves.
+- **No `.git` in `opengirl\`** (OpenSuite Setup installs plain files): link it to GitHub first, as `CLAUDE.md` "The
+  source folder has no git history yet" says, after a yes.
 - **If it fails:** show the error; if it is about signing in, ask them to run `gh auth login` and try again.
 1. Check `git` is installed and run `gh auth status` (GitHub CLI). If they are not signed in, tell them to run
    `gh auth login` themselves (their browser, their account). Never read, print or store a token.

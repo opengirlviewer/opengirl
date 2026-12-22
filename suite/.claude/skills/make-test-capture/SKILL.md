@@ -13,7 +13,8 @@ Make a synthetic recording: no login, no network, no real person in it.
    checkout instead: `EXPORT_MANIFEST.txt` names where each reader comes from (for example `tools\nrpcap_list.py`).
 2. Write it to `captures\synthetic-<name or date>.nrpcap`. Never overwrite an existing file.
 3. Run /inspect-capture's lister on the result and report that it reads back cleanly.
-4. Say what it is for: the lister and the decoders. The avatar audit parses packets strictly and refuses this file
+4. Say what it is for: the lister and the decoders, and a first try of **Replay a capture** (it plays in a few
+   seconds and the picture stays empty: there is no world in it). The avatar audit parses packets strictly and refuses this file
    ("appended ACK list overlaps packet header"); its own test, `nrpcap_avatar_audit_test.py`, builds a capture it accepts.
 
 ## Ground rules (every Suite command)

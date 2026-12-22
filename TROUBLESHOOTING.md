@@ -36,8 +36,8 @@ version is installed instead, or when GHCup installed it somewhere else.
 
 Fix:
 
-1. Install the right version: `ghcup install ghc 9.12.2`, then `ghcup set ghc 9.12.2`.
-2. If GHCup lives somewhere other than `C:\ghcup`, tell the script where the clang is, in Git Bash:
+1. Get GHC 9.12.2, the int_native build, from the "Toolchain" table in `AGENTS.md` section 2, and unpack it.
+2. Tell the script where its clang is (section 2 sets this once for your user), or in Git Bash:
    `export OPENGIRL_CLANGXX=<GHC dir>/mingw/bin/clang++.exe`, then run `./build_engine.sh --force` again.
 3. Do not point it at an MSVC clang or a clang from LLVM's own installer: see
    [the DLL is smaller than expected](#the-engine-dll-is-smaller-than-expected) below.
@@ -48,13 +48,14 @@ Fix:
 Install the toolchain first (see AGENTS.md in your OpenGirl checkout).
 ```
 
-Printed by: `suite/suite_menu.json` line 367.
+Printed by: `suite/suite_menu.json` line 375.
 
 ```text
-[run-tests] Nothing to run: no OpenGirl checkout with its toolchain, and no prebuilt tests in qc\. See AGENTS.md.
+[run-tests] The tests cannot run yet. In {folder}, AGENTS.md section 2 has each step; still missing:
 ```
 
-Printed by: `suite/tools/run_tests.ps1` line 44.
+Printed by: `suite/tools/run_tests.ps1` line 56. The lines below it name what is missing: the toolchain, the engine, the runtime
+DLLs. Do those steps in that order.
 
 Cause: OpenSuite counts the toolchain as ready only when `ghc --numeric-version` prints exactly `9.12.2`
 and `cabal` is on `PATH`. Another GHC version, or no `ghc` on `PATH` at all, greys out the test button.
@@ -62,8 +63,8 @@ and `cabal` is on `PATH`. Another GHC version, or no `ghc` on `PATH` at all, gre
 Fix:
 
 1. In a new terminal, run `ghc --numeric-version` and `cabal --version`.
-2. If GHC is not 9.12.2, run `ghcup install ghc 9.12.2` and `ghcup set ghc 9.12.2`. If either command is not
-   found, add GHCup's `bin` folder to `PATH`.
+2. If GHC is not 9.12.2, or a command is not found, follow "Toolchain" in `AGENTS.md` section 2: it says where to get
+   each one and how to put its folder on `PATH`.
 3. Restart the Suite so it checks again.
 
 ### cabal is not on PATH
@@ -74,14 +75,14 @@ Fix:
 
 Printed by: `tools/qc_local.ps1` line 169.
 
-Cause: the test gate runs `cabal` and cannot find it. This is usually a terminal that was open before GHCup was
-installed.
+Cause: the test gate runs `cabal` and cannot find it. This is usually a terminal that was open before cabal's
+folder was put on `PATH`.
 
 Fix:
 
 1. Open a new terminal and run `cabal --version`.
-2. If it is still not found, install it with `ghcup install cabal 3.14.2.0` and `ghcup set cabal 3.14.2.0`, and make
-   sure GHCup's `bin` folder is on `PATH`.
+2. If it is still not found, get cabal 3.14.2.0 from the "Toolchain" table in `AGENTS.md` section 2, and put its folder
+   on `PATH` as shown there.
 
 ### cabal says the package list does not exist
 

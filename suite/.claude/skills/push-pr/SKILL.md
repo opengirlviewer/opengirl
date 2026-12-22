@@ -6,6 +6,8 @@ disable-model-invocation: true
 Push the current branch and open a pull request.
 - **Needs first:** a branch with the person's commits, their own copy on GitHub (**Connect your fork**), and `gh`
   signed in as them.
+- **No `.git` in `opengirl\`** (OpenSuite Setup installs plain files): link it to GitHub first, as `CLAUDE.md` "The
+  source folder has no git history yet" says, after a yes.
 - **If it fails:** show the error and stop; never force a push.
 1. Show `git status` and a summary of the diff. Never commit for them unless they ask; never `git add -A`.
 2. Run the tests (`suite_run_tests`, or the Suite's own `tools\run_tests.ps1`; the checkout has none) and report the

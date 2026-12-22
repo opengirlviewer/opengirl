@@ -13,8 +13,9 @@
 #   -Mode source|prebuilt forces one.
 # OUT: runs\tests\<yyyyMMdd-HHmmss>\ ; line 1 of its qc_summary.txt is the verdict.
 # EXIT (qc_local's, passed through): 0 PASS, 1 FAIL, 2 INCOMPLETE, 3 setup problem, 4 another measurement holds this
-# machine. -NoPause skips the closing 15 s pause (the MCP server passes it: no one watches that console).
-param([ValidateSet('auto', 'source', 'prebuilt')][string]$Mode = 'auto', [switch]$NoPause)
+# machine. -Hold (the menu passes it: its console closes with the script) = 15 s after a PASS, else wait for Enter. Without
+# it nothing waits; -NoPause is the older way to say that and is still accepted. Selftest: tools/hold_test.ps1.
+param([ValidateSet('auto', 'source', 'prebuilt')][string]$Mode = 'auto', [switch]$NoPause, [switch]$Hold)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 # The checkout: .suite\gates.json paths.workspaceRoot (start.ps1 writes it: opengirl\, or the OpenGirl clone this
@@ -52,7 +53,12 @@ if ($pick -eq 'auto') {
 }
 $rc = 3
 if (-not $pick) {
-  Write-Output '[run-tests] Nothing to run: no OpenGirl checkout with its engine built and its toolchain, and no prebuilt tests in qc\. See AGENTS.md.'
+  # A clone has no prebuilt tests: name exactly what is still missing, in the order to do it.
+  Write-Output ('[run-tests] The tests cannot run yet. In ' + $work + ', AGENTS.md section 2 has each step; still missing:')
+  if (-not (Test-Path -LiteralPath $srcQc)) { Write-Output '  - an OpenGirl checkout (tools\qc_local.ps1 is not there)' }
+  if (-not (Test-Toolchain)) { Write-Output '  - GHC 9.12.2 and cabal on PATH (just installed? close the Suite and start it again)' }
+  if (-not (Test-Path -LiteralPath (Join-Path $work 'sl-engine-dll.dll')) -or -not (Test-Path -LiteralPath (Join-Path $work 'engine\build-oa1-channel\libsl-engine-dll.dll.a'))) { Write-Output '  - the engine: build_engine.sh, run with Git''s bash' }
+  if (-not (Test-Path -LiteralPath (Join-Path $work 'openjp2.dll'))) { Write-Output '  - the runtime DLLs: tools\fetch_runtime_dlls.ps1' }
 } else {
   $script = $(if ($pick -eq 'source') { $srcQc } else { $preQc })
   if (-not (Test-Path -LiteralPath $script -PathType Leaf)) {
@@ -69,5 +75,8 @@ if (-not $pick) {
 }
 Write-Output ''
 Write-Output ('[run-tests] exit ' + $rc + ' (0 PASS, 1 FAIL, 2 INCOMPLETE, 3 setup problem, 4 another measurement holds this machine)')
-if (-not $NoPause) { Write-Output 'This window closes in 15 s.'; Start-Sleep -Seconds 15 }
+if ($Hold -and -not $NoPause) {
+  if ($rc -eq 0) { Write-Output 'This window closes in 15 s.'; Start-Sleep -Seconds 15 }
+  else { try { [void](Read-Host 'Press Enter to close this window') } catch { } }
+}
 exit $rc

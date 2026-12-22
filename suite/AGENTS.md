@@ -7,17 +7,27 @@ normal player build from opengirlviewer.com.
 
 - **What it is:** a Windows kit for working on OpenGirl: run the development build, record and replay sessions, run
   the tests, and do all of it with Claude Code. It runs on Windows 10/11 (PowerShell 5.1, which Windows already has).
+- **Get it:** OpenSuite Setup is on https://github.com/opengirlviewer/releases/releases (the source repository's own
+  Releases page is empty), or clone https://github.com/opengirlviewer/opengirl and use its `suite\` folder.
 - **Start it:** double-click `Suite.bat` (or run `Suite.bat -Text` in a console for the same menu as numbered lines).
   It runs `start.ps1`, which sets up what is missing and then opens the menu.
 - **Installed with OpenSuite Setup:** a newer Setup installs over the same folder: it replaces the Suite's own files
   and asks whether to keep your `opengirl\` folder as it is or to rename it and put the new source in (nothing of
-  yours is deleted; silent: kept, `/NEWSOURCE=1` for the rename). Uninstalling removes the Suite's own files
-  (`runtime\`, `python\`, `qc\`, `tools\`, the build caches `opengirl\dist-newstyle\` and
-  `opengirl\engine\build_clang\`) and keeps `opengirl\`, `captures\`, `runs\` and `.suite\`; it asks once whether
-  to delete those too. With no questions: `unins000.exe /VERYSILENT` keeps them, `unins000.exe /VERYSILENT /PURGE=1`
-  deletes the whole folder.
-- **What it needs:** `opengirl.lock` (which OpenGirl release it pins; it is in this folder, in a Suite release and in
-  a clone alike), an internet connection on the first start (it downloads that release once), Git for Windows
+  yours is deleted; silent: kept, `/NEWSOURCE=1` for the rename). What OpenGirl saved in `runtime\` stays: settings,
+  chat history, notes, saved logins. **Up to v0.7.3.1 it did not:** those Setups deleted `runtime\` whole on an update
+  and on an uninstall; if you run one of them, copy `runtime\` somewhere else first. Uninstalling removes the Suite's
+  own files (the kit's files in `runtime\` and `tools\`, `python\`, `qc\`) and the build folders
+  `opengirl\dist-newstyle\` and `opengirl\engine\build_clang\`; settings, chats and logins your own builds saved in
+  there move to `my-build-saved\` first. It keeps
+  `opengirl\`, `captures\`, `runs\`, `.suite\` and what OpenGirl saved in `runtime\`; it asks once whether to delete
+  those too. With no questions: `unins000.exe /VERYSILENT` keeps them, `unins000.exe /VERYSILENT /PURGE=1` deletes
+  the whole folder.
+- **In a clone:** when `opengirl.lock` names a new release, the next start puts it into `runtime\` and takes your
+  settings, chat history and saved logins along (the `start.ps1` of v0.7.3.1 and earlier deleted them). Exe files, DLLs and
+  shaders of your own that you put into `runtime\` do not come along.
+- **What it needs:** a GPU and driver with Vulkan 1.2, `opengirl.lock` (which OpenGirl release it pins; it is in this folder, in a Suite release and in
+  a clone alike), an internet connection on a clone's first start (it downloads that release once, about 65 MB),
+  20 GB of free disk to record, Git for Windows
   (to make your own checkout), and optionally Python 3.12+ (for the Suite's tools inside Claude Code) and Claude Code
   (for every button except the four direct ones). Building OpenGirl and running the full test gate need the toolchain
   in the OpenGirl checkout's `AGENTS.md` (GHC 9.12.2 and cabal).
@@ -27,7 +37,8 @@ normal player build from opengirlviewer.com.
   lists them and where they come from. Never edit those copies; edit the originals in the checkout.
   `opengirl.lock` in this folder pins the latest published release: the first start downloads that release's
   prebuilt OpenGirl into `runtime\` and checks its sha256. **A clone that is ahead of that release still runs the
-  older, prebuilt OpenGirl from the Suite's buttons**; your own changes need your own build (the checkout's `AGENTS.md` says how).
+  older, prebuilt OpenGirl from the Suite's buttons**; the console says which one at each start. Your own changes need
+  your own build (the checkout's `AGENTS.md` says how).
   `opengirl.lock.example` only shows the file's shape (placeholders). In the lock, `sha` is the build id of the
   pinned runtime, not a commit of this repo.
 
@@ -137,7 +148,13 @@ connect, and how, is on Anthropic's page below.
 | Push and open a pull request | `/push-pr` | shows the diff, runs the tests, then pushes to your fork and opens a pull request, after you say yes | `git`, `gh` |
 | Open problems and reports | `/open-problems` | lists the issues labelled open-problem (or good-first) from GitHub's public list, no login; for a report, fills in GitHub's bug or idea form with your build id and newest receipt id and opens it for **you** to check, attach a log and submit. It never posts | `tools\github_issues.py` |
 
-The capture and frame-timing readers (`tools\readers\`, the first four commands above plus Slow-frame anatomy) ship
+**First time?** With no recording yet, press **Make a test capture**, then **Replay a capture**: no login needed.
+
+**Installed with OpenSuite Setup?** Your `opengirl\` folder has no git history yet. The first time you press Pull, New
+branch, Connect your fork or Push, Claude offers to link it to GitHub; that keeps every file as it is.
+
+The capture and frame-timing readers (`tools\readers\`: Inspect, Decode, Avatar audit, Make a test capture and
+Slow-frame anatomy) ship
 with the Suite and need no checkout. The other commands use tools from your OpenGirl checkout (`opengirl\`, or the
 clone this Suite folder sits in). If you installed the Suite without one, Claude says so and offers to clone the pinned
 release first; it clones only after you say yes.

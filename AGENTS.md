@@ -12,7 +12,8 @@ still say Babygirl; it is the same project.
 `irm https://claude.ai/install.ps1 | iex` (code.claude.com/docs/en/setup). It needs a paid Claude plan or an Anthropic
 Console account. Claude Code uses Git Bash when Git for Windows is installed and PowerShell without it; building the
 viewer needs Git either way (section 2). OpenSuite is the `suite\` folder of this repository. Start it
-with `suite\Suite.bat`, or install it with OpenSuite Setup from the releases page. Its "Install Claude Code" button runs exactly that command in a window you can watch, after you say
+with `suite\Suite.bat`, or install it with OpenSuite Setup from
+https://github.com/opengirlviewer/releases/releases (this repository's own Releases page is empty). Its "Install Claude Code" button runs exactly that command in a window you can watch, after you say
 yes; the Suite never ships its own copy. OpenSuite is not affiliated with or endorsed by Anthropic. In OpenSuite, four
 buttons run their scripts directly (Run OpenGirl development build / Run my build, Record, Replay, Run tests); most of
 the others open Claude Code and run one of the Suite's own commands. The Suite's `AGENTS.md` says what each one does.
@@ -36,6 +37,11 @@ back. Do not add retained widget state.
 
 You also need a GPU and driver with Vulkan 1.2, and a Second Life account to log in. Replays need no account.
 Stuck at any step? See `TROUBLESHOOTING.md`.
+
+**Time and disk, once per PC.** Downloads apart, the first full build is about an hour of waiting. Measured on a
+laptop with a Ryzen 5 5500U (6 cores), 2026-12-16: the engine 2 minutes, the viewer 38, the QC gate of section 3 29; later
+builds only compile what changed. The build takes about 2 GB of disk. Unpacked on another PC, GHC takes 3.5 GB and the
+Vulkan SDK 3.6 GB.
 
 ### Prerequisites (install once)
 
@@ -93,9 +99,11 @@ need zlib1.dll, which the release does not carry; the int_native GHC does not).
 
 ### Build
 
-In **Command Prompt** (cmd.exe), in the clone's folder, one line at a time:
+In **Command Prompt** (cmd.exe), one line at a time (the first two lines get the source and enter its folder):
 
 ```
+git clone https://github.com/opengirlviewer/opengirl.git
+cd opengirl
 cabal update
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\clone_setup.ps1
 "C:\Program Files\Git\bin\bash.exe" ./build_engine.sh
@@ -149,13 +157,19 @@ Exit codes: 0 PASS, 1 FAIL, 2 INCOMPLETE, 3 precondition, 4 bench lock. It build
 `m31-gate-phase01` gate, compiles every other test-suite, and writes
 `dist-newstyle\qc-local\qc_summary.txt`. **PASS** needs all properties and all 11 groups passed, the gate passed and
 every suite compiled. It uses its own build dir (`dist-newstyle\qc`) so it never forces a viewer rebuild.
-`-SummarizeOnly` re-reads the last run. About 715 properties today.
+`-SummarizeOnly` re-reads the last run. 741 properties in the v0.7.3.1 release.
 
 **Rule:** every new pure function that encodes a protocol fact or an invariant gets a property. Write the property first.
 
 ## 4. Replay: the offline bench
 
-There is no sample capture yet, and recording needs the record build (**Record** below). In **Command Prompt**:
+There is no recording of a real place to download yet, and recording your own needs the record build (**Record** below).
+For a first PASS without a login, make a small made-up capture (a few test messages, not a real place):
+```
+python tools\nrpcap_synth_richer.py my.nrpcap
+```
+Replay needs an exe with its DLLs and shaders beside it: run `run.bat` once, or pass `-Exe` with the Suite's
+`runtime\opengirl.exe`. Then, in **Command Prompt**:
 ```
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\replay.ps1 -Capture my.nrpcap
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\replay.ps1 -Capture my.nrpcap -FrameTarget 1500 -PauseAtEof -TimeoutSec 300

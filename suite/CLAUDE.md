@@ -29,6 +29,21 @@ may also start when someone says they are new: it only welcomes and asks before 
 - A recording never starts from here without someone at the PC: `suite_start_recording` opens a Yes/No box on the PC's
   screen first. From a phone, say so before calling it.
 
+## The source folder has no git history yet (OpenSuite Setup)
+OpenSuite Setup installs `opengirl\` as plain files, with no `.git`, so Pull, New branch, Connect your fork and Push
+cannot work until it is linked to GitHub once. When one of them is asked for, check with
+`git -C opengirl rev-parse --show-toplevel`: it must name `opengirl\` itself (not a folder above it). If it does not,
+say so in one plain line and, after a yes, run this in `opengirl\` (`<repo>` is in `opengirl.lock`; `<tag>` is
+`tag` in `installed.json`, the release this folder's source came from). It
+changes no file of theirs; it downloads the history (about 60 MB):
+1. `git init -b main`, `git remote add origin <repo>`, `git fetch origin`, `git fetch origin tag <tag>`. Add the line
+   `.export_source_sha` to `.git\info\exclude` (Setup put that file there; it is not part of the source).
+2. `git reset --mixed <tag>` (never `--hard`), then `git branch --set-upstream-to=origin/main`.
+3. `git status --short` now lists their own edits and nothing else: changed (`M`), deleted (`D`), new (`??`).
+   Many files they never touched = the folder is from an older Setup: repeat step 2 with an older tag (`git tag`).
+If the folder already is a repository with only checkpoints in it ("Saving versions" below: no `origin`), keep them
+first: `git branch checkpoints`, then the rest of step 1 (without `git init`), then step 2.
+
 ## Rules
 - **Never log in to Second Life for the person, and never automate a login.** Recording starts OpenGirl; the person
   logs in themselves. Never read, store or print a password, token or other credential.

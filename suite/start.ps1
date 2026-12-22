@@ -6,7 +6,8 @@
 #              embedded Python with the MCP server's packages) are only checked.
 #   DEVELOPER  an OpenSuite git checkout:
 #              1. download the release assets named in opengirl.lock, verify every sha256, unpack them into runtime\
-#                 (a fresh runtime.new\, then swapped in). Nothing unverified is unpacked or run.
+#                 (a fresh runtime.new\, then swapped in). Nothing unverified is unpacked or run. OpenGirl keeps its
+#                 settings, chat history and saved logins in runtime\ too: a new release takes them along.
 #              2. the checkout: when this folder is the suite\ of an OpenGirl clone (..\opengirlH.cabal exists), that
 #                 clone, and nothing is cloned; otherwise opengirl\, cloned at the pinned tag (that tag only) if it is
 #                 missing. An existing checkout is the person's own work and is never pulled, reset or checked out.
@@ -20,21 +21,36 @@
 #           -Text      a numbered console menu from suite_menu.json instead of the window (also used when the runtime
 #                      is not ready)
 #           -NoLaunch  set up and write gates.json, start nothing
+#           -Hold      a start that cannot go on waits to be read (Suite.bat and the Start-menu entry pass it). Without it
+#                      this script never waits for a person
 # NEVER: stores or reads a credential; pushes anything; runs a downloaded file before its hash matches.
-# EXIT: 0 ok; 3 setup problem (opengirl.lock missing or unreadable); a -Text run passes its action's exit code through.
-param([switch]$Gates, [switch]$Text, [switch]$NoLaunch)
+# EXIT: 0 ok; 3 setup problem (opengirl.lock missing or unreadable, an installed Suite's runtime missing); a -Text run passes its action's exit code through.
+param([switch]$Gates, [switch]$Text, [switch]$NoLaunch, [switch]$Hold)
 $ErrorActionPreference = 'Stop'
+# Windows PowerShell 5.1 redraws its progress bar for every block it reads: with the bar the 65 MB runtime took 90 s from
+# a server on the same PC, without it 0.3 s. Expand-Archive has the same bar.
+$ProgressPreference = 'SilentlyContinue'
 $root = $PSScriptRoot
 . (Join-Path $root 'tools\find_claude.ps1')   # Resolve-Claude, for the claude_on_path gate
 # Write-Host, not Write-Output: Say inside a function must never join its return value ($rt = Ensure-Runtime would turn
 # a failed download into a truthy array, and $null = Ensure-Venv swallowed every line it said).
 function Say([string]$m) { Write-Host ('[suite] ' + $m) }
+# A start that cannot go on must be READ. The Start-menu entry runs this script with a hidden window, and a double-clicked
+# Suite.bat closes its console the moment this script ends: so an installed Suite shows a message box, a clone waits for
+# Enter. Only with -Hold, and never with -Gates, -NoLaunch or -Text (a script or a console is reading then).
+function Show-Stop([string]$m) {
+  Say $m
+  if (-not $Hold -or $Gates -or $NoLaunch -or $Text) { return }
+  if (Test-Path -LiteralPath (Join-Path $root 'installed.json')) {
+    try { [void](New-Object -ComObject WScript.Shell).Popup($m, 0, 'OpenSuite could not start', 4112) } catch { }   # 16 stop sign + 4096 on top
+  } else { try { [void](Read-Host 'Press Enter to close this window') } catch { } }
+}
 $state = Join-Path $root '.suite'; New-Item -ItemType Directory -Force -Path $state | Out-Null
 $lockFile = Join-Path $root 'opengirl.lock'
 # [NAME-SCRUB 2026-12-16] a Suite set up before the project rename has the lock under its old name: still read it.
 if (-not (Test-Path -LiteralPath $lockFile) -and (Test-Path -LiteralPath (Join-Path $root 'babygirl.lock'))) { $lockFile = Join-Path $root 'babygirl.lock' }
-if (-not (Test-Path -LiteralPath $lockFile)) { Say 'FAIL: opengirl.lock is missing. A Suite release and a clone of the OpenGirl repo both come with one beside start.ps1: restore it (in a clone: git checkout -- suite/opengirl.lock). opengirl.lock.example only shows its shape (see AGENTS.md, Start here)'; exit 3 }
-try { $lock = Get-Content -Raw -LiteralPath $lockFile | ConvertFrom-Json } catch { Say ('FAIL: opengirl.lock is not valid JSON: ' + $_.Exception.Message); exit 3 }
+if (-not (Test-Path -LiteralPath $lockFile)) { Show-Stop 'FAIL: opengirl.lock is missing. A Suite release and a clone of the OpenGirl repo both come with one beside start.ps1: restore it (in a clone: git checkout -- suite/opengirl.lock). opengirl.lock.example only shows its shape (see AGENTS.md, Start here)'; exit 3 }
+try { $lock = Get-Content -Raw -LiteralPath $lockFile | ConvertFrom-Json } catch { Show-Stop ('FAIL: opengirl.lock is not valid JSON: ' + $_.Exception.Message); exit 3 }
 $installed = Test-Path -LiteralPath (Join-Path $root 'installed.json')
 $runtime = Join-Path $root 'runtime'
 $exeName = 'opengirl.exe'   # the ONE place that names the viewer's exe file
@@ -53,7 +69,77 @@ function Test-Runtime {
           "$(Get-Content -LiteralPath $stamp -TotalCount 1)".Trim() -eq [string]$lock.sha)
 }
 
+# OpenGirl saves its settings, chat and IM history, notes and saved logins beside its exe, in runtime\. A new release must
+# take them along. Two steps, so a stop at any point loses nothing:
+#   Copy-PersonFiles   BEFORE the swap: every file of runtime\ that the new release does not have is COPIED into it. Left
+#                      out: what a release puts there by kind (exe and dll files, shaders\, the shipped panel layouts) and
+#                      the big folders below. imgui.ini (window places) and ellie-providers.json: the person's copy wins.
+#   Complete-Swap      AFTER the swap: cache\, hudcache\ and logs\ are MOVED over (they can be gigabytes), then
+#                      runtime.old\ goes, after one more look for a file that runtime\ lacks. It also finishes, or takes
+#                      back, a swap that was cut short.
+# Two starts at once take turns (.suite\start.lock).
+$bigDirs = @('cache', 'hudcache', 'logs')
+function Copy-PersonFiles([string]$from, [string]$to, [switch]$OnlyMissing) {
+  $base = (Get-Item -LiteralPath $from -Force).FullName.TrimEnd('\'); $n = 0
+  foreach ($top in @(Get-ChildItem -LiteralPath $base -Force)) {
+    if ($top.PSIsContainer -and (@($bigDirs + 'shaders') -contains $top.Name)) { continue }
+    $files = $(if ($top.PSIsContainer) { @(Get-ChildItem -LiteralPath $top.FullName -Recurse -File -Force) } else { @($top) })
+    foreach ($f in $files) {
+      $rel = $f.FullName.Substring($base.Length + 1)
+      if ($rel -eq '.pinned_sha' -or $rel -match '^[^\\]+\.(exe|dll)$' -or $rel -match '^config\\panel_layout_[^\\]*\.ini$') { continue }
+      $d = Join-Path $to $rel
+      if ((Test-Path -LiteralPath $d) -and ($OnlyMissing -or @('imgui.ini', 'ellie-providers.json') -notcontains $rel)) { continue }
+      try {
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $d) | Out-Null
+        Copy-Item -LiteralPath $f.FullName -Destination $d -Force
+      } catch { throw ('runtime\' + $rel + ': ' + $_.Exception.Message) }
+      $n++
+    }
+  }
+  return $n
+}
+# A virus scanner or an indexer can hold a new folder for a moment: a few tries.
+function Rename-Folder([string]$path, [string]$name) {
+  for ($i = 1; ; $i++) { try { Rename-Item -LiteralPath $path -NewName $name; return } catch { if ($i -ge 6) { throw }; Start-Sleep -Milliseconds 500 } }
+}
+function Complete-Swap {
+  $old = Join-Path $root 'runtime.old'
+  if (-not (Test-Path -LiteralPath $old)) { return }
+  if (-not (Test-Path -LiteralPath $runtime)) { Rename-Folder $old 'runtime'; return }
+  foreach ($n in $bigDirs) {
+    $s = Join-Path $old $n; $d = Join-Path $runtime $n
+    if (-not (Test-Path -LiteralPath $s)) { continue }
+    if ((Test-Path -LiteralPath $d) -and -not @(Get-ChildItem -LiteralPath $d -Force | Select-Object -First 1).Count) { Remove-Item -LiteralPath $d -Force }
+    if (-not (Test-Path -LiteralPath $d)) { Move-Item -LiteralPath $s -Destination $d; continue }
+    foreach ($f in @(Get-ChildItem -LiteralPath $s -Recurse -File -Force)) {   # both have files: add the ones that are missing
+      $t = Join-Path $d $f.FullName.Substring($s.Length + 1)
+      if (Test-Path -LiteralPath $t) { continue }
+      New-Item -ItemType Directory -Force -Path (Split-Path -Parent $t) | Out-Null
+      Move-Item -LiteralPath $f.FullName -Destination $t
+    }
+  }
+  $null = Copy-PersonFiles $old $runtime -OnlyMissing   # nothing goes with runtime.old\ that runtime\ does not have
+  Remove-Item -Recurse -Force -LiteralPath $old
+}
+
 function Ensure-Runtime {
+  if ($installed -or ((Test-Runtime) -and -not (Test-Path -LiteralPath (Join-Path $root 'runtime.old')))) { return (Update-Runtime) }
+  $turn = $null
+  for ($i = 0; -not $turn; $i++) {
+    try { $turn = [IO.File]::Open((Join-Path $state 'start.lock'), 'OpenOrCreate', 'ReadWrite', 'None') } catch {
+      if ($i -eq 0) { Say 'another start of this Suite is setting up its OpenGirl; waiting for it' }
+      if ($i -ge 600) { Say 'FAIL: the other start did not finish in 10 minutes'; return $false }
+      Start-Sleep -Seconds 1
+    }
+  }
+  try { return (Update-Runtime) } finally { $turn.Close() }
+}
+function Update-Runtime {
+  if (-not $installed) {
+    try { Complete-Swap } catch { Say ('runtime.old\ could not be put away: ' + $_.Exception.Message + ' Close OpenGirl, then start the Suite again') }
+    # runtime.old\ is then the person's only copy: no new release goes in before it is back.
+    if ((Test-Path -LiteralPath (Join-Path $root 'runtime.old')) -and -not (Test-Path -LiteralPath $runtime)) { return $false }
+  }
   if (Test-Runtime) { return $true }
   if ($installed) { Say 'the installed OpenGirl runtime is missing or does not match opengirl.lock: repair or reinstall the Suite'; return $false }
   $dl = Join-Path $state 'dl'; New-Item -ItemType Directory -Force -Path $dl | Out-Null
@@ -62,7 +148,8 @@ function Ensure-Runtime {
     $f = Join-Path $dl $a.Name
     $want = ([string]$a.Value).ToLowerInvariant()
     if (-not (Test-Path -LiteralPath $f) -or (Get-Sha $f) -ne $want) {
-      Say ('downloading ' + $a.Name + ' ...')
+      Say ('downloading ' + $a.Name + ' from ' + $lock.release_base)
+      Say '  once per release; no progress is shown, and on a slow line it can take some minutes'
       try { Invoke-WebRequest -UseBasicParsing -Uri ($lock.release_base.TrimEnd('/') + '/' + $a.Name) -OutFile $f }
       catch { Say ('FAIL: could not download ' + $a.Name + ': ' + $_.Exception.Message); return $false }
     }
@@ -78,8 +165,22 @@ function Ensure-Runtime {
   }
   if (-not (Test-Path -LiteralPath (Join-Path $new $exeName) -PathType Leaf)) { Say ('FAIL: the release assets hold no ' + $exeName + '; runtime\ left as it was'); return $false }
   Set-Content -LiteralPath (Join-Path $new '.pinned_sha') -Value $lock.sha -Encoding ascii
-  if (Test-Path -LiteralPath $runtime) { Remove-Item -Recurse -Force -LiteralPath $runtime }
-  Rename-Item -LiteralPath $new -NewName 'runtime'
+  if (Test-Path -LiteralPath $runtime) {
+    if (Test-Path -LiteralPath (Join-Path $root 'runtime.old')) { Say 'FAIL: runtime.old\ from an earlier update is still there; runtime\ left as it was. Close OpenGirl, then start the Suite again'; return $false }
+    try {
+      $kept = Copy-PersonFiles $runtime $new
+      Rename-Folder $runtime 'runtime.old'
+    } catch { Say ('FAIL: the earlier OpenGirl could not be replaced: ' + $_.Exception.Message + ' runtime\ left as it was. If OpenGirl is running, close it; a file named here can also be moved away. Then start the Suite again'); return $false }
+    Say ('your OpenGirl settings, chat history and saved logins came along (' + $kept + ' files)')
+  }
+  try { Rename-Folder $new 'runtime' } catch {
+    Say ('FAIL: the new OpenGirl could not be put in place: ' + $_.Exception.Message + ' Start the Suite again')
+    if (Test-Path -LiteralPath (Join-Path $root 'runtime.old')) {
+      try { Complete-Swap; Say 'the earlier OpenGirl is back, with your files' } catch { Say ('runtime.old\ holds your OpenGirl files; the next start puts it back: ' + $_.Exception.Message) }
+    }
+    return $false
+  }
+  try { Complete-Swap } catch { Say ('runtime.old\ could not be put away yet: ' + $_.Exception.Message + ' The next start tries again') }
   Say ('runtime ready: pinned ' + $lock.tag + ' (' + ([string]$lock.sha).Substring(0, 9) + ')')
   return $true
 }
@@ -88,7 +189,7 @@ function Ensure-Workspace {
   if (Test-Path -LiteralPath (Join-Path $work 'opengirlH.cabal')) { return $true }
   if ($installed) { return $false }   # "Set up for development" (a later menu step) makes the checkout; start never does
   if (Test-Path -LiteralPath $work) { Say 'opengirl\ exists but is not an OpenGirl checkout; left as it is'; return $false }
-  if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Say 'git is not installed: install Git for Windows, then run Suite.bat again'; return $false }
+  if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Say 'git is not installed: install Git for Windows (https://git-scm.com/download/win), then run Suite.bat again'; return $false }
   Say ('cloning OpenGirl ' + $lock.tag + ' into opengirl\ ...')
   $ea = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
   # --single-branch: the pinned tag's history only, not every branch of the source repo.
@@ -205,6 +306,15 @@ function Format-Gates($g) { return (($g.gates.GetEnumerator() | ForEach-Object {
 
 if ($Gates) { $g = Write-Gates; Say ('gates written (' + $g.mode + '): ' + (Format-Gates $g)); exit 0 }
 $rt = Ensure-Runtime
+if ($rt) {
+  Say ('the OpenGirl this Suite runs: ' + $lock.tag + ', prebuilt (named in opengirl.lock)' +
+       $(if ($inClone) { '. Your clone''s own code runs only after you build it: Run my build' } else { '' }))
+} elseif ($installed -and -not ($NoLaunch -or $Text)) {
+  # No console menu here: the Start-menu entry's window is hidden, and nobody would see it wait for a number.
+  Show-Stop ('The OpenGirl that came with OpenSuite is missing or damaged. Run OpenSuite Setup again over this folder: ' + $root +
+             "`n`nIt puts back the Suite's own files and asks before it touches your source folder. Your recordings and results stay.")
+  exit 3
+}
 $null = Ensure-Workspace
 Sync-Manifest
 $null = Ensure-Venv
@@ -212,7 +322,9 @@ $g = Write-Gates
 Say ('gates (' + $g.mode + '): ' + (Format-Gates $g))
 if ($NoLaunch) { exit 0 }
 
-# The console menu: the same rows and gates as the window.
+# The console menu: the same rows and gates as the window. It asks for a number, so a caller that said neither -Text nor
+# -Hold does not get it.
+if (-not $rt -and -not $Text -and -not $Hold) { Say 'FAIL: the pinned OpenGirl is not ready (see above)'; exit 3 }
 if ($Text -or -not $rt) {
   if (-not $rt) { Say 'the pinned runtime is not ready, so here is the console menu' }
   $menu = Get-Content -Raw -LiteralPath (Join-Path $root 'suite_menu.json') | ConvertFrom-Json

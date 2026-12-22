@@ -14,7 +14,8 @@ Babygirl is the project's former name. You may still see it in a few identifiers
 ## The three friends
 
 OpenSuite is the `suite\` folder of this repository. Start it with `suite\Suite.bat`, or install it with
-OpenSuite Setup from the releases page (`suite\AGENTS.md` says more). Its three friends: CaliGirl, CottageGirl, GothGirl.
+OpenSuite Setup from https://github.com/opengirlviewer/releases/releases
+(`suite\AGENTS.md` says more; this repository's own Releases page is empty). Its three friends: CaliGirl, CottageGirl, GothGirl.
 
 ## Quick start (Windows x64)
 
@@ -22,9 +23,13 @@ OpenSuite Setup from the releases page (`suite\AGENTS.md` says more). Its three 
 the Vulkan SDK, CMake, the Visual C++ runtime, Python 3.12 or newer, GHC 9.12.2, cabal and Ninja. You also need a GPU
 and driver with Vulkan 1.2, and a Second Life account to log in (replays need no account).
 
-Then clone this repository, open **Command Prompt** (cmd.exe) in its folder, and run these lines in order:
+The first full build is about an hour of waiting on a 6-core laptop, and needs about 10 GB of disk with the tools.
+
+Then open **Command Prompt** (cmd.exe) and run these lines in order:
 
 ```
+git clone https://github.com/opengirlviewer/opengirl.git
+cd opengirl
 cabal update
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\clone_setup.ps1
 "C:\Program Files\Git\bin\bash.exe" ./build_engine.sh
@@ -48,7 +53,8 @@ Stuck? See `TROUBLESHOOTING.md`.
 
 ## Record, replay, measure
 
-There is no sample capture yet, and recording needs the record build. The easy way is the **Record** button in OpenSuite,
+There is no recording of a real place to download yet (`AGENTS.md` §4 has one command that makes a small made-up one), and
+recording needs the record build. The easy way is the **Record** button in OpenSuite,
 which comes with that build. `run.bat` builds the normal flavor, which has no recorder; to build the record build yourself,
 see `AGENTS.md` §4. It signs in to Second Life as **OpenGirlDev**; the normal viewer signs in as **OpenGirl**.
 

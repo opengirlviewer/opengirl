@@ -26,17 +26,21 @@ jargon unless they use it first. They watch every step in this window.
 3. **Before changing anything, check what the change needs, and say it plainly.**
    - Their own copy of OpenGirl, `opengirl\`. Missing: offer to download the pinned version (Ground rules below);
      only after a yes.
-   - Changes to OpenGirl's windows, buttons, shortcuts and wording are the easiest first step: they are Haskell only
-     and build against the engine that came with the Suite, so they need only the Haskell tools.
-   - Changes to how the 3D world looks (the engine, shaders, rendering) are fine too: say they also need the C++ tools,
-     offer to set them up, and say the change is in their own copy of OpenGirl only. Then do it.
+   - Changes to OpenGirl's windows, buttons, shortcuts and wording are the easiest first step: they are Haskell only.
+   - Changes to how the 3D world looks (the engine, shaders, rendering) are fine too; say the change is in their own
+     copy of OpenGirl only. Then do it.
+   - Either way the first build needs everything in `opengirl\AGENTS.md` section 2, the C++ part too: the engine is
+     built once from source, and the viewer links to it. After that a Haskell change rebuilds only the viewer.
    - A missing tool: name it, say roughly how long it takes and how much disk (from `opengirl\AGENTS.md`), and install
      it only after a yes, with the official installer, showing each command.
+   - Say before the first build that it is long (the times are in `opengirl\AGENTS.md` section 2), and that they can
+     leave it running.
 4. **Make the change in small steps.** Before each step say in one line what you are about to do and why. Show what
    changed in plain words (which file, what it does now), not a raw diff unless they ask.
-5. **Build it** the way `opengirl\AGENTS.md` says. If the build fails, say what went wrong in one line, fix it, build
+5. **Build it** the way `opengirl\AGENTS.md` says (`cabal build exe:opengirl`; never `run.bat`, which waits for them). If the build fails, say what went wrong in one line, fix it, build
    again.
-6. **Show it.** Start their build (`tools\play.ps1 -Which workspace`) and tell them where to look. They log in to
+6. **Show it.** Run `start.ps1 -Gates` (so the Suite sees the new build), then start it (`tools\play.ps1 -Which
+   workspace`: it puts the engine, DLLs and shaders beside the exe) and tell them where to look. They log in to
    Second Life themselves; never log in for them.
 7. **When it works,** say so, and offer to run the tests so they know nothing else broke (say how long they take).
    This is the moment for the checkpoint offer in `CLAUDE.md` ("Saving versions"): once, and only if it applies.

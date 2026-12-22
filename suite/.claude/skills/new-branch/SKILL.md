@@ -6,6 +6,8 @@ argument-hint: [what the change is]
 # /new-branch
 Start a branch in `opengirl\`.
 - **Needs first:** Git, and the person's own copy of OpenGirl (`opengirl\`).
+- **No `.git` in `opengirl\`** (OpenSuite Setup installs plain files): link it to GitHub first, as `CLAUDE.md` "The
+  source folder has no git history yet" says, after a yes.
 - **If it fails:** say Git's message in plain words and ask for a different branch name.
 1. Ask what the change is (or use `$ARGUMENTS`), propose a short branch name, and confirm it.
 2. `git switch -c <name>` from the current up-to-date branch (offer /pull-latest first if it is behind).

@@ -6,13 +6,13 @@
 # any argv without replay mode and runs the viewer in a Job object (kill-on-close; the whole tree dies at -TimeoutSec).
 #
 # ASSETS: a replay is hermetic only with the capture's asset bundle, <capture>.assets\ (textures/meshes the session did
-# not fetch over HTTP: disk-cache hits, the mesh worker). A dev-build recording writes that bundle itself when the
+# not fetch over HTTP: disk-cache hits, the mesh worker). A recording writes that bundle itself when the
 # recording ends. Without it the script refuses; -AllowNoAssets runs anyway (misses are logged as [REPLAY-MISS]).
 # Another bundle dir: -AssetDir (sets OPENGIRL_VACUUM_DIR).
 #
 # USAGE: powershell -NoProfile -ExecutionPolicy Bypass -File tools\replay.ps1 -Capture <file.nrpcap>
 #          [-Exe <opengirl.exe>] [-FrameTarget N] [-PauseAtEof] [-TimeoutSec 1800] [-OutDir <dir>]
-#          [-AssetDir <dir>] [-AllowNoAssets]
+#          [-AssetDir <dir>] [-AllowNoAssets] [-Hold]
 #   -Exe          default: the exe of this clone's last 'cabal build exe:opengirl' (run run.bat once: it stages the DLLs
 #                 and shaders beside the exe)
 #   -FrameTarget  >0: deterministic time (--replay-deterministic-time --replay-frame-target N): plays the recording
@@ -21,6 +21,7 @@
 #                 against an A/A floor (run the same build twice) and count only a difference larger than that
 #   Without -FrameTarget, on a slow GPU a replay can take much longer than the recording; it ends when the viewer has
 #   drawn as many frames as were recorded.
+#   -Hold         wait for Enter before any exit but 0 (the Suite menu passes it: its console closes with the script)
 #   -PauseAtEof   hold the last frame (OPENGIRL_REPLAY_PAUSE_AT_EOF=1); the run then ends when you close the viewer
 #                 window, or at -TimeoutSec (exit 124 from the launcher); either counts as a pass when EOF was reached
 # Child env defaults (only when the caller has not set them): OPENGIRL_CRASH_CONSENT=declined,
@@ -50,15 +51,22 @@ param(
   [ValidateRange(30, 86400)][int]$TimeoutSec = 1800,
   [string]$OutDir = '',
   [string]$AssetDir = '',
-  [switch]$AllowNoAssets
+  [switch]$AllowNoAssets,
+  [switch]$Hold
 )
+# Stop-Here: the menu runs this script in a console window of its own, which closes the moment the script ends, so a
+# message on the way out could not be read. The menu passes -Hold: then a stop that is not a success waits for Enter.
+function Stop-Here([int]$code) {
+  if ($Hold -and $code -ne 0) { try { [void](Read-Host 'Press Enter to close this window') } catch { } }
+  exit $code
+}
 . (Join-Path $PSScriptRoot 'opengirl_env.ps1')   # [NAME-SCRUB] pre-rename setting names still read
 $ErrorActionPreference = 'Stop'
 function Say([string]$m) { Write-Output ('[replay] ' + $m) }
 $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path.TrimEnd('\')
 
-if ($env:OPENGIRL_NETCAPTURE_PATH) { Say 'REFUSED: OPENGIRL_NETCAPTURE_PATH is set (that records a session; unset it to replay)'; exit 3 }
-if (-not (Test-Path -LiteralPath $Capture -PathType Leaf)) { Say ('REFUSED: no capture file ' + $Capture); exit 3 }
+if ($env:OPENGIRL_NETCAPTURE_PATH) { Say 'REFUSED: OPENGIRL_NETCAPTURE_PATH is set (that records a session; unset it to replay)'; Stop-Here 3 }
+if (-not (Test-Path -LiteralPath $Capture -PathType Leaf)) { Say ('REFUSED: no capture file ' + $Capture); Stop-Here 3 }
 $cap = (Resolve-Path -LiteralPath $Capture).Path
 $capName = [IO.Path]::GetFileNameWithoutExtension($cap)
 
@@ -67,8 +75,9 @@ $bundle = if ($AssetDir) { $AssetDir } else { $cap + '.assets' }
 $haveBundle = Test-Path -LiteralPath $bundle -PathType Container
 if (-not $haveBundle -and -not $AllowNoAssets) {
   Say ('REFUSED: no asset bundle ' + $bundle + ' - the replay would not be hermetic.')
-  Say 'A dev-build recording writes <capture>.assets when it ends; pass -AssetDir for another bundle, or -AllowNoAssets.'
-  exit 3
+  Say 'OpenGirl writes <capture>.assets when a recording ends normally: a capture you copied needs that folder beside it.'
+  Say 'From a command line, -AssetDir names another bundle and -AllowNoAssets plays it without (textures and meshes missing).'
+  Stop-Here 3
 }
 
 # Viewer exe + runtime beside it.
@@ -82,15 +91,15 @@ if (-not $Exe) {
     $Exe = $Exe.Trim()
   }
 }
-if (-not $Exe -or -not (Test-Path -LiteralPath $Exe -PathType Leaf)) { Say 'REFUSED: no viewer exe (build it: run.bat, or pass -Exe)'; exit 3 }
+if (-not $Exe -or -not (Test-Path -LiteralPath $Exe -PathType Leaf)) { Say 'REFUSED: no viewer exe (build it: run.bat, or pass -Exe)'; Stop-Here 3 }
 $exeDir = Split-Path -Parent (Resolve-Path -LiteralPath $Exe).Path
 $missing = @()
 if (-not (Test-Path -LiteralPath (Join-Path $exeDir 'sl-engine-dll.dll'))) { $missing += 'sl-engine-dll.dll' }
 if (-not @(Get-ChildItem -LiteralPath (Join-Path $exeDir 'shaders') -Filter '*.spv' -File -ErrorAction SilentlyContinue).Count) { $missing += 'shaders\*.spv' }
-if ($missing.Count) { Say ('REFUSED: ' + $exeDir + ' lacks ' + ($missing -join ', ') + ' (run run.bat once: it stages the runtime beside the exe)'); exit 3 }
+if ($missing.Count) { Say ('REFUSED: ' + $exeDir + ' lacks ' + ($missing -join ', ') + ' (run run.bat once: it stages the runtime beside the exe)'); Stop-Here 3 }
 
 $launcher = Join-Path $PSScriptRoot 'u10_replay_job_launcher.ps1'
-if (-not (Test-Path -LiteralPath $launcher)) { Say ('REFUSED: missing ' + $launcher); exit 3 }
+if (-not (Test-Path -LiteralPath $launcher)) { Say ('REFUSED: missing ' + $launcher); Stop-Here 3 }
 
 if (-not $OutDir) {
   # In an OpenGirl checkout: <repo>\dist-newstyle\replay-local\...; in OpenSuite (no opengirlH.cabal at the root):
@@ -267,4 +276,4 @@ if ($viol.Count -and (@($viol | Where-Object { $_ -match 'process\.create' }).Co
 }
 [IO.File]::WriteAllLines((Join-Path $OutDir 'replay_summary.txt'), [string[]]$sum, (New-Object Text.UTF8Encoding($false)))
 foreach ($l in $sum) { Write-Output $l }
-exit $rc
+Stop-Here $rc

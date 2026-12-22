@@ -1,6 +1,7 @@
 # OpenSuite: everything start.ps1 or the installer puts beside the tracked files.
 /runtime/
 /runtime.new/
+/runtime.old/
 /opengirl/
 /babygirl/
 /.venv/
