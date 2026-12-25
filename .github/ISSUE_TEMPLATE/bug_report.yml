@@ -5,11 +5,11 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting. A report someone can act on has a build id, steps that make it happen, and a log.
+        Thanks for reporting. A report someone can act on has a build id and steps that make it happen.
         OpenSuite's "Open problems and reports" command fills in the build id and your newest receipt id for you.
-        **Before attaching a log, read it.** Avatar and group names and keys (yours too) print only as short tags
-        such as `name#1a2b` or `grp#1a2b`, and a music stream only as its host, but a log can still hold region and
-        object names and some chat text. Remove anything you don't want public. Never paste a password, token or key.
+        **Please don't attach logs here: this page is public.** Logs can contain names and IDs of people near you.
+        Email them to support@opengirlviewer.com instead. In the Start menu, OpenGirl > "Send OpenGirl logs" makes a
+        zip for that on your Desktop. Never paste a password, token or key.
   - type: input
     id: build-id
     attributes:
@@ -59,8 +59,3 @@ body:
     attributes:
       label: Hardware
       description: GPU and driver, CPU, Windows version (or Wine version on Linux). A receipt id covers this.
-  - type: textarea
-    id: logs
-    attributes:
-      label: Log zip
-      description: Drag a zip of the run's folder here (runs\... in OpenSuite). Read it first, as above.
