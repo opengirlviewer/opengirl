@@ -31,8 +31,8 @@ struct MasterBuffers {
 static const uint32_t kFilter[] = {3001,3003,3004,3005,3006,3007,3008,3009,8600,22000};
 static const uint32_t kQuery[]  = {15050,16750,18010};
 // Send / submit boxes: local chat, chat, group-chat search 9101 (Envy's list), group notice subject + body,
-// pay amount, script text box, Ellie, login account / password / MFA code; IM 1100-1199; group chat 9300-9309.
-static const uint32_t kSend[]   = {1001,1002,9101,9462,9463,17050,34100,35000,60902,60904,60906};
+// pay amount, script text box, Ellie, shape name, login account / password / MFA code; IM 1100-1199; group chat 9300-9309.
+static const uint32_t kSend[]   = {1001,1002,9101,9462,9463,17050,34100,35000,59944,60902,60904,60906};
 
 static bool isSearch(uint32_t id){
  for(uint32_t f:kFilter)if(f==id)return true;

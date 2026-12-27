@@ -1,4 +1,5 @@
 #include "terrain_system.h"
+#include "opengirl_env.h"   // og_getenv
 
 #include <cstdio>
 #include <cstring>
@@ -10,6 +11,10 @@
 void TerrainSystem::init(VulkanContext* ctx, ResourceManager* resources) {
     _ctx = ctx;
     _resources = resources;
+    // [SL-GROUND] on by default; 0 = the old straight mix by height (16 m pictures, rock on steep ground).
+    const char* e = og_getenv("OPENGIRL_SL_GROUND");
+    _mixOn = !(e && e[0] == '0');
+    std::printf("[SL-GROUND] %s\n", _mixOn ? "on: ground pictures as in Second Life" : "off (OPENGIRL_SL_GROUND=0): the old mix");
 }
 
 void TerrainSystem::cleanup() {
@@ -39,7 +44,13 @@ void TerrainSystem::cleanup() {
         std::vector<float>().swap(_pendingData);
         _pendingCalls = 0;
         _pendingFlag.store(false, std::memory_order_relaxed);
+        std::vector<slground::Cell>().swap(_pendingCells);   // [SL-GROUND]
+        _pendingMixSet = false;
+        _cellsMade = false;
+        _mixPendingFlag.store(false, std::memory_order_relaxed);
     }
+    std::vector<slground::Cell>().swap(_mixCells);
+    _mixSet = false;
 }
 
 float TerrainSystem::sampleHeight(uint32_t x, uint32_t z) const {
@@ -105,6 +116,32 @@ void TerrainSystem::applyPending(uint64_t frameNumber) {
                     static_cast<unsigned long long>(frameNumber));
         std::fflush(stdout);
     }
+    // [SL-GROUND] new ground settings or a new region: take them before the heights, so one rebuild serves both.
+    bool mixNew = false;
+    double tableMs = 0.0;
+    if (_mixPendingFlag.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(_pendingMx);   // LEAF: a swap + one small copy
+        if (_pendingMixSet) {
+            _mix = _pendingMix;
+            if (!_pendingCells.empty()) _mixCells.swap(_pendingCells);
+            _pendingCells.clear();
+            _pendingMixSet = false;
+            tableMs = _pendingCellsMs;
+            _pendingCellsMs = 0.0;
+            _mixSet = _mixCells.size() == static_cast<size_t>(slground::kPoints) * slground::kPoints;
+            mixNew = _mixOn && _mixSet;
+        }
+        _mixPendingFlag.store(false, std::memory_order_relaxed);
+    }
+    if (mixNew) {
+        std::printf("[SL-GROUND] region at %u/%u start %.2f %.2f %.2f %.2f range %.2f %.2f %.2f %.2f table=%.1f ms frame=%llu\n",
+                    _mix.globalX / 256u, _mix.globalY / 256u, _mix.start[0], _mix.start[1], _mix.start[2], _mix.start[3],
+                    _mix.range[0], _mix.range[1], _mix.range[2], _mix.range[3], tableMs,
+                    static_cast<unsigned long long>(frameNumber));
+        std::fflush(stdout);
+    }
+    if (mixNew && !_pendingFlag.load(std::memory_order_acquire) && _vertexBuffer != INVALID_BUFFER)
+        buildFromPending(_gridsPerEdge, 0, frameNumber);   // same heights, new mix: vertices only, index buffers stay
     if (_pendingFlag.load(std::memory_order_acquire)) {
         uint32_t grids = 0;
         uint32_t calls = 0;
@@ -118,7 +155,62 @@ void TerrainSystem::applyPending(uint64_t frameNumber) {
         }
         buildFromPending(grids, calls, frameNumber);
     }
+    // [SL-GROUND] The shader reads the vertices' new meaning only with this: written after the build, before the
+    // frame's ground draws are made, so vertices and settings always change in the same frame.
+    if (_material != INVALID_MATERIAL && (mixNew || _mixInMaterial != groundMixLive())) {
+        if (auto* mat = _resources->getMaterial(_material)) {
+            MaterialParams mp = mat->params;
+            fillMaterialParams(mp);
+            _resources->updateMaterial(_material, mp);
+            _mixInMaterial = groundMixLive();
+        }
+    }
     if (!_retireWait.empty()) drainRetired(frameNumber);
+}
+
+// [SL-GROUND] FREE: see the header. Usually called twice per region at most (handshake, region handle).
+void TerrainSystem::setGroundMix(const slground::Region& region) {
+    if (!_mixOn) return;
+    std::vector<slground::Cell> cells;
+    double cellsMs = 0.0;
+    for (;;) {
+        {
+            // LEAF: two numbers, a swap, one small copy. Asked and handed in under ONE lock, so with two callers at
+            // once a table can never end up beside the settings of another region.
+            std::lock_guard<std::mutex> lock(_pendingMx);
+            const bool same = _cellsMade && _cellsX == region.globalX && _cellsY == region.globalY;
+            if (same || !cells.empty()) {
+                if (!same) {
+                    _pendingCells.swap(cells);
+                    _pendingCellsMs = cellsMs;
+                    _cellsMade = true;
+                    _cellsX = region.globalX;
+                    _cellsY = region.globalY;
+                }
+                _pendingMix = region;
+                _pendingMixSet = true;
+                _mixPendingFlag.store(true, std::memory_order_release);
+                return;
+            }
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        slground::buildCells(region.globalX, region.globalY, cells);   // about 66000 points, outside the lock
+        cellsMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
+}
+
+// [SL-GROUND] PIN_RENDER. Shader side: terrain_gbuffer.frag.
+void TerrainSystem::fillMaterialParams(MaterialParams& mp) const {
+    const bool live = groundMixLive();
+    mp.baseColor[0] = _startHeight;
+    mp.baseColor[1] = _heightRange;
+    mp.baseColor[2] = live ? 1.0f / static_cast<float>(slground::kPictureMeters) : _detailScale;
+    mp.baseColor[3] = 1.0f;
+    float offset[2] = {0.0f, 0.0f};
+    if (live) slground::pictureOffset(_mix, offset);
+    mp.emissiveFactor[0] = offset[0];
+    mp.emissiveFactor[1] = offset[1];
+    mp.emissiveFactor[2] = live ? 1.0f : 0.0f;
 }
 
 uint64_t TerrainSystem::currentSetBytes() const {
@@ -236,6 +328,7 @@ void TerrainSystem::computePatchHeightBounds() {
 void TerrainSystem::buildVertexBuffer() {
     uint32_t vertCount = _gridsPerEdge * _gridsPerEdge;
     std::vector<PBRVertex> vertices(vertCount);
+    const bool mix = groundMixLive();   // [SL-GROUND]
 
     float halfSize = static_cast<float>(_gridsPerEdge - 1) * 0.5f;
 
@@ -268,6 +361,8 @@ void TerrainSystem::buildVertexBuffer() {
             // UV: normalized 0..1 across entire terrain
             v.texCoord[0] = static_cast<float>(x) / static_cast<float>(_gridsPerEdge - 1);
             v.texCoord[1] = static_cast<float>(z) / static_cast<float>(_gridsPerEdge - 1);
+            // [SL-GROUND] instead: where this point stands between the four pictures + the shape of the soft edge.
+            if (mix) slground::vertexMix(_mix, _mixCells, static_cast<int>(x), static_cast<int>(z), h, v.texCoord, v.color);
 
             // Tangent: dP/dx direction
             float tx = 1.0f;
@@ -349,10 +444,8 @@ void TerrainSystem::setTerrainTextures(TextureHandle layer0, TextureHandle layer
                                         TextureHandle layer2, TextureHandle layer3) {
     MaterialParams mp;
     // Encode terrain params into albedoFactor (used as terrainParams in shader)
-    mp.baseColor[0] = _startHeight;
-    mp.baseColor[1] = _heightRange;
-    mp.baseColor[2] = _detailScale;
-    mp.baseColor[3] = 1.0f;
+    fillMaterialParams(mp);
+    _mixInMaterial = groundMixLive();
     mp.metallic = 0.0f;
     mp.roughness = 0.8f;
 
@@ -395,10 +488,9 @@ void TerrainSystem::applyTerrainParams(float startHeight, float heightRange, flo
     if (_material != INVALID_MATERIAL) {
         auto* mat = _resources->getMaterial(_material);
         if (mat) {
-            mat->params.baseColor[0] = startHeight;
-            mat->params.baseColor[1] = heightRange;
-            mat->params.baseColor[2] = detailScale;
-            _resources->updateMaterial(_material, mat->params);
+            MaterialParams mp = mat->params;
+            fillMaterialParams(mp);
+            _resources->updateMaterial(_material, mp);
         }
     }
 }

@@ -162,6 +162,9 @@ void SwapchainManager::cleanup() {
 #endif
         vkDestroySwapchainKHR(device, _swapchain, nullptr);
     _swapchain = VK_NULL_HANDLE;
+    // Its images went with it. A rebuild that makes no swapchain (the window has no area) goes on to
+    // initImageViews, which must not find them.
+    _swapchainImages.clear();
 }
 
 void SwapchainManager::recreate(uint32_t presentWidth, uint32_t presentHeight,
@@ -384,6 +387,7 @@ void SwapchainManager::initSwapchain(uint32_t width, uint32_t height) {
 
     if (fmtCount == 0) {
         scLog("[Swapchain] FATAL: No surface formats!");
+        startfail::beforeAbort(VK_ERROR_FORMAT_NOT_SUPPORTED);
         abort();
     }
 

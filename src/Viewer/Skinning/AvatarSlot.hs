@@ -69,9 +69,10 @@ slotDistFloatCount = skeletonBoneCount * 3 * 2
 
 -- | Flatten 'AvatarDistortions' to the 954-float slot block: all scale (x,y,z)
 -- in bone order, then all offset (x,y,z) in bone order. Pure — safe on any thread.
+-- The two hover numbers move no bone and stay out of the slot (Viewer.Avatar.RootLift uses them).
 {-# INLINE distortionsToFloats #-}
 distortionsToFloats :: AvatarDistortions -> [Float]
-distortionsToFloats (AvatarDistortions scales offsets) =
+distortionsToFloats (AvatarDistortions scales offsets _ _) =
   flat scales ++ flat offsets
   where flat = concatMap (\(V3 x y z) -> [x, y, z]) . V.toList
 

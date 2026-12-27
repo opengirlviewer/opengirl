@@ -6,12 +6,15 @@ module Viewer.LaunchManifest
   , redactCapUrl
   , maskAvatarId
   , maskAvatarName
+  , maskProfileId
   , maskUuidsIn
   , maskUserPath
   , maskFreeText
   , maskGroupId
   , maskGroupName
   , maskFolderId
+  , objectKeyForLog
+  , objectNameForLog
   , redactStreamUrl
   , redactUrlsIn
   , animStateKeysLine
@@ -74,6 +77,15 @@ maskAvatarName :: String -> String
 maskAvatarName n = "name#" ++ logTag n
 {-# INLINE maskAvatarName #-}
 
+-- | The id of a saved login (@first.last@, or one word for a single-name account)
+-- as the tag 'maskAvatarName' gives the login name it was made from
+-- (@First Last@, @Name Resident@), so one account keeps one tag in a log.
+maskProfileId :: String -> String
+maskProfileId p = maskAvatarName $ case break (== '.') p of
+  (f, '.' : l) | not (null f), not (null l), '.' `notElem` l -> f ++ " " ++ l
+  _ -> p ++ " Resident"
+{-# INLINE maskProfileId #-}
+
 -- | Every 36-character UUID inside a string (a path, a key list) as @av#xxxx@;
 -- everything else unchanged.
 maskUuidsIn :: String -> String
@@ -127,6 +139,22 @@ maskGroupName n = "gname#" ++ logTag n
 maskFolderId :: String -> String
 maskFolderId u = "fld#" ++ logTag u
 {-# INLINE maskFolderId #-}
+
+-- | The key of a scene object as a log line may show it. A resident is a scene object too
+-- (PCode 47), so a line about "the object" is about a person as soon as it is one: a
+-- person's key goes in as its tag (@av#xxxx@), a thing's key stays whole. First argument:
+-- is it a person?
+objectKeyForLog :: Bool -> String -> String
+objectKeyForLog isPerson u = if isPerson then maskAvatarId u else u
+{-# INLINE objectKeyForLog #-}
+
+-- | The name of a scene object the same way: a person's as its tag (@name#xxxx@), a thing's
+-- as it is. "(unknown)" stands for no name yet and stays readable.
+objectNameForLog :: Bool -> String -> String
+objectNameForLog isPerson n
+  | isPerson && n /= "(unknown)" = maskAvatarName n
+  | otherwise                    = n
+{-# INLINE objectNameForLog #-}
 
 -- | A stream address (parcel music, media) as scheme + host (+ port) only. A stream URL
 -- can carry a user name and password (@user:pass\@host@), a token in its path or query,

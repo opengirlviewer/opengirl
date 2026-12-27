@@ -39,6 +39,8 @@ module Audio.Icy
   , icyWireDecode
   , hexEncode
   , hexDecode
+    -- * Commands (viewer -> worker line protocol)
+  , workerLine
   ) where
 
 import qualified Data.ByteString as BS
@@ -232,6 +234,11 @@ icyWireEncode t =
 icyWireDecode :: String -> Text
 icyWireDecode "-" = T.empty
 icyWireDecode s   = sanitizeIcy (decodeIcyText (hexDecode s))
+
+-- | One command to the worker is one line: nothing after a line break is sent.
+{-# INLINE workerLine #-}
+workerLine :: String -> String
+workerLine = takeWhile (\c -> c /= '\r' && c /= '\n')
 
 -- | Hex-encode bytes for the worker\/viewer line protocol.
 --

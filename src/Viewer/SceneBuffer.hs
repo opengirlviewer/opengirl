@@ -24,9 +24,11 @@ import Control.Concurrent.STM
 import Control.Exception (SomeException, try, mask_)
 import Control.Monad (forever, when)
 import Data.IORef
+import qualified Data.IntSet as IntSet
 import Data.Word (Word32)
 import System.IO (hFlush, stdout)
 
+import Viewer.Frame.TerseSettle (writeThenNoteMoved)
 import Viewer.SceneTypes (SceneObject)
 import Viewer.TextureAnimPublication
 import Audio.LoopSoundIndex (publishLoopSoundInsert, publishLoopSoundKill)
@@ -69,7 +71,8 @@ flushSceneBuffer sb = resetParticlePublication >> go 0
 -- | A scene update to be applied to the C++ scene graph.
 data SceneUpdate
   = SUInsert !SceneObject
-  | SUTerse  !Word32
+  | SUTerse  !(IORef IntSet.IntSet)        -- moved-lid set, noted AFTER the store write ([TERSE-SETTLE])
+             !Word32
              !Float !Float !Float          -- pos
              !Float !Float !Float          -- vel
              !Float !Float !Float !Float   -- rot (quaternion)
@@ -135,23 +138,26 @@ enqueueInsert sb !obj = do
 
 -- | Enqueue a terse position/rotation update. See enqueueInsert for the
 -- HC#3.3 sync-replay bypass rationale.
+-- [TERSE-SETTLE] the lid enters the moved set only once its pose IS in the C++ store ('writeThenNoteMoved'). Noted
+-- at enqueue, a render frame could drain it before the consumer applied the move, re-read the OLD pose, and forget it.
 {-# INLINE enqueueTerse #-}
-enqueueTerse :: SceneBuffer -> Word32
+enqueueTerse :: SceneBuffer -> IORef IntSet.IntSet -> Word32
              -> Float -> Float -> Float
              -> Float -> Float -> Float
              -> Float -> Float -> Float -> Float
              -> Float -> Float -> Float
              -> IO ()
-enqueueTerse sb !lid !px !py !pz !vx !vy !vz !rx !ry !rz !rw !avx !avy !avz = do
+enqueueTerse sb !movedRef !lid !px !py !pz !vx !vy !vz !rx !ry !rz !rw !avx !avy !avz = do
   epoch <- particleEnqueueEpoch
   replayActive <- NetReplay.isReplayActive
   if replayActive
     then do
-      withReflectionMutation (sceneUpdateTerse lid px py pz vx vy vz rx ry rz rw avx avy avz)
+      writeThenNoteMoved movedRef lid $
+        withReflectionMutation (sceneUpdateTerse lid px py pz vx vy vz rx ry rz rw avx avy avz)
       modifyIORef' (sbEnqueued sb) (+1)
       modifyIORef' (sbProcessed sb) (+1)
     else do
-      written <- atomically $ tryWriteTBQueue (sbQueue sb) (epoch, SUTerse lid px py pz vx vy vz rx ry rz rw avx avy avz)
+      written <- atomically $ tryWriteTBQueue (sbQueue sb) (epoch, SUTerse movedRef lid px py pz vx vy vz rx ry rz rw avx avy avz)
       if written
         then modifyIORef' (sbEnqueued sb) (+1)
         else do
@@ -220,8 +226,8 @@ startSceneConsumer sb = forkIO $ forever $ do
 {-# INLINE applyUpdate #-}
 applyUpdate :: Integer -> SceneUpdate -> IO ()
 applyUpdate epoch (SUInsert obj) = withReflectionMutation $ mask_ (sceneInsert obj >> publishParticleInsert epoch obj >> publishTextureAnimInsert epoch obj >> publishLoopSoundInsert epoch obj >> publishReflectionInsert epoch obj)
-applyUpdate _ (SUTerse lid px py pz vx vy vz rx ry rz rw avx avy avz) =
-  withReflectionMutation (sceneUpdateTerse lid px py pz vx vy vz rx ry rz rw avx avy avz)
+applyUpdate _ (SUTerse movedRef lid px py pz vx vy vz rx ry rz rw avx avy avz) =
+  writeThenNoteMoved movedRef lid $ withReflectionMutation (sceneUpdateTerse lid px py pz vx vy vz rx ry rz rw avx avy avz)
 applyUpdate _ (SUFaceTE lid texIDs faces) = withReflectionMutation (sceneUpdateTEByLid lid texIDs faces)
 applyUpdate epoch (SUKill ids) = withReflectionMutation $ mask_ (sceneRemoveBatch ids >> publishParticleKill epoch ids >> publishTextureAnimKill epoch ids >> publishLoopSoundKill epoch ids >> publishReflectionKill epoch ids)
 

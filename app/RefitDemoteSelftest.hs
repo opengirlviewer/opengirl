@@ -200,6 +200,67 @@ main = do
      n <- inFl q
      neg "FIX1 (one finish skipped)" (n == 0) ("in flight " ++ show n)
 
+  -- OWN -----------------------------------------------------------------------------------------------------------
+  -- [SELFTEX-ANYCARD] every combination of the six switches, with 0 to 20 requests under way.
+  do let bools = [False, True]
+         cases = [ (sw, rc, ac, tr, nv, room, n)
+                 | sw <- bools, rc <- bools, ac <- bools, tr <- bools, nv <- bools, room <- bools, n <- [0 .. 20 :: Int] ]
+         run f (sw, rc, ac, tr, nv, room, n) = f sw rc ac tr nv room n
+         -- the rule before this change, written out: f2On, the batch guard, no limit per pass
+         old sw rc _ tr nv room _ = SelfSide (sw && room && rc && nv) (sw && (nv || not tr)) maxBound
+         -- a rule that forgets the room
+         noRoom sw rc ac tr nv _ n = selfSide sw rc ac tr nv True n
+         isNv (_, _, _, _, nv, _, _) = nv
+         isOther (_, _, ac, _, nv, _, _) = ac && not nv
+         isOff (_, _, ac, _, nv, _, _) = not ac && not nv
+         roomOf (_, _, _, _, _, r, _) = r
+         underWay (_, _, _, _, _, _, n) = n
+         allOf p q = all q (filter p cases)
+         fullCard f c = roomOf c || (let r = run f c in not (ssAsk r) && not (ssWorn r))
+         asksOwn f c@(sw, rc, _, _, _, room, _) = not (sw && rc && room) || (let r = run f c in ssAsk r && ssWorn r)
+         capHolds c = let r = run selfSide c
+                          sent = length (selfCut r (replicate 60 'x'))
+                      in sent + underWay c <= max selfAnyCardCap (underWay c)
+     check "OWN NVIDIA: the old rule in every case" (allOf isNv (\c -> run selfSide c == run old c)) (show (length (filter isNv cases)) ++ " cases")
+     check "OWN switch off: the old rule on every card" (allOf isOff (\c -> run selfSide c == run old c)) (show (length (filter isOff cases)) ++ " cases")
+     check "OWN NVIDIA: the whole batch goes out" (allOf isNv (\c -> length (selfCut (run selfSide c) (replicate 60 'x')) == 60)) "60 of 60"
+     check "OWN other card with room: bakes + worn are asked" (allOf isOther (asksOwn selfSide)) (show (length (filter isOther cases)) ++ " cases")
+     neg "OWN other card with room (the old rule)" (allOf isOther (asksOwn old)) "the old rule asks nothing there"
+     check "OWN other card over the line: nothing is asked" (allOf isOther (fullCard selfSide)) "no case asks"
+     neg "OWN other card over the line (room forgotten)" (allOf isOther (fullCard noRoom)) "asks on a full card"
+     check "OWN other card: never more than the cap under way" (allOf isOther capHolds) ("cap " ++ show selfAnyCardCap)
+  -- One texture that can never be sharpened, 60 frames a second for an hour: a try sets the wait for the next one.
+  do let hour = 216000 :: Int
+         tries hold = go 0 (1 :: Int) where go t n | t >= hour = n - 1
+                                                   | otherwise = go (t + max 1 (hold n)) (n + 1)
+         grown = tries (selfFailHold 240)
+         flat  = tries (const 240)
+     check "OWN failures: the wait doubles, then stays" (map (selfFailHold 240) [1 .. 10] == [240, 480, 960, 1920, 3840, 7680, 15360, 30720, 30720, 30720]) (show (map (selfFailHold 240) [1 .. 10]))
+     check "OWN failures: at most 15 tries in an hour" (grown <= 15 && grown >= 2) (show grown)
+     neg "OWN failures (the flat wait)" (flat <= 15) (show flat ++ " tries")
+     check "OWN failures: cooldown 0 stays 0" (all ((== 0) . selfFailHold 0) [1 .. 10]) "0"
+  -- The engine's answers one after the other: (failures in a row, wait in frames) after the last one. 2 = "not now".
+  do let after = foldl (\(n, _) rc -> let a = selfAnswer rc; n' = selfFails a n in (n', selfWait 240 a n')) (0 :: Int, 0 :: Int)
+         -- the rule before: everything but 1 is a failure
+         old   = foldl (\(n, _) rc -> let n' = if rc == 1 then 0 else n + 1 in (n', selfFailHold 240 n')) (0 :: Int, 0 :: Int)
+         full  = replicate 10 2
+     check "OWN not now, ten in a row: no failure, the wait stays just over the engine's 900 frames" (after full == (0, 960)) (show (after full))
+     neg "OWN not now (counted as a failure)" (old full == (0, 960)) (show (old full))
+     check "OWN not now between failures: the count stays" (after [0, 0, 2, 2] == (2, 960) && after [0, 0, 2, 2, 0] == (3, 960)) (show (after [0, 0, 2, 2, 0]))
+     check "OWN failed or already this sharp: the wait doubles" (map (\k -> snd (after (replicate k 0))) [1 .. 4] == [240, 480, 960, 1920] && after [3, 3] == (2, 480)) (show (after [3, 3]))
+     check "OWN sharp: the count starts again" (after [0, 0, 0, 1] == (0, 240) && after [0, 0, 0, 1, 0] == (1, 240)) (show (after [0, 0, 0, 1, 0]))
+  -- 41 coarse textures, two finish between passes: all of them end sharp, each asked once; the line closes at pass 6.
+  do let step roomAt (p, todo, way, asked) =
+           let way1 = drop 2 way
+               r    = selfSide True True True True False (roomAt p) (length way1)
+               go   = if ssAsk r then selfCut r todo else []
+           in (p + 1 :: Int, drop (length go) todo, way1 ++ go, asked ++ go)
+         end roomAt = iterate (step roomAt) (0, [1 .. 41 :: Int], [], []) !! 60
+         (_, todoA, wayA, askedA) = end (const True)
+         (_, _, wayB, askedB)     = end (< 6)
+     check "OWN run: all 41 end sharp, each asked once" (null todoA && null wayA && askedA == [1 .. 41]) (show (length askedA))
+     check "OWN run: line closes at pass 6, nothing after" (null wayB && length askedB == 18) (show (length askedB))
+
   -- HIST ----------------------------------------------------------------------------------------------------------
   do let h = foldr histAdd mempty [1 .. 100 :: Int]
      check "HIST p50/p99/max on 1..100" (histPct 0.5 h == 50 && histPct 0.99 h == 99 && histMax h == 100)

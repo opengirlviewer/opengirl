@@ -29,6 +29,7 @@
 --   saved sees the new content, not the disk's old one. Commit 2's readers use the helpers built on them:
 --   'swReadString' (layout presets, /importprefs + 'loadPreferences', the ui_* loaders incl. PreSession's),
 --   'swListDir' (the layout list) and 'swDeleteExisting' (layout delete, ordered behind a pending save).
+--   'swReadOwnLines' reads the files with the user's own words (notes, favorites), old code page lines included.
 -- * SAVES: 'swSaveLines' turns an old @withFile path WriteMode@ body (one @hPutStrLn h@ per line) into ONE replace;
 --   'swAppendBytes' is the binary append (annotation JSONL). 'swReplaceBytesVia' is the crash-safe replace (write a
 --   temp file beside it, then rename over it) for a file whose old site did exactly that (the Ellie provider file);
@@ -40,6 +41,9 @@
 --   checks the bytes against the old calls.
 -- * FAULTS: every job runs under 'try'. A failure prints one line (at most one per path per second) and is counted
 --   @lost@; the old sites swallowed these errors silently.
+-- * ANSWERS: 'swSaveLinesTold' is a save that can be asked how it ended ('Saved'), for a caller that tells the user
+--   "saved" ([EXPORT-TRUE], 2026-12-21). Every such save gets exactly one answer, also at and after the seal.
+--   'swAppendTold' is the append with an answer; 'swDeleteAfter' deletes only if an earlier job's answer was 'SavedOk'.
 --
 -- == The final drain (Envy ruling 1)
 --
@@ -59,17 +63,25 @@ module Viewer.SmallFileWriter
   , MkDir(..)
   , swAppend
   , swAppendBytes
+  , swAppendTold
   , swSaveLines
+  , Saved(..)
+  , swSaveLinesTold
+  , swFileName
+  , swDistinctNames
   , swReplace
   , swReplaceBytes
   , swReplaceBytesVia
   , swDelete
+  , swDeleteAfter
   , PendingRead(..)
   , swPending
   , swPendingIn
   , swReadString
   , swReadBytes
   , swReadBytesE
+  , swReadOwnLines
+  , swOwnLine
   , swListDir
   , swDeleteExisting
   , swDrainFinal
@@ -82,30 +94,37 @@ module Viewer.SmallFileWriter
   , installWriter
   , defaultHook
   , swCountsOf
+  , failLine
   ) where
 
 import Control.Concurrent (forkIO, forkOS, rtsSupportsBoundThreads)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, newMVar, putMVar, readMVar, modifyMVar, takeMVar)
 import Control.Concurrent.STM
-  ( TQueue, TVar, STM, atomically, newTQueueIO, newTVarIO, readTQueue, readTVar
-  , writeTQueue, writeTVar, modifyTVar' )
+  ( TMVar, TQueue, TVar, STM, atomically, newEmptyTMVarIO, newTQueueIO, newTVarIO, readTMVar, readTQueue, readTVar
+  , tryPutTMVar, writeTQueue, writeTVar, modifyTVar' )
 import Control.DeepSeq (force)
-import Control.Exception (SomeException, evaluate, try)
-import Control.Monad (unless, when)
-import Data.Char (ord)
+import Control.Exception (SomeException, evaluate, fromException, try)
+import Control.Monad (unless, void, when)
+import Data.Char (ord, toLower)
 import Data.IORef (newIORef, readIORef, modifyIORef')
-import Data.List (intercalate)
+import Data.List (find, intercalate)
 import qualified Data.ByteString as BS
+import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as LBS
 import qualified Data.Map.Strict as Map
+import Data.Maybe (fromMaybe)
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
 import Data.Word (Word64)
 import GHC.Clock (getMonotonicTimeNSec)
 import GHC.Conc (labelThread)
+import qualified GHC.Foreign as GHCF
+import GHC.IO.Encoding (getLocaleEncoding)
 import System.Directory (doesFileExist)
 import System.Environment (lookupEnv)
 import System.FilePath (takeDirectory, takeFileName, equalFilePath)
 import System.IO (IOMode(..), TextEncoding, hFlush, hGetContents', mkTextEncoding, stdout, withFile)
+import System.IO.Error (ioeGetFileName, ioeSetFileName, isDoesNotExistError, isFullError, isPermissionError)
 import System.IO.Unsafe (unsafePerformIO)
 import System.Timeout (timeout)
 import qualified Viewer.SafeFile as SF
@@ -126,10 +145,19 @@ data Payload
   | PBytesVia !FilePath !LBS.ByteString   -- a replace written to this temp path, then renamed over the target
 
 data Job
-  = JAppend  !FilePath !MkDir !Payload !Int !Int -- path, mkdir, text or bytes, lines, bytes (cap units)
-  | JReplace !FilePath !MkDir !Payload !Int      -- path, mkdir, content, sequence number
-  | JDelete  !FilePath !Int                      -- path, sequence number
+  = JAppend  !FilePath !MkDir !Payload !Int !Int !(Maybe (TMVar Saved))
+                                                 -- path, mkdir, text or bytes, lines, bytes (cap units), who waits
+  | JReplace !FilePath !MkDir !Payload !Int !(Maybe (TMVar Saved))
+                                                 -- path, mkdir, content, sequence number, who waits for the answer
+  | JDelete  !FilePath !Int !(Maybe (IO Saved))  -- path, sequence number, only if this earlier job ended 'SavedOk'
   | JDrain   !(MVar ())                          -- everything queued before it is done
+
+-- | How one job ended.
+data Saved
+  = SavedOk           -- ^ it is on the disk
+  | SavedNot !String  -- ^ it is not: why, in words for the user (forced by the writer)
+  | SavedNewer        -- ^ a newer save / delete of the same path took its place: that one has the answer
+  deriving (Eq, Show)
 
 -- | What a reader of @path@ must see instead of the disk, if anything.
 data PendingRead
@@ -166,6 +194,7 @@ data Writer = Writer
   , wSealed   :: !(TVar Bool)
   , wFailAt   :: !(TVar (Map.Map FilePath Word64))            -- last printed failure per path (rate limit)
   , wDropSeen :: !(TVar Int)                                  -- drops already announced by the writer
+  , wUnread   :: !(TVar [FilePath])                           -- 'swReadOwnLines' could not read these: never saved
   }
 
 -- | Append text the writer may hold at once (Envy ruling 3).
@@ -202,7 +231,7 @@ newWriterWith async hook = do
   w <- Writer async hook
          <$> newTQueueIO <*> newTVarIO 0 <*> newTVarIO Map.empty <*> newTVarIO 0 <*> newTVarIO Map.empty
          <*> newTVarIO 0 <*> newTVarIO zeroCounts <*> newTVarIO Nothing <*> newTVarIO False
-         <*> newTVarIO Map.empty <*> newTVarIO 0
+         <*> newTVarIO Map.empty <*> newTVarIO 0 <*> newTVarIO []
   when async $ do
     let fork = if rtsSupportsBoundThreads then forkOS else forkIO
     tid <- fork (writerLoop w)
@@ -223,7 +252,15 @@ swAppend path enc txt = do
   t <- evaluate txt
   let !nl = max 1 (T.count (T.singleton '\n') t)
       !nb = utf8Bytes t
-  enqueueAppend path NoMkDir (PText enc t) nl nb
+  enqueueAppend path NoMkDir (PText enc t) nl nb Nothing
+
+-- | 'swAppend' that can be asked how it ended, like 'swSaveLinesTold'. A line that did not fit the queue is a 'SavedNot'.
+swAppendTold :: FilePath -> Enc -> T.Text -> IO (IO Saved)
+swAppendTold path enc txt = do
+  t <- evaluate txt
+  box <- newEmptyTMVarIO
+  enqueueAppend path NoMkDir (PText enc t) (max 1 (T.count (T.singleton '\n') t)) (utf8Bytes t) (Just box)
+  pure (atomically (readTMVar box))
 
 -- | 'swAppend' for binary content (written as is, no newline translation; every chunk is forced here).
 swAppendBytes :: FilePath -> MkDir -> LBS.ByteString -> IO ()
@@ -231,31 +268,58 @@ swAppendBytes path mk bs = do
   n <- evaluate (LBS.length bs)
   let !nl = max 1 (fromIntegral (LBS.count 10 bs))
       !nb = fromIntegral n
-  enqueueAppend path mk (PBytes bs) nl nb
+  enqueueAppend path mk (PBytes bs) nl nb Nothing
 
 -- | A whole-file save built the way an old @withFile path WriteMode@ body wrote it: each @putL@ is one line (the old
 -- @hPutStrLn h@), collected on the caller and handed over as ONE 'swReplace' in the same encoding.
 swSaveLines :: FilePath -> Enc -> MkDir -> ((String -> IO ()) -> IO a) -> IO ()
-swSaveLines fp enc mk body = do
+swSaveLines fp enc mk body = collectLines body >>= swReplace fp enc mk
+
+collectLines :: ((String -> IO ()) -> IO a) -> IO T.Text
+collectLines body = do
   acc <- newIORef []
   _ <- body (\l -> modifyIORef' acc (l :))
   ls <- readIORef acc
-  swReplace fp enc mk (T.pack (concatMap (++ "\n") (reverse ls)))
+  pure (T.pack (concatMap (++ "\n") (reverse ls)))
 
-enqueueAppend :: FilePath -> MkDir -> Payload -> Int -> Int -> IO ()
-enqueueAppend path mk pl nl nb = do
+-- | 'swSaveLines' that can be asked how it ended: the action it returns waits until the file is on the disk, the save
+-- failed, or a newer one took its place. Never wait on hs-render: a held disk can hold the answer for minutes.
+swSaveLinesTold :: FilePath -> Enc -> MkDir -> ((String -> IO ()) -> IO a) -> IO (IO Saved)
+swSaveLinesTold fp enc mk body = do
+  t <- evaluate =<< collectLines body
+  box <- newEmptyTMVarIO
+  enqueueFile fp (\p s -> JReplace p mk (PText enc t) s (Just box)) (Just (PText enc t))
+  pure (atomically (readTMVar box))
+
+-- | A person's or group's name as part of a file name: what Windows forbids there becomes @_@, at most 80 characters.
+-- (The caller puts text before and after it, so CON, NUL and a dot at the end need no care.)
+swFileName :: String -> String
+swFileName = take 80 . map (\c -> if c < ' ' || c `elem` ("/\\:*?\"<>|" :: String) then '_' else c)
+
+-- | Names for one batch of files, none twice (Windows ignores letter case): a repeat gets _2, _3, ...
+swDistinctNames :: [String] -> [String]
+swDistinctNames = go []
+  where
+    go _ [] = []
+    go seen (n : ns) =
+      let n' = fromMaybe n (find ((`notElem` seen) . low) (n : [ n ++ "_" ++ show k | k <- [2 :: Int ..] ]))
+      in n' : go (low n' : seen) ns
+    low = map toLower
+
+enqueueAppend :: FilePath -> MkDir -> Payload -> Int -> Int -> Maybe (TMVar Saved) -> IO ()
+enqueueAppend path mk pl nl nb box = do
   w <- getWriter
   p <- evaluate (force path)
-  let job = JAppend p mk pl nl nb
+  let job = JAppend p mk pl nl nb box
   if not (wAsync w)
     then inline w job
     else atomically $ do
       sealed <- readTVar (wSealed w)
-      if sealed then bumpC w (\c -> c { cARefused = cARefused c + nl }) else do
+      if sealed then bumpC w (\c -> c { cARefused = cARefused c + nl }) >> tell job closing else do
         bumpC w (\c -> c { cABuilt = cABuilt c + nl })
         q <- readTVar (wQBytes w)
         if q + nb > capBytes
-          then bumpC w (\c -> c { cADropped = cADropped c + nl })
+          then bumpC w (\c -> c { cADropped = cADropped c + nl }) >> tell job (SavedNot "too much was waiting to be written")
           else do
             writeTVar (wQBytes w) $! q + nb
             modifyTVar' (wQAppend w) (Map.insertWith (+) p nl)
@@ -265,13 +329,13 @@ enqueueAppend path mk pl nl nb = do
 swReplace :: FilePath -> Enc -> MkDir -> T.Text -> IO ()
 swReplace path enc mk txt = do
   t <- evaluate txt
-  enqueueFile path (\p s -> JReplace p mk (PText enc t) s) (Just (PText enc t))
+  enqueueFile path (\p s -> JReplace p mk (PText enc t) s Nothing) (Just (PText enc t))
 
 -- | 'swReplace' for binary content (every chunk is forced here, on the caller).
 swReplaceBytes :: FilePath -> MkDir -> LBS.ByteString -> IO ()
 swReplaceBytes path mk bs = do
   _ <- evaluate (LBS.length bs)
-  enqueueFile path (\p s -> JReplace p mk (PBytes bs) s) (Just (PBytes bs))
+  enqueueFile path (\p s -> JReplace p mk (PBytes bs) s Nothing) (Just (PBytes bs))
 
 -- | 'swReplaceBytes', crash-safe: the writer writes @tmp@ (beside @path@), then renames it over @path@, so a crash
 -- mid-write leaves the old file whole. A failed write or rename is printed and counted @lost@ like any other job.
@@ -280,21 +344,28 @@ swReplaceBytesVia path tmp bs = do
   _ <- evaluate (LBS.length bs)
   t <- evaluate (force tmp)
   let pl = PBytesVia t bs
-  enqueueFile path (\p s -> JReplace p NoMkDir pl s) (Just pl)
+  enqueueFile path (\p s -> JReplace p NoMkDir pl s Nothing) (Just pl)
 
 -- | Delete @path@ after its queued jobs (a missing file is not an error).
 swDelete :: FilePath -> IO ()
-swDelete path = enqueueFile path JDelete Nothing
+swDelete path = enqueueFile path (\p s -> JDelete p s Nothing) Nothing
+
+-- | Delete @path@ only if the job @ans@ belongs to ended 'SavedOk'. @ans@ must come from a save or append queued BEFORE
+-- this call: one queue in issue order, so the writer has its answer by now and does not wait. Not deleted counts as
+-- superseded.
+swDeleteAfter :: IO Saved -> FilePath -> IO ()
+swDeleteAfter ans path = enqueueFile path (\p s -> JDelete p s (Just ans)) Nothing
 
 enqueueFile :: FilePath -> (FilePath -> Int -> Job) -> Maybe Payload -> IO ()
 enqueueFile path mkJob pend = do
   w <- getWriter
   p <- evaluate (force path)
-  if not (wAsync w)
+  unread <- any (equalFilePath p) <$> atomically (readTVar (wUnread w))
+  if unread then atomically (tell (mkJob p 0) notRead) else if not (wAsync w)
     then inline w (mkJob p 0)
     else atomically $ do
       sealed <- readTVar (wSealed w)
-      if sealed then bumpC w (\c -> c { cFRefused = cFRefused c + 1 }) else do
+      if sealed then bumpC w (\c -> c { cFRefused = cFRefused c + 1 }) >> tell (mkJob p 0) closing else do
         s <- readTVar (wSeq w)
         writeTVar (wSeq w) $! s + 1
         modifyTVar' (wPendingM w) (Map.insert p (s, pend))
@@ -365,6 +436,37 @@ swReadBytesE path = do
     NotPending -> do
       r <- try (SF.readStrictE path) :: IO (Either SomeException (Either SF.ReadFail BS.ByteString))
       pure (either (Left . SF.ReadFailed . show) id r)
+
+-- | [NOTES-FAVS] The lines of a file with the user's own words, kept in memory and saved whole (UTF-8 since
+-- 2026-12-21). A queued save wins over the disk; missing = []. A file that is THERE but can't be read is [] too, and
+-- this process then refuses every save of it ('SavedNot'): one new line must not take the place of all the old ones.
+swReadOwnLines :: FilePath -> IO [T.Text]
+swReadOwnLines path = do
+  p <- swPending path
+  case p of
+    PendingText _ t -> pure (T.lines t)
+    NotPending -> do
+      r <- try (SF.readStrictE path) :: IO (Either SomeException (Either SF.ReadFail BS.ByteString))
+      case either (Left . SF.ReadFailed . show) id r of
+        Right bytes        -> mapM (swOwnLine . noCr) (BS8.lines bytes)
+        Left SF.ReadAbsent -> pure []
+        Left (SF.ReadFailed why) -> do
+          say ("[SFW] cannot read " ++ SF.logPath path ++ " :: " ++ why ++ "; its saves are refused until the next start")
+          w <- getWriter
+          atomically (modifyTVar' (wUnread w) (path :))
+          pure []
+    _ -> pure []   -- a queued delete; no such file is ever saved as bytes
+  where noCr l = fromMaybe l (BS.stripSuffix (BS8.pack "\r") l)
+
+-- | One line of such a file: UTF-8; if it isn't, the PC's code page (0.7.3 and older wrote that); if that fails too
+-- (the code page is another one now), Latin-1, which takes every byte. A letter may look wrong, a line is never lost.
+swOwnLine :: BS.ByteString -> IO T.Text
+swOwnLine l = case TE.decodeUtf8' l of
+  Right t -> pure t
+  Left _  -> do
+    enc <- getLocaleEncoding
+    r <- try (BS.useAsCStringLen l (GHCF.peekCStringLen enc)) :: IO (Either SomeException String)
+    pure (either (const (TE.decodeLatin1 l)) T.pack r)
 
 -- | 'listDirectory' of @dir@ (names; [] if it is missing or not a directory), plus the names whose save is queued,
 -- minus the names whose delete is queued. The listing is 'SF.listDir' ([HUDCACHE-RD] H2: safe FindFirstFileExW /
@@ -442,7 +544,7 @@ swDrainFinalR ms tag = do
           elapsedMs = (t1 - t0) `div` 1000000
           -- A path's newest queued save is LOST unless it is the very job in flight (that one may still land).
           lostFiles = [ k | (k, (s, _)) <- Map.toList pm, fmap (\(p, s', _) -> (p, s')) inflight /= Just (k, s) ]
-          showFile k = k ++ (case Map.lookup k pm of { Just (_, Nothing) -> " (delete)"; _ -> "" })
+          showFile k = SF.logPath k ++ (case Map.lookup k pm of { Just (_, Nothing) -> " (delete)"; _ -> "" })
           rep = DrainReport (r == Nothing) qLines lostFiles (fmap (\(p, _, _) -> p) inflight) (aGap == 0 && fGap == 0)
       case r of
         Just () -> say $ "[SFW] final drain (" ++ tag ++ ") OK in " ++ show elapsedMs ++ " ms"
@@ -452,9 +554,9 @@ swDrainFinalR ms tag = do
           ++ tally ++ sealNote
         Nothing -> say $ "[SFW] final drain (" ++ tag ++ ") TIMED OUT after " ++ show ms ++ " ms (disk stalled?):"
             ++ " LOST lines=" ++ show qLines
-            ++ " [" ++ intercalate ", " [ k ++ "=" ++ show n | (k, n) <- Map.toList qa ] ++ "]"
+            ++ " [" ++ intercalate ", " [ SF.logPath k ++ "=" ++ show n | (k, n) <- Map.toList qa ] ++ "]"
             ++ " files=" ++ show (length lostFiles) ++ " [" ++ intercalate ", " (map showFile lostFiles) ++ "]"
-            ++ " in-flight=" ++ maybe "none" (\(k, _, _) -> k ++ " (cannot be cancelled: may still land)") inflight
+            ++ " in-flight=" ++ maybe "none" (\(k, _, _) -> SF.logPath k ++ " (cannot be cancelled: may still land)") inflight
             ++ tally ++ sealNote
       pure rep
 
@@ -487,7 +589,7 @@ writerLoop w = do
 -- | Take a dequeued job off the queued tallies.
 unqueue :: Writer -> Job -> STM ()
 unqueue w j = case j of
-  JAppend p _ _ nl nb -> do
+  JAppend p _ _ nl nb _ -> do
     modifyTVar' (wQBytes w) (subtract nb)
     modifyTVar' (wQAppend w) (Map.update (\n -> if n - nl <= 0 then Nothing else Just (n - nl)) p)
   JReplace {} -> modifyTVar' (wQFiles w) (subtract 1)
@@ -497,35 +599,52 @@ unqueue w j = case j of
 -- | After the seal: the job was printed as LOST by the drain; count it so and drop its pending entry.
 discard :: Writer -> Job -> STM ()
 discard w j = case j of
-  JAppend _ _ _ nl _ -> bumpC w (\c -> c { cALost = cALost c + nl })
+  JAppend _ _ _ nl _ _ -> bumpC w (\c -> c { cALost = cALost c + nl }) >> tell j closing
   _ -> do
     clearPending w j
     bumpC w (\c -> c { cFLost = cFLost c + 1 })
+    tell j closing
+
+-- | Answer whoever waits for this save ('swSaveLinesTold', 'swAppendTold'), if anyone does.
+tell :: Job -> Saved -> STM ()
+tell j end = case j of
+  JReplace _ _ _ _ (Just box)  -> void (tryPutTMVar box end)
+  JAppend _ _ _ _ _ (Just box) -> void (tryPutTMVar box end)
+  _                            -> pure ()
+
+-- | The answer for a save that came after the seal, or was still queued at it.
+closing :: Saved
+closing = SavedNot "the viewer was closing"
+
+-- | The answer for a save of a file 'swReadOwnLines' could not read.
+notRead :: Saved
+notRead = SavedNot ("the viewer could not read it when it started, so it was left as it is; "
+                    ++ "restart the viewer and try again")
 
 jobPath :: Job -> FilePath
 jobPath j = case j of
-  JAppend p _ _ _ _ -> p
-  JReplace p _ _ _  -> p
-  JDelete p _       -> p
+  JAppend p _ _ _ _ _ -> p
+  JReplace p _ _ _ _ -> p
+  JDelete p _ _     -> p
   JDrain _          -> ""
 
 jobLines :: Job -> Int
 jobLines j = case j of
-  JAppend _ _ _ nl _ -> nl
-  _                  -> 0
+  JAppend _ _ _ nl _ _ -> nl
+  _                    -> 0
 
 jobSeq :: Job -> Int
 jobSeq j = case j of
-  JReplace _ _ _ s -> s
-  JDelete _ s      -> s
+  JReplace _ _ _ s _ -> s
+  JDelete _ s _    -> s
   _                -> -1
 
 -- | Is this replace / delete still the newest for its path? (False = superseded: skip it.) Inline mode keeps no
 -- pending map: every inline job is current.
 isCurrent :: Writer -> Job -> IO Bool
 isCurrent w j = if not (wAsync w) then pure True else case j of
-  JReplace p _ _ s -> cur p s
-  JDelete p s      -> cur p s
+  JReplace p _ _ s _ -> cur p s
+  JDelete p s _    -> cur p s
   _                -> pure True
   where cur p s = do
           pm <- atomically (readTVar (wPendingM w))
@@ -533,19 +652,22 @@ isCurrent w j = if not (wAsync w) then pure True else case j of
 
 clearPending :: Writer -> Job -> STM ()
 clearPending w j = case j of
-  JReplace p _ _ s -> clr p s
-  JDelete p s      -> clr p s
+  JReplace p _ _ s _ -> clr p s
+  JDelete p s _    -> clr p s
   _                -> pure ()
   where clr p s = modifyTVar' (wPendingM w) (Map.update (\v@(s', _) -> if s' == s then Nothing else Just v) p)
 
--- | Run one job's disk action. Nothing = superseded (skipped); Just True = written; Just False = failed.
-runJob :: Writer -> Job -> IO (Maybe Bool)
+-- | Run one job's disk action ('SavedNewer' = superseded, or a 'swDeleteAfter' whose save failed: skipped).
+runJob :: Writer -> Job -> IO Saved
 runJob w j = do
   current <- isCurrent w j
-  if not current then pure Nothing else do
+  wanted <- case j of
+    JDelete _ _ (Just ans) | current -> (== SavedOk) <$> ans
+    _                                -> pure current
+  if not wanted then pure SavedNewer else do
     r <- try (wHook w (jobPath j) (diskAction j)) :: IO (Either SomeException ())
     case r of
-      Right () -> pure (Just True)
+      Right () -> pure SavedOk
       Left err -> do
         now <- getMonotonicTimeNSec
         doSay <- atomically $ do
@@ -554,40 +676,58 @@ runJob w j = do
               due = maybe True (\t -> now - t >= 1000000000) (Map.lookup p fm)
           when due $ writeTVar (wFailAt w) (Map.insert p now fm)
           pure due
-        when doSay $ say $ "[SFW] WRITE FAILED " ++ jobPath j ++ " :: " ++ show err
-        pure (Just False)
+        when doSay $ say (failLine (jobPath j) err)
+        SavedNot <$> evaluate (force (failWords err))
 
-account :: Writer -> Job -> Maybe Bool -> STM ()
+-- | The printed line of a failed job. It goes to the log file people send us, so it carries no resident's name:
+-- 'SF.logPath' for the path, and again inside the error, which has the path too.
+failLine :: FilePath -> SomeException -> String
+failLine p err = "[SFW] WRITE FAILED " ++ SF.logPath p ++ " :: " ++ case fromException err of
+  Just io | Just f <- ioeGetFileName io -> show (ioeSetFileName io (SF.logPath f))
+  _                                     -> show err
+
+-- | Why a disk call failed, for the person at the screen (the printed line has the raw error).
+failWords :: SomeException -> String
+failWords e = case fromException e of
+  Just io | isFullError io         -> "the disk is full"
+          | isPermissionError io   -> "Windows does not allow writing there, or another program has the file open"
+          | isDoesNotExistError io -> "the folder is not there"
+  _                                -> show e
+
+account :: Writer -> Job -> Saved -> STM ()
 account w j res = case j of
-  JAppend _ _ _ nl _ -> case res of
-    Just False -> bumpC w (\c -> c { cALost = cALost c + nl })
-    _          -> bumpC w (\c -> c { cAWritten = cAWritten c + nl })
+  JAppend _ _ _ nl _ _ -> do
+    case res of
+      SavedNot _ -> bumpC w (\c -> c { cALost = cALost c + nl })
+      _          -> bumpC w (\c -> c { cAWritten = cAWritten c + nl })
+    tell j res
   JDrain _ -> pure ()
   _ -> do
     clearPending w j
     case res of
-      Nothing    -> bumpC w (\c -> c { cFSuperseded = cFSuperseded c + 1 })
-      Just True  -> bumpC w (\c -> c { cFWritten = cFWritten c + 1 })
-      Just False -> bumpC w (\c -> c { cFLost = cFLost c + 1 })
+      SavedNewer -> bumpC w (\c -> c { cFSuperseded = cFSuperseded c + 1 })
+      SavedOk    -> bumpC w (\c -> c { cFWritten = cFWritten c + 1 })
+      SavedNot _ -> bumpC w (\c -> c { cFLost = cFLost c + 1 })
+    tell j res
 
 -- | [SAFEFILE] (lane-HP 2026-11-06, ALPHA MUST F1): every disk call here goes through "Viewer.SafeFile" -- safe
 -- foreign calls, so a held volume holds this writer's OS thread only, never a capability (and with it every GC
 -- sync, hs-render included). Same bytes as the old Handle / directory calls; @OPENGIRL_SAFEFILE=0@ restores those.
 diskAction :: Job -> IO ()
 diskAction j = case j of
-  JAppend p mk pl _ _ -> do
+  JAppend p mk pl _ _ _ -> do
     when (mk == MkDir) $ SF.createDirectoryIfMissing (takeDirectory p)
     case pl of
       PText enc t -> encOf enc >>= \me -> SF.appendText "SmallFileWriter.append" me p t
       PBytes b    -> SF.appendLazy "SmallFileWriter.append" p b
       PBytesVia _ b -> SF.appendLazy "SmallFileWriter.append" p b   -- never built for an append
-  JReplace p mk pl _ -> do
+  JReplace p mk pl _ _ -> do
     when (mk == MkDir) $ SF.createDirectoryIfMissing (takeDirectory p)
     case pl of
       PText enc t -> encOf enc >>= \me -> SF.writeText "SmallFileWriter.replace" me p t
       PBytes b    -> SF.writeLazy "SmallFileWriter.replace" p b
       PBytesVia tmp b -> SF.writeLazy "SmallFileWriter.replaceVia" tmp b >> SF.renameReplace tmp p
-  JDelete p _ -> SF.removeIfExists p
+  JDelete p _ _ -> SF.removeIfExists p
   JDrain _ -> pure ()
 
 -- | The encoding the old Handle had: 'Nothing' = the Handle default (the locale encoding).
@@ -610,10 +750,12 @@ inline :: Writer -> Job -> IO ()
 inline w j = do
   sealed <- atomically (readTVar (wSealed w))
   let (isA, n) = case j of
-        JAppend _ _ _ nl _ -> (True, nl)
-        _                  -> (False, 1)
+        JAppend _ _ _ nl _ _ -> (True, nl)
+        _                    -> (False, 1)
   if sealed
-    then atomically $ bumpC w (\c -> if isA then c { cARefused = cARefused c + n } else c { cFRefused = cFRefused c + 1 })
+    then atomically $ do
+      bumpC w (\c -> if isA then c { cARefused = cARefused c + n } else c { cFRefused = cFRefused c + 1 })
+      tell j closing
     else do
       atomically $ bumpC w (\c -> if isA then c { cABuilt = cABuilt c + n } else c { cFBuilt = cFBuilt c + 1 })
       ok <- runJob w j

@@ -50,6 +50,7 @@ import Renderer.FFI
   , rendererTerrainLoadHeightmap
   , rendererTerrainSetTextures
   , rendererTerrainSetParams
+  , rendererTerrainSetGroundMix
   , rendererTerrainSetOrigin
   , rendererTerrainAutoSubmit
   , rendererLookupTexture
@@ -58,7 +59,8 @@ import Renderer.Types (TextureHandle, pattern INVALID_TEXTURE)
 import Viewer.TextureCache (TextureCache, requestTexturesPrio)
 import Viewer.TerrainCache
   ( TerrainCache, terrainCacheRegions, emptyTerrainCache, cacheStore, cacheRestore
-  , cacheSize, cacheBytes, restoreCells )
+  , cacheSize, cacheBytes, restoreCells, borderCells
+  , GroundNews(..), GroundKnown, groundUnknown, groundBoth, groundStep )
 
 -- | Grid dimension matches engine's TERRAIN_GRIDS_PER_EDGE (257 = 256 + 1 edge).
 gridsPerEdge :: Int
@@ -151,7 +153,18 @@ data TerrainState = TerrainState
   , tsClearPlaceholder :: !(IORef Bool)
     -- ^ The TP-clear flat placeholder is what the GPU holds for this entry
     -- (R1: the handshake re-levels it at the new region's own start mean).
+  , tsGround          :: !(IORef (GroundKnown GroundCorners))
+    -- ^ [SL-GROUND] This region's start heights and height ranges at its four
+    -- corners (RegionHandshake) and its place on the grid
+    -- (AgentMovementComplete): together they decide where each ground picture
+    -- lies ('groundNews'). Its own place, not 'tsRegion': that one binds the
+    -- height BUFFER, once per clear.
   }
+
+-- | [SL-GROUND] TerrainStartHeight 00, 01, 10, 11, then TerrainHeightRange in
+-- the same order. First digit = west / east, second = south / north.
+data GroundCorners = GroundCorners
+  !Float !Float !Float !Float !Float !Float !Float !Float
 
 {-# INLINE newTerrainState #-}
 newTerrainState :: IO TerrainState
@@ -175,9 +188,11 @@ newTerrainState = do
   arrival <- newIORef Nothing
   restored <- newIORef False
   clearPh <- newIORef False
+  ground <- newIORef groundUnknown
   pure (TerrainState r l hm ps rr rdy hsAnchors pending
                      pendingDetails activeDetails detailsReq hmLock
-                     splatBase lastPub region cache arrival restored clearPh)
+                     splatBase lastPub region cache arrival restored clearPh
+                     ground)
 
 -- | Synthetic heightmap matching engine/main.cpp:478-495 (sine-wave octaves,
 -- height range roughly -2..22m). Ported verbatim so the viewer reproduces the
@@ -309,7 +324,7 @@ ensureRegionBuffer st = do
 -- stock SL regions and 32 for AURORA_LAND_LAYER (0x4d) Aurora grids.
 -- Heightmap indexing matches the engine: [row*257 + col] row-major, with
 -- row=Y (north), col=X (east). The 257th row/col is the boundary-neighbor
--- edge shared with the adjacent region; patches don't touch it. For
+-- edge shared with the adjacent region; no patch holds it, 'borderCells' fills it. For
 -- size-32 regions whose patchIDs exceed the single-region box (Aurora
 -- can run 512m+ multi-region grids), out-of-range patches are skipped
 -- silently here — a future multi-region heightmap will enlarge the
@@ -415,6 +430,7 @@ applyPatchAt st psize patchX patchY patchN =
                      pokeElemOff buf (dy * gpe + dx) v
                      loop py (px + 1)
            loop 0 0
+           borderCells buf psize baseX baseY
        -- Patch-set key is the (patchY, patchX) pair mapped into the
        -- size-16-equivalent coverage unit. size-32 covers 2×2 blocks of
        -- size-16 patches, so a single size-32 blit marks 4 size-16 cells
@@ -538,6 +554,7 @@ setRendererReady st = do
               ++ "startHeight=" ++ show startHeight
               ++ " heightRange=" ++ show heightRange
     Nothing -> pure ()
+  atomicModifyIORef' (tsGround st) (\k -> (k, groundBoth k)) >>= mapM_ shipGroundMix
   maybeUploadReal st
 
 -- | Reset region-fill state on teleport. Releases the mutable buffer; the
@@ -566,6 +583,7 @@ clearRegionTerrain st = do
   -- (`noteTerrainRegion`), which also restores a cached heightfield. The
   -- cache itself survives the clear.
   writeIORef (tsRegion st) 0
+  groundNews st GroundCleared   -- [SL-GROUND] the next region's messages bring both halves
   writeIORef (tsArrival st) Nothing
   writeIORef (tsRestored st) False
   -- Flat placeholder ON the GPU at clear time (2026-08-02). Progressive
@@ -616,6 +634,7 @@ uploadFlatHeightmap h = do
 -- this region's cached heightfield.
 noteTerrainRegion :: TerrainState -> Word64 -> IO ()
 noteTerrainRegion st h = when (h /= 0) $ do
+  groundNews st (GroundPlace h)   -- [SL-GROUND] every new handle, bound or not; before the heights
   bound <- atomicModifyIORef' (tsRegion st)
              (\cur -> if cur == 0 then (h, True) else (cur, False))
   when bound $ do
@@ -623,6 +642,28 @@ noteTerrainRegion st h = when (h /= 0) $ do
     writeIORef (tsArrival st) (Just now)
     full <- readIORef (tsRealReady st)
     if full then cacheCurrentRegion st h else restoreFromCache st h
+
+-- | [SL-GROUND] The region's ground settings, its place on the grid, or a
+-- teleport's clear ('groundStep'). The handshake and the region handle arrive in
+-- either order: whichever comes second ships. A later handshake (the owner
+-- changed the ground) ships again. Before the renderer is ready nothing goes
+-- out: 'setRendererReady' ships what is known then.
+groundNews :: TerrainState -> GroundNews GroundCorners -> IO ()
+groundNews st news = do
+  out <- atomicModifyIORef' (tsGround st) (groundStep news)
+  rdy <- readIORef (tsRendererReady st)
+  when rdy $ mapM_ shipGroundMix out
+
+-- | [SL-GROUND] Hand the region's ground settings and its place on the grid to
+-- the engine, which then lays the four ground pictures where Second Life shows
+-- them. Runs on the caller's thread (UDP, or main once at start-up): the engine
+-- only parks the result for the render thread.
+shipGroundMix :: (GroundCorners, Word64) -> IO ()
+shipGroundMix (GroundCorners s00 s01 s10 s11 r00 r01 r10 r11, h) =
+  rendererTerrainSetGroundMix
+    (CFloat s00) (CFloat s01) (CFloat s10) (CFloat s11)
+    (CFloat r00) (CFloat r01) (CFloat r10) (CFloat r11)
+    (fromIntegral (h `unsafeShiftR` 32)) (fromIntegral h)
 
 -- | Cache the buffer as region @h@'s heightfield. Callers guarantee a 256/256
 -- fill. A no-op while the handle is unknown (0).
@@ -698,8 +739,8 @@ pollTerrainStarved st = do
 -- | Apply authoritative splat anchors from a RegionHandshake. Takes the four
 -- per-quadrant `TerrainStartHeight{00,01,10,11}` and
 -- `TerrainHeightRange{00,01,10,11}` values straight off the wire and
--- aggregates them by mean (the engine splat is single-anchor; per-quadrant
--- blending is a later visual-quality iteration). Latches
+-- aggregates them by mean for the old mix (OPENGIRL_SL_GROUND=0) and for the
+-- placeholder's height; the ground itself gets all eight ('shipGroundMix'). Latches
 -- `tsHandshakeAnchors` so the `maybeUploadReal` auto-tune fallback stays
 -- off for this region's remaining lifetime.
 applyHandshakeSplatParams
@@ -718,6 +759,9 @@ applyHandshakeSplatParams st sh00 sh01 sh10 sh11 hr00 hr01 hr10 hr11 = do
            (CFloat startHeight) (CFloat heightRange) (CFloat (1.0 / 16.0))
     else writeIORef (tsPendingAnchors st) (Just (startHeight, heightRange))
   writeIORef (tsHandshakeAnchors st) True
+  -- Built here, not lazily: the main thread may be the one that reads it.
+  let !groundCorners = GroundCorners sh00 sh01 sh10 sh11 hr00 hr01 hr10 hr11
+  groundNews st (GroundSettings groundCorners)
   putStrLn $ "[TERRAIN] RegionHandshake splat anchors applied: "
           ++ "startHeight=" ++ show startHeight
           ++ " (quads " ++ show sh00 ++ "/" ++ show sh01

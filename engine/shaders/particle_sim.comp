@@ -64,6 +64,10 @@ layout(std430, set = 0, binding = 1) buffer EmitterBuffer {
     Emitter emitters[];
 };
 
+// The mark of the share rule in the .spv file: the engine looks for constant_id 7 (hasShareRule) and says it in the log when
+// an older file lies beside it. 0 = every square is drawn.
+layout(constant_id = 7) const uint SHARE_RULE = 1u;
+
 layout(push_constant) uniform PushConstants {
     float deltaTime;
     float totalTime;
@@ -128,6 +132,8 @@ void main() {
         p.age=age;p.lifetime=em.particleLifetime;
         if(age>=p.lifetime) {particles[gid]=p;return;}
         uint seed=pcg_hash(em.generation ^ pcg_hash(birth) ^ pcg_hash(localIdx%em.burstCount));
+        // Too many sources: each shows wireAlive (0..1) of its squares, the lot drawn once per birth (stepWireShare).
+        if(SHARE_RULE!=0u && random_float(seed+3u)>em.wireAlive) {p.lifetime=0.0;particles[gid]=p;return;}
         float z=2.0*random_float(seed)-1.0;
         float phi=6.28318530718*random_float(seed+1u);
         float rad=sqrt(max(0.0,1.0-z*z));

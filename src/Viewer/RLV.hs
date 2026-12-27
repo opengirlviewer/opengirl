@@ -30,13 +30,16 @@ module Viewer.RLV
   , rlvKnownCommands
   , rlvCommandDescription
     -- * Reply formatting
+  , rlvBlacklistAnswer
   , formatRLVReply
   ) where
 
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.IORef
+import Data.Char (isAlphaNum, isSpace)
 import Control.Monad (when)
+import Data.List (sortOn)
 import System.IO (hFlush, stdout)
 
 import Viewer.RLVState
@@ -142,8 +145,9 @@ parseAction "n"     = Just RLVDisable
 parseAction "add"   = Just RLVAdd
 parseAction "rem"   = Just RLVRemove
 parseAction "force" = Just RLVForce
-parseAction s       = case reads (T.unpack s) :: [(Int, String)] of
-                        [(n, "")] -> Just (RLVQuery n)  -- numeric = query, reply channel n
+-- [RLV-CHANNEL] A number = a question, and the chat channel of its answer: only a number of 32 bits, the packet's size, is one.
+parseAction s       = case reads (T.unpack s) :: [(Integer, String)] of
+                        [(n, "")] | n >= -2147483648 && n <= 2147483647 -> Just (RLVQuery (fromInteger n))
                         _         -> Nothing
 
 -- | The RLV front door: a chat line is an RLV command iff it is owner-say
@@ -305,22 +309,19 @@ handleForceCommand st cmd sourceUUID _sourceName = do
     -- (that would detach everything). Skip. A real path detaches only worn
     -- objects under that #RLV folder.
     -- B2: a bare @detach=force / @remattach=force ("If part is not specified,
-    -- removes everything", spec) = every worn attachment we can place, from the
-    -- scene (never the #RLV root), each through the E2 forced lock gate, so a
-    -- locked one is discarded and stays on. @detachall with no path is a
-    -- folder command and stays a no-op.
+    -- removes everything", spec) and the form with an attachment point take off
+    -- nothing for now. The spec promises that a thing with "nostrip" in its name,
+    -- or in the name of its folder, stays on, and nobody looks for that word yet:
+    -- a mesh body would come off by surprise. When it is looked for: every worn
+    -- attachment (on that point) from rlvaWornAtts, never the #RLV root, through
+    -- rlvaDetachItems, whose E2 forced lock gate leaves a locked one on.
+    -- @detachall with no path is a folder command and stays a no-op.
     detachSel acts' recurse path
-      | T.null (T.strip path), not recurse = do
-          worn <- rlvaWornAtts acts'
-          case [ rwaItem w | w <- worn, not (T.null (rwaItem w)) ] of
-            []    -> logForce "bare form: no worn attachment we can place"
-            items -> rlvaDetachItems acts' items
+      | T.null (T.strip path), not recurse =
+          logForce "bare form: not carried out, \"nostrip\" is not supported yet"
       | T.null (T.strip path) = logForce "bare form of a folder command (needs a #RLV folder path)"
-      | Just p <- rlvAttachPointByName path = do
-          worn <- rlvaWornAtts acts'
-          case [ rwaItem w | w <- worn, rwaPoint w == Just p, not (T.null (rwaItem w)) ] of
-            []    -> logForce ("nothing we can place is worn on point " <> T.unpack path)
-            items -> rlvaDetachItems acts' items
+      | Just _ <- rlvAttachPointByName path =
+          logForce ("point " <> T.unpack path <> ": not carried out, \"nostrip\" is not supported yet")
       | rcCommand cmd == "remattach", isUuidText path = do
           worn <- rlvaWornAtts acts'
           mroot <- rlvaRootOf acts' (rlvUuidText path)
@@ -375,6 +376,12 @@ handleQueryCommand st cmd chan sourceUUID = do
     "version" -> return [rlvVersionString]
     "versionnew" -> return [rlvVersionString]
     "versionnum" -> return ["3040100"]  -- 3.4.1.0 encoded
+    -- [RLV-IGNORED] The API's "blacklist" = the rules a viewer ignores: here every rule we do not apply
+    -- ('rlvIgnoredRules'). Until 12-22 both questions got no answer, while @versionnum says 3.4.1: a script had to
+    -- believe that all of 3.4.1 works. A filter that fits no name gets no answer (an empty line cannot be said).
+    "versionnumbl" -> return [rlvBlacklistAnswer (Just "3040100") rlvIgnoredRules]
+    "getblacklist" -> return
+      [rlvBlacklistAnswer Nothing (filter (T.toLower (rcOption cmd) `T.isInfixOf`) rlvIgnoredRules)]
     -- B2: @getoutfit[:part] from the worn wearables' layers (COF + item flags).
     -- Still NO reply while that is not known (COF unread, or a worn item whose
     -- flags name no layer): never made-up data.
@@ -390,22 +397,11 @@ handleQueryCommand st cmd chan sourceUUID = do
         worn <- rlvaWornAtts acts
         return (maybe [] (:[]) (rlvGetAttachReply (rcOption cmd) [ p | w <- worn, Just p <- [rwaPoint w] ]))
       Nothing -> return []
-    "getstatus" -> do
-      -- Return all active restrictions for the querying object. RLV convention:
-      -- the reply is separator-prefixed ("/cmd1/cmd2"), so even "no restrictions"
-      -- answers with a non-empty "/" the object can parse. Each item is
-      -- "name" or "name:option" (rlvRestrictionKey); format otherwise unchanged.
-      restrictions <- rlvGetRestrictions st
-      let allCmds = concatMap (\(_, rs) -> map rlvRestrictionKey rs) restrictions
-          statusStr = "/" <> T.intercalate "/" allCmds
-      return [statusStr]
-    "getstatusall" -> do
-      -- Return all active restrictions from all objects (separator-prefixed).
-      restrictions <- rlvGetRestrictions st
-      let allEntries = concatMap (\(_, rs) ->
-            map (\r -> rrSourceUUID r <> ":" <> rlvRestrictionKey r) rs) restrictions
-          statusStr = "/" <> T.intercalate "/" allEntries
-      return [statusStr]
+    -- [RLV-STATUS] @getstatus[:<part>[;<separator>]]: the rules the ASKING object holds; @getstatusall: those of
+    -- all objects, in the same form. (Until 12-22 the first named every object's rules, the second put the
+    -- object's id in front of each rule, and both ignored the part and the separator.)
+    "getstatus"    -> statusReply ((== sourceUUID) . rrSourceUUID)
+    "getstatusall" -> statusReply (const True)
     "getinv" -> case mActs of       -- sub-folder names of that #RLV folder
                   Just acts -> (:[]) <$> rlvaGetInv acts (rcOption cmd)
                   Nothing   -> return [""]
@@ -442,15 +438,28 @@ handleQueryCommand st cmd chan sourceUUID = do
     _ -> return []
   -- Say each non-empty reply on the object's channel. Skip channel 0 — RLV
   -- objects always listen on a private non-zero channel, and a channel-0 say
-  -- would broadcast the reply into public local chat. (Empty strings are not
+  -- would broadcast the reply into public local chat; people nearby see the
+  -- script-error channel 2147483647 too. (Empty strings are not
   -- deliverable as SL chat, so they are skipped too.)
   case mActs of
-    Just acts | chan /= 0 ->
+    Just acts | chan /= 0 && chan /= 2147483647 ->
       mapM_ (\r -> when (not (T.null r)) $ rlvaSendChat acts chan r) replies
     _ -> return ()
   return replies
   where
     nullKey = "00000000-0000-0000-0000-000000000000"
+    -- Each rule is "name" or "name:option" (rlvRestrictionKey), in the order they were issued, with the separator
+    -- in front of every one ("/tploc/tplure"). It is "/" unless the object names a sign: an empty one is not taken, nor
+    -- one with a letter, a digit or a blank in it. No rule at all still answers with the
+    -- separator alone, which an object can parse; an empty line could not be said.
+    statusReply wanted = do
+      held <- concatMap snd <$> rlvGetRestrictions st
+      let (part, sepPart) = T.breakOn ";" (rcOption cmd)
+          asked = T.drop 1 sepPart
+          sep  = if T.null asked || T.any (\c -> isAlphaNum c || isSpace c) asked then "/" else asked
+          hits = [ k | r <- sortOn rrTimestamp held, wanted r, let k = rlvRestrictionKey r
+                     , T.toLower part `T.isInfixOf` T.toLower k ]
+      return [if null hits then sep else T.concat (map (sep <>) hits)]
     pathReply allPaths = do
       mActs' <- readIORef (rlvActions st)
       case mActs' of
@@ -561,6 +570,16 @@ rlvCommandDescription cmd =
   case lookup cmd rlvKnownCommands of
     Just desc -> desc
     Nothing   -> "Unknown RLV command"
+
+-- | [RLV-IGNORED] The names with commas between them, behind the version number if there is one
+-- ("2080000,sendim,recvim"). Only whole names, and only as many as one chat line carries (1023 bytes; the
+-- names are plain ASCII): 'rlvRules' puts the ones that may be lost last.
+rlvBlacklistAnswer :: Maybe Text -> [Text] -> Text
+rlvBlacklistAnswer number names = T.intercalate "," (fit 0 (maybe id (:) number names))
+  where
+    fit :: Int -> [Text] -> [Text]
+    fit used (n : ns) | used + T.length n <= 1023 = n : fit (used + T.length n + 1) ns
+    fit _ _ = []
 
 -- | Format a reply for sending back on the RLV channel.
 {-# INLINE formatRLVReply #-}

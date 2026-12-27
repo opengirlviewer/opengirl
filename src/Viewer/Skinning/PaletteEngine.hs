@@ -159,6 +159,7 @@ import Renderer.MeshBuffersFFI (c_skin_info_get_joint_name, SkinInfoC)
 import Viewer.AnimationState
   ( AnimPlayback(..), AvatarAnimState(..), JointPose(..), emptyAnimState, resolveJointPoses )
 import Viewer.AnimDecode (AnimAsset(..))   -- [PET-ANIMPOS] pose stamp: aaEaseIn (already below us)
+import Viewer.Avatar.RootLift (raiseZ)
 import Viewer.PetAnimPos (petAnimPosAll)   -- [PET-ANIMPOS] pure core (pure leaf module, no cycle)
 import Viewer.MeshCache
   ( MeshBuffersH, mbGetSkinInfo, mbGetSkinJointCount
@@ -928,6 +929,10 @@ data PaletteEngineCtx = PaletteEngineCtx
   , pePalDirtyOracleDriftRef   :: !(IORef Int)      -- avatars whose incremental palette drifted
   , pePalDirtyOracleCheckedRef :: !(IORef Int)      -- avatars oracle-checked
   , pePalDirtyOracleMaxDiffRef :: !(IORef Float)    -- max abs element diff
+    -- [ROOTLIFT] This frame's root lift of every avatar, dz in metres ('Viewer.Avatar.RootLift'). Written once per
+    -- frame by the main loop right after the appearance-slot drain, before the pose solve. The joint packers below
+    -- add it, so an attachment stands as high as the body. Empty = no lifts. PIN_RENDER.
+  , peAvatarRootDzRef          :: !(IORef (Map.Map LLUUID Float))
   }
 
 -- | Construct the palette engine context. Allocates the off-heap bone
@@ -1002,6 +1007,7 @@ newPaletteEngineCtx avatarWorldMatsBufRef perMeshPaletteCache
   palDirtyOracleDriftRef  <- newIORef (0 :: Int)
   palDirtyOracleCheckedRef <- newIORef (0 :: Int)
   palDirtyOracleMaxDiffRef <- newIORef (0.0 :: Float)
+  avatarRootDzRef         <- newIORef (Map.empty :: Map.Map LLUUID Float)
   pure $! PaletteEngineCtx
     { peBonePalettePtr          = bonePalettePtr
     , peWmScratchPos            = wmScratchPos
@@ -1044,6 +1050,7 @@ newPaletteEngineCtx avatarWorldMatsBufRef perMeshPaletteCache
     , pePalDirtyOracleDriftRef  = palDirtyOracleDriftRef
     , pePalDirtyOracleCheckedRef = palDirtyOracleCheckedRef
     , pePalDirtyOracleMaxDiffRef = palDirtyOracleMaxDiffRef
+    , peAvatarRootDzRef         = avatarRootDzRef
     }
 
 -- | Tear down the off-heap allocations owned by the Ctx. Does NOT
@@ -1969,8 +1976,9 @@ hashJointNames =
 -- 'Nothing' so the attachment falls back to the rest-pose offset.
 {-# INLINABLE snapshotJointLookup #-}
 snapshotJointLookup :: PaletteEngineCtx -> IO JointLookup
-snapshotJointLookup PaletteEngineCtx{..} =
-  readIORef peAvatarWorldMatsBufRef >>= jointLookupFromBufs
+snapshotJointLookup PaletteEngineCtx{..} = do
+  dzM <- readIORef peAvatarRootDzRef
+  readIORef peAvatarWorldMatsBufRef >>= jointLookupFromBufs dzM
 
 -- | SKELETON OWNER (lane-PET H1, S4): 'snapshotJointLookup' restricted to the
 -- given avatars -- the WEARERS of worn animesh pets, the only joints an owner
@@ -1983,20 +1991,24 @@ snapshotJointLookupFor :: PaletteEngineCtx -> [LLUUID] -> IO JointLookup
 snapshotJointLookupFor _ [] = pure noJointLookup
 snapshotJointLookupFor PaletteEngineCtx{..} avs = do
   wmBufs <- readIORef peAvatarWorldMatsBufRef
-  jointLookupFromBufs (Map.restrictKeys wmBufs (Set.fromList avs))
+  dzM    <- readIORef peAvatarRootDzRef
+  jointLookupFromBufs dzM (Map.restrictKeys wmBufs (Set.fromList avs))
 
+-- | The lookup over the given buffers. Each avatar's root lift goes into its joints' z: a joint is a point above the
+-- root along the avatar's own axes, so the consumer's @root + rot * joint@ puts it at the avatar's own height.
 {-# INLINABLE jointLookupFromBufs #-}
-jointLookupFromBufs :: Map.Map LLUUID (Ptr Float) -> IO JointLookup
-jointLookupFromBufs wmBufs =
+jointLookupFromBufs :: Map.Map LLUUID Float -> Map.Map LLUUID (Ptr Float) -> IO JointLookup
+jointLookupFromBufs dzM wmBufs =
   if Map.null wmBufs
     then pure noJointLookup
     else do
       perAvatar <- forM (Map.toList wmBufs) $ \(av, ptr) -> do
+        let !dz = Map.findWithDefault 0 av dzM
         entries <- forM attachmentJointIndices $ \idx -> do
           let base = idx * 16
           tx <- peekElemOff ptr (base + 3)
           ty <- peekElemOff ptr (base + 7)
-          tz <- peekElemOff ptr (base + 11)
+          tz0 <- peekElemOff ptr (base + 11)
           m00 <- peekElemOff ptr (base + 0)
           m01 <- peekElemOff ptr (base + 1)
           m02 <- peekElemOff ptr (base + 2)
@@ -2006,7 +2018,8 @@ jointLookupFromBufs wmBufs =
           m20 <- peekElemOff ptr (base + 8)
           m21 <- peekElemOff ptr (base + 9)
           m22 <- peekElemOff ptr (base + 10)
-          let sx = sqrt (m00*m00 + m10*m10 + m20*m20)
+          let !tz = raiseZ dz tz0
+              sx = sqrt (m00*m00 + m10*m10 + m20*m20)
               sy = sqrt (m01*m01 + m11*m11 + m21*m21)
               sz = sqrt (m02*m02 + m12*m12 + m22*m22)
           if sx < 1.0e-6 || sy < 1.0e-6 || sz < 1.0e-6
@@ -2062,7 +2075,8 @@ attachmentJointIndicesV = attachmentJointIndices
 --   * @jointMatsBuf[(slot*NJ + j)*16 .. +16]@ : the 16 row-major floats of the
 --     j-th attachment joint (j indexes 'attachmentJointIndices') for that avatar,
 --     copied RAW from the avatar's wmBuf (non-contiguous source globalIdx*16 ->
---     per-joint copy).
+--     per-joint copy), except that the avatar's root lift is added to the z
+--     translation (element 11), as in 'jointLookupFromBufs'.
 --
 -- Only avatars with a LIVE wmBuf in 'peAvatarWorldMatsBufRef' AND a known
 -- localId (in @uuidToLid@) are packed. Returns the number of avatars packed.
@@ -2078,13 +2092,14 @@ packJointMats
   -> IO Int                  -- ^ number of avatars packed (nAvatars)
 packJointMats PaletteEngineCtx{..} uuidToLid avatarLidsBuf jointMatsBuf maxAvatars = do
   wmBufs <- readIORef peAvatarWorldMatsBufRef
+  dzM    <- readIORef peAvatarRootDzRef
   let nj = numAttachJoints
       idxs = attachmentJointIndices
       -- pack only avatars that have BOTH a live wmBuf and a known localId.
-      candidates = [ (lid, ptr)
+      candidates = [ (lid, ptr, Map.findWithDefault 0 av dzM)
                    | (av, ptr) <- Map.toList wmBufs
                    , Just lid <- [Map.lookup av uuidToLid] ]
-  foldM (\ !slot (lid, ptr) ->
+  foldM (\ !slot (lid, ptr, !dz) ->
             if slot >= maxAvatars
               then pure slot
               else do
@@ -2096,7 +2111,7 @@ packJointMats PaletteEngineCtx{..} uuidToLid avatarLidsBuf jointMatsBuf maxAvata
                           dstBase = (slot * nj + j) * 16
                       forM_ [0..15] $ \k -> do
                         f <- peekElemOff ptr (srcBase + k)
-                        pokeElemOff jointMatsBuf (dstBase + k) f
+                        pokeElemOff jointMatsBuf (dstBase + k) (if k == 11 then raiseZ dz f else f)
                       copyJoint (j + 1) rest
                 copyJoint 0 idxs
                 pure (slot + 1))
@@ -2129,7 +2144,7 @@ packJointMats PaletteEngineCtx{..} uuidToLid avatarLidsBuf jointMatsBuf maxAvata
 -- "palette buffers freed on the render thread only" rule is satisfied vacuously
 -- rather than delicately, and the paletteInvalidQueueRef drain is untouched.
 --
--- The three scratch buffers are caller-owned and allocated ONCE at boot (next to
+-- The four scratch buffers are caller-owned and allocated ONCE at boot (next to
 -- scResolveAvatarLidsBuf). The engine has deep-copied by the time this returns —
 -- the borrowed pointers in @ptrsBuf@ are dead the moment it does, exactly as
 -- 'setPaletteGatherSrc' (vk_engine.cpp) treats its borrowed source.
@@ -2148,28 +2163,31 @@ publishJointSnapshot
   -> Map.Map LLUUID Word32   -- ^ avatar UUID -> localId (from the nearby avatar set)
   -> Ptr Word32              -- ^ scratch: avatar lids (>= maxAvatars elems)
   -> Ptr (Ptr Float)         -- ^ scratch: wmBuf pointers (>= maxAvatars elems)
+  -> Ptr Float               -- ^ scratch: root lifts (>= maxAvatars elems)
   -> Ptr Word32              -- ^ scratch: 1 elem, receives the slotReuseN counter
   -> Int                     -- ^ maxAvatars (scratch capacity)
   -> IO (Int, Int, Int)      -- ^ (nPublished, published slot, slotReuseN)
-publishJointSnapshot PaletteEngineCtx{..} uuidToLid lidsBuf ptrsBuf reuseOut maxAvatars = do
+publishJointSnapshot PaletteEngineCtx{..} uuidToLid lidsBuf ptrsBuf dzBuf reuseOut maxAvatars = do
   wmBufs <- readIORef peAvatarWorldMatsBufRef
+  dzM    <- readIORef peAvatarRootDzRef
   -- JOINTPUBSPLIT bracket 2 opens AFTER the readIORef so the leaf is the WALK, not
   -- the walk plus an IORef read the frame owes anyway.
   !t0 <- jpNow
-  let candidates = [ (lid, ptr)
+  let candidates = [ (lid, ptr, Map.findWithDefault 0 av dzM)
                    | (av, ptr) <- Map.toList wmBufs
                    , Just lid <- [Map.lookup av uuidToLid] ]
-  !n <- foldM (\ !slot (lid, ptr) ->
+  !n <- foldM (\ !slot (lid, ptr, dz) ->
                   if slot >= maxAvatars
                     then pure slot
                     else do pokeElemOff lidsBuf slot lid
                             pokeElemOff ptrsBuf slot ptr
+                            pokeElemOff dzBuf slot dz
                             pure (slot + 1))
               0 candidates
   !t1 <- jpNow
   -- n == 0 is a LEGAL snapshot (the engine publishes an empty slot), not a bail:
   -- the worker must be able to tell "no avatars" from "no snapshot".
-  slot   <- c_scene_joint_snapshot_publish lidsBuf ptrsBuf (fromIntegral n) reuseOut
+  slot   <- c_scene_joint_snapshot_publish lidsBuf ptrsBuf dzBuf (fromIntegral n) reuseOut
   reuseN <- peek reuseOut
   !t2 <- jpNow
   jpAcc jpWalk t0 t1
@@ -2374,7 +2392,8 @@ extractFirstSeenOverrides pe@PaletteEngineCtx{..} avatarUUID meshHandle cacheKey
         | (gi, ov) <- overridesRaw
         -- Skip mPelvis (index 0). BG handles pelvis-to-foot height EXTERNALLY
         -- in the avatar root transform (renderZ = pz - 0.5*defaultBodySize
-        -- + defaultPelvisToFoot). Standard SL convention bakes the rest
+        -- + defaultPelvisToFoot, plus the avatar's own lift,
+        -- Viewer.Avatar.RootLift). Standard SL convention bakes the rest
         -- mPelvis local position at (0,0,1.067) into alt_inverse_bind,
         -- which equals the FS convention but differs from BG's
         -- jdRestPos (0,0,0). Applying it as a BG local override would

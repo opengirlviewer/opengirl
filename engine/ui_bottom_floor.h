@@ -35,6 +35,26 @@ constexpr float kIslandMarginPx = 2.0f;
 inline float islandWidth(int buttons, float fixedW, float textW, float padX) {
   return buttons > 0 ? std::ceil(fixedW + textW + 2.0f * padX) + kIslandMarginPx : 0.0f;
 }
+// fitRow: a row wider than its window. The labels shrink first, to 0.60 as since 12-05; then the room inside and between
+// the buttons goes, evenly, down to 6 and 2 px; only then do the labels shrink further, to 0.40. fits = all words in sight.
+struct Row { float padX, gapX, k; bool fits; };
+inline Row fitRow(int buttons, float textW, float avail, float padX, float gapX) {
+  Row r{padX, gapX, 1.0f, true};
+  const float fixed = buttons * 2.0f * padX + (buttons - 1) * gapX;
+  if (buttons <= 0 || !(textW > 0.0f) || fixed + textW <= avail) return r;
+  const float room = avail - buttons;   // each label is rounded up to a whole pixel
+  constexpr float soft = 0.60f, hard = 0.40f;
+  r.k = (room - fixed) / textW;
+  if (r.k >= soft) return r;
+  const float minPad = padX < 6.0f ? padX : 6.0f, minGap = gapX < 2.0f ? gapX : 2.0f;
+  const float least = buttons * 2.0f * minPad + (buttons - 1) * minGap, over = fixed + soft * textW - room;
+  const float t = over < fixed - least ? over / (fixed - least) : 1.0f;
+  r.padX = padX - t * (padX - minPad);
+  r.gapX = gapX - t * (gapX - minGap);
+  r.k = t < 1.0f ? soft : (room - least) / textW;
+  if (r.k < hard) { r.k = hard; r.fits = false; }
+  return r;
+}
 // narrowToIsland: the strip the panel sent (*x, *w) -> the island, centred in it (floor of the half gap).
 // false = left alone: no island yet (0), or a row not narrower than the strip (it keeps the full strip and
 // its labels shrink inside it, the 12-05 centred-row rule). y and height are never touched.

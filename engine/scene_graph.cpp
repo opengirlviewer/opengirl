@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <unordered_set>   // [MUDDY ORACLE v2] skinnedFaceReasons
 
 // ======================================================================
 // SceneGraph — Engine-owned persistent draw list management
@@ -597,6 +598,31 @@ uint32_t SceneGraph::snapshotCommittedSkinnedBodyAvatarIds(uint32_t* out, uint32
 uint32_t SceneGraph::committedSkinnedDrawParts(uint32_t avatarId) const {
     const auto it = _committedSkinnedDrawParts.find(avatarId);
     return it == _committedSkinnedDrawParts.end() ? 0 : it->second;
+}
+
+// [MUDDY ORACLE v2] print-only: the commit loop's minimum-ready clauses (commit(),
+// the committedSkinnedDrawParts count) restated per registered face. Census only.
+void SceneGraph::skinnedFaceReasons(uint32_t avatarId, bool (*paletteReady)(uint32_t),
+                                    uint32_t out[8]) const {
+    for (int i = 0; i < 8; ++i) out[i] = 0;
+    const auto it = _skinnedObjects.find(avatarId);
+    if (it == _skinnedObjects.end()) return;
+    const SkinnedAvatar& avatar = it->second;
+    const bool avatarJoints = !avatar.jointData.empty() && avatar.jointCount > 0;
+    std::unordered_set<uint32_t> parts;
+    for (const auto& mesh : avatar.meshes) {
+        const SkinnedDrawCommand& d = mesh.draw;
+        const bool pal = mesh.paletteId > 0 ? (paletteReady && paletteReady(mesh.paletteId)) : avatarJoints;
+        if (!mesh.diagnosticHighlight && mesh.attributionId != avatarId) parts.insert(mesh.attributionId);
+        if (!pal) ++out[3];
+        else if (d.vertexBuffer == INVALID_BUFFER) ++out[4];
+        else if (d.indexBuffer == INVALID_BUFFER) ++out[5];
+        else if (d.indexCount == 0) ++out[6];
+        else if (mesh.diagnosticHighlight) ++out[2];
+        else if (mesh.attributionId == avatarId) ++out[1];
+        else ++out[0];
+    }
+    out[7] = static_cast<uint32_t>(parts.size());
 }
 
 uint32_t SceneGraph::snapshotCommittedSkinnedAvatarIds(uint32_t* out,

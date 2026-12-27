@@ -9,6 +9,7 @@
 module Viewer.GUI.EventHandlers
   ( ViewerActions(..)
   , handleUIEvents
+  , handleChatInput   -- text-save-selftest types /savechat, /saveims and /exportnearby here
   , handleTypingIndicators
   , teleportHomeAction
   , teleportLandmarkAction
@@ -17,6 +18,7 @@ module Viewer.GUI.EventHandlers
   , toggleFlyAction
   , standUpAction
   , rlvGuardStand
+  , runUnifiedSearch
   , rlvGuardSit
   , rlvRefusedNotice
   , hoverHeightAction
@@ -25,29 +27,32 @@ module Viewer.GUI.EventHandlers
   , parseTpCoords
   , openPayDialog
   , openPayDialogWith
+  , openPayForClickedObject
   , payPriceTick
+  , groupChatTick
   ) where
 
-import Viewer.LaunchManifest (maskAvatarId, maskAvatarName)
+import Viewer.LaunchManifest (maskAvatarId, maskAvatarName, maskFreeText)
 import qualified Viewer.NameLookup as NL
 import qualified Viewer.GUI.PeopleModel as PeopleModel
 import qualified Viewer.GUI.ProfileEdit as ProfileEdit
 import qualified Viewer.GUI.PeopleController as PeopleController
 import Data.IORef
 import Data.Word (Word8, Word16, Word32, Word64)
-import Data.Char (toLower)
+import Data.Char (isDigit, isSpace, toLower)
 import Data.Foldable (toList)
-import Data.List (isInfixOf, isPrefixOf, find, findIndex, sortBy, nub, intercalate)
+import Data.List (isInfixOf, isPrefixOf, find, findIndex, sortBy, intercalate, dropWhileEnd, nub, maximumBy, nubBy)
 import qualified Viewer.NetworkReplay as NetReplay
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.Encoding.Error as TEE
+import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Ord (comparing)
 import Text.Read (readMaybe)
-import Control.Monad (when, unless, forM_)
+import Control.Monad (when, unless, forM, forM_)
 import Numeric (showHex)
 import Control.Exception (SomeException, catch)
-import Data.Bits ((.&.), (.|.), complement)
-import Data.Time (getCurrentTime, addUTCTime, diffUTCTime, formatTime, defaultTimeLocale)
+import Data.Bits ((.&.), (.|.), xor)
+import Data.Time (getCurrentTime, diffUTCTime, formatTime, defaultTimeLocale)
 import qualified Data.Map.Strict as Map
 import qualified Data.Sequence as Seq
 import qualified Data.Set as Set
@@ -55,7 +60,7 @@ import qualified Data.Text as T
 import qualified Data.ByteString as BS
 import System.IO (hFlush, stdout)
 
-import LLCommon.UUID (LLUUID(..), uuidFromString, uuidFromBytes, uuidBytes, uuidToString, isNull, generateUUID)
+import LLCommon.UUID (LLUUID(..), nullUUID, uuidFromString, uuidFromBytes, uuidBytes, uuidToString, isNull, generateUUID)
 import qualified Viewer.BuildPackets as BP                   -- [STEP-A] DeRez actions + Attach... list
 import Viewer.Skeleton (attachmentPointNames)                -- [STEP-A] Attach... point names
 import Viewer.StrictPublish (atomicModifyIORefForced_)       -- [STEP-A] menu toggle publish
@@ -63,11 +68,13 @@ import Viewer.UITypes (UIEvent(..))
 import Viewer.UIFFI (getLastInputText, getInputBuf, setInputBuf)
 import Viewer.GUI.FilterBox (readFilterBox, setFilterBox)
 import Viewer.GUI.Emoji (sendEmoji)
-import Viewer.PayPrice (payAmountToSend, payCommandAmount, parsePayAmount, PriceWait(..))
+import Viewer.PayPrice (payAmountToSend, payAskAbove, payCommandAmount, parsePayAmount, PriceWait(..))
 import GHC.Clock (getMonotonicTime)
 import qualified Viewer.GUI.WorldMap as WM   -- G5: zoom steps + canvas (no cycle: WorldMap imports no handlers)
 import LLMessage.RegionHandle (gridToRegionHandle)
 import Viewer.GUI.PanelState
+import Viewer.GUI.StatusBar (sltLocalTime, statusSLT)
+import Viewer.GUI.MapTeleport (startMapTeleport, mapTeleportTick)
 import qualified Viewer.SmallFileWriter as SFW
 import Viewer.RLVState (RLVStateData, rlvBlocksStand, rlvBlocksSit
                        , RLVChatDecision(..), rlvNoChatRules, rlvReadChatRules, rlvOutgoingChat)
@@ -75,7 +82,8 @@ import Viewer.RLVState (RLVStateData, rlvBlocksStand, rlvBlocksSit
 -- native-placement hand-off the dock paths have had since 09-14, and that lives in
 -- Panels (floatNamedPanel / floatAllDockedPanels).  Panels does not import this
 -- module, so this adds no cycle.
-import Viewer.GUI.Panels (floatNamedPanel, floatAllDockedPanels, extractMsgURLs, openURLInBrowser)
+import Viewer.GUI.Panels (noticeDraft, noticeTooLong, floatNamedPanel, floatAllDockedPanels, linkAt, openURLInBrowser)
+import Viewer.GUI.ChatPanel (chatBoxMap, chatBoxOwner)
 import qualified Viewer.GUI.PanelSpec as PanelSpec
 import Viewer.HudLock (hudToggleLock)
 import Viewer.SceneFFI (sceneGetAvatars, csoFullId, csoPosX, csoPosY, csoPosZ)
@@ -92,11 +100,11 @@ import qualified Viewer.ParcelMusicCore as PMC
 -- provider switching lives in its own capability-free module below both.
 import Viewer.Ellie.Providers
   ( clearEllieTurnAuth, kickEllieAuthProbe, launchEllieProviderSetup, refreshEllieProviderMenu
-  , switchEllieProvider )
+  , signOutEllieProvider, switchEllieProvider )
 import Viewer.Ellie.Types
-  ( EllieProviderEntry(..), ellieActiveProvider
-  , ellieProviderMenu, ellieProvidersListing, ellieTurnAuthOverlay, ellieTurnAuthRejected
-  , ellieAuthProbes )
+  ( EllieProviderEntry(..), ellieActiveProvider, ellieChatHelp, ellieInFlight, ellieOffLine, ellieProvidersOpen
+  , ellieProviderMenu, ellieProviderNotice, ellieProvidersListing, ellieTurnAuthOverlay, ellieTurnAuthRejected
+  , ellieAuthProbes, ellieTypedProvider )
 
 -- | Abstract network actions. Each app (WorldDemo, OpenGirl) builds one of these
 -- mapping to its own send functions.
@@ -132,6 +140,7 @@ data ViewerActions = ViewerActions
   , vaRequestMapBlocks   :: Word16 -> Word16 -> Word16 -> Word16 -> IO ()
                             -- minX, maxX, minY, maxY (grid coords)
   , vaRemoveFriend       :: LLUUID -> IO ()  -- terminate friendship
+  , vaAnswerFriendship   :: Bool -> LLUUID -> IO ()  -- accept / decline an offer, by the ID it came with
   , vaActivateGroup     :: LLUUID -> IO ()  -- set active group
   , vaLeaveGroup        :: LLUUID -> IO ()  -- leave a group
   , vaStopAllAnims     :: IO ()            -- stop all playing animations
@@ -166,6 +175,7 @@ data ViewerActions = ViewerActions
   , vaDeRezMenu :: BP.DeRezAction -> Word32 -> IO (Either String LLUUID)  -- [STEP-A] Take / Take Copy / Delete (Trash)
   , vaDropAttachment :: Word32 -> IO ()           -- [STEP-A] avatar menu "Drop": ObjectDrop (Low 114) for our worn attachment root
   , vaDetachObjectByFullId :: LLUUID -> IO Bool  -- detach worn attachment by object ROOT fullID (HUD ctx menu)
+  , vaObjectNumber :: LLUUID -> Word32 -> IO Word32  -- [OBJECT-NUMBER] full id, remembered number -> its number now; 0 = it is not here
   , vaLogout :: IO ()  -- #5 (2026-09-12): log out — exit the main loop into the normal sessionCleanup path (OpenGirl wires this to `writeIORef runningRef False`)
   }
 
@@ -178,7 +188,7 @@ teleportHomeAction = vaTeleportHome
 
 -- | Shared named-region teleport body for UI and typed registry callers. A
 -- cached region handle executes immediately; otherwise the existing map-name
--- search owns completion through 'wmsPendingTeleport'.
+-- search owns completion through 'wmsPendingTeleport' (Viewer.GUI.MapTeleport: it ends after 10 s).
 {-# INLINE teleportRegionAction #-}
 teleportRegionAction :: GUIState -> ViewerActions -> T.Text -> Float -> Float -> Float -> IO ()
 teleportRegionAction gs va region x y z = do
@@ -193,8 +203,7 @@ teleportRegionAction gs va region x y z = do
       vaTeleportToRegion va handle x y z
       guiLogInfo gs $ "[Teleport] Teleporting to " ++ T.unpack (mriName ri)
     [] -> do
-      writeIORef (wmsPendingTeleport wms) (Just (region, x, y, z))
-      vaSearchMapName va (T.unpack region)
+      startMapTeleport wms (vaSearchMapName va) region x y z
       guiLogInfo gs $ "[Teleport] Searching grid for '" ++ T.unpack region ++ "'..."
 
 -- | Teleport to a landmark from the account's Landmarks folder (Landmarks C1): the
@@ -307,6 +316,27 @@ openPayDialogWith gs va target name isAv prefill = do
     putStrLn $ "[PAYPRICE] requested for " ++ T.unpack name
     hFlush stdout
 
+-- | Duet 81 (the tip-jar bug): one left click on an object whose click action is PAY opens our Pay window for it at once,
+-- through the same 'openPayDialog' the menu's Pay button uses (which also asks the object for its pay amounts). A
+-- first-seen object has no name yet, so @askProps@ asks for its properties and the reply names the open window
+-- ('guiSetPayDialogName'). Called from the world click (OpenGirl.hs, caPay); PIN_RENDER.
+-- The click pays nothing. While "Pay L$500 to X?" stands, a click on a jar leaves it alone, whoever's jar it is. A click on
+-- the jar whose window is open changes nothing either (a typed amount stays), unless that jar never sent its amounts.
+{-# INLINE openPayForClickedObject #-}
+openPayForClickedObject :: GUIState -> ViewerActions -> (LLUUID -> IO ()) -> LLUUID -> IO ()
+openPayForClickedObject gs va askProps target = do
+  open <- readIORef (gsPayDialog gs)
+  case open of
+    Just pd
+      | Just _ <- pdAsk pd -> guiLogInfo gs "[Pay] Please answer the open question first, or click Cancel"
+      | pdTargetUUID pd == target && not (pdNoReply pd) -> pure ()
+    _ -> do
+      names <- readIORef (gsObjectNames gs)
+      openPayDialog gs va target (Map.findWithDefault (T.pack "(unknown)") (uuidToString target) names) False
+      askProps target
+      putStrLn "[CLICK] pay window opened"
+      hFlush stdout
+
 -- | r2 P3: an object's Pay window that has no reply after 'payPriceTimeoutSec' asks ONCE more, then gives up to the
 -- explicit "didn't send its pay amounts" state. Render thread, every frame (a plain IORef read when nothing waits).
 {-# INLINE payPriceTick #-}
@@ -322,6 +352,33 @@ payPriceTick gs va now = do
       putStrLn "[PAYPRICE] no reply after the re-request; the window says the object sent no pay amounts"
       hFlush stdout
     _ -> pure ()
+
+-- | [IMC-3] A line typed in a group's tab, or [] when the person only opens the chat.  The first one asks the grid to
+-- let us in (dialog 15) and the lines wait for its yes ('groupChatTick' sends them).  A chat between several people is
+-- no group of ours and has no such start: its lines go out as before.
+{-# INLINE groupChatLine #-}
+groupChatLine :: GUIState -> ViewerActions -> String -> BS.ByteString -> [String] -> IO ()
+groupChatLine gs va myName key line = do
+  groups <- readIORef (gsGroups gs)
+  now <- getMonotonicTime
+  step <- if any ((== Just key) . fmap uuidBytes . uuidFromString . giGroupId) groups
+            then guiGroupLine gs key now line
+            else pure GroupLineGo
+  case step of
+    GroupLineGo   -> forM_ line $ \text -> vaSendIM va (LLUUID key) (LLUUID key) myName text 17
+    GroupLineWait -> pure ()
+    GroupLineAsk  -> vaSendIM va (LLUUID key) (LLUUID key) myName "" 15
+
+-- | [IMC-3] Render thread, every frame: send the lines whose group chat has opened, and say it when a chat does not
+-- answer (the lines are not sent then; the next one asks again).
+{-# INLINE groupChatTick #-}
+groupChatTick :: GUIState -> ViewerActions -> String -> Double -> IO ()
+groupChatTick gs va myName now = do
+  (opened, silent) <- guiGroupJoinStep gs now
+  forM_ opened $ \(key, held) ->
+    forM_ held $ \text -> vaSendIM va (LLUUID key) (LLUUID key) myName text 17
+  forM_ silent $ \(key, n) ->
+    guiAddGroupIMMessage gs key "System" (groupNotSent "This group's chat did not answer." n) False
 
 -- | Run a user-initiated stand-up unless an object holds @unsit=n; otherwise
 -- tell the user and do nothing. Every user stand path goes through this.
@@ -353,7 +410,11 @@ rlvSendLocalChat gs va chatType channel msg = do
   rules <- maybe (pure rlvNoChatRules) rlvReadChatRules mst
   case rlvOutgoingChat rules chatType channel msg of
     RLVChatSendAsIs -> do
-      vaSendChat va chatType channel msg
+      -- [CHANNEL] The protocol's chat message takes no channel below 0.  Linden's viewer sends such a line as the answer to
+      -- a script's box, from the avatar itself; here "/-5 x" was said aloud.
+      if channel >= 0 then vaSendChat va chatType channel msg else do
+        ours <- uuidFromString <$> readIORef (gsOurAgentId gs)
+        forM_ ours $ \me -> vaScriptDialogReply va me channel 0 msg
       pure (Just (chatType, channel))
     RLVChatSendAs t chans m -> do
       putStrLn ("[RLV] chat type " ++ show chatType ++ " -> " ++ show t ++ ", channel 0 -> " ++ show chans)
@@ -463,17 +524,64 @@ focusAvatarByUUID gs va keyBytes name = do
           camLogAv gs "[Camera] " name " is not in this region"
                        (Just (" (uuid ", uuidToString (LLUUID keyBytes), ")"))
 
--- | IM surfaces (docked tab + pop-out) address a conversation by its stable
--- key-order slot; resolve that slot back to the partner and orbit-focus them.
--- Group sessions are skipped: there is no single avatar to frame.
-focusIMPartnerSlot :: GUIState -> ViewerActions -> Int -> IO ()
-focusIMPartnerSlot gs va idx = do
-  sessions <- readIORef (gsIMSessions gs)
-  when (idx >= 0 && idx < Map.size sessions) $ do
-    let (key, sess) = Map.elemAt idx sessions
-    if isGroup sess
-      then guiLogInfo gs "[Camera] Group chat has no single resident to focus"
-      else focusAvatarByUUID gs va key (isPartnerName sess)
+-- | [IM-WHOSE] A button of a conversation, in Messages or in its own window. The number carries the conversation's slot
+-- ('W.imButton'), so a click acts on the conversation it was drawn on, however many there are and whatever came in since;
+-- if that one is gone, nothing happens. A click on any of them ends the question that "Clear" asks.
+imButtonClicked :: GUIState -> ViewerActions -> String -> Int -> W.IMButton -> IO ()
+imButtonClicked gs va myName slot button = guiIMAtSlot gs slot >>= \found -> forM_ found $ \(key, sess) -> do
+  asked <- readIORef (gsIMClearAsk gs)
+  writeIORef (gsIMClearAsk gs) (if button == W.IMClear then Just key else Nothing)
+  let person = LLUUID key
+      name = T.unpack (isPartnerName sess)
+      ofOnePerson = unless (isGroup sess)
+  case button of
+    W.IMTab       -> pure ()   -- TabChanged and TabClosed
+    W.IMGroupTab  -> pure ()   -- TabChanged (ChatPanel.handleGroupChatEvent)
+    W.IMName      -> pure ()   -- the double click moves the camera; one gesture = one move
+    W.IMClear     -> pure ()   -- asked now: the next picture has the question (ChatPanel.imClearCmds)
+    W.IMClearNo   -> pure ()
+    W.IMClearYes  -> when (asked == Just key) $
+      modifyIORef' (gsIMSessions gs) (Map.adjust (\s -> s { isMessages = Seq.empty }) key)
+    W.IMClose     -> guiCloseIMSession gs key
+    -- Since 2026-09-13 this is the ONLY path that detaches a conversation into a floating window: opening an IM from
+    -- anywhere else docks it in the Messages panel instead.
+    W.IMPopOut    -> guiOpenIMWindow gs key >> guiClearIMUnread gs key
+    W.IMSave      -> saveConversation gs sess
+    W.IMMute      -> do   -- this conversation's notifications
+      muted <- guiToggleIMMute gs key
+      guiLogInfo gs $ "[IM] " ++ name ++ (if muted then " muted" else " unmuted")
+    W.IMProfile   -> ofOnePerson $ vaRequestProfile va person
+    W.IMRequestTP -> ofOnePerson $ do
+      vaSendIM va person person myName "" 26
+      guiLogInfo gs $ "[IM] Requested teleport from " ++ name
+    W.IMOfferTP   -> ofOnePerson $ do
+      vaOfferTeleport va person myName
+      guiLogInfo gs $ "[IM] Offered teleport to " ++ name
+    W.IMCamera    -> imPartnerCamera gs va key sess
+
+-- | The orbit camera to the partner of a conversation. A group has no single avatar to frame.
+imPartnerCamera :: GUIState -> ViewerActions -> BS.ByteString -> IMSession -> IO ()
+imPartnerCamera gs va key sess
+  | isGroup sess = guiLogInfo gs "[Camera] Group chat has no single resident to focus"
+  | otherwise    = focusAvatarByUUID gs va key (isPartnerName sess)
+
+-- | A conversation as a text file.
+saveConversation :: GUIState -> IMSession -> IO ()
+saveConversation gs sess = do
+  now <- getCurrentTime
+  let name = T.unpack (isPartnerName sess)
+      safeName = map (\c -> if c == ' ' then '_' else c) (SFW.swFileName name)
+      -- Date and time as in /saveims: a second Save keeps the first file.
+      filename = "chat_" ++ safeName ++ "_" ++ formatTime defaultTimeLocale "%Y%m%d_%H%M%S" now ++ ".txt"
+      logLines = map (\m -> "[" ++ T.unpack (imTime m) ++ "] " ++ T.unpack (imFrom m) ++ ": " ++ T.unpack (imText m))
+                     (toList (isMessages sess))
+  -- [SMALLFILE-WRITER]: the same lines (unlines = one putL each), saved by the writer thread
+  -- [EXPORT-TRUE] In UTF-8: the console's code page has no curly quote, dash, heart or emoji, and one of
+  -- them meant no file at all. "Saved" is said when the file is there.
+  saved <- SFW.swSaveLinesTold filename SFW.EncUtf8 SFW.NoMkDir $ \putL -> mapM_ putL logLines
+  guiTellSaved gs "Chat not saved"
+    (Just (\_ -> "[IM] Saved " ++ show (Seq.length (isMessages sess)) ++ " messages to " ++ filename))
+    [(filename, saved)]
 
 {-# INLINE peopleCapabilities #-}
 peopleCapabilities :: GUIState -> ViewerActions -> String -> PeopleController.PeopleCapabilities
@@ -506,6 +614,47 @@ peopleDisplayName gs uid = do
  let facts=PeopleModel.emptyPeopleFacts{PeopleModel.pfNames=Map.fromList[(T.pack k,T.pack v)|(k,v)<-Map.toList names]}
  pure $ maybe uid (PeopleModel.peopleName facts) (PeopleModel.lookupPeopleResult uid model)
 
+-- | Start a search under one tab of the Search window. Enter in its field, its Search button
+-- and Ellie's ui.search come here. PIN_RENDER.
+{-# INLINE runUnifiedSearch #-}
+runUnifiedSearch :: GUIState -> ViewerActions -> SearchTab -> String -> IO ()
+runUnifiedSearch gs va tab text = case tab of
+  SearchPeople -> do
+    let pss = gsPeopleSearch gs
+    writeIORef (pssSearchText pss) (T.pack text)
+    writeIORef (pssSearching pss) True
+    writeIORef (pssPageOffset pss) 0
+    writeIORef (pssResults pss) Seq.empty
+    writeIORef (pssSelectedIdx pss) Nothing
+    startPeopleSearch gs va text
+  SearchGroups -> do
+    let gss = gsGroupSearchSt gs
+    writeIORef (gssSearchText gss) (T.pack text)
+    writeIORef (gssSearching gss) True
+    writeIORef (gssResults gss) Seq.empty
+    writeIORef (gssSelectedIdx gss) Nothing
+    writeIORef (gssPageOffset gss) 0
+    qid <- case uuidFromString "00000000-0000-0000-0000-000000000004" of
+             Just uid -> return uid
+             Nothing  -> return (LLUUID BS.empty)
+    vaSearchGroups va qid text 0
+  SearchPlaces -> do
+    let pls = gsPlacesSearch gs
+    writeIORef (plssSearchText pls) (T.pack text)
+    writeIORef (plssSearching pls) True
+    writeIORef (plssPageOffset pls) 0
+    writeIORef (plssResults pls) Seq.empty
+    writeIORef (plssSelectedIdx pls) Nothing
+    vaSearchPlaces va text 0
+  SearchEvents -> do
+    let ess = gsEventSearch gs
+    writeIORef (essSearchText ess) (T.pack text)
+    writeIORef (essSearching ess) True
+    writeIORef (essPageOffset ess) 0
+    writeIORef (essResults ess) Seq.empty
+    catId <- readIORef (essCategory ess)
+    vaSearchEvents va text catId 0
+
 {-# INLINE startPeopleSearch #-}
 startPeopleSearch :: GUIState -> ViewerActions -> String -> IO ()
 startPeopleSearch gs va query=startPeoplePage gs va query 0
@@ -537,13 +686,38 @@ startGroupSearch gs va query = do
              Nothing  -> return (LLUUID BS.empty)
     vaSearchGroups va qid query 0
 
+-- | [OBJECT-NUMBER] Touch, Return, Take, Delete, Attach and Drop name an object by the number its region gave it, and another
+-- region gives that number to another object. So nothing goes out with the number that the menu or the Inspector remembers
+-- before the scene we are in now says that it still is this object's (by its full id). An object that is not there any more
+-- gets nothing sent, and the person is told.
+withObjectNow :: GUIState -> ViewerActions -> (LLUUID, Word32) -> T.Text -> (Word32 -> IO ()) -> IO ()
+withObjectNow gs va (full, remembered) name act = do
+  lid <- vaObjectNumber va full remembered
+  if lid /= 0 then act lid else do
+    guiLogWarn gs $ "[Object] " ++ T.unpack name ++ " is not here any more. Nothing was sent."
+    _ <- guiAddToast gs "Not here any more" (name <> " is not in this region any more, so nothing was done.") [] BS.empty 6.0
+    pure ()
+
 -- | Handle all UI events from the main mapM_ block in the frame loop.
 -- This covers button clicks and text inputs that require network actions.
 handleUIEvents :: GUIState -> ViewerActions -> String -> String -> [UIEvent] -> IO ()
 handleUIEvents gs va firstName lastN events = do
+  getMonotonicTime >>= mapTeleportTick gs (vaSearchMapName va)   -- a teleport by name: asks the map once more, then gives up
   getMonotonicTime >>= payPriceTick gs va   -- r2 P3: an object's Pay window re-asks once, then gives up
+  getMonotonicTime >>= groupChatTick gs va (firstName ++ " " ++ lastN)   -- [IMC-3] lines that waited for a chat to open
   let myName = firstName ++ " " ++ lastN
       logConsole = guiLog gs
+      -- The row a clicked id stands for in a band of WidgetIds, if it is in that band
+      rowIn base spanN bid = let i = fromIntegral bid - base in if i >= 0 && i < spanN then Just i else Nothing
+      payNow pd amt = do
+        vaSendPay va (pdTargetUUID pd) (pdIsAvatar pd) amt
+        logConsole $ "[Pay] Paid L$" ++ show amt ++ " to " ++ T.unpack (pdTargetName pd)
+        setInputBuf 17050 ""
+        guiClosePayDialog gs
+      -- The one way a Pay window button pays: only when it counts ('guiPayDrawn'), and only what it was drawn with
+      payIfArmed bid pd amt = guiPayArmed gs bid (payWhat pd amt) >>= \ok -> when ok (payNow pd amt)
+      -- A Join Group click: open the question and ask the group for its fee (Panels.renderGroupJoin)
+      askJoinGroup uid name = guiAskGroupJoin gs (uuidToString uid) name >> vaRequestGroupProfile va uid
       -- llTextBox Submit (lane-DEVTOOLS 12-05): ScriptDialogReply index 0 with the typed line as the label (the
       -- sender caps it at 254 UTF-8 bytes on a whole char); a no-op unless the open dialog is a text box.
       -- The button reads the line's live buffer; Enter takes the text its TextChanged reported (the engine
@@ -573,6 +747,9 @@ handleUIEvents gs va firstName lastN events = do
       writeIORef (gsChatNewSinceLock gs) 0
       writeIORef (gsChatScrollBottom gs) True
       handleChatInput gs va myName text
+      -- [LINE-START] Enter has emptied the box.  A line we answered instead of sending goes back into it, to be finished.
+      refused <- readIORef (gsChatLineRefused gs)
+      when refused $ setInputBuf eid text
     ButtonClicked 7010 -> do
       teleportHomeAction va
       guiLogInfo gs "[Teleport] Teleporting home..."
@@ -627,9 +804,9 @@ handleUIEvents gs va firstName lastN events = do
     ButtonClicked 4202 -> do  -- Inspector "Touch"
       maybePick <- readIORef (gsPickedObject gs)
       case maybePick of
-        Just po -> do
-          vaTouchObject va (poLocalID po)
-          logConsole $ "[Touch] Touched object #" ++ show (poLocalID po) ++ " (" ++ T.unpack (poName po) ++ ")"
+        Just po -> withObjectNow gs va (poFullID po, poLocalID po) (poName po) $ \lid -> do
+          vaTouchObject va lid
+          logConsole $ "[Touch] Touched object #" ++ show lid ++ " (" ++ T.unpack (poName po) ++ ")"
         Nothing -> pure ()
     ButtonClicked 4203 -> do  -- Inspector "Sit"
       maybePick <- readIORef (gsPickedObject gs)
@@ -717,11 +894,18 @@ handleUIEvents gs va firstName lastN events = do
     ButtonClicked 4216 -> do  -- Profile "Edit Profile"
       guiStartProfileEdit gs
       -- The engine's input box shows only what setInputBuf puts in it, so the About goes in
-      -- here (it opened EMPTY until 10-24). An About over 500 B (ProfileEdit.aboutEditByteCap)
-      -- does not fit: Panels shows it read-only instead and offers no Save.
+      -- here (it opened EMPTY until 10-24). An About that does not fit or may be cut
+      -- (ProfileEdit.aboutEditable) stays read-only: Panels shows it and offers no Save.
       prof <- readIORef (gsProfile gs)
-      forM_ prof $ \p ->
-        when (ProfileEdit.aboutEditable (T.pack (apAboutText p))) $ do
+      forM_ prof $ \p -> case maybe (Just ProfileEdit.NotReadWhole) ProfileEdit.sendBackRisk (profileFieldsOf p) of
+       -- [PROFILE-CUT] A Save would send back a text that may be cut, or was not read: say so now,
+       -- before anything is typed.
+       Just why -> do
+        guiCancelProfileEdit gs
+        logConsole ("[Profile] Edit refused: " ++ show why)
+        _ <- guiAddToast gs "Profile not editable" (ProfileEdit.refusalText why) [] BS.empty 12.0
+        pure ()
+       Nothing -> when (ProfileEdit.aboutEditable (T.pack (apAboutText p))) $ do
           setInputBuf 4219 (apAboutText p)
           -- An engine from before 10-26 holds 255 bytes there, not 500: it cuts a longer About and
           -- Save would send the cut text over the server's copy. Read the box back; cut -> no edit.
@@ -740,14 +924,16 @@ handleUIEvents gs va firstName lastN events = do
           -- Read the BOX (what the user sees), not the last Enter. Every other field goes back
           -- exactly as last read: the update sets them all on the server.
           box <- T.pack <$> getInputBuf 4219
-          case profileFieldsOf p of
-            Nothing -> logConsole "[Profile] Not saved: the profile's picture IDs could not be read"
-            Just readBack -> case ProfileEdit.profileSave readBack box of
+          startedFrom <- readIORef (gsProfileEditAbout gs)
+          case maybe (Left ProfileEdit.NotReadWhole) (\rb -> ProfileEdit.profileSave startedFrom rb box) (profileFieldsOf p) of
               Left why -> do
                 logConsole ("[Profile] Save refused, nothing sent: " ++ show why)
-                _ <- guiAddToast gs "Profile not saved" (ProfileEdit.refusalText why) [] BS.empty 5.0
+                _ <- guiAddToast gs "Profile not saved" (ProfileEdit.refusalText why) [] BS.empty 12.0
                 pure ()
-              Right toSend -> do
+              Right Nothing -> do
+                guiCancelProfileEdit gs
+                logConsole "[Profile] Nothing to save: the About is unchanged"
+              Right (Just toSend) -> do
                 vaUpdateProfile va toSend
                 -- Update local profile state with new about text
                 writeIORef (gsProfile gs) (Just p { apAboutText = T.unpack (ProfileEdit.pfAbout toSend) })
@@ -760,7 +946,6 @@ handleUIEvents gs va firstName lastN events = do
       -- The engine clears the box on Enter; put the text back so the box keeps showing it
       -- and Save (which reads the box) sends it.
       text <- getLastInputText
-      writeIORef (gsProfileEditAbout gs) (T.pack text)
       setInputBuf 4219 text
     ButtonClicked 4220 -> do  -- Profile "Copy Key"
       prof <- readIORef (gsProfile gs)
@@ -791,8 +976,9 @@ handleUIEvents gs va firstName lastN events = do
       maybeCm <- readIORef (gsContextMenu gs)
       case maybeCm of
         Just cm -> do
-          vaTouchObject va (cmLocalID cm)
-          logConsole $ "[Touch] " ++ T.unpack (cmName cm)
+          withObjectNow gs va (cmFullID cm, cmLocalID cm) (cmName cm) $ \lid -> do
+            vaTouchObject va lid
+            logConsole $ "[Touch] " ++ T.unpack (cmName cm)
           guiCloseContextMenu gs
         Nothing -> pure ()
     ButtonClicked 4301 -> do  -- Context menu "Sit"
@@ -953,16 +1139,18 @@ handleUIEvents gs va firstName lastN events = do
       maybeCm <- readIORef (gsContextMenu gs)
       case maybeCm of
         Just cm -> do
-          vaReturnObject va (cmLocalID cm)
-          guiLogInfo gs $ "[Return] Returned " ++ T.unpack (cmName cm) ++ " to owner"
+          withObjectNow gs va (cmFullID cm, cmLocalID cm) (cmName cm) $ \lid -> do
+            vaReturnObject va lid
+            guiLogInfo gs $ "[Return] Returned " ++ T.unpack (cmName cm) ++ " to owner"
           guiCloseContextMenu gs
         _ -> pure ()
     ButtonClicked 4322 -> do  -- Context menu "Attach to Skull" (own in-world object; keeps what is worn there)
       maybeCm <- readIORef (gsContextMenu gs)
       case maybeCm of
         Just cm | cmOwnedBySelf cm && cmInWorld cm -> do
-          vaAttachToSkull va (cmLocalID cm)
-          guiLogInfo gs $ "[Build] Asked to attach " ++ T.unpack (cmName cm) ++ " to Skull"
+          withObjectNow gs va (cmFullID cm, cmLocalID cm) (cmName cm) $ \lid -> do
+            vaAttachToSkull va lid
+            guiLogInfo gs $ "[Build] Asked to attach " ++ T.unpack (cmName cm) ++ " to Skull"
           guiCloseContextMenu gs
         _ -> pure ()
     -- [STEP-A] Object menu Take (4323) / Take Copy (4324) / Delete (4325): own in-world objects.
@@ -975,10 +1163,11 @@ handleUIEvents gs va firstName lastN events = do
                 4323 -> BP.DeRezTake
                 4324 -> BP.DeRezTakeCopy
                 _    -> BP.DeRezDelete
-          r <- vaDeRezMenu va act (cmLocalID cm)
-          case r of
-            Right _  -> guiLogInfo gs $ "[Build] " ++ show act ++ ": " ++ T.unpack (cmName cm)
-            Left why -> guiLogInfo gs $ "[Build] " ++ show act ++ " not sent: " ++ why
+          withObjectNow gs va (cmFullID cm, cmLocalID cm) (cmName cm) $ \lid -> do
+            r <- vaDeRezMenu va act lid
+            case r of
+              Right _  -> guiLogInfo gs $ "[Build] " ++ show act ++ ": " ++ T.unpack (cmName cm)
+              Left why -> guiLogInfo gs $ "[Build] " ++ show act ++ " not sent: " ++ why
           guiCloseContextMenu gs
         _ -> pure ()
     -- [STEP-A] Avatar menu on one of OUR worn attachments: Detach (4327) goes through the
@@ -997,9 +1186,10 @@ handleUIEvents gs va firstName lastN events = do
     ButtonClicked 4328 -> do
       maybeCm <- readIORef (gsContextMenu gs)
       case maybeCm of
-        Just cm | Just (lid, _) <- cmSelfAttach cm -> do
-          vaDropAttachment va lid
-          guiLogInfo gs $ "[Build] Asked to drop the worn item lid=" ++ show lid
+        Just cm | Just (lid0, full) <- cmSelfAttach cm -> do
+          withObjectNow gs va (full, lid0) "The worn item" $ \lid -> do
+            vaDropAttachment va lid
+            guiLogInfo gs $ "[Build] Asked to drop the worn item lid=" ++ show lid
           guiCloseContextMenu gs
         _ -> pure ()
     ButtonClicked 4326 ->  -- [STEP-A] "Attach...": show / hide the body-point list
@@ -1012,8 +1202,9 @@ handleUIEvents gs va firstName lastN events = do
       maybeCm <- readIORef (gsContextMenu gs)
       case [ p | (i, p, _) <- BP.attachMenuPoints attachmentPointNames, i == fromIntegral bid ] of
         (p:_) | Just cm <- maybeCm, cmOwnedBySelf cm && cmInWorld cm -> do
-          vaAttachAt va (p .|. BP.attachAddFlag) (cmLocalID cm)
-          guiLogInfo gs $ "[Build] Asked to attach " ++ T.unpack (cmName cm) ++ " at point " ++ show p
+          withObjectNow gs va (cmFullID cm, cmLocalID cm) (cmName cm) $ \lid -> do
+            vaAttachAt va (p .|. BP.attachAddFlag) lid
+            guiLogInfo gs $ "[Build] Asked to attach " ++ T.unpack (cmName cm) ++ " at point " ++ show p
           guiCloseContextMenu gs
         _ -> pure ()
     ButtonClicked 4317 -> do  -- Context menu "Copy Key"
@@ -1127,65 +1318,38 @@ handleUIEvents gs va firstName lastN events = do
             logConsole $ "[Dialog] Clicked: " ++ label
           guiClearScriptDialog gs
         Nothing -> pure ()
+    -- Enter in a conversation's text box: its tab, its pop-out window or the Group Chat panel ([CHATBOX], ChatPanel.hs)
     TextChanged eid | eid >= 1100 && eid < 1200 -> do
       text <- getLastInputText
       unless (null text) $ do
         sessions <- readIORef (gsIMSessions gs)
-        let idx = fromIntegral (eid - 1100) :: Int   -- H5: stable key-order slot (inverse of render Map.findIndex)
-        when (idx < Map.size sessions) $ do
-          let (partnerKey, sess) = Map.elemAt idx sessions
-              targetUUID = LLUUID partnerKey
-              dialog = if isGroup sess then 17 else 0
+        owner <- chatBoxOwner eid
+        let open = [ (k, s) | Just k <- [owner], Just s <- [Map.lookup k sessions] ]
+        when (null open) $ setInputBuf eid text   -- closed since it was drawn: nothing goes out, the line stays in the box
+        forM_ open $ \(partnerKey, sess) -> do
+          let targetUUID = LLUUID partnerKey
           unless (isGroup sess) $ do
             vaSendTyping va targetUUID targetUUID myName 42
             guiSetOurTyping gs partnerKey False
-          vaSendIM va targetUUID targetUUID myName text dialog
+          if isGroup sess then groupChatLine gs va myName partnerKey [text]
+                          else vaSendIM va targetUUID targetUUID myName text 0
           if isGroup sess
             then guiAddGroupIMMessage gs partnerKey (isPartnerName sess) (T.pack text) True
             else guiAddIMMessage gs partnerKey (isPartnerName sess) (T.pack text) True
-    -- Group Chat panel text input (9300-9309)
-    TextChanged eid | eid >= 9300 && eid < 9310 -> do
-      text <- getLastInputText
-      unless (null text) $ do
-        activeKey <- readIORef (gsGroupChatActiveTab gs)
-        case activeKey of
-          Just key -> do
-            sessions <- readIORef (gsIMSessions gs)
-            case Map.lookup key sessions of
-              Just sess | isGroup sess -> do
-                let targetUUID = LLUUID key
-                vaSendIM va targetUUID targetUUID myName text 17
-                guiAddGroupIMMessage gs key (isPartnerName sess) (T.pack text) True
-              _ -> pure ()
-          Nothing -> pure ()
-    ButtonClicked bid | bid >= 9000 && bid < 9100 -> do
-      -- Friend "IM" button. H13: index the SAME filtered list render used.
-      friends <- readIORef (gsFriends gs)
-      search <- readIORef (gsFriendsSearch gs)
-      onlineOnly <- readIORef (gsFriendsOnlineOnly gs)
-      let combined = friendsRenderOrder friends search onlineOnly
-          idx = fromIntegral (bid - 9000) :: Int
-      when (idx < length combined) $ do
-        let (uuidStr, fi) = combined !! idx
-        case uuidFromString uuidStr of
-          Just uid -> do
-            let avKey = uuidBytes uid
-            guiOpenIMSession gs avKey (fiName fi)
-            guiLogInfo gs $ "[IM] Opened conversation with " ++ T.unpack (fiName fi)
-          Nothing  -> pure ()
-    ButtonClicked bid | bid >= 9400 && bid < 9500 -> do
-      -- Groups panel "Chat" button — start group IM session
+    ButtonClicked bid | Just idx <- rowIn W.groupChatBase W.groupRowSpan bid -> do
+      -- Groups panel "Chat" button — start group IM session with the group drawn on that row
       groups <- readIORef (gsGroups gs)
-      let idx = fromIntegral (bid - 9400) :: Int
-      when (idx < length groups) $ do
-        let gi = groups !! idx
+      searchText <- readIORef (gsGroupsSearch gs)
+      let filtered = groupsRenderOrder groups searchText
+      when (idx < length filtered) $ do
+        let gi = filtered !! idx
         case uuidFromString (giGroupId gi) of
           Just gid -> do
             let groupKey = uuidBytes gid
             guiOpenGroupIMSession gs groupKey (T.pack (giName gi))
             -- A4 (alpha 11-10): 15 = IM_SESSION_GROUP_START (LLMessage.InstantMessage); this was 18 =
             -- IM_SESSION_LEAVE, so "Chat" LEFT the group's session.
-            vaSendIM va gid gid myName "" 15
+            groupChatLine gs va myName groupKey []
             logConsole $ "[GroupIM] Starting chat: " ++ giName gi
           Nothing -> pure ()
     ButtonClicked bid | bid >= 9200 && bid < 9300 -> do
@@ -1206,133 +1370,22 @@ handleUIEvents gs va firstName lastN events = do
         case uuidFromString (T.unpack (naUUID av)) of
           Just uid -> vaRequestProfile va uid
           Nothing  -> pure ()
-    -- IM tab bar: switch active conversation
-    -- bug-im-tabs (2026-05-14): reverse-lookup partner key from the stable
-    -- tab-ID map (gsIMTabIdMap), NOT from a fresh sort-by-message-count
-    -- index. Previous code re-sorted independently of renderIM's sort, and
-    -- any sort-shift between render-frame and event-processing-frame (new
-    -- messages arriving in the gap) made tabIdx point at the wrong partner.
-    -- Map-based reverse-lookup is sort-race-free.
-    TabChanged tabId _ | tabId >= 8500 && tabId < 9000 -> do
-      tabIdMap <- readIORef (gsIMTabIdMap gs)
-      let mPartner = [k | (k, v) <- Map.toList tabIdMap, v == tabId]
-      case mPartner of
-        -- ...FromClick: ImGui has ALREADY moved the selection (that is why this
-        -- event fired), so do NOT re-arm the one-shot SetSelected. Re-arming bakes
-        -- ImGuiTabItemFlags_SetSelected into a command list that PanelSubmit
-        -- resubmits for 4 more frames, and a click landing inside that window gets
-        -- yanked back — the fast-double-click oscillation. See guiSetActiveIMFromClick.
-        (k:_) -> guiSetActiveIMFromClick gs k
-        []    -> pure ()  -- stale tabId (partner removed); ignore
-    -- X clicked on an IM tab. Same partner-keyed reverse lookup as TabChanged
-    -- above, so it is immune to the message-count re-sort between render and click.
-    TabClosed tabId | tabId >= 8500 && tabId < 9000 -> do
-      tabIdMap <- readIORef (gsIMTabIdMap gs)
-      case [k | (k, v) <- Map.toList tabIdMap, v == tabId] of
-        -- REMOVE, not "close": guiCloseIMSession only clears isWindowOpen, which
-        -- un-pops a floating window and leaves the session in the map -- so the tab
-        -- reappeared on the very next submit.
-        (k:_) -> guiRemoveIMSession gs k
-        []    -> pure ()  -- stale tabId; ignore
-    -- IM window: Clear messages (8200-8299)
-    ButtonClicked bid | bid >= 8200 && bid < 8300 -> do
-      sessions <- readIORef (gsIMSessions gs)
-      let idx = fromIntegral (bid - 8200) :: Int   -- H5: stable key-order slot
-      when (idx < Map.size sessions) $ do
-        let key = fst (Map.elemAt idx sessions)
-        modifyIORef' (gsIMSessions gs) $
-          Map.adjust (\s -> s { isMessages = Seq.empty }) key
-    -- IM window: Close (8300-8399)
-    ButtonClicked bid | bid >= 8300 && bid < 8400 -> do
-      sessions <- readIORef (gsIMSessions gs)
-      let idx = fromIntegral (bid - 8300) :: Int   -- H5: stable key-order slot
-      when (idx < Map.size sessions) $
-        guiCloseIMSession gs (fst (Map.elemAt idx sessions))
-    -- IM "Pop Out" button (8400-8499). Since 2026-09-13 this is the ONLY path
-    -- that detaches a conversation into a floating window: opening an IM from
-    -- anywhere else docks it in the Messages panel instead.
-    ButtonClicked bid | bid >= 8400 && bid < 8500 -> do
-      sessions <- readIORef (gsIMSessions gs)
-      let idx = fromIntegral (bid - 8400) :: Int   -- H5: stable key-order slot
-      when (idx < Map.size sessions) $ do
-        let key = fst (Map.elemAt idx sessions)
-        guiOpenIMWindow gs key
-        guiClearIMUnread gs key
-    -- IM: Save chat log to file (8700-8799)
-    ButtonClicked bid | bid >= 8700 && bid < 8800 -> do
-      sessions <- readIORef (gsIMSessions gs)
-      let idx = fromIntegral (bid - 8700) :: Int   -- H5: stable key-order slot
-      when (idx < Map.size sessions) $ do
-        let (key, _) = Map.elemAt idx sessions
-        case Map.lookup key sessions of
-          Just sess -> do
-            let name = T.unpack (isPartnerName sess)
-                safeName = map (\c -> if c == ' ' || c == '/' || c == '\\' then '_' else c) name
-                filename = "chat_" ++ safeName ++ ".txt"
-                msgs = toList (isMessages sess)
-                logLines = map (\m ->
-                  "[" ++ T.unpack (imTime m) ++ "] "
-                  ++ T.unpack (imFrom m) ++ ": "
-                  ++ T.unpack (imText m)) msgs
-            -- [SMALLFILE-WRITER]: the same lines (unlines = one putL each), saved by the writer thread
-            saveLines filename SFW.EncLocale SFW.NoMkDir $ \putL -> mapM_ putL logLines
-            guiLogInfo gs $ "[IM] Saved " ++ show (length msgs) ++ " messages to " ++ filename
-          Nothing -> pure ()
-    -- IM "Mute/Unmute" button (8900-8999) — toggle per-conversation notifications
-    ButtonClicked bid | bid >= 8900 && bid < 9000 -> do
-      sessions <- readIORef (gsIMSessions gs)
-      let idx = fromIntegral (bid - 8900) :: Int   -- H5: stable key-order slot
-      when (idx < Map.size sessions) $ do
-        let (key, _) = Map.elemAt idx sessions
-        muted <- guiToggleIMMute gs key
-        case Map.lookup key sessions of
-          Just sess ->
-            guiLogInfo gs $ "[IM] " ++ T.unpack (isPartnerName sess)
-                        ++ (if muted then " muted" else " unmuted")
-          Nothing -> pure ()
-    ButtonClicked bid | bid >= 9500 && bid < 9600 -> do
-      -- Friend "Profile" button. H13: index the SAME filtered list render used.
-      friends <- readIORef (gsFriends gs)
-      search <- readIORef (gsFriendsSearch gs)
-      onlineOnly <- readIORef (gsFriendsOnlineOnly gs)
-      let combined = friendsRenderOrder friends search onlineOnly
-          idx = fromIntegral (bid - 9500) :: Int
-      when (idx < length combined) $ do
-        let (uuidStr, _fi) = combined !! idx
-        case uuidFromString uuidStr of
-          Just uid -> vaRequestProfile va uid
-          Nothing  -> pure ()
-    ButtonClicked bid
-      | bid >= fromIntegral W.friendTpRequestBase
-      && bid < fromIntegral (W.friendTpRequestBase + W.tpRequestSpan) -> do
-      -- Friend "Request Teleport" button. Dialog 26 asks the friend to send us
-      -- a simulator-minted lure; it is distinct from sending StartLure below.
-      friends <- readIORef (gsFriends gs)
-      search <- readIORef (gsFriendsSearch gs)
-      onlineOnly <- readIORef (gsFriendsOnlineOnly gs)
-      let combined = friendsRenderOrder friends search onlineOnly
-          idx = fromIntegral bid - W.friendTpRequestBase
-      when (idx < length combined) $ do
-        let (uuidStr, fi) = combined !! idx
-        case uuidFromString uuidStr of
-          Just uid -> do
-            vaSendIM va uid uid myName "" 26
-            guiLogInfo gs $ "[TP] Requested teleport from " ++ T.unpack (fiName fi)
-          Nothing -> pure ()
-    ButtonClicked bid | bid >= 9700 && bid < 9800 -> do
-      -- Friend "Offer Teleport" button. H13: index the SAME filtered list render used.
-      friends <- readIORef (gsFriends gs)
-      search <- readIORef (gsFriendsSearch gs)
-      onlineOnly <- readIORef (gsFriendsOnlineOnly gs)
-      let combined = friendsRenderOrder friends search onlineOnly
-          idx = fromIntegral (bid - 9700) :: Int
-      when (idx < length combined) $ do
-        let (uuidStr, fi) = combined !! idx
-        case uuidFromString uuidStr of
-          Just uid -> do
-            vaOfferTeleport va uid myName
-            guiLogInfo gs $ "[TP] Offered teleport to " ++ T.unpack (fiName fi)
-          Nothing  -> pure ()
+    -- [IM-WHOSE] Messages: a conversation's buttons, its name and its tab, all by the conversation's own slot
+    ButtonClicked bid | Just (slot, button) <- W.imButtonAt (fromIntegral bid) -> imButtonClicked gs va myName slot button
+    ButtonDoubleClicked bid | Just (slot, W.IMName) <- W.imButtonAt (fromIntegral bid) ->
+      guiIMAtSlot gs slot >>= mapM_ (uncurry (imPartnerCamera gs va))
+    -- ...FromClick: ImGui has ALREADY moved the selection (that is why this
+    -- event fired), so do NOT re-arm the one-shot SetSelected. Re-arming bakes
+    -- ImGuiTabItemFlags_SetSelected into a command list that PanelSubmit
+    -- resubmits for 4 more frames, and a click landing inside that window gets
+    -- yanked back — the fast-double-click oscillation. See guiSetActiveIMFromClick.
+    TabChanged tabId _ | Just (slot, W.IMTab) <- W.imButtonAt (fromIntegral tabId) ->
+      guiIMAtSlot gs slot >>= mapM_ (guiSetActiveIMFromClick gs . fst)
+    -- REMOVE, not "close": guiCloseIMSession only clears isWindowOpen, which
+    -- un-pops a floating window and leaves the session in the map -- so the tab
+    -- reappeared on the very next submit.
+    TabClosed tabId | Just (slot, W.IMTab) <- W.imButtonAt (fromIntegral tabId) ->
+      guiIMAtSlot gs slot >>= mapM_ (guiRemoveIMSession gs . fst)
     ButtonClicked bid | bid >= 9800 && bid < 9900 -> do
       -- Nearby avatar "TP Offer" button (bid - 9800 = display row, A9)
       mAv <- nearbyAvatarAtRow gs (fromIntegral (bid - 9800))
@@ -1355,16 +1408,11 @@ handleUIEvents gs va firstName lastN events = do
           else do
             guiMuteAvatar gs uuidStr
             guiLogInfo gs $ "[Mute] Muted " ++ T.unpack (naName av)
-    -- Group "Set Active" button (10300-10399)
-    ButtonClicked bid | bid >= 10300 && bid < 10400 -> do
+    -- Group "Set Active" button
+    ButtonClicked bid | Just idx <- rowIn W.groupActiveBase W.groupRowSpan bid -> do
       groups <- readIORef (gsGroups gs)
       searchText <- readIORef (gsGroupsSearch gs)
-      let needle = T.toLower searchText
-          filtered = filter (\gi -> T.null needle
-                                 || T.isInfixOf needle (T.toLower (T.pack (giName gi)))
-                                 || T.isInfixOf needle (T.toLower (T.pack (giTitle gi))))
-                     $ sortBy (comparing giName) groups
-          idx = fromIntegral (bid - 10300) :: Int
+      let filtered = groupsRenderOrder groups searchText
       when (idx < length filtered) $ do
         let gi = filtered !! idx
         case uuidFromString (giGroupId gi) of
@@ -1372,16 +1420,11 @@ handleUIEvents gs va firstName lastN events = do
             vaActivateGroup va uid
             guiLogInfo gs $ "[Groups] Activated group: " ++ giName gi
           Nothing -> pure ()
-    -- Group "Leave" button (10400-10499)
-    ButtonClicked bid | bid >= 10400 && bid < 10500 -> do
+    -- Group "Leave" button
+    ButtonClicked bid | Just idx <- rowIn W.groupLeaveBase W.groupRowSpan bid -> do
       groups <- readIORef (gsGroups gs)
       searchText <- readIORef (gsGroupsSearch gs)
-      let needle = T.toLower searchText
-          filtered = filter (\gi -> T.null needle
-                                 || T.isInfixOf needle (T.toLower (T.pack (giName gi)))
-                                 || T.isInfixOf needle (T.toLower (T.pack (giTitle gi))))
-                     $ sortBy (comparing giName) groups
-          idx = fromIntegral (bid - 10400) :: Int
+      let filtered = groupsRenderOrder groups searchText
       -- Owner 09-27: Leave asks first. This only arms the confirm row (Groups panel); 16261 leaves.
       when (idx < length filtered) $
         writeIORef (gsGroupLeaveConfirm gs) (Just (giGroupId (filtered !! idx)))
@@ -1437,25 +1480,26 @@ handleUIEvents gs va firstName lastN events = do
         [] -> pure ()
     -- Group "Send Notice" button (9455) — open compose dialog
     ButtonClicked 9455 -> do
+      setInputBuf 9462 ""
+      setInputBuf 9463 ""
       writeIORef (gsNoticeSubject gs) T.empty
       writeIORef (gsNoticeBody gs) T.empty
       writeIORef (gsNoticeSending gs) True
     -- Send Notice: cancel (9461)
     ButtonClicked 9461 ->
       writeIORef (gsNoticeSending gs) False
-    -- Send Notice: group selection (9470-9569) — send to selected group
-    ButtonClicked bid | bid >= 9470 && bid < 9570 -> do
+    -- Send Notice: group selection (WidgetIds.groupNoticeToBase) — send to selected group
+    ButtonClicked bid | Just idx <- rowIn W.groupNoticeToBase W.groupRowSpan bid -> do
       groups <- readIORef (gsGroups gs)
-      subject <- readIORef (gsNoticeSubject gs)
-      body <- readIORef (gsNoticeBody gs)
-      let idx = fromIntegral (bid - 9470) :: Int
-      when (idx < length groups && not (T.null subject)) $ do
+      draft@(subject, body) <- noticeDraft gs
+      when (idx < length groups && not (T.null subject) && noticeTooLong draft == Nothing) $ do   -- too long: the window says so
         let gi = groups !! idx
         case uuidFromString (giGroupId gi) of
           Just gid -> do
-            -- Send group notice via IM dialog 15: "subject|body"
+            -- Dialog 32 = IM_GROUP_NOTICE, "subject|body" (this was 15 = IM_SESSION_GROUP_START: it opened a
+            -- chat session and sent no notice). A notice has no id of its own yet: null, as Linden's viewer sends it.
             let noticeMsg = T.unpack subject ++ "|" ++ T.unpack body
-            vaSendIM va gid gid myName noticeMsg 15
+            vaSendIM va gid nullUUID myName noticeMsg 32
             writeIORef (gsNoticeSending gs) False
             logConsole $ "[Groups] Sent notice '" ++ T.unpack subject ++ "' to " ++ giName gi
           Nothing -> pure ()
@@ -1467,16 +1511,11 @@ handleUIEvents gs va firstName lastN events = do
     TextChanged 9463 -> do
       text <- getLastInputText
       writeIORef (gsNoticeBody gs) (T.pack text)
-    -- Group "Members" button (20000-20099) — request member list
-    ButtonClicked bid | bid >= 20000 && bid < 20100 -> do
+    -- Group "Members" button — request member list
+    ButtonClicked bid | Just idx <- rowIn W.groupMembersBase W.groupRowSpan bid -> do
       groups <- readIORef (gsGroups gs)
       searchText <- readIORef (gsGroupsSearch gs)
-      let needle = T.toLower searchText
-          filtered = filter (\gi -> T.null needle
-                                 || T.isInfixOf needle (T.toLower (T.pack (giName gi)))
-                                 || T.isInfixOf needle (T.toLower (T.pack (giTitle gi))))
-                     $ sortBy (comparing giName) groups
-          idx = fromIntegral (bid - 20000) :: Int
+      let filtered = groupsRenderOrder groups searchText
       when (idx < length filtered) $ do
         let gi = filtered !! idx
         case uuidFromString (giGroupId gi) of
@@ -1505,25 +1544,21 @@ handleUIEvents gs va firstName lastN events = do
         case uuidFromString aidStr of
           Just uid -> vaRequestProfile va uid
           Nothing -> pure ()
-    -- Group "Info" button (20300-20399) — request group profile
-    ButtonClicked bid | bid >= 20300 && bid < 20400 -> do
+    -- Group "Info" button — request group profile
+    ButtonClicked bid | Just idx <- rowIn W.groupInfoBase W.groupRowSpan bid -> do
       groups <- readIORef (gsGroups gs)
       searchText <- readIORef (gsGroupsSearch gs)
-      let needle = T.toLower searchText
-          filtered = filter (\gi -> T.null needle
-                                 || T.isInfixOf needle (T.toLower (T.pack (giName gi)))
-                                 || T.isInfixOf needle (T.toLower (T.pack (giTitle gi))))
-                     $ sortBy (comparing giName) groups
-          idx = fromIntegral (bid - 20300) :: Int
+      let filtered = groupsRenderOrder groups searchText
       when (idx < length filtered) $ do
         let gi = filtered !! idx
         case uuidFromString (giGroupId gi) of
           Just uid -> do
+            guiOpenGroupInfo gs (uuidToString uid)
             vaRequestGroupProfile va uid
             guiLogInfo gs $ "[Groups] Requesting profile for: " ++ giName gi
           Nothing -> pure ()
     -- Close group profile popup (20400)
-    ButtonClicked 20400 -> guiClearGroupProfile gs
+    ButtonClicked 20400 -> guiCloseGroupInfo gs
     -- Group title selection (20500-20599)
     ButtonClicked bid | bid >= 20500 && bid < 20600 -> do
       let idx = fromIntegral (bid - 20500) :: Int
@@ -1543,40 +1578,39 @@ handleUIEvents gs va firstName lastN events = do
               _ -> pure ()
           _ -> pure ()
         Nothing -> pure ()
-    -- Friend "Remove" button (9900-9999)
-    ButtonClicked bid | bid >= 9900 && bid < 10000 -> do
-      -- Friend "Remove" button. H13: index the SAME filtered list render used —
-      -- a search filter must NOT delete the wrong friend.
-      friends <- readIORef (gsFriends gs)
-      search <- readIORef (gsFriendsSearch gs)
-      onlineOnly <- readIORef (gsFriendsOnlineOnly gs)
-      let combined = friendsRenderOrder friends search onlineOnly
-          idx = fromIntegral (bid - 9900) :: Int
-      when (idx < length combined) $ do
-        let (uuidStr, fi) = combined !! idx
-        -- A8 (alpha triage, Envy-promoted): one mis-click ended a friendship (server-side, the
-        -- friend sees it). The first click arms this friend's Remove for 5 s (the button reads
-        -- "Sure? Remove"); only a second click on the SAME friend inside that window removes.
-        now <- getCurrentTime
-        armed <- readIORef (gsFriendRemoveArm gs)
-        let confirmed = case armed of
-              Just (u, t) -> u == uuidStr && diffUTCTime now t <= 5
-              Nothing     -> False
-        if not confirmed
-          then do
-            writeIORef (gsFriendRemoveArm gs) (Just (uuidStr, now))
-            putStrLn ("[FRIEND-REMOVE] armed " ++ maskAvatarId uuidStr)
-            guiLogInfo gs $ "[Friends] Click Remove again within 5 s to end the friendship with " ++ T.unpack (fiName fi)
-          else do
-            writeIORef (gsFriendRemoveArm gs) Nothing
-            case uuidFromString uuidStr of
-              Just uid -> do
-                vaRemoveFriend va uid
-                -- Remove from local friends list
-                modifyIORef' (gsFriends gs) (Map.delete uuidStr)
-                putStrLn ("[FRIEND-REMOVE] confirmed " ++ maskAvatarId uuidStr)
-                guiLogInfo gs $ "[Friends] Removed " ++ T.unpack (fiName fi)
-              Nothing  -> pure ()
+    -- Friends row buttons: the id names the person (WidgetIds.friendButton), so a row that moved changes nothing.
+    ButtonClicked bid | Just (slot, act) <- W.friendButtonAt (fromIntegral bid) -> do
+      mFriend <- guiFriendAtSlot gs slot
+      forM_ mFriend $ \(uuidStr, fi) -> forM_ (uuidFromString uuidStr) $ \uid -> case act of
+        W.FriendIM -> do
+          guiOpenIMSession gs (uuidBytes uid) (if T.null (fiName fi) then T.pack uuidStr else fiName fi)
+          guiLogInfo gs $ "[IM] Opened conversation with " ++ T.unpack (fiName fi)
+        W.FriendProfile -> vaRequestProfile va uid
+        -- Dialog 26 asks the friend to send us a simulator-minted lure; it is distinct from sending StartLure.
+        W.FriendRequestTP -> do
+          vaSendIM va uid uid myName "" 26
+          guiLogInfo gs $ "[TP] Requested teleport from " ++ T.unpack (fiName fi)
+        W.FriendOfferTP -> do
+          vaOfferTeleport va uid myName
+          guiLogInfo gs $ "[TP] Offered teleport to " ++ T.unpack (fiName fi)
+        -- A8: one mis-click ended a friendship (server-side, the friend sees it). The first click arms this friend's
+        -- Remove for 5 s (the button reads "Sure? Remove <name>"); a second click on the SAME friend removes. A double
+        -- click is one click.
+        W.FriendRemove -> do
+          now <- getCurrentTime
+          armed <- readIORef (gsFriendRemoveArm gs)
+          case armed of
+            Just (u, t) | u == uuidStr && friendRemoveArmed now t -> do
+              writeIORef (gsFriendRemoveArm gs) Nothing
+              vaRemoveFriend va uid
+              modifyIORef' (gsFriends gs) (Map.delete uuidStr)
+              putStrLn ("[FRIEND-REMOVE] confirmed " ++ maskAvatarId uuidStr)
+              guiLogInfo gs $ "[Friends] Removed " ++ T.unpack (fiName fi)
+            Just (u, t) | u == uuidStr, let d = diffUTCTime now t, d >= 0, d < 0.7 -> pure ()
+            _ -> do
+              writeIORef (gsFriendRemoveArm gs) (Just (uuidStr, now))
+              putStrLn ("[FRIEND-REMOVE] armed " ++ maskAvatarId uuidStr)
+              guiLogInfo gs $ "[Friends] Click Remove again within 5 s to end the friendship with " ++ T.unpack (fiName fi)
     -- Notification modal: Accept (11900)
     ButtonClicked 11900 -> do
       activeId <- readIORef (gsActiveModal gs)
@@ -1594,8 +1628,9 @@ handleUIEvents gs va firstName lastN events = do
                 vaOfferTeleport va senderUUID myName
                 guiLogInfo gs $ "[Teleport] Offered teleport to " ++ T.unpack (pnSenderName n)
               PendingFriend -> do
-                vaSendIM va senderUUID sessUUID myName "" 39
-                guiAddFriend gs (uuidToString senderUUID) (T.unpack (pnSenderName n)) True 0 0
+                vaAnswerFriendship va True sessUUID
+                -- [A5] A friendship starts with "sees me online" on both sides (bit 1).
+                guiAddFriend gs (uuidToString senderUUID) (T.unpack (pnSenderName n)) True 1 1
                 guiLogInfo gs $ "[Friendship] Accepted from " ++ T.unpack (pnSenderName n)
               PendingGroupInvite -> do
                 let groupUUID = LLUUID (pnGroupId n)
@@ -1620,7 +1655,7 @@ handleUIEvents gs va firstName lastN events = do
             case pnType n of
               PendingTPOffer -> vaSendIM va senderUUID sessUUID myName "" 24
               PendingTPRequest -> pure ()
-              PendingFriend -> vaSendIM va senderUUID sessUUID myName "" 40
+              PendingFriend -> vaAnswerFriendship va False sessUUID
               PendingGroupInvite -> pure ()
               PendingObjectOffer ->
                 answerObjectOffer gs va myName IMD.TaskOfferDecline
@@ -1642,12 +1677,18 @@ handleUIEvents gs va firstName lastN events = do
           [] -> pure ()
         Nothing -> pure ()
 
-    ButtonClicked bid | bid >= 11600 && bid < 11700 -> do
+    ButtonClicked bid | Just (_, W.ToastYes) <- W.toastButtonAt (fromIntegral bid) -> do
       -- Toast accept button
       toasts <- readIORef (gsToasts gs)
       let matching = [ t | t <- toasts
                      , any (\a -> taId a == bid) (tnActions t) ]
       case matching of
+        -- "Take L$" is never granted by one click: a second question names the object and its owner. The toast stays.
+        (toast:_) | tnTitle toast == "Script Permission"
+                  , Just (task, item, q) <- SP.decodeScriptPermPayload (tnData toast), SP.scriptPermAsksDebit q -> do
+          let (obj, owner) = T.breakOn "\0" (TE.decodeUtf8With TEE.lenientDecode (BS.drop 36 (tnData toast)))
+              named t = if T.null (T.strip t) then "(unknown)" else t
+          writeIORef (gsDebitAsk gs) (Just (DebitAsk (tnId toast) task item q (named obj) (named (T.drop 1 owner))))
         (toast:_) -> do
           let d = tnData toast
           if BS.length d >= 32
@@ -1686,7 +1727,7 @@ handleUIEvents gs va firstName lastN events = do
             else pure ()
           guiDismissToast gs (tnId toast)
         [] -> pure ()
-    ButtonClicked bid | bid >= 11700 && bid < 11800 -> do
+    ButtonClicked bid | Just (_, W.ToastNo) <- W.toastButtonAt (fromIntegral bid) -> do
       -- Toast decline button
       toasts <- readIORef (gsToasts gs)
       let matching = [ t | t <- toasts
@@ -1699,7 +1740,7 @@ handleUIEvents gs va firstName lastN events = do
                 sessUUID = LLUUID (BS.take 16 (BS.drop 16 d))
                 title = T.unpack (tnTitle toast)
             case title of
-              "Friendship Request" -> vaSendIM va senderUUID sessUUID myName "" 40
+              "Friendship Request" -> vaAnswerFriendship va False sessUUID
               "Inventory Offer" -> vaSendIM va senderUUID sessUUID myName "" 6
               "Teleport Offer" -> vaSendIM va senderUUID sessUUID myName "" 24  -- IM_LURE_DECLINED
               "Teleport Request" -> pure ()  -- decline just dismisses
@@ -1875,9 +1916,7 @@ handleUIEvents gs va firstName lastN events = do
     ButtonClicked 27010 -> do  -- Reset camera
       focusCameraAction va (128, 128, 30)
       guiLogInfo gs "[Camera] Camera reset"
-    ButtonClicked 27011 -> do  -- Set home
-      vaSetHome va
-      guiLogInfo gs "[Location] Home location set"
+    ButtonClicked 27011 -> vaSetHome va  -- [SET-HOME] says itself what it asked for and what came back
     -- Event Search: search button
     ButtonClicked 15100 -> do
       let ess = gsEventSearch gs
@@ -2028,8 +2067,7 @@ handleUIEvents gs va firstName lastN events = do
               guiLogInfo gs $ "[Teleport] Revisiting " ++ T.unpack (teRegion te)
             [] -> do
               -- Region not in map cache — search grid and defer TP
-              vaSearchMapName va (T.unpack (teRegion te))
-              writeIORef (wmsPendingTeleport (gsWorldMap gs)) (Just (teRegion te, teX te, teY te, teZ te))
+              startMapTeleport (gsWorldMap gs) (vaSearchMapName va) (teRegion te) (teX te) (teY te) (teZ te)
               guiLogInfo gs $ "[Teleport] Searching grid for " ++ T.unpack (teRegion te) ++ "..."
         Nothing -> guiLogInfo gs "[Teleport] Click a teleport-history row first, then Teleport"
     -- Favorites bar: teleport to pinned landmark (24000-24099)
@@ -2054,8 +2092,7 @@ handleUIEvents gs va firstName lastN events = do
                 vaTeleportToRegion va handle (lmX lm) (lmY lm) (lmZ lm)
                 guiLogInfo gs $ "[Favorites] Teleporting to " ++ T.unpack (lmName lm)
               [] -> do
-                vaSearchMapName va (T.unpack (lmRegion lm))
-                writeIORef (wmsPendingTeleport (gsWorldMap gs)) (Just (lmRegion lm, lmX lm, lmY lm, lmZ lm))
+                startMapTeleport (gsWorldMap gs) (vaSearchMapName va) (lmRegion lm) (lmX lm) (lmY lm) (lmZ lm)
                 guiLogInfo gs $ "[Favorites] Searching grid for " ++ T.unpack (lmRegion lm) ++ "..."
     -- Favorites bar: remove pinned landmark (24100-24199)
     ButtonClicked bid | bid >= 24100 && bid < 24200 -> do
@@ -2068,17 +2105,13 @@ handleUIEvents gs va firstName lastN events = do
     -- still don't register"): the engine reports the box's text only on Enter, so Pay reads the box's LIVE text
     -- (the engine keeps typed text in its buffer). r2 (Envy READ 11-13): the live text ONLY (P2: an empty box sends
     -- nothing), only once the object's reply is in (P3), and only the amount the Pay button showed (P6).
-    ButtonClicked 17000 -> do
+    ButtonClicked bidPay@17000 -> do
       live <- getInputBuf 17050
       maybePay <- readIORef (gsPayDialog gs)
       case maybePay of
         Just pd | pdShowAmount pd && not (pdAwaitingPrice pd) && not (pdNoReply pd) ->
           case payAmountToSend live of
-            Just amt | Just amt == pdShownPay pd -> do
-              vaSendPay va (pdTargetUUID pd) (pdIsAvatar pd) amt
-              logConsole $ "[Pay] Paid L$" ++ show amt ++ " to " ++ T.unpack (pdTargetName pd)
-              setInputBuf 17050 ""
-              guiClosePayDialog gs
+            Just amt | Just amt == pdShownPay pd -> payIfArmed bidPay pd amt
             Just _  -> guiLogInfo gs "[Pay] Paid nobody: the amount changed as you clicked. Check the Pay button and click again"
             Nothing -> guiLogInfo gs "[Pay] Type an amount from L$1 to L$2147483647"
         _ -> pure ()
@@ -2088,11 +2121,29 @@ handleUIEvents gs va firstName lastN events = do
     ButtonClicked bid | bid >= 17010 && bid < 17015 -> do
       maybePay <- readIORef (gsPayDialog gs)
       case maybePay of
-        Just pd | not (pdAwaitingPrice pd), (amt:_) <- drop (fromIntegral (bid - 17010)) (pdButtons pd) -> do
-          vaSendPay va (pdTargetUUID pd) (pdIsAvatar pd) amt
-          logConsole $ "[Pay] Paid L$" ++ show amt ++ " to " ++ T.unpack (pdTargetName pd)
-          setInputBuf 17050 ""
-          guiClosePayDialog gs
+        Just pd | not (pdAwaitingPrice pd), pdAsk pd == Nothing, (amt:_) <- drop (fromIntegral (bid - 17010)) (pdButtons pd) ->
+          if amt > payAskAbove
+            then guiPayArmed gs bid (payWhat pd amt) >>= \ok -> when ok $   -- greyed like the rest of its row
+              atomicModifyIORef' (gsPayDialog gs) $ \m -> (fmap (\p -> p { pdAsk = Just amt }) m, ())
+            else payIfArmed bid pd amt
+        _ -> pure ()
+    -- Pay Dialog: yes to "Pay L$500 to X?"
+    ButtonClicked bidYes@17002 -> do
+      maybePay <- readIORef (gsPayDialog gs)
+      case maybePay of
+        Just pd | Just amt <- pdAsk pd -> payIfArmed bidYes pd amt
+        _ -> pure ()
+    -- Yes to "Let this object take L$ from your account?"
+    ButtonClicked bid | bid == fromIntegral W.debitAskYes -> do
+      mAsk <- readIORef (gsDebitAsk gs)
+      ok <- maybe (pure False) (guiPayArmed gs bid . debitWhat) mAsk
+      case mAsk of
+        Just a | ok -> do
+          writeIORef (gsDebitAsk gs) Nothing
+          vaGrantScriptPerm va (LLUUID (daTask a)) (LLUUID (daItem a)) (fromIntegral (daMask a))
+          guiLogInfo gs $ "[Script] Granted permissions 0x" ++ showHex (daMask a) "" ++ " to " ++ T.unpack (daObject a)
+          when (daMask a .&. SP.permissionTriggerAnimation /= 0) $ writeIORef (gsAnimGranted gs) True
+          guiDismissToast gs (daToast a)
         _ -> pure ()
     -- Pay Dialog: amount text input (Enter). The engine empties the box after Enter; put the text back so the box
     -- still shows the amount Pay will send. Enter never pays, and pdAmount is display only (never sent, r2 P2).
@@ -2309,7 +2360,7 @@ handleUIEvents gs va firstName lastN events = do
         Just idx | idx < length resultList -> do
           let gsr = resultList !! idx
           case uuidFromString (T.unpack (gsrGroupID gsr)) of
-            Just uid -> vaRequestGroupProfile va uid
+            Just uid -> guiOpenGroupInfo gs (uuidToString uid) >> vaRequestGroupProfile va uid
             Nothing -> pure ()
         _ -> pure ()
     -- Group Search: Join Group (21201)
@@ -2321,11 +2372,23 @@ handleUIEvents gs va firstName lastN events = do
         Just idx | idx < length resultList -> do
           let gsr = resultList !! idx
           case uuidFromString (T.unpack (gsrGroupID gsr)) of
-            Just uid -> do
-              vaJoinGroup va uid
-              guiLogInfo gs $ "[Groups] Sent join request for: " ++ T.unpack (gsrName gsr)
+            Just uid -> askJoinGroup uid (gsrName gsr)   -- joins nothing yet: the fee first, then the person's yes
             Nothing -> pure ()
         _ -> pure ()
+    -- Join question (Panels.renderGroupJoin): the join goes out only with the fee known and shown
+    ButtonClicked bid | bid == fromIntegral W.groupJoinYes -> do
+      now <- getMonotonicTime
+      mAsk <- readIORef (gsGroupJoinAsk gs)
+      case (mAsk, groupJoinChoice now <$> mAsk) of
+        (Just ask, Just (JoinFor fee)) -> guiPayArmed gs bid (joinWhat ask fee) >>= \ok -> when ok $ do
+          writeIORef (gsGroupJoinAsk gs) Nothing
+          forM_ (uuidFromString (gjaGroupId ask)) $ \uid -> do
+            vaJoinGroup va uid
+            guiLogInfo gs $ "[Groups] Sent join request for: " ++ T.unpack (gjaName ask) ++ " (fee L$" ++ show fee ++ ")"
+        _ -> pure ()
+    ButtonClicked bid | bid == fromIntegral W.groupJoinRetry -> do
+      mAsk <- readIORef (gsGroupJoinAsk gs)
+      forM_ mAsk $ \ask -> forM_ (uuidFromString (gjaGroupId ask)) $ \uid -> askJoinGroup uid (gjaName ask)
     -- Group Search: Copy UUID (21202)
     ButtonClicked 21202 -> do
       selectedIdx <- readIORef (gssSelectedIdx (gsGroupSearchSt gs))
@@ -2351,102 +2414,20 @@ handleUIEvents gs va firstName lastN events = do
     -- Unified Search: search text input (23000) — Enter triggers search
     TextChanged 23000 -> do
       text <- getLastInputText
-      let uss = gsUnifiedSearch gs
-      activeTab <- readIORef (ussActiveTab uss)
-      unless (null text) $ do
-        case activeTab of
-          SearchPeople -> do
-            let pss = gsPeopleSearch gs
-            writeIORef (pssSearchText pss) (T.pack text)
-            writeIORef (pssSearching pss) True
-            writeIORef (pssPageOffset pss) 0
-            writeIORef (pssResults pss) Seq.empty
-            writeIORef (pssSelectedIdx pss) Nothing
-            startPeopleSearch gs va text
-          SearchGroups -> do
-            let gss = gsGroupSearchSt gs
-            writeIORef (gssSearchText gss) (T.pack text)
-            writeIORef (gssSearching gss) True
-            writeIORef (gssResults gss) Seq.empty
-            writeIORef (gssSelectedIdx gss) Nothing
-            writeIORef (gssPageOffset gss) 0
-            qid <- case uuidFromString "00000000-0000-0000-0000-000000000004" of
-                     Just uid -> return uid
-                     Nothing  -> return (LLUUID BS.empty)
-            vaSearchGroups va qid text 0
-          SearchPlaces -> do
-            let pls = gsPlacesSearch gs
-            writeIORef (plssSearchText pls) (T.pack text)
-            writeIORef (plssSearching pls) True
-            writeIORef (plssPageOffset pls) 0
-            writeIORef (plssResults pls) Seq.empty
-            writeIORef (plssSelectedIdx pls) Nothing
-            vaSearchPlaces va text 0
-          SearchEvents -> do
-            let ess = gsEventSearch gs
-            writeIORef (essSearchText ess) (T.pack text)
-            writeIORef (essSearching ess) True
-            writeIORef (essPageOffset ess) 0
-            writeIORef (essResults ess) Seq.empty
-            catId <- readIORef (essCategory ess)
-            vaSearchEvents va text catId 0
+      activeTab <- readIORef (ussActiveTab (gsUnifiedSearch gs))
+      unless (null text) $ runUnifiedSearch gs va activeTab text
 
     -- Unified Search: search button (23001)
     ButtonClicked 23001 -> do
-      let uss = gsUnifiedSearch gs
-      activeTab <- readIORef (ussActiveTab uss)
-      case activeTab of
-        SearchPeople -> do
-          bufText <- getInputBuf 23000
-          stored <- T.unpack <$> readIORef (pssSearchText (gsPeopleSearch gs))
-          let q = if null bufText then stored else bufText
-          unless (null q) $ do
-            let pss = gsPeopleSearch gs
-            writeIORef (pssSearchText pss) (T.pack q)
-            writeIORef (pssSearching pss) True
-            writeIORef (pssPageOffset pss) 0
-            writeIORef (pssResults pss) Seq.empty
-            writeIORef (pssSelectedIdx pss) Nothing
-            startPeopleSearch gs va q
-        SearchGroups -> do
-          bufText <- getInputBuf 23000
-          stored <- T.unpack <$> readIORef (gssSearchText (gsGroupSearchSt gs))
-          let q = if null bufText then stored else bufText
-          unless (null q) $ do
-            let gss = gsGroupSearchSt gs
-            writeIORef (gssSearchText gss) (T.pack q)
-            writeIORef (gssSearching gss) True
-            writeIORef (gssResults gss) Seq.empty
-            writeIORef (gssSelectedIdx gss) Nothing
-            writeIORef (gssPageOffset gss) 0
-            qid <- case uuidFromString "00000000-0000-0000-0000-000000000004" of
-                     Just uid -> return uid
-                     Nothing  -> return (LLUUID BS.empty)
-            vaSearchGroups va qid q 0
-        SearchPlaces -> do
-          bufText <- getInputBuf 23000
-          stored <- T.unpack <$> readIORef (plssSearchText (gsPlacesSearch gs))
-          let q = if null bufText then stored else bufText
-          unless (null q) $ do
-            let pls = gsPlacesSearch gs
-            writeIORef (plssSearchText pls) (T.pack q)
-            writeIORef (plssSearching pls) True
-            writeIORef (plssPageOffset pls) 0
-            writeIORef (plssResults pls) Seq.empty
-            writeIORef (plssSelectedIdx pls) Nothing
-            vaSearchPlaces va q 0
-        SearchEvents -> do
-          bufText <- getInputBuf 23000
-          stored <- T.unpack <$> readIORef (essSearchText (gsEventSearch gs))
-          let q = if null bufText then stored else bufText
-          unless (null q) $ do
-            let ess = gsEventSearch gs
-            writeIORef (essSearchText ess) (T.pack q)
-            writeIORef (essSearching ess) True
-            writeIORef (essPageOffset ess) 0
-            writeIORef (essResults ess) Seq.empty
-            catId <- readIORef (essCategory ess)
-            vaSearchEvents va q catId 0
+      activeTab <- readIORef (ussActiveTab (gsUnifiedSearch gs))
+      bufText <- getInputBuf 23000
+      stored <- T.unpack <$> readIORef (case activeTab of
+        SearchPeople -> pssSearchText (gsPeopleSearch gs)
+        SearchGroups -> gssSearchText (gsGroupSearchSt gs)
+        SearchPlaces -> plssSearchText (gsPlacesSearch gs)
+        SearchEvents -> essSearchText (gsEventSearch gs))
+      let q = if null bufText then stored else bufText
+      unless (null q) $ runUnifiedSearch gs va activeTab q
 
     -- Unified Search: maturity filter checkboxes
     CheckboxToggled 23010 _v -> modifyIORef' (ussFilterG (gsUnifiedSearch gs)) not
@@ -2482,9 +2463,10 @@ handleUIEvents gs va firstName lastN events = do
     TabChanged 13003 _ -> writeIORef (gsPerfActiveTab gs) 2
 
     -- #5 (2026-09-12): Escape game menu + log-out confirm dispatch (29000 band).
-    -- Switch Account / Uploads (29002-29003) are intentionally inert "coming
-    -- soon" placeholders — no handler, so clicks are no-ops. Ellie Controls
+    -- Switch Account (29002) is an intentionally inert "coming soon"
+    -- placeholder — no handler, so a click is a no-op. Ellie Controls
     -- (29004) became real on 2026-09-13: it opens the provider selector.
+    -- Uploads (29003) became real on 2026-12-22: the window "Upload a model".
     ButtonClicked 29000 -> do          -- Log Out -> open the confirm, close the menu
       modifyIORef' (gsPanelOpen gs) (Map.insert "GameMenu" False)
       writeIORef (gsLogoutConfirmOpen gs) True
@@ -2493,6 +2475,8 @@ handleUIEvents gs va firstName lastN events = do
       -- 2026-09-13 (ultra-review PR#1 finding): always OPEN, never toggle -- a
       -- toggle closed Preferences when it was already docked open.
       modifyIORef' (gsPanelOpen gs) (Map.insert "Preferences" True)
+    ButtonClicked 29003 ->             -- Uploads -> the upload window, close the menu
+      modifyIORef' (gsPanelOpen gs) (Map.insert "GameMenu" False . Map.insert "MeshUpload" True)
     ButtonClicked 29004 -> do          -- Ellie Controls -> provider selector, close the menu
       modifyIORef' (gsPanelOpen gs) (Map.insert "GameMenu" False)
       refreshEllieProviderMenu (gsEllie gs)
@@ -2508,6 +2492,13 @@ handleUIEvents gs va firstName lastN events = do
           -- [K] and drop the turns' "auth" marks, so the probe decides again.
           clearEllieTurnAuth (gsEllie gs)
           kickEllieAuthProbe (gsEllie gs)
+    ButtonClicked bid
+      | bid == fromIntegral W.ellieProviderSignOut -> do
+          active <- readIORef (ellieActiveProvider (gsEllie gs))
+          signedOut <- signOutEllieProvider (gsEllie gs) active   -- her window shows the line
+          case signedOut of
+            Right line -> guiLogInfo gs ("[Ellie] " ++ T.unpack line)
+            Left message -> guiLogWarn gs ("[Ellie] " ++ T.unpack message)
     ButtonClicked bid
       | bid >= fromIntegral W.ellieProviderUseBase
       , bid < fromIntegral (W.ellieProviderUseBase + W.ellieProviderSlots) -> do
@@ -2557,7 +2548,7 @@ handleUIEvents gs va firstName lastN events = do
             writeIORef (gssSelectedIdx (gsGroupSearchSt gs)) (Just idx)
             let gsr = Seq.index results idx
             case uuidFromString (T.unpack (gsrGroupID gsr)) of
-              Just uid -> vaRequestGroupProfile va uid
+              Just uid -> guiGroupInfoFollows gs (uuidToString uid) >> vaRequestGroupProfile va uid
               Nothing  -> pure ()
         -- SEARCH-TP (owner 12-13): a click on a place or event NAME selects it and loads its details
         -- in the detail pane. It NEVER teleports; only the pane's Teleport button (23302) does. The
@@ -2698,7 +2689,7 @@ handleUIEvents gs va firstName lastN events = do
             Just idx | idx < length results -> do
               let gsr = results !! idx
               case uuidFromString (T.unpack (gsrGroupID gsr)) of
-                Just uid -> vaRequestGroupProfile va uid
+                Just uid -> guiOpenGroupInfo gs (uuidToString uid) >> vaRequestGroupProfile va uid
                 Nothing  -> pure ()
             _ -> pure ()
         _ -> pure ()
@@ -2728,7 +2719,7 @@ handleUIEvents gs va firstName lastN events = do
             Just idx | idx < length results -> do
               let gsr = results !! idx
               case uuidFromString (T.unpack (gsrGroupID gsr)) of
-                Just uid -> vaJoinGroup va uid
+                Just uid -> askJoinGroup uid (gsrName gsr)
                 Nothing  -> pure ()
             _ -> pure ()
         _ -> pure ()
@@ -2881,7 +2872,7 @@ handleUIEvents gs va firstName lastN events = do
     -- World Map: reload tiles (clear cache, re-fetch)
     ButtonClicked 18012 -> do
       let wms = gsWorldMap gs
-      writeIORef (wmsTileCache wms) Map.empty
+      WM.worldMapDropTiles wms
       logConsole "[Map] Tile cache cleared"
     -- World Map: pan up
     ButtonClicked 18003 -> do
@@ -2930,13 +2921,10 @@ handleUIEvents gs va firstName lastN events = do
       -- G5 M1: the canvas the map was drawn with (no longer a fixed 500 x 500).
       (mapW, mapH) <- readIORef (wmsCanvasSize wms)
       let cellSize = fromIntegral zoom :: Float
-          halfCellsX = ceiling (mapW / cellSize / 2) + 1 :: Int
-          halfCellsY = ceiling (mapH / cellSize / 2) + 1 :: Int
-          minGX = centerX - halfCellsX
-          minGY = centerY - halfCellsY
+          (viewGX, viewGY) = WM.mapViewOrigin (mapW, mapH) zoom centerX centerY
           -- relX/relY are pixel coords within the MapClickArea (0..mapW/mapH)
-          clickGX = minGX + floor (relX / cellSize)
-          clickGY = minGY + floor ((mapH - relY) / cellSize)
+          clickGX = floor (viewGX + relX / cellSize) :: Int
+          clickGY = floor (viewGY + (mapH - relY) / cellSize) :: Int
       -- Cross-region teleport to center of clicked region
       let handle = gridToRegionHandle (fromIntegral clickGX) (fromIntegral clickGY)
       guiLogInfo gs $ "[Map] Teleporting to grid (" ++ show clickGX ++ ", " ++ show clickGY ++ ")"
@@ -2958,61 +2946,11 @@ handleUIEvents gs va firstName lastN events = do
       writeIORef (wmsNeedsFetch wms) True
     -- Friends: search text input. [INVSEARCH] live filter box: every edit, read from the box itself.
     TextChanged 3003 -> readFilterBox 3003 >>= writeIORef (gsFriendsSearch gs)
-    -- Friends: online-only filter toggle
-    ButtonClicked 9950 -> do
-      modifyIORef' (gsFriendsOnlineOnly gs) not
-      onlyOnline <- readIORef (gsFriendsOnlineOnly gs)
-      guiLogInfo gs $ "[Friends] Filter: " ++ if onlyOnline then "online only" else "all"
+    -- Friends: the online-only filter button is handled in Panels.processUIEvents (WidgetIds.friendsOnlineToggle)
     -- Nearby: search text input
     TextChanged 3004 -> readFilterBox 3004 >>= writeIORef (gsNearbySearch gs)
     -- Groups: search text input
     TextChanged 3005 -> readFilterBox 3005 >>= writeIORef (gsGroupsSearch gs)
-    -- IM panel: Request Teleport button (P2P only, dedicated ID band)
-    ButtonClicked bid
-      | bid >= fromIntegral W.imTpRequestBase
-      && bid < fromIntegral (W.imTpRequestBase + W.tpRequestSpan) -> do
-      sessions <- readIORef (gsIMSessions gs)
-      let idx = fromIntegral bid - W.imTpRequestBase
-      when (idx < Map.size sessions) $ do
-        let (key, sess) = Map.elemAt idx sessions
-        when (not (isGroup sess)) $ do
-          let targetUUID = LLUUID key
-          vaSendIM va targetUUID targetUUID myName "" 26
-          guiLogInfo gs $ "[IM] Requested teleport from " ++ T.unpack (isPartnerName sess)
-    -- IM panel: Offer Teleport button (P2P only, 8800-8899)
-    ButtonClicked bid | bid >= 8800 && bid < 8900 -> do
-      sessions <- readIORef (gsIMSessions gs)
-      let idx = fromIntegral (bid - 8800) :: Int   -- H5: stable key-order slot
-      when (idx < Map.size sessions) $ do
-        let (key, sess) = Map.elemAt idx sessions
-        when (not (isGroup sess)) $
-          case uuidFromString (uuidToString (LLUUID key)) of
-            Just targetUUID -> do
-              vaOfferTeleport va targetUUID myName
-              guiLogInfo gs $ "[IM] Offered teleport to " ++ T.unpack (isPartnerName sess)
-            Nothing -> pure ()
-    -- IM panel: "Camera" button (P2P only, 35300-35399) — orbit-focus the
-    -- counterpart. yeuph 2026-09-13: "a 'Camera' button in the IM panel that
-    -- sets the orbit position".
-    ButtonClicked bid
-      | bid >= fromIntegral W.imCameraBase
-      && bid < fromIntegral (W.imCameraBase + W.imCameraSpan) ->
-      focusIMPartnerSlot gs va (fromIntegral bid - W.imCameraBase)
-    -- IM panel: DOUBLE-click on the partner's name (35400-35499) — same action.
-    -- Only the double-click is bound; the single clicks that precede it carry the
-    -- same id and are intentionally left to fall through, so one gesture = one
-    -- camera move.
-    ButtonDoubleClicked bid
-      | bid >= fromIntegral W.imNameBase
-      && bid < fromIntegral (W.imNameBase + W.imCameraSpan) ->
-      focusIMPartnerSlot gs va (fromIntegral bid - W.imNameBase)
-    -- IM panel: Profile button (P2P only, 8100-8199)
-    ButtonClicked bid | bid >= 8100 && bid < 8200 -> do
-      sessions <- readIORef (gsIMSessions gs)
-      let idx = fromIntegral (bid - 8100) :: Int   -- H5: stable key-order slot
-      when (idx < Map.size sessions) $ do
-        let (key, _) = Map.elemAt idx sessions
-        vaRequestProfile va (LLUUID key)
     -- Build Tools: deselect when panel closes (menu toggle or checkbox)
     MenuItemClicked 7133 -> do
       panels <- readIORef (gsPanelOpen gs)
@@ -3089,13 +3027,44 @@ handleUIEvents gs va firstName lastN events = do
 
 -- | Handle chat input text (TextChanged 1001).
 handleChatInput :: GUIState -> ViewerActions -> String -> String -> IO ()
-handleChatInput gs va myName typed = do
-  -- [CHATTX] Non-ASCII code points of what we send (U+hex, after the send-side :code: conversion), paired with
-  -- [CHATRX]'s nonAscii= on the sim's echo: the UTF-8 round-trip witness (bug batch 2, section 6).
-  let text = sendSideEmoji typed
-      cps = [ showHex (fromEnum c) "" | c <- text, fromEnum c > 127 ]
-  unless (null cps) $ putStrLn ("[CHATTX] len=" ++ show (length text) ++ " nonAscii=" ++ unwords (take 16 cps))
-  handleChatInput' gs va myName text
+handleChatInput gs va myName entered = do
+  -- [CHATTX] How many letters of what we send are not plain ASCII (after the send-side :code: conversion), paired
+  -- with [CHATRX]'s nonAscii= on the sim's echo: the UTF-8 round-trip witness (bug batch 2, section 6). The count
+  -- only, never the letters ([SEC-5]).
+  -- [ANYCASE] A command in other letters ("/HELP") is the command, not something to say in public. "said" is what goes
+  -- out when no case below takes the line: exactly the typed one, unless its word itself is a way to speak ("/SHOUT hi").
+  -- [TRIM] Blanks and line ends around a line are not part of it, as in Linden's viewer (llfloaterimnearbychat.cpp:684):
+  -- " /1 secret" and "/help " were said to everyone nearby, and "/eject " took the first person of the nearby list.
+  let typed = dropWhileEnd isSpace (dropWhile isSpace entered)
+      line = commandInAnyLetters typed
+      text = sendSideEmoji line
+      said = if takeWhile (/= ' ') line `elem` speakingWords then text else sendSideEmoji typed
+      nonAscii = length (filter ((> 127) . fromEnum) text)
+  when (nonAscii > 0) $ putStrLn ("[CHATTX] len=" ++ show (length text) ++ " nonAscii=" ++ show nonAscii)
+  writeIORef (gsChatLineRefused gs) False
+  handleChatInput' gs va myName said text
+
+-- | [LINE-START] A typed line that can't go out as it is: one line in Chat only we see, and 'handleUIEvents' puts the
+-- typed text back into the box it came from.
+refuseChatLine :: GUIState -> String -> IO ()
+refuseChatLine gs why = do
+  guiAddChat gs "[Chat]" (why ++ " Nobody else heard this.") 0
+  writeIORef (gsChatLineRefused gs) True
+
+-- | [RE-LIVE] The answer to "/re" before anybody has written. Messages from the time we were away do not count.
+nobodyWrote :: String
+nobodyWrote = "/re: nobody has written to you since you logged in."
+
+-- | "/groundsit" and "/gsit" do the same as "Sit" on ourselves in the right-click menu. Somebody who sits already, on a seat
+-- or on the ground, has to get up first.
+{-# INLINE groundSitCommand #-}
+groundSitCommand :: GUIState -> ViewerActions -> String -> IO ()
+groundSitCommand gs va command = rlvGuardSit gs $ do
+  sits <- readIORef (gsSelfSeated gs)
+  if sits then refuseChatLine gs (command ++ ": you are sitting already. Click Get up first.")
+  else do
+    vaGroundSit va
+    guiLogInfo gs "[Movement] Sitting on ground"
 
 -- | Emoji fix 0 (2026-11-07): ":smile:" becomes the emoji before it is sent, so other viewers see the emoji.
 -- Plain chat and "/me" only: commands and "/<channel>" lines go through untouched (scripts may parse colons).
@@ -3143,8 +3112,225 @@ nearbyAvatarAtRow gs row = do
 namesForWarning :: [String] -> String
 namesForWarning ns = intercalate ", " (take 6 ns) ++ (if length ns > 6 then ", ..." else "")
 
-handleChatInput' :: GUIState -> ViewerActions -> String -> String -> IO ()
-handleChatInput' gs va myName text = case text of
+-- | [NAMES] The people or groups a typed name is looked up in: what the answer says when none of them has the name and when
+-- several have it, the window that lists them, are they people, and the id and name of each.
+data NameList = NameList
+  { nlNobody  :: String
+  , nlSeveral :: String
+  , nlWindow  :: String
+  , nlPeople  :: Bool
+  , nlNames   :: [(String, String)]
+  }
+
+-- | [NAMES] Without those whose name has not come yet: they are listed under their id, and an id has letters like a name.
+knownNames :: [(String, String)] -> [(String, String)]
+knownNames listed = [ (ident, name) | (ident, name) <- listed, any (not . isSpace) name, isNothing (uuidFromString name) ]
+
+-- | [NAMES] 'knownNames' of people.  "Ann Resident" is Ann: a new friend has the long form until the grid's answer comes.
+peopleNames :: [(String, String)] -> [(String, String)]
+peopleNames listed = knownNames [ (ident, normalizeAvatarName name) | (ident, name) <- listed ]
+
+sameId :: String -> String -> Bool
+sameId a b = map toLower a == map toLower b
+
+-- | [NAMES] Everybody nearby, ourselves too; the same without us, for what is done to somebody else; our friends; our groups;
+-- the people on our watch list, wherever they are.
+nearbyNames, othersNearby, friendNames, groupNames, watchedNames :: GUIState -> IO NameList
+nearbyNames gs = do
+  avatars <- readIORef (gsNearby gs)
+  pure NameList { nlNobody = "nobody nearby", nlSeveral = "people nearby", nlWindow = "Nearby", nlPeople = True
+                , nlNames = peopleNames [ (T.unpack (naUUID av), T.unpack (naName av)) | av <- avatars ] }
+othersNearby gs = do
+  ourselves <- readIORef (gsOurAgentId gs)
+  list <- nearbyNames gs
+  pure list { nlNames = filter (not . sameId ourselves . fst) (nlNames list) }
+friendNames gs = do
+  friends <- readIORef (gsFriends gs)
+  pure NameList { nlNobody = "none of your friends", nlSeveral = "friends", nlWindow = "Friends", nlPeople = True
+                , nlNames = peopleNames [ (ident, T.unpack (fiName fi)) | (ident, fi) <- Map.toList friends ] }
+groupNames gs = do
+  groups <- readIORef (gsGroups gs)
+  pure NameList { nlNobody = "none of your groups", nlSeveral = "groups", nlWindow = "Groups", nlPeople = False
+                , nlNames = knownNames [ (giGroupId gi, giName gi) | gi <- groups ] }
+watchedNames gs = do
+  watched <- readIORef (gsWatchlist gs)
+  cached <- readIORef (gsNameCache gs)
+  list <- nearbyNames gs >>= andFriends gs
+  pure list { nlNobody = "nobody on your watch list", nlSeveral = "people on your watch list"
+            , nlNames = [ person | person <- nlNames list ++ peopleNames (Map.toList cached), Set.member (fst person) watched ] }
+
+-- | [NAMES] The people of a list and our friends, who can be anywhere.  Somebody may stand in both, under two spellings.
+andFriends :: GUIState -> NameList -> IO NameList
+andFriends gs list = do
+  friends <- friendNames gs
+  pure list { nlNobody = "nobody nearby and no friend", nlSeveral = "people", nlNames = nlNames list ++ nlNames friends }
+
+-- | [NAMES] 'matchOneName' by id: a person who is listed twice is one person.  "Bob Resident" is the full name of the person our
+-- lists call "Bob", so it means Bob or nobody, never Bob Smith, whose name only has "Bob" in it.
+oneName :: String -> NameList -> NameMatch (String, String)
+oneName typed list = case found of
+    NameMany several -> case nubBy (\a b -> sameId (fst a) (fst b)) several of
+      [one]  -> NameOne one
+      people -> NameMany people
+    _ -> found
+  where
+    found = case words typed of
+      [first, second] | nlPeople list, isResident second ->
+        matchOneName snd first [ person | person <- nlNames list, words (map toLower (snd person)) == [map toLower first] ]
+      _ -> matchOneName snd typed (nlNames list)
+
+-- | The surname of everybody who has none.
+isResident :: String -> Bool
+isResident word = map toLower word == "resident"
+
+-- | [NAMES] Do it for the ONE person or group the typed name means.  Nobody, several, or no name at all: nothing is done, the
+-- answer stands in Chat and the line stays in its box.  Most of these commands took the first of several, and an empty name,
+-- which is part of every name, was whoever stood first in the list: "/im", "/eject", "/mute" and the rights over our objects.
+forOneName :: GUIState -> String -> String -> NameList -> (LLUUID -> (String, String) -> IO ()) -> IO ()
+forOneName gs command typed list act = case oneName typed list of
+    _ | all isSpace typed -> refuseChatLine gs (needsMore command)
+    NameNone -> refuse (nlNobody list ++ " is called '" ++ typed ++ "'.")
+    NameOne one -> case uuidFromString (fst one) of
+      Just ident | not (isNull ident) -> act ident one
+      _ -> refuse ("there is no id for " ++ snd one ++ ".")
+    NameMany several -> refuse ("'" ++ typed ++ "' fits " ++ show (length several) ++ " " ++ nlSeveral list ++ " ("
+      ++ namesForWarning (map snd several) ++ "). "
+      ++ (if length (nub (map (unwords . words . map toLower . snd) several)) == 1
+            then "They have the same name: pick one in the " ++ nlWindow list ++ " window." else "Type the full name."))
+  where refuse why = refuseChatLine gs (command ++ ": " ++ why)
+
+-- | [NAMES] 'forOneName' for a line that is the command and the name, nothing else.
+forNamed :: GUIState -> String -> NameList -> (LLUUID -> (String, String) -> IO ()) -> IO ()
+forNamed gs line = forOneName gs command (drop 1 typed)
+  where (command, typed) = break (== ' ') line
+
+-- | [NAMES] "Gate Alan hello" = the longest name of the list the text begins with ("Gate Alan") and what stands behind it.
+fullNameFirst :: NameList -> String -> Maybe (String, String)
+fullNameFirst list text
+  | null found = Nothing
+  | otherwise  = Just (snd (maximumBy (comparing fst) found))
+  where
+    found = [ (count, (unwords typed, behind)) | (_, name) <- nlNames list
+            , let count = length (words name)
+                  (typed, more) = firstWords count text
+                  behind = case firstWords 1 more of
+                    ([word], rest) | count == 1 && isResident word -> rest
+                    _ -> more
+            , map (map toLower) typed == words (map toLower name) ]
+
+-- | The first words of a text, and the text behind them.
+firstWords :: Int -> String -> ([String], String)
+firstWords count text
+  | count <= 0 = ([], dropWhile isSpace text)
+  | otherwise  = let (word, more) = break isSpace (dropWhile isSpace text)
+                     (others, behind) = firstWords (count - 1) more
+                 in (word : others, behind)
+
+-- | [NAMES] A name and a text, but no full name at the start.  The first word may fit one person and still mean another: with
+-- John Smith nearby, "/im John Doe hi" sent him "Doe hi".  So the answer says the full name, and nothing goes out.
+refuseShortName :: GUIState -> String -> String -> NameList -> String -> IO ()
+refuseShortName gs command text list hint = case oneName first list of
+    NameOne (_, name) -> refuseChatLine gs (command ++ " needs the full name before the text: " ++ command ++ " " ++ name
+                                            ++ " and your text." ++ hint)
+    _ -> forOneName gs command first list (\_ _ -> pure ())
+  where first = case words text of
+          name : second : _ | isResident second -> name ++ " " ++ second
+          name : _ -> name
+          [] -> ""
+
+-- | The avatar with this id, if it is still nearby.
+forNearbyAvatar :: GUIState -> String -> (NearbyAvatar -> IO ()) -> IO ()
+forNearbyAvatar gs ident act = readIORef (gsNearby gs) >>= mapM_ act . find ((== ident) . T.unpack . naUUID)
+
+-- | How many metres an avatar is from us (0 while we are not in the list).
+distanceFromUs :: GUIState -> NearbyAvatar -> IO Float
+distanceFromUs gs av = do
+  avatars <- readIORef (gsNearby gs)
+  ours <- readIORef (gsNearbyYouIdx gs)
+  pure $ case drop ours avatars of
+    me : _ | ours >= 0 -> let dx = naX av - naX me; dy = naY av - naY me; dz = naZ av - naZ me
+                          in sqrt (dx*dx + dy*dy + dz*dz)
+    _ -> 0
+
+-- | [RIGHTS] /mapright and /editright: give ONE friend this right, or take it back; the other rights stay as they are.  The full
+-- name only: a part of it can fit a friend who was not meant, and /editright hands over everything we own.  What was done, and for
+-- whom, stands in Chat.
+switchFriendRight :: GUIState -> ViewerActions -> String -> Int -> (String, String) -> IO ()
+switchFriendRight gs va line right (given, taken) = do
+  list <- friendNames gs
+  let (command, typed) = drop 1 <$> break (== ' ') line
+      switch uid (ident, name) = do
+        before <- maybe 0 fiRightsGiven . Map.lookup ident <$> readIORef (gsFriends gs)
+        let rights = before `xor` right
+        vaGrantFriendRights va uid rights
+        guiSetFriendRightsGiven gs ident rights
+        guiAddChat gs "[Friends]" (name ++ " " ++ (if rights .&. right == 0 then taken
+          else given ++ " To take this back, type " ++ command ++ " " ++ name ++ " again.")) 0
+  case (fullNameFirst list typed, oneName typed list) of
+    (Just (_, ""), NameMany several) -> refuseChatLine gs (command ++ ": " ++ show (length several) ++ " of your friends are called '"
+                                                           ++ typed ++ "', and this is for one person only.")
+    (Just (_, ""), _)      -> forOneName gs command typed list switch
+    (_, NameOne (_, name)) -> refuseChatLine gs (command ++ " needs the full name: " ++ command ++ " " ++ name ++ ".")
+    _                      -> forOneName gs command typed list (\_ _ -> pure ())
+
+-- | [ANYCASE] A typed line whose first word is a command of 'chatCommandWords' in other letters, with that word written
+-- small and one blank behind it (a tab or a line end is a blank too); the rest stays as typed (names, notes). Three
+-- commands have a second word of their own. Every other line comes back unchanged: plain chat, "/<channel> text", and a
+-- "/word" we do not know, which may be for a gesture or an object.
+commandInAnyLetters :: String -> String
+commandInAnyLetters typed
+  | word `notElem` chatCommandWords = typed
+  | word `elem` ["/layout", "/tp", "/clear"], (second, end) <- break isSpace more
+  , map toLower second `elem` ["save", "load", "delete", "list", "home", "console", "im"]
+  = word ++ " " ++ map toLower second ++ behind (dropWhile isSpace end)
+  | otherwise = word ++ behind more
+  where (typedWord, rest) = break isSpace typed
+        word = map toLower typedWord
+        more = if word `elem` speakingWords then drop 1 rest else dropWhile isSpace rest
+        behind argument = if null argument then "" else ' ' : argument
+
+-- | The command words that are a way to speak: what follows them goes out.
+speakingWords :: [String]
+speakingWords = ["/shout", "/s", "/whisper", "/w", "/me"]
+
+-- | [TRIM] The answer to a command without its name or text. Such a line is not said. Asked last, so a command that
+-- means something on its own ("/map") never gets here.
+unfinishedLine :: String -> Maybe String
+unfinishedLine line
+  | line `elem` chatCommandWords || line `elem` ["/layout save", "/layout load", "/layout delete"] = Just (needsMore line)
+  | otherwise = Nothing
+
+-- | [NAMES] The answer to a command alone.  One that takes a name shows how it is typed: half of them are not in the help window.
+needsMore :: String -> String
+needsMore command = command ++ " needs something after it" ++ case lookup command forms of
+    Just form -> ": " ++ command ++ " " ++ form ++ "."
+    Nothing   -> ", see /help."
+  where
+    forms = [ (word, form) | (form, commands) <- takes, word <- words commands ]
+    takes = [ ("name", "/look /distance /uuid /avatar /profile /viewnote /tpoffer /tphere /offerfriend /eject /estban /freeze /unfreeze")
+            , ("name", "/mute /block /ignore /unmute /unblock /watch /unwatch"), ("full name", "/mapright /editright")
+            , ("name text", "/im /note"), ("name group", "/invite"), ("group", "/leave /groupim") ]
+
+-- | Every word a case of handleChatInput' (or parseChatCommand) compares with. The gate suite "chat_commands" types the
+-- help window's commands in capitals too, so a command missing here fails it.
+chatCommandWords :: [String]
+chatCommandWords = concatMap words
+  [ "/about /actions /activate /anim /areasearch /autoafk /avatar /away /back /balance /block /busy /chat"
+  , "/chatbar /chatlog /clear /clearchat /clearim /cleartp /closeall /commands /console /copy /copyurl"
+  , "/copyuuid /count /dd /delcam /derender /detachall /distance /dock /dockmanager /docks /dockwidth"
+  , "/editright /eject /ellie /emoji /estban /events /exportnearby /exportprefs /fav /favs /find /fly /freeze"
+  , "/friends /goto /groundsit /groupim /groups /groupsearch /gsit /help /home /hover /ignore /im /importprefs"
+  , "/inspect /inventory /invite /land /landmark /landmarks /layout /layouts /leave /listcam /lm /loadcam"
+  , "/look /map /mapright /markread /me /minimap /music /mute /mutelist /myprofile /nearby /nearbycount"
+  , "/nearbysort /note /notes /notifications /offerfriend /online /openall /outfits /overlay /parcel"
+  , "/parcelinfo /pay /perms /pos /profile /re /recent /region /regioninfo /rename /render /return /s /savecam"
+  , "/savechat /saveims /scan /scrolllock /session /sethome /shout /siminfo /sit /slurl /stand /stats /status"
+  , "/stopanim /swap /time /title /titles /tp /tphere /tphistory /tpoffer /unblock /undock /undockall /unfav"
+  , "/unfreeze /unmute /unwatch /uptime /uuid /viewnote /vol /w /watch /watchlist /whisper /whoami /worn"
+  ]
+
+handleChatInput' :: GUIState -> ViewerActions -> String -> String -> String -> IO ()
+handleChatInput' gs va myName said text = case text of
   [] -> pure ()
   "/back" -> do
     -- Teleport to previous location from TP history
@@ -3170,9 +3356,7 @@ handleChatInput' gs va myName text = case text of
                 vaTeleportToRegion va handle (teX te) (teY te) (teZ te)
                 guiLogInfo gs $ "[Back] Returning to " ++ T.unpack (teRegion te)
               [] -> do
-                vaSearchMapName va (T.unpack (teRegion te))
-                writeIORef (wmsPendingTeleport (gsWorldMap gs))
-                  (Just (teRegion te, teX te, teY te, teZ te))
+                startMapTeleport (gsWorldMap gs) (vaSearchMapName va) (teRegion te) (teX te) (teY te) (teZ te)
                 guiLogInfo gs $ "[Back] Searching for " ++ T.unpack (teRegion te) ++ "..."
   "/tp home" -> do
     teleportHomeAction va
@@ -3195,7 +3379,9 @@ handleChatInput' gs va myName text = case text of
     if T.null regionQuery
       then guiLogWarn gs "[Teleport] Usage: /tp <region name>"
       else teleportRegionAction gs va regionQuery 128 128 30
-  _ | Just (regionName, sx, sy, sz) <- parseSLURL text -> do
+  -- [LINE-START] Only "/tp <link>" teleports.  A line that began with a place link did it too: the words behind the link
+  -- were lost and nobody heard them.  Such a line is said now, as in Linden's viewer; a click on the link goes there.
+  _ | take 4 text == "/tp ", Just (regionName, sx, sy, sz) <- parseSLURL text -> do
     -- Handle SLURL (secondlife:// or maps.secondlife.com)
     let wms = gsWorldMap gs
     regions <- readIORef (wmsRegions wms)
@@ -3210,8 +3396,7 @@ handleChatInput' gs va myName text = case text of
                      ++ " (" ++ show (round sx :: Int) ++ "," ++ show (round sy :: Int) ++ "," ++ show (round sz :: Int) ++ ")"
       [] -> do
         -- Fall back to server-side search
-        writeIORef (wmsPendingTeleport wms) (Just (T.pack regionName, sx, sy, sz))
-        vaSearchMapName va regionName
+        startMapTeleport wms (vaSearchMapName va) (T.pack regionName) sx sy sz
         guiLogInfo gs $ "[Teleport] Searching grid for '" ++ regionName ++ "'..."
   "/fly" -> do
     fly <- toggleFlyAction va
@@ -3233,23 +3418,23 @@ handleChatInput' gs va myName text = case text of
         vaPlayAnimation va animUUID False
         guiLogInfo gs $ "[Animation] Stopped: " ++ arg
       Nothing -> guiLogWarn gs "[Animation] Usage: /stopanim <uuid>"
+  -- [NAMES] Every command with a name goes through 'forOneName': one person, or an answer.
   _ | take 6 text == "/look " -> do
-    let nameQuery = map toLower (drop 6 text)
-    avatars <- readIORef (gsNearby gs)
-    let matches = [ av | av <- avatars
-                  , nameQuery `isInfixOf` map toLower (T.unpack (naName av)) ]
-    case matches of
-      (av:_) -> do
-        focusCameraAction va (naX av, naY av, naZ av)
-        camLogAv gs "[Camera] Looking at " (naName av) "" Nothing
-      [] -> guiLogWarn gs $ "[Look] No nearby avatar matching '" ++ drop 6 text ++ "'"
+    list <- nearbyNames gs
+    forNamed gs text list $ \_ (ident, _) -> forNearbyAvatar gs ident $ \av -> do
+      focusCameraAction va (naX av, naY av, naZ av)
+      camLogAv gs "[Camera] Looking at " (naName av) "" Nothing
   "/help" -> do
     writeIORef (gsCommandsOpen gs) True
     guiLogInfo gs "[Help] Commands reference opened — type /commands for same"
   -- 2026-09-13: Ellie's provider selector from chat. The same switch path the
   -- Ellie panel and the Esc-menu Ellie Controls panel use.
-  _ | take 6 text == "/ellie" && (length text == 6 || text !! 6 == ' ') -> do
-    let argument = words (drop 6 text)
+  -- In any letters: "/Ellie off" must not be said aloud in public chat.
+  _ | map toLower (take 6 text) == "/ellie" && (length text == 6 || text !! 6 == ' ') -> do
+    roster <- readIORef (ellieProviderMenu (gsEllie gs))
+    let argument = case words (drop 6 text) of
+          order : names -> map toLower order : map (T.unpack . ellieTypedProvider roster . T.pack) names
+          [] -> []
     case argument of
       [] -> do
         refreshEllieProviderMenu (gsEllie gs)
@@ -3266,24 +3451,31 @@ handleChatInput' gs va myName text = case text of
           then guiAddChat gs "[Ellie]" "No providers are configured (ellie-providers.json)" 0
           else mapM_ (\line -> guiAddChat gs "[Ellie]" (T.unpack line) 0)
                  (ellieProvidersListing probes active entries)
-      ["use", name] -> do
+      [verb, name] | verb `elem` ["use", "provider"] -> do
         switched <- switchEllieProvider (gsEllie gs) (T.pack name)
         case switched of
-          Right () -> guiAddChat gs "[Ellie]" ("Now using " ++ name) 0
-          Left message -> guiAddChat gs "[Ellie]" (T.unpack message) 0
-      ["provider", name] -> do
-        switched <- switchEllieProvider (gsEllie gs) (T.pack name)
-        case switched of
-          Right () -> guiAddChat gs "[Ellie]" ("Now using " ++ name) 0
+          Right () -> do   -- by the name in her window, "Now using ChatGPT."
+            using <- readIORef (ellieProviderNotice (gsEllie gs))
+            guiAddChat gs "[Ellie]" (T.unpack using) 0
           Left message -> guiAddChat gs "[Ellie]" (T.unpack message) 0
       ["signin", name] -> do
         launched <- launchEllieProviderSetup (gsEllie gs) (T.pack name)
         case launched of
-          Right () -> guiAddChat gs "[Ellie]"
-            ("Browser sign-in opened for " ++ name ++ " — /ellie providers when it finishes") 0
+          Right () -> do   -- the same words as in her window, which has the Refresh they name
+            modifyIORef' (gsPanelOpen gs) (Map.insert "Ellie" True)
+            writeIORef (ellieProvidersOpen (gsEllie gs)) True
+            opened <- readIORef (ellieProviderNotice (gsEllie gs))
+            guiAddChat gs "[Ellie]" (T.unpack opened) 0
           Left message -> guiAddChat gs "[Ellie]" (T.unpack message) 0
-      _ -> guiAddChat gs "[Ellie]"
-        "Usage: /ellie | /ellie providers | /ellie use <name> | /ellie signin <name>" 0
+      "signout" : named | length named <= 1 -> do
+        active <- readIORef (ellieActiveProvider (gsEllie gs))
+        signedOut <- signOutEllieProvider (gsEllie gs) (case named of { name : _ -> T.pack name; [] -> active })
+        guiAddChat gs "[Ellie]" (T.unpack (either id id signedOut)) 0
+      ["off"] -> do
+        modifyIORef' (gsPanelOpen gs) (Map.insert "Ellie" False . Map.insert "EllieControls" False)
+        asking <- readIORef (ellieInFlight (gsEllie gs))
+        guiAddChat gs "[Ellie]" (T.unpack (ellieOffLine asking)) 0
+      _ -> forM_ ellieChatHelp $ \line -> guiAddChat gs "[Ellie]" (T.unpack line) 0
   -- Landmarks S3: /landmark <name> and /lm <name> save a landmark HERE in the account's Landmarks
   -- folder (no name = the region's name). /rename stays coming soon (a row's Rename covers it).
   _ | text == "/landmark" || text == "/lm" -> guiLandmarkCreateHere gs ""
@@ -3362,33 +3554,14 @@ handleChatInput' gs va myName text = case text of
     unless (T.null musicURL) $
       guiAddChat gs "" ("Music: " ++ T.unpack musicURL) 0
   _ | take 10 text == "/distance " -> do
-    let nameQuery = map toLower (drop 10 text)
-    avatars <- readIORef (gsNearby gs)
-    youIdx <- readIORef (gsNearbyYouIdx gs)
-    let myPos = if youIdx >= 0 && youIdx < length avatars
-                then let a = avatars !! youIdx in Just (naX a, naY a, naZ a)
-                else Nothing
-        matches = [ (av, dist) | av <- avatars
-                  , nameQuery `isInfixOf` map toLower (T.unpack (naName av))
-                  , let dist = case myPos of
-                          Just (mx, my, mz) ->
-                            let dx = naX av - mx; dy = naY av - my; dz = naZ av - mz
-                            in sqrt (dx*dx + dy*dy + dz*dz)
-                          Nothing -> 0
-                  ]
-    case matches of
-      ((av, dist):_) ->
-        guiAddChat gs "[Distance]" (T.unpack (naName av) ++ ": "
-          ++ show (round dist :: Int) ++ "m") 0
-      [] -> guiLogWarn gs $ "[Distance] No nearby avatar matching '" ++ drop 10 text ++ "'"
+    list <- nearbyNames gs
+    forNamed gs text list $ \_ (ident, name) -> forNearbyAvatar gs ident $ \av -> do
+      dist <- distanceFromUs gs av
+      guiAddChat gs "[Distance]" (name ++ ": " ++ show (round dist :: Int) ++ "m") 0
   "/time" -> do
     now <- getCurrentTime
     let timeStr = formatTime defaultTimeLocale "%Y-%m-%d %H:%M:%S UTC" now
-        -- SL time is Pacific Time (UTC-8 or UTC-7 DST)
-        slOffset = -7 * 3600  -- approximate SLT as PDT
-        slTime = addUTCTime (fromIntegral (slOffset :: Int)) now
-        slStr = formatTime defaultTimeLocale "%H:%M SLT" slTime
-    guiAddChat gs "[Time]" (slStr ++ " / " ++ timeStr) 0
+    guiAddChat gs "[Time]" (T.unpack (statusSLT now) ++ " / " ++ timeStr) 0
   "/slurl" -> do
     (cx, cy, cz) <- readIORef (gsCamPosCache gs)
     region <- readIORef (gsRegionNameCache gs)
@@ -3404,16 +3577,10 @@ handleChatInput' gs va myName text = case text of
     _ <- vaCopyToClipboard va ourId
     guiAddChat gs "[UUID]" ("Your UUID: " ++ ourId ++ " (copied)") 0
   _ | take 6 text == "/uuid " -> do
-    let nameQuery = map toLower (drop 6 text)
-    avatars <- readIORef (gsNearby gs)
-    let matches = [ av | av <- avatars
-                  , nameQuery `isInfixOf` map toLower (T.unpack (naName av)) ]
-    case matches of
-      (av:_) -> do
-        let uid = T.unpack (naUUID av)
-        _ <- vaCopyToClipboard va uid
-        guiAddChat gs "[UUID]" (T.unpack (naName av) ++ ": " ++ uid ++ " (copied)") 0
-      [] -> guiLogWarn gs $ "[UUID] No nearby avatar matching '" ++ drop 6 text ++ "'"
+    list <- nearbyNames gs
+    forNamed gs text list $ \_ (ident, name) -> do
+      _ <- vaCopyToClipboard va ident
+      guiAddChat gs "[UUID]" (name ++ ": " ++ ident ++ " (copied)") 0
   "/about" -> do
     modifyIORef' (gsPanelOpen gs) (Map.insert "AboutLand" True)
     guiLogInfo gs "[UI] Opened About Land panel"
@@ -3446,18 +3613,11 @@ handleChatInput' gs va myName text = case text of
         typedName = unwords (init ws)
     case parsePayAmount (T.pack amtStr) of
       Just amt -> do
-        avatars <- readIORef (gsNearby gs)
-        case matchOneName (T.unpack . naName) typedName avatars of
-          NameOne av -> case uuidFromString (T.unpack (naUUID av)) of
-            Just uid -> do
-              openPayDialogWith gs va uid (naName av) True (T.pack (show amt))
-              guiLogInfo gs $ "[Pay] L$" ++ show amt ++ " for " ++ T.unpack (naName av) ++ ": check it and click Pay"
-            Nothing -> guiLogWarn gs "[Pay] Invalid UUID"
-          NameNone -> guiLogWarn gs $ "[Pay] No nearby avatar matching '" ++ typedName ++ "'"
-          NameMany avs -> guiLogWarn gs $ "[Pay] Paid nobody: '" ++ typedName ++ "' fits "
-            ++ show (length avs) ++ " people nearby (" ++ namesForWarning (map (T.unpack . naName) avs)
-            ++ "). Type the full name."
-      _ -> guiLogWarn gs "[Pay] Usage: /pay name amount (L$1 to L$2147483647)"
+        list <- othersNearby gs
+        forOneName gs "/pay" typedName list $ \uid (_, name) -> do
+          openPayDialogWith gs va uid (T.pack name) True (T.pack (show amt))
+          guiLogInfo gs $ "[Pay] L$" ++ show amt ++ " for " ++ name ++ ": check it and click Pay"
+      _ -> refuseChatLine gs "/pay needs a name and an amount: /pay name amount (L$1 to L$2147483647)."
   "/sit" -> do
     maybePick <- readIORef (gsPickedObject gs)
     case maybePick of
@@ -3468,89 +3628,37 @@ handleChatInput' gs va myName text = case text of
       Nothing ->
         guiLogWarn gs "[Sit] No object selected — click an object first"
   _ | take 9 text == "/tpoffer " || take 8 text == "/tphere " -> do
-    let cmdLen = if take 8 text == "/tphere " then 8 else 9
-        nameQuery = map toLower (drop cmdLen text)
-    avatars <- readIORef (gsNearby gs)
-    friends <- readIORef (gsFriends gs)
-    let nearbyMatch = find (\av ->
-          nameQuery `isInfixOf` map toLower (T.unpack (naName av))) avatars
-        friendMatch = find (\(_, fi) ->
-          nameQuery `isInfixOf` map toLower (T.unpack (fiName fi)))
-          (Map.toList friends)
-    case nearbyMatch of
-      Just av -> case uuidFromString (T.unpack (naUUID av)) of
-        Just uid -> do
-          vaOfferTeleport va uid myName
-          guiLogInfo gs $ "[TP] Offered teleport to " ++ T.unpack (naName av)
-        Nothing -> guiLogWarn gs "[TP] Invalid UUID"
-      Nothing -> case friendMatch of
-        Just (uuidStr, fi) -> case uuidFromString uuidStr of
-          Just uid -> do
-            vaOfferTeleport va uid myName
-            guiLogInfo gs $ "[TP] Offered teleport to " ++ T.unpack (fiName fi)
-          Nothing -> guiLogWarn gs "[TP] Invalid UUID"
-        Nothing -> guiLogWarn gs $ "[TP] No avatar matching '" ++ drop cmdLen text ++ "'"
+    list <- othersNearby gs >>= andFriends gs
+    forNamed gs text list $ \uid (_, name) -> do
+      vaOfferTeleport va uid myName
+      guiLogInfo gs $ "[TP] Offered teleport to " ++ name
   _ | take 7 text == "/eject " -> do
-    let nameQuery = map toLower (drop 7 text)
-    avatars <- readIORef (gsNearby gs)
-    let matches = [ av | av <- avatars
-                  , nameQuery `isInfixOf` map toLower (T.unpack (naName av)) ]
-    case matches of
-      (av:_) -> case uuidFromString (T.unpack (naUUID av)) of
-        Just uid -> do
-          vaEjectUser va uid
-          guiLogInfo gs $ "[Estate] Ejected " ++ T.unpack (naName av)
-        Nothing -> guiLogWarn gs "[Estate] Invalid UUID"
-      [] -> guiLogWarn gs $ "[Estate] No nearby avatar matching '" ++ drop 7 text ++ "'"
+    list <- othersNearby gs
+    forNamed gs text list $ \uid (_, name) -> do
+      vaEjectUser va uid
+      guiLogInfo gs $ "[Estate] Ejected " ++ name
   _ | take 8 text == "/estban " -> do
-    let nameQuery = map toLower (drop 8 text)
-    avatars <- readIORef (gsNearby gs)
-    let matches = [ av | av <- avatars
-                  , nameQuery `isInfixOf` map toLower (T.unpack (naName av)) ]
-    case matches of
-      (av:_) -> case uuidFromString (T.unpack (naUUID av)) of
-        Just uid -> do
-          vaEstBan va uid
-          guiLogInfo gs $ "[Estate] Banned " ++ T.unpack (naName av)
-        Nothing -> guiLogWarn gs "[Estate] Invalid UUID"
-      [] -> guiLogWarn gs $ "[Estate] No nearby avatar matching '" ++ drop 8 text ++ "'"
-  _ | take 12 text == "/offerfriend " -> do
-    let nameQuery = map toLower (drop 12 text)
-    avatars <- readIORef (gsNearby gs)
-    let matches = [ av | av <- avatars
-                  , nameQuery `isInfixOf` map toLower (T.unpack (naName av)) ]
-    case matches of
-      (av:_) -> case uuidFromString (T.unpack (naUUID av)) of
-        Just uid -> do
-          vaOfferFriendship va uid myName
-          guiLogInfo gs $ "[Friends] Offered friendship to " ++ T.unpack (naName av)
-        Nothing -> guiLogWarn gs "[Friends] Invalid UUID"
-      [] -> guiLogWarn gs $ "[Friends] No nearby avatar matching '" ++ drop 12 text ++ "'"
+    list <- othersNearby gs
+    forNamed gs text list $ \uid (_, name) -> do
+      vaEstBan va uid
+      guiLogInfo gs $ "[Estate] Banned " ++ name
+  -- [CMD-SPOKEN] The number is the length of the word: one letter too few never matches, and a line no case knows is
+  -- SAID in public chat (the last case).  The gate types every command of the help window (CHAT_COMMANDS_GATE).
+  _ | take 13 text == "/offerfriend " -> do
+    list <- othersNearby gs
+    forNamed gs text list $ \uid (_, name) -> do
+      vaOfferFriendship va uid myName
+      guiLogInfo gs $ "[Friends] Offered friendship to " ++ name
   _ | take 6 text == "/mute " || take 7 text == "/block " || take 8 text == "/ignore " -> do
-    let nameQuery = if take 6 text == "/mute " then map toLower (drop 6 text)
-                    else if take 7 text == "/block " then map toLower (drop 7 text)
-                    else map toLower (drop 8 text)
-    avatars <- readIORef (gsNearby gs)
-    let matches = [ av | av <- avatars
-                  , nameQuery `isInfixOf` map toLower (T.unpack (naName av)) ]
-    case matches of
-      (av:_) -> do
-        let uuidStr = T.unpack (naUUID av)
-        guiMuteAvatar gs uuidStr
-        guiLogInfo gs $ "[Mute] Muted " ++ T.unpack (naName av)
-      [] -> guiLogWarn gs $ "[Mute] No nearby avatar matching '" ++ nameQuery ++ "'"
+    list <- othersNearby gs
+    forNamed gs text list $ \_ (ident, name) -> do
+      guiMuteAvatar gs ident
+      guiLogInfo gs $ "[Mute] Muted " ++ name
   _ | take 8 text == "/unmute " || take 9 text == "/unblock " -> do
-    let nameQuery = if take 8 text == "/unmute " then map toLower (drop 8 text)
-                    else map toLower (drop 9 text)
-    avatars <- readIORef (gsNearby gs)
-    let matches = [ av | av <- avatars
-                  , nameQuery `isInfixOf` map toLower (T.unpack (naName av)) ]
-    case matches of
-      (av:_) -> do
-        let uuidStr = T.unpack (naUUID av)
-        guiUnmuteAvatar gs uuidStr
-        guiLogInfo gs $ "[Mute] Unmuted " ++ T.unpack (naName av)
-      [] -> guiLogWarn gs $ "[Mute] No nearby avatar matching '" ++ nameQuery ++ "'"
+    list <- othersNearby gs
+    forNamed gs text list $ \_ (ident, name) -> do
+      guiUnmuteAvatar gs ident
+      guiLogInfo gs $ "[Mute] Unmuted " ++ name
   "/myprofile" -> do
     ourId <- readIORef (gsOurAgentId gs)
     case uuidFromString ourId of
@@ -3559,27 +3667,10 @@ handleChatInput' gs va myName text = case text of
         guiLogInfo gs "[Profile] Opening your profile"
       Nothing -> guiLogWarn gs "[Profile] Agent ID not set"
   _ | take 9 text == "/profile " -> do
-    let nameQuery = map toLower (drop 9 text)
-    avatars <- readIORef (gsNearby gs)
-    friends <- readIORef (gsFriends gs)
-    let nearbyMatch = find (\av ->
-          nameQuery `isInfixOf` map toLower (T.unpack (naName av))) avatars
-        friendMatch = find (\(_, fi) ->
-          nameQuery `isInfixOf` map toLower (T.unpack (fiName fi)))
-          (Map.toList friends)
-    case nearbyMatch of
-      Just av -> case uuidFromString (T.unpack (naUUID av)) of
-        Just uid -> do
-          vaRequestProfile va uid
-          guiLogInfo gs $ "[Profile] Requesting: " ++ T.unpack (naName av)
-        Nothing -> guiLogWarn gs "[Profile] Invalid UUID"
-      Nothing -> case friendMatch of
-        Just (uuidStr, fi) -> case uuidFromString uuidStr of
-          Just uid -> do
-            vaRequestProfile va uid
-            guiLogInfo gs $ "[Profile] Requesting: " ++ T.unpack (fiName fi)
-          Nothing -> guiLogWarn gs "[Profile] Invalid UUID"
-        Nothing -> guiLogWarn gs $ "[Profile] No avatar matching '" ++ drop 9 text ++ "'"
+    list <- nearbyNames gs >>= andFriends gs
+    forNamed gs text list $ \uid (_, name) -> do
+      vaRequestProfile va uid
+      guiLogInfo gs $ "[Profile] Requesting: " ++ name
   "/find" -> do
     modifyIORef' (gsPanelOpen gs) $ Map.insert "QuickSearch" True
     guiLogInfo gs "[Search] Quick Find opened"
@@ -3644,8 +3735,8 @@ handleChatInput' gs va myName text = case text of
     modifyIORef' (gsPanelOpen gs) $ Map.insert "GroupSearch" True
     guiLogInfo gs "[Groups] Group search panel opened"
   "/busy" -> do
-    modifyIORef' (gsBusyMode gs) not
-    isBusy <- readIORef (gsBusyMode gs)
+    isBusy <- not <$> readIORef (gsBusyMode gs)
+    guiSetBusyMode gs isBusy
     let status = if isBusy then "ON — auto-responding to IMs" else "OFF"
     guiAddChat gs "[System]" ("Busy mode: " ++ status) 0
   "/groups" -> do
@@ -3701,43 +3792,25 @@ handleChatInput' gs va myName text = case text of
           in guiAddChat gs "" ("  " ++ T.unpack (gtiTitle ti) ++ mark) 0
           ) ts) (Map.toList titles)
   _ | take 8 text == "/invite " -> do
-    -- /invite groupname avatarname
+    -- /invite name group: the full name of the person, or one word of it, then the group.
+    people <- othersNearby gs
+    groups <- groupNames gs
     let rest = drop 8 text
-        -- Split on last space: "group name avatar" → search both
-        -- For simplicity: first word = avatar name fragment, rest = group name fragment
-        -- Or: "groupname avatarname" where we match both
-    -- Actually let's use: /invite avatar group (shorter name first)
-    case words rest of
-      (avQuery:gQuery) | not (null gQuery) -> do
-        let avName = map toLower avQuery
-            gName = map toLower (unwords gQuery)
-        avatars <- readIORef (gsNearby gs)
-        groups <- readIORef (gsGroups gs)
-        let avMatch = find (\av -> avName `isInfixOf` map toLower (T.unpack (naName av))) avatars
-            gMatch = find (\gi -> gName `isInfixOf` map toLower (giName gi)) groups
-        case (avMatch, gMatch) of
-          (Just av, Just gi) -> case (uuidFromString (T.unpack (naUUID av)), uuidFromString (giGroupId gi)) of
-            (Just avUid, Just gUid) -> do
-              let zeroUuid = LLUUID (BS.replicate 16 0)  -- Everyone role
-              vaInviteToGroup va gUid avUid zeroUuid
-              guiLogInfo gs $ "[Groups] Invited " ++ T.unpack (naName av) ++ " to " ++ giName gi
-            _ -> guiLogWarn gs "[Groups] Invalid UUID"
-          (Nothing, _) -> guiLogWarn gs $ "[Groups] No nearby avatar matching '" ++ avQuery ++ "'"
-          (_, Nothing) -> guiLogWarn gs $ "[Groups] No group matching '" ++ unwords gQuery ++ "'"
-      _ -> guiLogWarn gs "[Groups] Usage: /invite avatarname groupname"
+        (person, group) = fromMaybe (let (first, more) = firstWords 1 rest in (unwords first, more)) (fullNameFirst people rest)
+    forOneName gs "/invite" person people $ \avUid (_, name) ->
+      if null group then refuseChatLine gs ("/invite needs the name of a group after " ++ name ++ ".")
+      else forOneName gs "/invite" group groups $ \gUid (_, groupName) -> do
+        vaInviteToGroup va gUid avUid (LLUUID (BS.replicate 16 0))   -- the role "Everyone"
+        guiLogInfo gs $ "[Groups] Invited " ++ name ++ " to " ++ groupName
   "/home" -> do
     teleportHomeAction va
     guiLogInfo gs "[Teleport] Teleporting home..."
-  "/groundsit" -> rlvGuardSit gs $ do
-    vaSendAgentSit va
-    guiLogInfo gs "[Movement] Sitting on ground"
-  "/gsit" -> rlvGuardSit gs $ do
-    vaSendAgentSit va
-    guiLogInfo gs "[Movement] Sitting on ground"
+  "/groundsit" -> groundSitCommand gs va "/groundsit"
+  "/gsit" -> groundSitCommand gs va "/gsit"
   "/away" -> do
     modifyIORef' (gsAwayMode gs) not
     isAway <- readIORef (gsAwayMode gs)
-    let status = if isAway then "ON — you appear away" else "OFF"
+    let status = if isAway then "ON (a note for yourself: other people do not see it yet)" else "OFF"
     guiAddChat gs "[System]" ("Away mode: " ++ status) 0
   _ | take 9 text == "/autoafk " -> do
     let val = drop 9 text
@@ -3760,11 +3833,11 @@ handleChatInput' gs va myName text = case text of
       Just (partnerKey, name) -> do
         let targetUUID = LLUUID partnerKey
         vaSendIM va targetUUID targetUUID myName msg 0
-        guiAddIMMessage gs partnerKey (T.pack myName) (T.pack msg) True
+        guiAddIMMessage gs partnerKey name (T.pack msg) True   -- the partner's name: it names the tab and the log file
         guiOpenIMSession gs partnerKey name
         modifyIORef' (gsPanelOpen gs) $ Map.insert "IM" True
         guiLogInfo gs $ "[IM] Reply to " ++ T.unpack name ++ ": " ++ msg
-      Nothing -> guiLogWarn gs "[IM] No recent IM to reply to"
+      Nothing -> refuseChatLine gs nobodyWrote
   "/re" -> do
     lastIM <- readIORef (gsLastIMFrom gs)
     case lastIM of
@@ -3772,15 +3845,16 @@ handleChatInput' gs va myName text = case text of
         guiOpenIMSession gs partnerKey name
         modifyIORef' (gsPanelOpen gs) $ Map.insert "IM" True
         guiLogInfo gs $ "[IM] Opened reply to " ++ T.unpack name
-      Nothing -> guiLogWarn gs "[IM] No recent IM to reply to"
+      Nothing -> refuseChatLine gs nobodyWrote
   "/savechat" -> do
     msgs <- readIORef (gsChatMessages gs)
     now <- getCurrentTime
     let filename = "chatlog_" ++ formatTime defaultTimeLocale "%Y%m%d_%H%M%S" now ++ ".txt"
-    saveLines filename SFW.EncLocale SFW.NoMkDir $ \putL ->   -- [SMALLFILE-WRITER]
+    saved <- SFW.swSaveLinesTold filename SFW.EncUtf8 SFW.NoMkDir $ \putL ->   -- [SMALLFILE-WRITER] [EXPORT-TRUE]
       mapM_ (\cm -> putL $ "[" ++ T.unpack (cmTime cm) ++ "] "
                                 ++ T.unpack (cmFrom cm) ++ ": " ++ T.unpack (cmMessage cm)) (toList msgs)
-    guiLogInfo gs $ "[Chat] Saved " ++ show (Seq.length msgs) ++ " messages to " ++ filename
+    guiTellSaved gs "Chat not saved"
+      (Just (\_ -> "[Chat] Saved " ++ show (Seq.length msgs) ++ " messages to " ++ filename)) [(filename, saved)]
   "/siminfo" -> do
     sfps <- readIORef (gsSimFPS gs)
     pfps <- readIORef (gsPhysFPS gs)
@@ -3795,38 +3869,22 @@ handleChatInput' gs va myName text = case text of
     guiAddChat gs "" ("  Active Scripts: " ++ show ascr
                     ++ " | Active Objects: " ++ show aobj) 0
   _ | take 7 text == "/leave " -> do
-    let typedName = drop 7 text
-    groups <- readIORef (gsGroups gs)
-    case matchOneName giName typedName groups of
-      NameOne gi -> case uuidFromString (giGroupId gi) of
-        Just uid -> do
-          vaLeaveGroup va uid
-          modifyIORef' (gsGroups gs) (filter (\g -> giGroupId g /= giGroupId gi))
-          guiLogInfo gs $ "[Groups] Left: " ++ giName gi
-        Nothing -> guiLogWarn gs "[Groups] Invalid group UUID"
-      NameNone -> guiLogWarn gs $ "[Groups] No group matching '" ++ typedName ++ "'"
-      NameMany gis -> guiLogWarn gs $ "[Groups] Left no group: '" ++ typedName ++ "' fits "
-        ++ show (length gis) ++ " groups (" ++ namesForWarning (map giName gis)
-        ++ "). Type the full group name."
+    list <- groupNames gs
+    forNamed gs text list $ \uid (ident, name) -> do
+      vaLeaveGroup va uid
+      modifyIORef' (gsGroups gs) (filter ((/= ident) . giGroupId))
+      guiLogInfo gs $ "[Groups] Left: " ++ name
   -- /groupim takes the same exact-or-unique name as /leave (Envy's r4 READ note, post-alpha 11-11):
   -- it used to open the FIRST group containing the text, so "/groupim gate" picked whichever
   -- "Gate ..." group was listed first.
   _ | take 9 text == "/groupim " -> do
-    let typedName = drop 9 text
-    groups <- readIORef (gsGroups gs)
-    case matchOneName giName typedName groups of
-      NameOne gi -> case uuidFromString (giGroupId gi) of
-        Just gid -> do
-          let groupKey = uuidBytes gid
-          guiOpenGroupIMSession gs groupKey (T.pack (giName gi))
-          vaSendIM va gid gid myName "" 15  -- A4: IM_SESSION_GROUP_START (was 18 = SESSION_LEAVE)
-          modifyIORef' (gsPanelOpen gs) $ Map.insert "IM" True
-          guiLogInfo gs $ "[GroupIM] Opened chat: " ++ giName gi
-        Nothing -> guiLogWarn gs "[GroupIM] Invalid group UUID"
-      NameNone -> guiLogWarn gs $ "[GroupIM] No group matching '" ++ typedName ++ "'"
-      NameMany gis -> guiLogWarn gs $ "[GroupIM] Opened no chat: '" ++ typedName ++ "' fits "
-        ++ show (length gis) ++ " groups (" ++ namesForWarning (map giName gis)
-        ++ "). Type the full group name."
+    list <- groupNames gs
+    forNamed gs text list $ \gid (_, name) -> do
+      let groupKey = uuidBytes gid
+      guiOpenGroupIMSession gs groupKey (T.pack name)
+      groupChatLine gs va myName groupKey []  -- A4: IM_SESSION_GROUP_START (was 18 = SESSION_LEAVE)
+      modifyIORef' (gsPanelOpen gs) $ Map.insert "IM" True
+      guiLogInfo gs $ "[GroupIM] Opened chat: " ++ name
   "/online" -> do
     friends <- readIORef (gsFriends gs)
     let onlineFriends = [(k, fi) | (k, fi) <- Map.toList friends, fiOnline fi]
@@ -3838,42 +3896,21 @@ handleChatInput' gs va myName text = case text of
           guiAddChat gs "" ("  " ++ T.unpack (fiName fi)) 0
           ) onlineFriends
   _ | take 4 text == "/im " -> do
+    -- /im name opens the chat with that person.  /im name text sends the text too, and only after the full name.
+    list <- othersNearby gs >>= andFriends gs
     let rest = drop 4 text
-        -- Find first space after the name to split name/message
-        (nameQuery, rawMsg) = case break (== ' ') rest of
-          (n, ' ':m) -> (n, m)
-          (n, _)     -> (n, "")
-    avatars <- readIORef (gsNearby gs)
-    friends <- readIORef (gsFriends gs)
-    -- Search nearby first, then friends
-    let nearbyMatch = find (\av ->
-          map toLower nameQuery `isInfixOf` map toLower (T.unpack (naName av))) avatars
-        friendMatch = find (\(_, fi) ->
-          map toLower nameQuery `isInfixOf` map toLower (T.unpack (fiName fi)))
-          (Map.toList friends)
-    case nearbyMatch of
-      Just av -> case uuidFromString (T.unpack (naUUID av)) of
-        Just uid -> do
+        chatWith message uid (_, name) = do
           let targetKey = uuidBytes uid
-          guiOpenIMSession gs targetKey (naName av)
-          unless (null rawMsg) $ do
-            vaSendIM va uid uid myName rawMsg 0
-            guiAddIMMessage gs targetKey (T.pack myName) (T.pack rawMsg) True
+          guiOpenIMSession gs targetKey (T.pack name)
+          unless (null message) $ do
+            vaSendIM va uid uid myName message 0
+            guiAddIMMessage gs targetKey (T.pack name) (T.pack message) True
           modifyIORef' (gsPanelOpen gs) $ Map.insert "IM" True
-          guiLogInfo gs $ "[IM] Opened chat with " ++ T.unpack (naName av)
-        Nothing -> guiLogWarn gs "[IM] Invalid UUID"
-      Nothing -> case friendMatch of
-        Just (uuidStr, fi) -> case uuidFromString uuidStr of
-          Just uid -> do
-            let targetKey = uuidBytes uid
-            guiOpenIMSession gs targetKey (fiName fi)
-            unless (null rawMsg) $ do
-              vaSendIM va uid uid myName rawMsg 0
-              guiAddIMMessage gs targetKey (T.pack myName) (T.pack rawMsg) True
-            modifyIORef' (gsPanelOpen gs) $ Map.insert "IM" True
-            guiLogInfo gs $ "[IM] Opened chat with " ++ T.unpack (fiName fi)
-          Nothing -> guiLogWarn gs "[IM] Invalid UUID"
-        Nothing -> guiLogWarn gs $ "[IM] No avatar found matching '" ++ nameQuery ++ "'"
+          guiLogInfo gs $ "[IM] Opened chat with " ++ name
+    case (fullNameFirst list rest, oneName rest list) of
+      (Just (name, message), _) -> forOneName gs "/im" name list (chatWith message)
+      (Nothing, NameNone)       -> refuseShortName gs "/im" rest list " With a name alone, /im opens the chat."
+      _                         -> forOneName gs "/im" rest list (chatWith "")
   "/tphistory" -> do
     history <- readIORef (gsTeleportHistory gs)
     if Seq.null history
@@ -3964,10 +4001,11 @@ handleChatInput' gs va myName text = case text of
   "/clearim" -> do
     writeIORef (gsIMSessions gs) Map.empty
     writeIORef (gsActiveIMTab gs) Nothing
+    writeIORef (gsIMClearAsk gs) Nothing
     guiLogInfo gs "[IM] All conversations cleared"
   "/closeall" -> do
     panels <- readIORef (gsPanelOpen gs)
-    let closed = Map.map (const False) panels
+    let closed = closeWindowsKeepBars panels
     writeIORef (gsPanelOpen gs) closed
     guiLogInfo gs "[UI] All panels closed"
   "/openall" -> do
@@ -4008,21 +4046,14 @@ handleChatInput' gs va myName text = case text of
     busy <- readIORef (gsBusyMode gs)
     away <- readIORef (gsAwayMode gs)
     chatLog <- readIORef (gsChatLogEnabled gs)
-    autoDecObj <- readIORef (gsAutoDeclineObjects gs)
     autoDecGrp <- readIORef (gsAutoDeclineGroupInvites gs)
     drawDist <- readIORef (gsDrawDistance gs)
     guiAddChat gs "[Status]" ("Busy: " ++ show busy
       ++ " | Away: " ++ show away
       ++ " | Chat Log: " ++ show chatLog
-      ++ " | Auto-decline objects: " ++ show autoDecObj
       ++ " | Auto-decline groups: " ++ show autoDecGrp
       ++ " | Draw distance: " ++ show (round drawDist :: Int) ++ "m") 0
-  "/sethome" -> do
-    vaSetHome va
-    (cx, cy, cz) <- readIORef (gsCamPosCache gs)
-    region <- readIORef (gsRegionNameCache gs)
-    guiLogInfo gs $ "[Home] Set home to " ++ T.unpack region
-      ++ " (" ++ show (round cx :: Int) ++ ", " ++ show (round cy :: Int) ++ ", " ++ show (round cz :: Int) ++ ")"
+  "/sethome" -> vaSetHome va  -- [SET-HOME] the same as the button
   "/scan" -> do
     avatars <- readIORef (gsNearby gs)
     youIdx <- readIORef (gsNearbyYouIdx gs)
@@ -4053,42 +4084,11 @@ handleChatInput' gs va myName text = case text of
       guiAddChat gs "" ("  Mid (50-100m): " ++ show (length mid)) 0
     unless (null far) $
       guiAddChat gs "" ("  Far (100m+): " ++ show (length far)) 0
-  _ | take 10 text == "/mapright " -> do
-    -- Toggle map permission for a friend
-    let nameQuery = map toLower (drop 10 text)
-    friends <- readIORef (gsFriends gs)
-    let matches = [ (k, fi) | (k, fi) <- Map.toList friends
-                  , nameQuery `isInfixOf` map toLower (T.unpack (fiName fi)) ]
-    case matches of
-      ((uuidStr, fi):_) -> case uuidFromString uuidStr of
-        Just uid -> do
-          let curRights = fiRightsGiven fi
-              newRights = if curRights .&. 1 /= 0 then curRights .&. complement 1
-                          else curRights .|. 1
-              action = if newRights .&. 1 /= 0 then "Granted" else "Revoked"
-          vaGrantFriendRights va uid newRights
-          guiSetFriendRightsGiven gs uuidStr newRights
-          guiLogInfo gs $ "[Friends] " ++ action ++ " map rights for " ++ T.unpack (fiName fi)
-        Nothing -> guiLogWarn gs "[Friends] Invalid UUID"
-      [] -> guiLogWarn gs $ "[Friends] No friend matching '" ++ drop 10 text ++ "'"
-  _ | take 11 text == "/editright " -> do
-    -- Toggle object-edit permission for a friend
-    let nameQuery = map toLower (drop 11 text)
-    friends <- readIORef (gsFriends gs)
-    let matches = [ (k, fi) | (k, fi) <- Map.toList friends
-                  , nameQuery `isInfixOf` map toLower (T.unpack (fiName fi)) ]
-    case matches of
-      ((uuidStr, fi):_) -> case uuidFromString uuidStr of
-        Just uid -> do
-          let curRights = fiRightsGiven fi
-              newRights = if curRights .&. 2 /= 0 then curRights .&. complement 2
-                          else curRights .|. 2
-              action = if newRights .&. 2 /= 0 then "Granted" else "Revoked"
-          vaGrantFriendRights va uid newRights
-          guiSetFriendRightsGiven gs uuidStr newRights
-          guiLogInfo gs $ "[Friends] " ++ action ++ " edit rights for " ++ T.unpack (fiName fi)
-        Nothing -> guiLogWarn gs "[Friends] Invalid UUID"
-      [] -> guiLogWarn gs $ "[Friends] No friend matching '" ++ drop 11 text ++ "'"
+  -- They switched the right to see us online and the right to see us on the map: "/editright" let a friend see where we are.
+  _ | take 10 text == "/mapright " -> switchFriendRight gs va text friendRightCanSeeMap
+    ("can now see you on the map.", "can no longer see you on the map.")
+  _ | take 11 text == "/editright " -> switchFriendRight gs va text friendRightCanModifyObjects
+    ("can now change, delete or take ANY of your objects in the world.", "can no longer change your objects.")
   "/chatlog" -> do
     modifyIORef' (gsChatLogEnabled gs) not
     enabled <- readIORef (gsChatLogEnabled gs)
@@ -4098,21 +4098,21 @@ handleChatInput' gs va myName text = case text of
     sessions <- readIORef (gsIMSessions gs)
     now <- getCurrentTime
     let dateStr = formatTime defaultTimeLocale "%Y%m%d_%H%M%S" now
-    mapM_ (\(_, sess) -> do
-      let name = T.unpack (isPartnerName sess)
-          safeName = map (\c -> if c `elem` ("/\\:*?\"<>|" :: String) then '_' else c) name
-          filename = "im_" ++ safeName ++ "_" ++ dateStr ++ ".txt"
-          msgs = toList (isMessages sess)
-      unless (null msgs) $
-        saveLines filename SFW.EncLocale SFW.NoMkDir $ \putL -> do   -- [SMALLFILE-WRITER]
-          putL $ "IM conversation with " ++ name
-          putL $ "Saved: " ++ formatTime defaultTimeLocale "%Y-%m-%d %H:%M:%S" now
-          putL "---"
-          mapM_ (\im -> putL $ "[" ++ T.unpack (imTime im) ++ "] "
-                                    ++ T.unpack (imFrom im) ++ ": "
-                                    ++ T.unpack (imText im)) msgs
-      ) (Map.toList sessions)
-    guiLogInfo gs $ "[IM] Saved " ++ show (Map.size sessions) ++ " conversations"
+        toSave = [ s | s <- Map.elems sessions, not (null (isMessages s)) ]
+        names = SFW.swDistinctNames [ SFW.swFileName (T.unpack (isPartnerName s)) | s <- toSave ]
+    saves <- forM (zip names toSave) $ \(safeName, sess) -> do
+      let filename = "im_" ++ safeName ++ "_" ++ dateStr ++ ".txt"
+      saved <- SFW.swSaveLinesTold filename SFW.EncUtf8 SFW.NoMkDir $ \putL -> do   -- [SMALLFILE-WRITER] [EXPORT-TRUE]
+        putL $ "IM conversation with " ++ T.unpack (isPartnerName sess)
+        putL $ "Saved: " ++ formatTime defaultTimeLocale "%Y-%m-%d %H:%M:%S SLT" (sltLocalTime now)
+        putL "---"
+        mapM_ (\im -> putL $ "[" ++ T.unpack (imTime im) ++ "] "
+                                  ++ T.unpack (imFrom im) ++ ": "
+                                  ++ T.unpack (imText im)) (toList (isMessages sess))
+      pure (filename, saved)
+    if null saves
+      then guiLogInfo gs "[IM] No conversation has messages to save"
+      else guiTellSaved gs "Conversation not saved" (Just (\n -> "[IM] Saved " ++ show n ++ " conversations")) saves
   "/exportnearby" -> do
     avatars <- readIORef (gsNearby gs)
     youIdx <- readIORef (gsNearbyYouIdx gs)
@@ -4122,7 +4122,7 @@ handleChatInput' gs va myName text = case text of
         myPos = if youIdx >= 0 && youIdx < length avatars
                 then let a = avatars !! youIdx in Just (naX a, naY a, naZ a)
                 else Nothing
-    saveLines filename SFW.EncLocale SFW.NoMkDir $ \putL -> do   -- [SMALLFILE-WRITER]
+    saved <- SFW.swSaveLinesTold filename SFW.EncUtf8 SFW.NoMkDir $ \putL -> do   -- [SMALLFILE-WRITER] [EXPORT-TRUE]
       putL $ "Nearby avatars export - " ++ formatTime defaultTimeLocale "%Y-%m-%d %H:%M:%S" now
       putL $ "Total: " ++ show (length avatars)
       putL "---"
@@ -4136,7 +4136,8 @@ handleChatInput' gs va myName text = case text of
         putL $ T.unpack (naName av) ++ " - " ++ T.unpack (naUUID av)
                    ++ " - " ++ show (round dist :: Int) ++ "m" ++ tag
         ) (zip [0..] avatars)
-    guiLogInfo gs $ "[Export] Saved " ++ show (length avatars) ++ " avatars to " ++ filename
+    guiTellSaved gs "List not saved"
+      (Just (\_ -> "[Export] Saved " ++ show (length avatars) ++ " avatars to " ++ filename)) [(filename, saved)]
   _ | take 9 text == "/savecam " -> do
     -- Save camera position as a named preset
     let presetName = T.pack (drop 9 text)
@@ -4180,45 +4181,24 @@ handleChatInput' gs va myName text = case text of
         uptimeStr = show hrs ++ "h " ++ show mins ++ "m " ++ show secs ++ "s"
     guiAddChat gs "[System]" ("Session uptime: " ++ uptimeStr) 0
   _ | take 6 text == "/note " -> do
-    -- Set a note on any avatar (friend or nearby): /note name Some note text here
+    -- /note name text, for anybody nearby and any friend; without a text the note goes away.  The full name only: where the
+    -- name ends and the note begins shows in nothing else.
+    list <- nearbyNames gs >>= andFriends gs
     let rest = drop 6 text
-    friends <- readIORef (gsFriends gs)
-    avatars <- readIORef (gsNearby gs)
-    -- Build a list of (uuid, displayName) from friends + nearby
-    let candidates = [(k, T.unpack (fiName fi)) | (k, fi) <- Map.toList friends, not (T.null (fiName fi))]
-                  ++ [(T.unpack (naUUID av), T.unpack (naName av)) | av <- avatars, not (T.null (naName av))]
-        tryMatch [] = Nothing
-        tryMatch ((k, name):cs) =
-          let fname = map toLower name
-              rLower = map toLower rest
-          in if fname `isInfixOf` rLower
-             then let nameLen = length fname
-                      noteText = drop 1 (drop nameLen rest)
-                  in Just (k, name, noteText)
-             else tryMatch cs
-    case tryMatch candidates of
-      Just (k, name, noteText) -> do
-        guiSetFriendNote gs k (T.pack noteText)
+    case fullNameFirst list rest of
+      Nothing -> refuseShortName gs "/note" rest list ""
+      Just (typedName, noteText) -> forOneName gs "/note" typedName list $ \_ (ident, name) -> do
+        guiSetFriendNote gs ident (T.pack noteText)
         if null noteText
           then guiLogInfo gs $ "[Notes] Cleared note for " ++ name
           else guiLogInfo gs $ "[Notes] Set note for " ++ name ++ ": " ++ noteText
-      Nothing -> guiLogWarn gs "[Notes] Usage: /note name note text"
-  _ | take 9 text == "/viewnote " -> do
-    -- View an avatar's note: /viewnote name
-    let nameQuery = map toLower (drop 9 text)
-    friends <- readIORef (gsFriends gs)
-    avatars <- readIORef (gsNearby gs)
-    let candidates = [(k, T.unpack (fiName fi)) | (k, fi) <- Map.toList friends, not (T.null (fiName fi))]
-                  ++ [(T.unpack (naUUID av), T.unpack (naName av)) | av <- avatars, not (T.null (naName av))]
-        matches = [(k, name) | (k, name) <- candidates
-                  , nameQuery `isInfixOf` map toLower name]
-    case matches of
-      ((k, name):_) -> do
-        note <- guiGetFriendNote gs k
-        if T.null note
-          then guiAddChat gs "[Notes]" ("No note set for " ++ name) 0
-          else guiAddChat gs "[Notes]" (name ++ ": " ++ T.unpack note) 0
-      [] -> guiLogWarn gs $ "[Notes] No avatar matching '" ++ drop 9 text ++ "'"
+  _ | take 10 text == "/viewnote " -> do   -- [CMD-SPOKEN]
+    list <- nearbyNames gs >>= andFriends gs
+    forNamed gs text list $ \_ (ident, name) -> do
+      note <- guiGetFriendNote gs ident
+      if T.null note
+        then guiAddChat gs "[Notes]" ("No note set for " ++ name) 0
+        else guiAddChat gs "[Notes]" (name ++ ": " ++ T.unpack note) 0
   "/notes" -> do
     -- List all notes
     notes <- readIORef (gsFriendNotes gs)
@@ -4281,40 +4261,15 @@ handleChatInput' gs va myName text = case text of
     vol <- readIORef (gsMusicVolume gs)
     guiAddChat gs "[Music]" ("Volume: " ++ show (round (vol * 100) :: Int) ++ "%") 0
   _ | take 7 text == "/watch " -> do
-    -- Add avatar to watchlist: /watch name
-    let nameQuery = map toLower (drop 7 text)
-    avatars <- readIORef (gsNearby gs)
-    friends <- readIORef (gsFriends gs)
-    let nearbyMatch = [(T.unpack (naUUID av), T.unpack (naName av)) | av <- avatars
-                      , nameQuery `isInfixOf` map toLower (T.unpack (naName av))]
-        friendMatch = [(k, T.unpack (fiName fi)) | (k, fi) <- Map.toList friends
-                      , nameQuery `isInfixOf` map toLower (T.unpack (fiName fi))]
-        matches = nearbyMatch ++ friendMatch
-    case matches of
-      ((uuid, name):_) -> do
-        guiAddWatch gs uuid
-        guiAddChat gs "[Watch]" ("Added " ++ name ++ " to watchlist") 0
-      [] -> guiLogWarn gs $ "[Watch] No avatar matching '" ++ drop 7 text ++ "'"
+    list <- othersNearby gs >>= andFriends gs
+    forNamed gs text list $ \_ (ident, name) -> do
+      guiAddWatch gs ident
+      guiAddChat gs "[Watch]" ("Added " ++ name ++ " to watchlist") 0
   _ | take 9 text == "/unwatch " -> do
-    let nameQuery = map toLower (drop 9 text)
-    avatars <- readIORef (gsNearby gs)
-    friends <- readIORef (gsFriends gs)
-    nameCache <- readIORef (gsNameCache gs)
-    watchlist <- readIORef (gsWatchlist gs)
-    -- Match by name in nearby, friends, or name cache
-    let nearbyMatch = [(T.unpack (naUUID av), T.unpack (naName av)) | av <- avatars
-                      , nameQuery `isInfixOf` map toLower (T.unpack (naName av))]
-        friendMatch = [(k, T.unpack (fiName fi)) | (k, fi) <- Map.toList friends
-                      , nameQuery `isInfixOf` map toLower (T.unpack (fiName fi))]
-        cacheMatch = [(k, n) | (k, n) <- Map.toList nameCache
-                     , Set.member k watchlist
-                     , nameQuery `isInfixOf` map toLower n]
-        matches = nearbyMatch ++ friendMatch ++ cacheMatch
-    case matches of
-      ((uuid, name):_) -> do
-        guiRemoveWatch gs uuid
-        guiAddChat gs "[Watch]" ("Removed " ++ name ++ " from watchlist") 0
-      [] -> guiLogWarn gs $ "[Watch] No avatar matching '" ++ drop 9 text ++ "'"
+    list <- watchedNames gs
+    forNamed gs text list $ \_ (ident, name) -> do
+      guiRemoveWatch gs ident
+      guiAddChat gs "[Watch]" ("Removed " ++ name ++ " from watchlist") 0
   "/watchlist" -> do
     watchlist <- readIORef (gsWatchlist gs)
     nameCache <- readIORef (gsNameCache gs)
@@ -4331,51 +4286,19 @@ handleChatInput' gs va myName text = case text of
                   _ -> uuid
           guiAddChat gs "" ("  " ++ name) 0
           ) (Set.toList watchlist)
-  _ | take 8 text == "/ignore " -> do
-    -- Alias for /mute
-    let nameQuery = map toLower (drop 8 text)
-    avatars <- readIORef (gsNearby gs)
-    let matches = [ av | av <- avatars
-                  , nameQuery `isInfixOf` map toLower (T.unpack (naName av)) ]
-    case matches of
-      (av:_) -> do
-        let uuidStr = T.unpack (naUUID av)
-        guiMuteAvatar gs uuidStr
-        guiLogInfo gs $ "[Mute] Muted " ++ T.unpack (naName av)
-      [] -> guiLogWarn gs $ "[Mute] No nearby avatar matching '" ++ drop 8 text ++ "'"
-  _ | take 8 text == "/freeze " -> do
-    -- Freeze an avatar (estate manager power)
-    let nameQuery = map toLower (drop 8 text)
-    avatars <- readIORef (gsNearby gs)
-    let matches = [ av | av <- avatars
-                  , nameQuery `isInfixOf` map toLower (T.unpack (naName av)) ]
-    case matches of
-      (av:_) -> case uuidFromString (T.unpack (naUUID av)) of
-        Just uid -> do
-          vaFreezeUser va uid True
-          guiLogInfo gs $ "[Estate] Froze " ++ T.unpack (naName av)
-        Nothing -> guiLogWarn gs "[Estate] Invalid avatar UUID"
-      [] -> guiLogWarn gs $ "[Estate] No nearby avatar matching '" ++ drop 8 text ++ "'"
-  _ | take 10 text == "/unfreeze " -> do
-    -- Unfreeze an avatar
-    let nameQuery = map toLower (drop 10 text)
-    avatars <- readIORef (gsNearby gs)
-    let matches = [ av | av <- avatars
-                  , nameQuery `isInfixOf` map toLower (T.unpack (naName av)) ]
-    case matches of
-      (av:_) -> case uuidFromString (T.unpack (naUUID av)) of
-        Just uid -> do
-          vaFreezeUser va uid False
-          guiLogInfo gs $ "[Estate] Unfroze " ++ T.unpack (naName av)
-        Nothing -> guiLogWarn gs "[Estate] Invalid avatar UUID"
-      [] -> guiLogWarn gs $ "[Estate] No nearby avatar matching '" ++ drop 10 text ++ "'"
+  _ | take 8 text == "/freeze " || take 10 text == "/unfreeze " -> do
+    let freeze = take 8 text == "/freeze "
+    list <- othersNearby gs
+    forNamed gs text list $ \uid (_, name) -> do
+      vaFreezeUser va uid freeze
+      guiLogInfo gs $ "[Estate] " ++ (if freeze then "Froze " else "Unfroze ") ++ name
   "/return" -> do
     -- Return picked object to owner
     maybePick <- readIORef (gsPickedObject gs)
     case maybePick of
-      Just po -> do
-        vaReturnObject va (poLocalID po)
-        guiLogInfo gs $ "[Return] Returned object #" ++ show (poLocalID po)
+      Just po -> withObjectNow gs va (poFullID po, poLocalID po) (poName po) $ \lid -> do
+        vaReturnObject va lid
+        guiLogInfo gs $ "[Return] Returned object #" ++ show lid
                      ++ " (" ++ T.unpack (poName po) ++ ")"
       Nothing -> guiLogWarn gs "[Return] No object selected. Right-click an object first."
   _ | take 8 text == "/return " -> do
@@ -4385,9 +4308,10 @@ handleChatInput' gs va myName text = case text of
     -- Search picked object first
     maybePick <- readIORef (gsPickedObject gs)
     case maybePick of
-      Just po | nameQuery `isInfixOf` map toLower (T.unpack (poName po)) -> do
-        vaReturnObject va (poLocalID po)
-        guiLogInfo gs $ "[Return] Returned '" ++ T.unpack (poName po) ++ "'"
+      Just po | nameQuery `isInfixOf` map toLower (T.unpack (poName po)) ->
+        withObjectNow gs va (poFullID po, poLocalID po) (poName po) $ \lid -> do
+          vaReturnObject va lid
+          guiLogInfo gs $ "[Return] Returned '" ++ T.unpack (poName po) ++ "'"
       _ -> guiLogWarn gs $ "[Return] No matching object found. Select an object first with right-click."
   "/inspect" -> do
     maybePick <- readIORef (gsPickedObject gs)
@@ -4411,31 +4335,15 @@ handleChatInput' gs va myName text = case text of
       Nothing -> guiLogWarn gs "[Inspector] No object selected. Click an object first."
   _ | take 8 text == "/avatar " -> do
     -- Quick info about a nearby avatar
-    let nameQuery = map toLower (drop 8 text)
-    avatars <- readIORef (gsNearby gs)
-    youIdx <- readIORef (gsNearbyYouIdx gs)
-    friends <- readIORef (gsFriends gs)
-    let matches = [(i, av) | (i, av) <- zip [0..] avatars
-                  , nameQuery `isInfixOf` map toLower (T.unpack (naName av))]
-    case matches of
-      ((i, av):_) -> do
-        let uuidStr = T.unpack (naUUID av)
-            isFriend = Map.member uuidStr friends
-            friendStr = if isFriend then " (Friend)" else ""
-            myPos = if youIdx >= 0 && youIdx < length avatars
-                    then let a = avatars !! youIdx in Just (naX a, naY a, naZ a)
-                    else Nothing
-            dist = case myPos of
-              Just (mx, my, mz) ->
-                let dx = naX av - mx; dy = naY av - my; dz = naZ av - mz
-                in sqrt (dx*dx + dy*dy + dz*dz)
-              Nothing -> 0
-        note <- guiGetFriendNote gs uuidStr
-        guiAddChat gs "[Avatar]" (T.unpack (naName av) ++ friendStr) 0
-        guiAddChat gs "" ("  UUID: " ++ uuidStr) 0
-        guiAddChat gs "" ("  Distance: " ++ show (round dist :: Int) ++ "m  Alt: " ++ show (round (naZ av) :: Int) ++ "m") 0
-        unless (T.null note) $ guiAddChat gs "" ("  Note: " ++ T.unpack note) 0
-      [] -> guiLogWarn gs $ "[Avatar] No nearby avatar matching '" ++ drop 8 text ++ "'"
+    list <- nearbyNames gs
+    forNamed gs text list $ \_ (ident, name) -> forNearbyAvatar gs ident $ \av -> do
+      isFriend <- Map.member ident <$> readIORef (gsFriends gs)
+      dist <- distanceFromUs gs av
+      note <- guiGetFriendNote gs ident
+      guiAddChat gs "[Avatar]" (name ++ (if isFriend then " (Friend)" else "")) 0
+      guiAddChat gs "" ("  UUID: " ++ ident) 0
+      guiAddChat gs "" ("  Distance: " ++ show (round dist :: Int) ++ "m  Alt: " ++ show (round (naZ av) :: Int) ++ "m") 0
+      unless (T.null note) $ guiAddChat gs "" ("  Note: " ++ T.unpack note) 0
   "/copyuuid" -> do
     maybePick <- readIORef (gsPickedObject gs)
     case maybePick of
@@ -4635,14 +4543,14 @@ handleChatInput' gs va myName text = case text of
     case result of
       Just (dl, openPanels) -> do
         writeIORef (gsDockLayout gs) dl
-        modifyIORef' (gsPanelOpen gs) $ Map.map (const False)
+        modifyIORef' (gsPanelOpen gs) closeWindowsKeepBars
         mapM_ (\pn -> modifyIORef' (gsPanelOpen gs) $ Map.insert pn True) openPanels
         modifyIORef' (gsPanelOpen gs) $ Map.insert "StatsBar" True
         guiAddChat gs "[Layout]" ("Loaded layout: " ++ name) 0
       Nothing -> case builtinLayout (map toLower name) of
         Just (dl, openPanels) -> do
           writeIORef (gsDockLayout gs) dl
-          modifyIORef' (gsPanelOpen gs) $ Map.map (const False)
+          modifyIORef' (gsPanelOpen gs) closeWindowsKeepBars
           mapM_ (\pn -> modifyIORef' (gsPanelOpen gs) $ Map.insert pn True) openPanels
           modifyIORef' (gsPanelOpen gs) $ Map.insert "StatsBar" True
           guiAddChat gs "[Layout]" ("Loaded built-in layout: " ++ name) 0
@@ -4693,30 +4601,43 @@ handleChatInput' gs va myName text = case text of
     if deleted
       then guiAddChat gs "[Layout]" ("Deleted layout: " ++ name) 0
       else guiLogWarn gs $ "[Layout] No layout named '" ++ name ++ "'"
+  _ | Just answer <- unfinishedLine text -> refuseChatLine gs answer   -- [TRIM]
   _ -> do
-    let (chatType, channel, msg) = parseChatCommand text
-    -- RLV (job 9): blocked lines are not sent or echoed; changed lines echo as sent.
-    sent <- rlvSendLocalChat gs va chatType channel msg
-    forM_ sent $ \(chatType', channel') ->
-      -- Handle /me emotes: display as "MyName action" instead of "(me): /me action"
-      if take 4 msg == "/me " && channel' == 0
-        then guiAddChat gs (myName ++ " " ++ drop 4 msg) "" chatType'
-        else guiAddChat gs "(me)" msg chatType'
+    -- [LINE-START] Every line with a number sets the channel "//text" goes to, "/0 text" too.
+    let (chatType, place, msg) = parseChatCommand said
+    case place of
+      ChatChannel number -> writeIORef (gsChatLastChannel gs) (Just number)
+      _                  -> pure ()
+    lastChannel <- readIORef (gsChatLastChannel gs)
+    case (if place == ChatNearby then Just 0 else lastChannel) of
+      -- Linden's viewer says it aloud then; a line with "//" was meant for an object, so it waits in the box instead.
+      Nothing -> refuseChatLine gs "// sends to the channel used last, and there is none yet: type /1 and your text, for example."
+      Just _ | null msg -> refuseChatLine gs (said ++ " is a channel without any words after it.")
+      Just channel -> do
+        -- RLV (job 9): blocked lines are not sent or echoed; changed lines echo as sent.
+        sent <- rlvSendLocalChat gs va chatType channel msg
+        forM_ sent $ \(chatType', channel') -> do
+          -- Handle /me emotes: display as "MyName action" instead of "(me): /me action"
+          if take 4 msg == "/me " && channel' == 0
+            then guiAddChat gs (myName ++ " " ++ drop 4 msg) "" chatType'
+            else guiAddChat gs "(me)" msg chatType'
+          when (channel' == 0 && not (any isSpace msg) && isJust (parseSLURL msg)) $
+            guiAddChat gs "[Chat]" "To go there: click the link, or type /tp and the link." 0
 
 -- | Poll IM input buffers and send typing indicators.
 -- Call this every ~30 frames.
 handleTypingIndicators :: GUIState -> ViewerActions -> String -> IO ()
 handleTypingIndicators gs va myName = do
   sessions <- readIORef (gsIMSessions gs)
+  boxes <- chatBoxMap   -- [CHATBOX] each conversation's own text box
   -- P2P typing indicators
-  -- H5: index by stable ascending-key order (Map.toList), matching the render-side
-  -- Map.findIndex, so getInputBuf reads the buffer for the SAME open window.
-  let openP2P = [(idx, key, sess)
-                | (idx, (key, sess)) <- zip [0..] (Map.toList sessions)
+  let openP2P = [(box, key, sess)
+                | (key, sess) <- Map.toList sessions
                 , isWindowOpen sess
-                , not (isGroup sess)]
-  mapM_ (\(idx, key, sess) -> do
-    buf <- getInputBuf (1100 + fromIntegral (idx :: Int))
+                , not (isGroup sess)
+                , Just box <- [Map.lookup key boxes]]
+  mapM_ (\(box, key, sess) -> do
+    buf <- getInputBuf box
     let hasText = not (null buf)
         wasTyping = isOurTyping sess
         targetUUID = LLUUID key
@@ -4727,44 +4648,30 @@ handleTypingIndicators gs va myName = do
       vaSendTyping va targetUUID targetUUID myName 42
       guiSetOurTyping gs key False
     ) openP2P
-  -- Group chat typing indicators
-  activeTab <- readIORef (gsGroupChatActiveTab gs)
-  case activeTab of
-    Nothing -> pure ()
-    Just key -> case Map.lookup key sessions of
-      Just sess | isGroup sess -> do
-        -- Group input IDs: 9300 + index in Map.toList of group sessions
-        let groupSessions = Map.toList (Map.filter isGroup sessions)
-            mActiveIdx = lookup key [(k, i) | (i, (k, _)) <- zip [0::Int ..] groupSessions]
-        case mActiveIdx of
-          Just activeIdx -> do
-            buf <- getInputBuf (9300 + fromIntegral activeIdx)
-            let hasText = not (null buf)
-                wasTyping = isOurTyping sess
-                sessionUUID = LLUUID key
-            when (hasText && not wasTyping) $ do
-              vaSendTyping va sessionUUID sessionUUID myName 41
-              guiSetOurTyping gs key True
-            when (not hasText && wasTyping) $ do
-              vaSendTyping va sessionUUID sessionUUID myName 42
-              guiSetOurTyping gs key False
-          Nothing -> pure ()
-      _ -> pure ()
+  -- A group gets none: Linden's viewer tells only a person (llfloaterimsession.cpp:978).
 
--- | Parse chat command prefix: /shout, /whisper, /N channel.
-parseChatCommand :: String -> (Int, Int, String)
-parseChatCommand text
-  | take 7 text == "/shout " = (2, 0, drop 7 text)
-  | take 3 text == "/s "     = (2, 0, drop 3 text)
-  | take 9 text == "/whisper " = (3, 0, drop 9 text)
-  | take 3 text == "/w "     = (3, 0, drop 3 text)
-  | take 1 text == "/" && length text > 1 =
-      let rest = drop 1 text
-          (numStr, afterNum) = span (\c -> c >= '0' && c <= '9') rest
-      in if not (null numStr) && not (null afterNum) && head afterNum == ' '
-         then (1, read numStr, drop 1 afterNum)
-         else (1, 0, text)
-  | otherwise = (1, 0, text)
+-- | [LINE-START] Where a typed line goes: to everybody nearby, on the channel it names, or ("//text") on the one used last.
+data ChatPlace = ChatNearby | ChatChannel Int | ChatLastChannel
+  deriving (Eq, Show)
+
+-- | What the start of a typed line means: how loud (1 say, 2 shout, 3 whisper), where to, and the text. As in Linden's
+-- viewer (indra/newview/llfloaterimnearbychat.cpp, commit 6ecec638, lines 647-674 and 916-960): one blank goes after
+-- "/shout", then the rest may name a channel, which was shouted to everybody nearby with us ("/shout /1 open"); after the
+-- number the blanks go, or there are none ("/1menu").
+parseChatCommand :: String -> (Int, ChatPlace, String)
+parseChatCommand line = case [ (loud, drop (length word) line) | (word, loud) <- loudness, word `isPrefixOf` line ] of
+    (loud, rest) : _ -> channelOf loud rest
+    []               -> channelOf 1 line
+  where
+    loudness = [("/shout ", 2), ("/s ", 2), ("/whisper ", 3), ("/w ", 3)]
+    channelOf loud ('/' : '/' : rest) = (loud, ChatLastChannel, rest)
+    channelOf loud text
+      | '/' : signed <- text
+      , (sign, afterSign) <- span (== '-') signed, length sign <= 1
+      , (digits, rest) <- span isDigit afterSign, not (null digits)
+      = let number = fromInteger (min 2147483647 (read digits)) :: Int   -- the channel has 32 bits: 4294967296 was 0, aloud
+        in (loud, ChatChannel (if null sign then number else negate number), dropWhile isSpace rest)
+      | otherwise = (loud, ChatNearby, text)
 
 -- | Parse "/pay amount": Nothing = not this command; Just Nothing = this command with an amount outside 1 .. 2^31-1 or
 -- not a number (refused, r2 P4); Just (Just n) = open Pay with n. Same parser as the Pay window ('parsePayAmount').
@@ -4816,9 +4723,11 @@ builtinLayout "minimal" = Just
 builtinLayout _ = Nothing
 
 -- | The AvatarPropertiesUpdate fields as last read from the server (AvatarPropertiesReply),
--- for profile Save; Nothing if a picture id does not parse (then nothing is sent).
+-- for profile Save; Nothing if the reply ended early or a picture id does not parse (then nothing
+-- is sent).
 profileFieldsOf :: AvatarProfile -> Maybe ProfileEdit.ProfileFields
 profileFieldsOf p = do
+  _     <- if apReadToEnd p then Just () else Nothing
   img   <- uuidFromString (apImageId p)
   flImg <- uuidFromString (apFLImageId p)
   let (allowPub, maturePub) = ProfileEdit.publishFlagsFromReply (apFlags p)
@@ -4832,51 +4741,49 @@ profileFieldsOf p = do
     , ProfileEdit.pfMaturePublish = maturePub
     }
 
--- | [SLURL] A URL button in local chat or an IM was clicked (bug batch 2, section 1). The
--- candidates are rebuilt AT CLICK TIME from local chat's rendered URLs plus every IM session's
--- messages (IM windows render link buttons but never registered them, so an IM link matched
--- nothing), with the one shared hash 'W.urlId'. No per-frame work.
+-- | [SLURL] A link button in chat, a conversation or a group was clicked (bug batch 2, section 1). It opens the link the
+-- button was drawn for ('linkAt').
 --   * a teleport SLURL ('parseSLURL') -> 'teleportRegionAction' (cached handle, or map-name search)
 --   * @secondlife:///app/agent/<id>/...@ -> the avatar's profile
 --   * other http(s) -> the system browser; any other secondlife:// app link -> clipboard + a notice
--- Under replay nothing leaves the process: the click is logged, not acted on.
+-- Under replay nothing leaves the process: the click is logged, not acted on. The log line holds the link's
+-- length, never the link: somebody wrote it in chat, and a person sends this log to us ([SEC-5]).
 urlClicked :: GUIState -> ViewerActions -> Word32 -> IO ()
 urlClicked gs va bid = do
-  chatURLs <- readIORef (gsRenderedURLs gs)
-  sessions <- readIORef (gsIMSessions gs)
-  let imURLs = concatMap extractMsgURLs
-                 [ imText m | s <- Map.elems sessions, m <- toList (isMessages s) ]
-      matches = [ u | u <- nub (chatURLs ++ imURLs), W.urlId (T.unpack u) == fromIntegral bid ]
+  drawn <- linkAt gs bid
   replayOn <- NetReplay.isReplayActive
   let note s = putStrLn ("[SLURL] click id=" ++ show bid ++ " " ++ s
                          ++ (if replayOn then " (replay: logged only)" else "")) >> hFlush stdout
-  case matches of
-    [] -> note "matched no rendered URL"
-    (url : _) -> do
+  case drawn of
+    Nothing -> do
+      note "matched no rendered URL"
+      guiAddChat gs "[URL]" "That link is no longer known. Please click it again." 0
+    Just url -> do
       let u = T.unpack url
           lower = map toLower u
+          link = "url=" ++ maskFreeText u
       case parseSLURL u of
         Just (region, x, y, z) -> do
-          note ("url=" ++ u ++ " parsed=" ++ region ++ "/" ++ show x ++ "/" ++ show y ++ "/" ++ show z)
+          note (link ++ " parsed=" ++ maskFreeText region ++ "/" ++ show x ++ "/" ++ show y ++ "/" ++ show z)
           unless replayOn $ teleportRegionAction gs va (T.pack region) x y z
         Nothing
           | "secondlife:///app/agent/" `isPrefixOf` lower
           , Just agent <- uuidFromString (takeWhile (/= '/') (drop 24 u)) -> do
-              note ("url=" ++ u ++ " -> profile")
+              note (link ++ " -> profile " ++ maskAvatarId (uuidToString agent))
               unless replayOn $ vaRequestProfile va agent
           | "http://" `isPrefixOf` lower || "https://" `isPrefixOf` lower -> do
-              note ("url=" ++ u ++ " -> browser")
+              note (link ++ " -> browser")
               unless replayOn $ do
                 r <- openURLInBrowser u
                 case r of
                   Right () -> guiAddChat gs "[URL]" ("Opening: " ++ u) 0
                   Left why -> do
-                    note ("url=" ++ u ++ " -> browser FAILED: " ++ why)
+                    note (link ++ " -> browser FAILED: " ++ why)
                     copied <- vaCopyToClipboard va u
                     guiAddChat gs "[URL]" ("Could not open the browser (" ++ why ++ ")"
                                            ++ (if copied then "; the link is copied: " else ". The link: ") ++ u) 0
           | otherwise -> do
-              note ("url=" ++ u ++ " -> clipboard")
+              note (link ++ " -> clipboard")
               unless replayOn $ do
                 _ <- vaCopyToClipboard va u
                 guiAddChat gs "[URL]" ("Copied link: " ++ u) 0

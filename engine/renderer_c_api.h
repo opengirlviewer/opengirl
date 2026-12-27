@@ -201,7 +201,7 @@ typedef struct {
 } SkyParams_C;
 
 typedef struct {
-    /* water-arc Phase 1: 19 used floats + 1 pad = 80 bytes (matches
+    /* water-arc Phase 1: 19 used floats + 1 pad + a texture id = 96 bytes (matches
      * Haskell Storable WaterParams + WaterParams in renderer_types.h +
      * SceneUBOData::waterParam0..4 vec4 slots). */
     float waterHeight;
@@ -218,6 +218,7 @@ typedef struct {
     float scaleBelow;
     float underwaterFogMod;
     float _pad;
+    uint8_t waveTextureId[16];
 } WaterParams_C;
 
 /* ---- Mesh Cache (variant B off-heap, session-22) ---- */
@@ -356,8 +357,8 @@ RENDERER_API void renderer_destroy_texture(TextureHandle_C handle);
 RENDERER_API TextureHandle_C renderer_create_texture_ex(uint32_t width, uint32_t height,
                                                          const void* pixels, uint32_t components,
                                                          uint8_t flipY);
-/* Convert TextureHandle to ImGui texture ID for use with UI_DRAW_IMAGE.
-   Call once per texture, cache the result. */
+/* Make a texture a UI picture: the id UI_DRAW_IMAGE draws it by (0 if it is no texture).
+   Call once per texture, cache the result. After renderer_destroy_texture the id draws nothing. */
 RENDERER_API uint64_t renderer_texture_to_imgui_id(TextureHandle_C handle);
 
 /* ---- Material management ---- */
@@ -395,6 +396,12 @@ RENDERER_API void renderer_terrain_set_textures(TextureHandle_C layer0, TextureH
                                                  TextureHandle_C layer2, TextureHandle_C layer3);
 RENDERER_API void renderer_terrain_set_params(float startHeight, float heightRange, float detailScale);
 RENDERER_API void renderer_terrain_set_origin(float x, float y, float z);
+/* [SL-GROUND] The region's ground settings, so that its four ground pictures lie where Second Life shows them.
+   s.. / r.. = TerrainStartHeight / TerrainHeightRange 00, 01, 10, 11 of the RegionHandshake; globalX / globalY = the
+   region's place in metres (region handle, high / low half). Any thread; computes about 66000 points on the caller's. */
+RENDERER_API void renderer_terrain_set_ground_mix(float s00, float s01, float s10, float s11,
+                                                  float r00, float r01, float r10, float r11,
+                                                  uint32_t globalX, uint32_t globalY);
 RENDERER_API void renderer_terrain_auto_submit(const float cameraPos[3]);
 
 /* ---- Camera ---- */
@@ -408,6 +415,9 @@ RENDERER_API void renderer_set_terrain_draw_distance(float meters);
 /* SHADOW-QUALITY SLIDER (2026-08-04): shadow map edge in texels.
  * Accepts 1024|2048|4096|8192 (8192 clamped down if unsupported). Applies live. */
 RENDERER_API void     renderer_set_shadow_quality(uint32_t sizeTexels);
+/* WATER QUALITY: 1 = Standard, 2 = High. Applies live; get = what is really drawn (High falls back to Standard on a card that can't). */
+RENDERER_API void     renderer_set_water_quality(uint32_t quality);
+RENDERER_API uint32_t renderer_get_water_quality(void);
 RENDERER_API void     renderer_set_shadows_off(int32_t off);   /* [SHADOWS-OFF] nonzero = no casters drawn */
 RENDERER_API uint32_t renderer_get_shadow_quality(void);
 
@@ -572,6 +582,9 @@ RENDERER_API void     renderer_texture_clear_all(void);
  *                                     a NORMAL outcome, not an error. Treat as
  *                                     success for residency purposes: do NOT
  *                                     retry and do NOT mark failed.
+ *                                     Also the answer, with size 0 x 0, once
+ *                                     the viewer is closing: nothing is decoded
+ *                                     any more (j2c::stopped()).
  *                                     (texture_manager.cpp carries a "~77%"
  *                                     figure for this class -- UNVERIFIED; an
  *                                     BoxName counter measured it at ZERO over 5250
@@ -716,6 +729,9 @@ RENDERER_API uint8_t renderer_is_imgui_enabled(void);
  * the F1 debug-overlay toggle that gates the rest of that function; default ON, so nothing
  * on screen changes until the Panels panel's Develop-section checkbox is used. */
 RENDERER_API void    renderer_set_engine_panel_visible(uint8_t visible);
+/* [START-WORDS] may the engine open a message box when the graphics cannot start (start_fail.h)? Default 0. Call it
+ * before renderer_init. */
+RENDERER_API void    renderer_allow_start_error_box(uint8_t allow);
 RENDERER_API uint8_t renderer_get_engine_panel_visible(void);
 RENDERER_API uint8_t renderer_imgui_wants_mouse(void);
 RENDERER_API uint8_t renderer_imgui_wants_keyboard(void);
@@ -746,6 +762,7 @@ enum {
     UI_END_WINDOW      = 2,
     UI_TEXT             = 3,
     UI_BUTTON          = 4,  /* f0: 0=auto, 1=compact, 2=sized(f1/f2), 3=text-only(f1/f2/f3=RGB)
+                                f1 (when f0 == 0): 1 = WAITING: drawn greyed, takes no click.
                                 f3 (when f0 != 3): 1 = WRAP-AWARE. Preflight the button's full
                                 width against GetContentRegionAvail() and start a new line when
                                 it would not fit, so a button row collapses onto a second row
@@ -828,7 +845,21 @@ enum {
     UI_TEXT_CONT       = 59,
     /* Marks the NEXT UI_BEGIN_WINDOW for the bottom-dock floor rule (ui_bottom_floor.h): sent every
        frame for the bottom corner slots. No payload. Alpha 5, owner 12-05. */
-    UI_ANCHOR_BOTTOM_FLOOR = 60
+    UI_ANCHOR_BOTTOM_FLOOR = 60,
+    /* How the buttons after it look in a theme that has more than one kind; nothing else changes and other themes ignore
+       it. f[0] = 0: the next f[1] buttons are one strip (tabs, filters). f[0] = 1: the next button is the main action. */
+    UI_LOOK_HINT       = 61,
+    /* 62..70 are left out: other branches use them (looked up 2026-12-22 in every branch on origin). */
+    /* A place to turn something with the mouse (ui_upload_widgets.h, as the next two): an invisible item at the
+       cursor, f0/f1 = size, any number in a window. Answers EVT_DRAG_AREA, and EVT_BUTTON_DOUBLE_CLICKED for a
+       double click of the left button. While the mouse is over it the wheel is its own and the window does not scroll;
+       only a scroll that was under way before goes on until the wheel has rested for 0.7 s. */
+    UI_DRAG_AREA       = 71,
+    /* A picture of renderer_ui_picture_set at the cursor: f0 = slot, f1/f2 = size on the screen. A plain box of that
+       size while the slot is empty. It scrolls and clips like any item; UI_DRAW_IMAGE does not. */
+    UI_PICTURE         = 72,
+    /* The same as a button: + f3 = 1 = picked (a 3 px rim). Answers EVT_BUTTON_CLICKED. */
+    UI_PICTURE_BUTTON  = 73
 };
 
 enum {
@@ -857,12 +888,27 @@ enum {
        id, which Haskell resolves with panelNameFromToggleId); f[0] = the slot,
        0=TL 1=BL 2=TR 3=BR, the declaration order of Haskell's `data DockSlot`.
        Only ever emitted for a window whose BeginWindow carried a non-zero id. */
-    EVT_PANEL_DROPPED_ON_CORNER = 15
+    EVT_PANEL_DROPPED_ON_CORNER = 15,
+    /* UI_DRAG_AREA (16..18 are left out: other branches use them): f0/f1 = how far the mouse went since the last
+       frame while it holds the area, px, right and down positive; f2 = steps of the wheel over the area, up positive;
+       f3 = the button that holds it, 0 left, 1 right. Only when something moved. */
+    EVT_DRAG_AREA = 19
 };
 
 /* Submit serialized UI commands. Returns number of events written. */
 RENDERER_API uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
                                           UIEvent_C* events_out, uint32_t max_events);
+
+/* Pictures the viewer draws itself, for UI_PICTURE and UI_PICTURE_BUTTON (ui_upload_widgets.h): 24 slots, 0..23, shared by
+ * all windows. _set copies width x height pixels (4 bytes each: red green blue alpha, the top row first; sRGB, shown
+ * unchanged like renderer_create_texture_ui; alpha counts) into a slot and returns 1. Call it again whenever the picture
+ * changes, with another size too: nothing is used up. It returns 0 and changes nothing for a slot over 23, a null
+ * pointer, a side of 0 or over 4096 pixels, and before ImGui is up or after it is down. _clear empties a slot; an empty
+ * one is fine.
+ * RENDER THREAD ONLY, like renderer_submit_ui; inside or outside a frame. Every changed picture is one upload at the end of
+ * the frame, and that waits until the GPU has finished its work: set what has changed, not all of them in every frame. */
+RENDERER_API uint8_t renderer_ui_picture_set(uint32_t slot, uint32_t width, uint32_t height, const void* rgba);
+RENDERER_API void    renderer_ui_picture_clear(uint32_t slot);
 
 /* Size verification for UI structs */
 RENDERER_API uint32_t renderer_sizeof_ui_command(void);
@@ -1856,6 +1902,8 @@ RENDERER_API uint32_t renderer_snapshot_resolved_textures(uint8_t* out_buf, uint
  * longer reads tcEntries for the CLAIM/in-flight class. */
 RENDERER_API uint8_t  renderer_texture_try_claim(const uint8_t* uuid);
 RENDERER_API void     renderer_texture_release_claim(const uint8_t* uuid);
+/* This texture is read as plain numbers, not as colours. Say it before its download is asked for. Any thread. */
+RENDERER_API void     renderer_demand_numeric_texture(const uint8_t* uuid);
 RENDERER_API void     renderer_texture_clear_claims(void);
 /* [UPLGATE row 69] pending-upload backlog host bytes (one relaxed atomic load, no lock, any thread) + its cap. */
 RENDERER_API uint64_t renderer_get_pending_texture_upload_bytes(void);

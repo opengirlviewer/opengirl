@@ -15,10 +15,13 @@ import qualified Viewer.AvatarAdmitFFI as AF     -- AV-ADM (lane-HPSCENE): the a
 import qualified Viewer.Frame.AvatarResidency as AR   -- AV-ADM rider R-A: the admitDecide move check
 import qualified Viewer.Frame.AvatarAdmitSelect as ASel  -- AV-ADM rider R-A: band coverage labels
 import qualified Viewer.Frame.AvatarAdmitJournal as AJ   -- ADMIT-CLEAN (lane-HPSCENE): the journal == rebuild QC
+import qualified Viewer.MeshPumpBudget as MPB            -- [MUDDY F1] (lane-GUI 12-20): the pump's avatar lane
 import Viewer.Frame.AvatarClosure (avatarMeshGroups)     -- ADMIT-CLEAN (lane-HPSCENE): the rebuild truth
 import qualified Viewer.Ellie.Types as EllieT            -- [ELLIE-AUTH r3]: the truthful panel header
 import qualified Viewer.Ellie.Config as EllieC           -- [ELLIE-AUTH r7]: a finished round's answer for a no-probe provider
 import qualified Viewer.Ellie.CliOAuth as EllieCli       -- [ELLIE-CLASS]: the bridge failure lines
+import qualified Viewer.Ellie.Providers as EllieP        -- [ELLIE-CLOSED]: each provider's sign-in script
+import qualified Viewer.LoginProviderTiles as LoginTiles -- [ELLIE-CLOSED]: the login screen's provider tiles
 import Data.Bits ((.&.), (.|.), shiftL, shiftR)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
@@ -44,6 +47,7 @@ import Viewer.Camera
   , mat4LookAt, mat4Perspective, columnMajorToM44, radians, noLensShift
   , CameraState(..), orbitIdealCam, defaultThirdPersonPitch
   , orbitFollowOffset, orbitFollowPointSL
+  , jumpTapStart, jumpTapStep
   )
 import qualified Viewer.CameraDefaults as CD
 import qualified Data.Aeson as Aeson
@@ -61,7 +65,7 @@ import qualified Viewer.ScriptPermissions as SP
 import qualified Viewer.IMDialog as IMD
 import Viewer.IMDialog (IMRoute(..))
 import LLMessage.InstantMessage (EInstantMessage(..))
-import Data.List (intercalate)
+import Data.List (groupBy, intercalate)
 import qualified Viewer.NameRequestBatch as NRB
 import qualified Viewer.PickDesc as PD
 -- RLV @-command parser (BoxName-A 10-24): Viewer.RLV imports only Viewer.RLVState (text/containers/time).
@@ -385,6 +389,214 @@ prop_standUpFinish_oncePerSpan (Positive pl0) steps0 =
     spansOf xs = case dropWhile (\(s, _, _) -> not s) xs of
       [] -> []
       ys -> let (sp, rest) = span (\(s, _, _) -> s) ys in [ a | (_, _, a) <- sp ] : spansOf rest
+
+-- | JUMP + LANDING (12-22): 'autoFinishStep' against the rule written a second time, over random stretches of frames
+-- (which of the three the sim lists, jump key, flying, frame time). Never a word about something that is not listed; the
+-- first word in the frame in which its time is over; then, while the sim still lists it, one every second, so she is never
+-- held in silence; the flag with every word but a first one that Linden's viewer sends without it.
+prop_autoFinish_rule :: [(Int, Bool, Bool, Positive Int, Positive Float)] -> Property
+prop_autoFinish_rule runs0 =
+  counterexample (show (take 40 (filter (\(got, want) -> got /= want) (zip (steps autoFinishStart frames) (rule "" 0 0 1000 frames))))) $
+    steps autoFinishStart frames == rule "" 0 0 1000 frames
+  where
+    frames = concat [ replicate (min 90 n) (which `mod` 5, jump, fly, min 0.4 (d / 300)) | (which, jump, fly, Positive n, Positive d) <- runs0 ]
+    keyOf w = [ k | (i, (k, _, _)) <- zip [1 :: Int ..] autoFinishAnims, i == w ]
+    steps _ [] = []
+    steps st ((w, jump, fly, dt) : rest) =
+      let (st', word) = autoFinishStep jump fly dt (`elem` keyOf w) st in word : steps st' rest
+    rule :: String -> Float -> Int -> Float -> [(Int, Bool, Bool, Float)] -> [Maybe (String, Bool)]
+    rule _ _ _ _ [] = []
+    rule was t said quiet ((w, jump, fly, dt) : rest)
+      | w < 1 || w > 3         = Nothing : rule "" 0 0 quiet' rest
+      | was /= key             = Nothing : rule key 0 0 quiet' rest
+      | said == 0 && t' < len  = Nothing : rule key t' 0 quiet' rest
+      | said == 0              = Just (key, firstFlag) : rule key 0 1 quiet' rest
+      | t' < 1                 = Nothing : rule key t' said quiet' rest
+      | otherwise              = Just (key, True) : rule key 0 (said + 1) quiet' rest
+      where
+        (key, len) = case w of
+          1 -> ("7a4e87fe-de39-6fcb-6223-024b00893244", 0.3333)
+          2 -> ("7a17b059-12b2-41b1-570a-186368b6aa6f", 0.4)
+          _ -> ("f4f00d6e-b9fe-9292-f4cb-0ae06ea58d57", 1.1143)
+        t' = t + dt
+        quiet' = if jump && not fly then 0 else min 1000 (quiet + dt)
+        firstFlag | w == 1    = True
+                  | otherwise = quiet' >= 1
+
+-- | JUMP TAP (12-22): 'jumpTapStep' against the rule written a second time, over random frames (key, flying, frame time in
+-- 1/256 s, so that the sums are exact): the up flag goes out while the key is down and, on the ground, for a quarter of a
+-- second after the last key-down, from the frame of the key-down on; flying ends that at once.
+prop_jumpTap_rule :: [(Bool, Bool, Positive Int)] -> Property
+prop_jumpTap_rule fs0 = counterexample (show (got, want)) (got == want)
+  where
+    fs = [ (key, fly, fromIntegral (min 60 n) / 256 :: Float) | (key, fly, Positive n) <- fs0 ]
+    got = go jumpTapStart fs
+    go _ [] = []
+    go st ((key, fly, dt) : rest) = let (st', up) = jumpTapStep key fly dt st in up : go st' rest
+    want = [ key || or [ keyAt j && not (keyAt (j - 1)) && not (any flyAt [j .. i]) && sum (map dtAt [j + 1 .. i]) < 0.25 | j <- [0 .. i] ]
+           | (i, (key, _, _)) <- zip [0 ..] fs ]
+    keyAt j = j >= 0 && (let (k, _, _) = fs !! j in k)
+    flyAt j = let (_, f, _) = fs !! j in f
+    dtAt j  = let (_, _, d) = fs !! j in d
+
+-- | The same, as the sim sees it: however short the tap and wherever it falls, at least two of the AgentUpdates (one every
+-- 100 ms, up to 116 ms with Windows' timer) carry the up flag; and a tap doesn't count longer than 0.25 s and one frame.
+prop_jumpTap_heard :: Positive Int -> Positive Int -> NonNegative Int -> NonNegative Int -> Property
+prop_jumpTap_heard (Positive n0) (Positive ms0) (NonNegative p0) (NonNegative e0) =
+  counterexample (show (n, dt, phase, every, length heard, up)) $
+    length heard >= 2 && length (filter id up) <= max n (ceiling (0.25 / dt) + 1)
+  where
+    n     = 1 + n0 `mod` 8                               -- frames for which the key is down
+    dt    = fromIntegral (5 + ms0 `mod` 56) / 1000 :: Float  -- 5 to 60 ms a frame
+    every = 0.1 + fromIntegral (e0 `mod` 17) / 1000 :: Float
+    phase = fromIntegral (p0 `mod` 100) / 100 * every
+    keys  = replicate 3 False ++ replicate n True ++ replicate 120 False
+    up    = go jumpTapStart keys
+    go _ [] = []
+    go st (key : rest) = let (st', u) = jumpTapStep key False dt st in u : go st' rest
+    heard = [ () | t <- takeWhile (< fromIntegral (length up) * dt - dt) [ phase + every * fromIntegral k | k <- [0 :: Int ..] ]
+                 , up !! floor (t / dt) ]
+
+-- | The same, as a user plays it, at 60 frames a second: (time of the word in frames, flag).
+prop_autoFinish_scenes :: Property
+prop_autoFinish_scenes = conjoin
+  [ scene "a tap of Space"                       (replicate 5 (pre, True)  ++ replicate 40 (pre, False))   [(20, True)]
+  , scene "Space held"                           (replicate 90 (pre, True))                                [(20, True), (80, True)]
+  , scene "the sim lets go before the end"       (replicate 15 (pre, True) ++ replicate 90 ([], False))    []
+  , scene "landing after a jump 0.5 s ago"       (replicate 1 ([], True) ++ replicate 29 ([], False) ++ replicate 90 (land, False)) [(54, False), (114, True)]
+  , scene "landing after a jump long ago"        (replicate 1 ([], True) ++ replicate 89 ([], False) ++ replicate 40 (land, False)) [(114, True)]
+  , scene "a soft landing, no jump at all"       (replicate 80 (soft, False))                              [(67, True)]
+  , scene "ten seconds and the sim never lets go" (replicate 600 (soft, False))                            ((67, True) : [ (67 + 60 * i, True) | i <- [1 .. 8] ])
+  ]
+  where
+    [pre, land, soft] = [ [k] | (k, _, _) <- autoFinishAnims ]
+    scene name frames want = counterexample name (go autoFinishStart (zip [0 :: Int ..] frames) `closeTo` want)
+    go _ [] = []
+    go st ((i, (listed, jump)) : rest) =
+      let (st', word) = autoFinishStep jump False (1 / 60) (`elem` listed) st
+      in [ (i, flag) | Just (k, flag) <- [word], k `elem` listed ] ++ go st' rest
+    -- one frame of freedom for the sum of sixtieths, two for the later words
+    closeTo got want = counterexample (show (got, want)) $
+      map snd got == map snd want && and [ abs (a - b) <= 1 + b `div` 60 | ((a, _), (b, _)) <- zip got want ]
+
+-- | OUR OTHER ANIMATIONS (12-22): 'ownAnimsStep' against the rule written a second time, over random stretches of frames
+-- (nothing listed; start 1; start 2; the asset not here; one that loops; each of the four with their own rule; a landing
+-- whose asset wrongly says that it loops) and random
+-- lengths, all in 1/64 s so that the sums are exact.
+prop_ownAnims_rule :: NonNegative Int -> NonNegative Int -> NonNegative Int -> [(Int, Positive Int, Positive Int)] -> Property
+prop_ownAnims_rule (NonNegative d) (NonNegative i) (NonNegative o) runs =
+  counterexample (show (dur, ein, eout, take 20 [ x | x@(_, g, w) <- zip3 [0 :: Int ..] got want, g /= w ])) (got == want)
+  where
+    dur  = fromIntegral (d `mod` 320) / 64 :: Float
+    ein  = fromIntegral (i `mod` 96) / 64
+    eout = fromIntegral (o `mod` 96) / 64
+    frames = [ (w `mod` 10, dt) | (w, Positive n, Positive t) <- take 12 runs, dt <- replicate (min 100 n) (fromIntegral (min 100 t) / 64) ]
+    got = go Map.empty frames
+    go _ [] = []
+    go st ((w, dt) : rest) = let (st', over) = ownAnimsStep dt (ownAnimsCase dur ein eout w) st in over : go st' rest
+    want = concatMap stretch (groupBy (\a b -> kind (fst a) == kind (fst b)) frames)
+    kind w = if w == 2 then 1 else w
+    stretch ((w, _) : rest) | kind w == 1 = [] : said ownAnimsKey w True end 1 0 rest
+                            | w == 9      = [] : said ownAnimsLanding w True end 1 0 rest
+    stretch other = map (const []) other
+    end | dur < eout        = if ein > 0 then dur else 0
+        | dur - eout >= ein = dur - eout
+        | otherwise         = dur
+    said _ _ _ _ _ _ [] = []
+    said key was silent limit next t ((w, dt) : rest)
+      | w /= was && not (silent && t > ein) = [] : said key w True end 1 0 rest
+      | t + dt >= limit                     = [key] : said key w False next (min 60 (next * 2)) 0 rest
+      | otherwise                           = [] : said key w silent limit next (t + dt) rest
+
+-- | THE HOVER POSE AFTER A TELEPORT (12-23), frame by frame in 1/64 s, so that the sums are exact: the frames in which our
+-- stop goes out, and the last line of the log. A frame = (teleports so far, she flies, the region lists the pose, seconds).
+prop_tpHover_scenes :: Property
+prop_tpHover_scenes = conjoin
+  [ scene "put onto a floor: after 1 s, again after 1, 2, 4 s" (old ++ on 700)                               [85, 149, 277, 533] "word 3: stop"
+  , scene "no teleport, a script holds her in the air"         (replicate 700 (0, False, True, t))           [] ""
+  , scene "she arrives flying"                                 (old ++ replicate 700 (1, True, True, t))     [] "she flies"
+  , scene "she takes off within the first second"              (old ++ on 30 ++ replicate 50 (1, True, True, t) ++ on 300) [] "she flies"
+  , scene "it left by itself, later a script lifts her"        (old ++ on 30 ++ off 20 ++ on 300)            [] "no word of ours"
+  , scene "it left after our word, later a script lifts her"   (old ++ on 80 ++ off 20 ++ on 300)            [85] "after word 1"
+  , scene "a fall, a script lifts her 6 s later"               (off 400 ++ on 300)                           [] "not on the list"
+  , scene "the list comes 3 s late"                            (off 192 ++ on 200)                           [256, 320] "word 2: stop"
+  , scene "it comes in the last moment of the 5 s"             (off 320 ++ on 100)                           [384] "word 1: stop"
+  , scene "one frame later the watch is over"                  (off 321 ++ on 100)                           [] "not on the list"
+  , scene "the next teleport begins anew"                      (on 100 ++ replicate 100 (2, False, True, t)) [65, 165] "word 1: stop"
+  , scene "a stall of 30 s before the list"                    (off 1 ++ (1, False, False, 30) : on 100)     [66] "word 1: stop"
+  , scene "a stall of 30 s after it"                           (on 2 ++ (1, False, True, 30) : on 100)       [60] "word 1: stop"
+  , counterexample "ten minutes: 1, 2, 4, 8, 16, 32, 64 s, then every minute" (length (fst (run (on 38400))) === 15)
+  , counterexample "what counts: 4ae8016b alone, and only while it has no source"
+      ([ listedFor lists sourced | (lists, sourced) <- [([pose], []), ([walk, pose], [walk]), ([walk, pose], [pose]), ([walk], []), ([], [])] ]
+         === [True, True, False, False, False])
+  ]
+  where
+    pose = "4ae8016b-31b9-03bb-c401-b1ea941db41d"
+    walk = "6ed24bd8-91aa-4b12-ccc7-c97c857ab4e0"
+    listedFor lists sourced = tpHoverListed (Set.fromList [ u | Just u <- map uuidFromString sourced ])
+                                            emptyAnimState { asSignaled = Map.fromList [ (a, 1) | a <- lists ] }
+    t = 1 / 64 :: Float
+    old = replicate 20 (0, False, True, t)  -- the region that she leaves lists it as soon as the teleport starts
+    on n = replicate n (1, False, True, t)
+    off n = replicate n (1, False, False, t)
+    scene name frames words_ lastLine =
+      let (got, said) = run frames
+      in counterexample (name ++ ": " ++ show (got, said)) $
+           got == words_ && (if null lastLine then null said else not (null said) && any (lastLine `isPrefixOf`) (tails (last said)))
+    run = go (0 :: Int) tpHoverStart
+    go _ _ [] = ([], [])
+    go i st ((arrivals, flying, listed, dt) : rest) =
+      let (st', stop, line) = tpHoverStep arrivals flying dt listed st
+          (stops, said) = go (i + 1) st' rest
+      in ([ i | stop ] ++ stops, maybe id (:) line said)
+
+-- | The same as a user meets it, at 60 frames a second: the frames in which a stop goes out.
+prop_ownAnims_scenes :: Property
+prop_ownAnims_scenes = conjoin
+  [ scene "an AO's pre-jump of 0.5 s, off the list 0.1 s after our stop" (0.5, 0.1, 0.1)    (replicate 31 1 ++ replicate 90 0)   [24]
+  , scene "the same, but the stop is lost"                               (0.5, 0.1, 0.1)    (replicate 100 1 ++ replicate 90 0)  [24, 84]
+  , scene "the sim never lets go"                                        (0.5, 0.1, 0.1)    (replicate 1000 1)                   [24, 84, 204, 444, 924]
+  , scene "a gesture, started again while it runs: ends with its first start" (2.0, 0.3, 0.5) (replicate 80 1 ++ replicate 65 2) [90]
+  , scene "started again while it still eases in"                        (2.0, 0.3, 0.5)    (replicate 10 1 ++ replicate 100 2)  [100]
+  , scene "over and at once started again"                               (2.0, 0.3, 0.5)    (replicate 95 1 ++ replicate 100 2)  [90, 185]
+  , scene "an ease-in longer than the rest: at the end"                  (1.0, 0.8, 0.5)    (replicate 70 1)                     [60]
+  , scene "an ease-in exactly as long as the rest"                       (0.6, 0.3, 0.3)    (replicate 60 1)                     [18]
+  , scene "an ease-out longer than the whole"                            (0.5, 0.0, 0.8)    (replicate 40 1)                     [1]
+  , scene "a landing that says it loops"                                 (1.25, 0.2, 0.2)   (replicate 90 9)                     [63]
+  , scene "a dance that loops"                                           (2.0, 0.3, 0.5)    (replicate 900 4)                    []
+  , scene "the asset comes after 2 s"                                    (0.5, 0.1, 0.1)    (replicate 120 3 ++ replicate 40 1)  [144]
+  ]
+  where
+    scene name (dur, ein, eout) cases want =
+      counterexample name (go (ownAnimsCase dur ein eout) Map.empty (zip [0 :: Int ..] cases) `closeTo` want)
+    go _ _ [] = []
+    go at st ((i, w) : rest) = let (st', over) = ownAnimsStep (1 / 60) (at w) st in map (const i) over ++ go at st' rest
+    -- one frame of freedom for each word, for the sums of sixtieths
+    closeTo got want = counterexample (show (got, want)) $
+      length got == length want && and [ abs (a - b) <= n | (n, a, b) <- zip3 [1 ..] got want ]
+
+ownAnimsKey :: String
+ownAnimsKey = "0b1c2d3e-0000-4000-8000-000000000001"
+
+ownAnimsLanding :: String
+ownAnimsLanding = "ca1baf4d-0a18-5a1f-0330-e4bd1e71f09e"
+
+-- | Our avatar in the cases of 'prop_ownAnims_rule', for an animation of this duration, ease-in and ease-out.
+ownAnimsCase :: Float -> Float -> Float -> Int -> AvatarAnimState
+ownAnimsCase dur ein eout w = case w of
+  0 -> emptyAnimState
+  1 -> listed ownAnimsKey 1 (Just False)
+  2 -> listed ownAnimsKey 2 (Just False)
+  3 -> listed ownAnimsKey 1 Nothing
+  4 -> listed ownAnimsKey 1 (Just True)
+  9 -> listed ownAnimsLanding 1 (Just True)
+  _ -> listed ((standUpAnimKey : [ k | (k, _, _) <- autoFinishAnims ]) !! (w - 5)) 1 (Just False)
+  where
+    listed key start here =
+      (maybe emptyAnimState (\loops -> startAnimation emptyAnimState key (asset loops) start) here) { asSignaled = Map.fromList [(key, start)] }
+    asset loops = AnimAsset
+      { aaPriority = 0, aaDuration = dur, aaLoopIn = 0, aaLoopOut = dur, aaLoop = loops
+      , aaEaseIn = ein, aaEaseOut = eout, aaHandPose = 0, aaJoints = [] }
 
 -- | The walk arm establishes one deterministic translation state and clears
 -- every competing translation key plus run.
@@ -1308,7 +1520,7 @@ prop_ellieHeader_truthful = once $
             { EllieT.epeName = T.pack "anthropic", EllieT.epeLabel = T.pack "Anthropic (Claude)"
             , EllieT.epeCliName = T.pack "claude"
             , EllieT.epeSetupScript = if hasScript then "setup_ellie_claude.bat" else ""
-            , EllieT.epeRuntimeReady = True, EllieT.epeSignedIn = signedIn, EllieT.epeAuth = auth }
+            , EllieT.epeMissing = [], EllieT.epeSignedIn = signedIn, EllieT.epeAuth = auth }
           label = fst (EllieT.ellieHeaderStatus st (Just entry))
           badSignIn = hasScript && (not signedIn || auth == EllieT.EllieAuthRejected)
           ok | st /= EllieT.EllieProviderReady = label == EllieT.ellieProviderStatusLabel st
@@ -1353,7 +1565,7 @@ prop_ellieHeader_activeEntry = once $
     entry :: String -> FilePath -> EllieT.EllieProviderEntry
     entry name script = EllieT.EllieProviderEntry
       { EllieT.epeName = T.pack name, EllieT.epeLabel = T.pack name, EllieT.epeCliName = T.pack name
-      , EllieT.epeSetupScript = script, EllieT.epeRuntimeReady = True, EllieT.epeSignedIn = True
+      , EllieT.epeSetupScript = script, EllieT.epeMissing = [], EllieT.epeSignedIn = True
       , EllieT.epeAuth = EllieT.EllieAuthUnknown }
     roster = [entry "openai" "", entry "anthropic" "setup_ellie_claude.bat"]
     header :: Bool -> [(T.Text, EllieT.EllieAuthState, ())] -> String -> T.Text
@@ -1365,7 +1577,7 @@ prop_ellieHeader_activeEntry = once $
 -- Gemini have a sign-in script and no inference-free probe; r5 published EllieAuthUnknown for them, so after a
 -- completed round the header read "Provider: checking sign-in" for ever, with nothing checking (Envy READ
 -- 2026-12-06). The round's no-process answer for them ('EllieC.providerAuthWithoutProbe', the value
--- CliOAuth.probeCliOAuthSignIn returns) must draw "Provider: ready (sign-in not verified)"; Anthropic alone has no
+-- CliOAuth.probeCliOAuthSignIn returns) must draw "Provider: ready (sign-in not checked yet)"; Anthropic alone has no
 -- such answer (its bridge probe runs); and before any round's answer (an empty cache) every one of them still reads
 -- "checking sign-in". With r5's answer (Unknown) the first two cases read "Provider: checking sign-in" and fail.
 prop_ellieHeader_noProbeRound :: Property
@@ -1373,10 +1585,13 @@ prop_ellieHeader_noProbeRound = once $
   conjoin
     [ counterexample (show kind ++ ": a finished round over a CLI provider without a probe") $
         fmap (roundHeader name) (EllieC.providerAuthWithoutProbe kind)
-          === Just (T.pack "Provider: ready (sign-in not verified)")
-    | (name, kind) <- [("codex", EllieC.CodexOAuth), ("google", EllieC.GoogleOAuth)] ]
-  .&&. counterexample "Anthropic has a bridge probe: a round must run it, not answer without it"
-         (EllieC.providerAuthWithoutProbe EllieC.AnthropicOAuth === Nothing)
+          === Just (T.pack "Provider: ready (sign-in not checked yet)")
+    | (name, kind) <- [("codex", EllieC.CodexOAuth)] ]
+  .&&. counterexample "Google is closed (ellieClosed_rules)"
+         (EllieC.providerAuthWithoutProbe EllieC.GoogleOAuth === Just (EllieT.EllieAuthClosed EllieT.EllieClosedEnded))
+  .&&. counterexample "Anthropic is closed: no round runs its probe (ellieClosed_rules)"
+         (EllieC.providerAuthWithoutProbe EllieC.AnthropicOAuth
+            === Just (EllieT.EllieAuthClosed EllieT.EllieClosedNotYet))
   .&&. conjoin
     [ counterexample (name ++ ": before any round's answer") $
         header name [] === T.pack "Provider: checking sign-in"
@@ -1385,7 +1600,7 @@ prop_ellieHeader_noProbeRound = once $
     entry :: (String, FilePath) -> EllieT.EllieProviderEntry
     entry (name, script) = EllieT.EllieProviderEntry
       { EllieT.epeName = T.pack name, EllieT.epeLabel = T.pack name, EllieT.epeCliName = T.pack name
-      , EllieT.epeSetupScript = script, EllieT.epeRuntimeReady = True, EllieT.epeSignedIn = True
+      , EllieT.epeSetupScript = script, EllieT.epeMissing = [], EllieT.epeSignedIn = True
       , EllieT.epeAuth = EllieT.EllieAuthUnknown }
     roster = map entry
       [ ("codex", "setup_ellie_oauth.bat"), ("anthropic", "setup_ellie_claude.bat")
@@ -1417,7 +1632,9 @@ prop_ellieBridge_classLines = once $
   .&&. counterexample "no diag: no numbers tail"
          (property (not (T.pack " (" `T.isInfixOf` errLine (decodeFail "quota" Nothing))))
   .&&. counterexample "a named class is not the catch-all transport line"
-         (property (not (T.pack "OAuth provider failed" `T.isInfixOf` errLine (decodeFail "model" (Just 404)))))
+         (property (errLine (decodeFail "model" Nothing) /= errLine (decodeFail "transport" Nothing)))
+  .&&. counterexample "NEG: the catch-all is the line of a code nobody knows"
+         (errLine (decodeFail "transport" Nothing) === errLine (decodeFail "no such code" Nothing))
   where
     classes :: [(String, Int, EllieT.ProviderError -> Bool)]
     classes =
@@ -1435,7 +1652,7 @@ prop_ellieBridge_classLines = once $
             Just s -> ",\"diag\":{\"exit_code\":1,\"terminal_reason\":\"api_error\",\"api_error_status\":"
                         ++ show s ++ "}"
           bytes = BS8.pack ("{\"ok\":false,\"code\":\"" ++ code ++ "\",\"message\":\"m\"" ++ diag ++ "}")
-      in either id (const (EllieT.ProviderMalformed (T.pack "decoded as a reply"))) (EllieCli.decodeCliBridgeResponse bytes)
+      in either id (const (EllieT.ProviderMalformed (T.pack "decoded as a reply"))) (EllieCli.decodeCliBridgeResponse EllieC.AnthropicOAuth bytes)
     errLine :: EllieT.ProviderError -> T.Text
     errLine e = case e of
       EllieT.ProviderUnavailable t -> t
@@ -1467,7 +1684,7 @@ prop_ellieTurnAuth_overlay = once $
     entry :: String -> FilePath -> EllieT.EllieProviderEntry
     entry name script = EllieT.EllieProviderEntry
       { EllieT.epeName = T.pack name, EllieT.epeLabel = T.pack name, EllieT.epeCliName = T.pack name
-      , EllieT.epeSetupScript = script, EllieT.epeRuntimeReady = True, EllieT.epeSignedIn = True
+      , EllieT.epeSetupScript = script, EllieT.epeMissing = [], EllieT.epeSignedIn = True
       , EllieT.epeAuth = EllieT.EllieAuthUnknown }
     roster = [entry "codex" "setup_ellie_oauth.bat", entry "anthropic" "setup_ellie_claude.bat"]
     header :: [String] -> String -> T.Text
@@ -1497,12 +1714,12 @@ prop_ellieLight_rules = once $
   .&&. counterexample "Unavailable + missing sign-in = the red light, '<label> not signed in'"
          (EllieT.ellieStatusLight EllieT.EllieProviderUnavailable (Just lacking) Nothing
             === (EllieT.EllieLightSignIn, T.pack "anthropic not signed in"))
-  .&&. counterexample "Unavailable + CLI missing = '<label>: <cli> CLI not installed'"
+  .&&. counterexample "Unavailable + programs missing = the light names them"
          (EllieT.ellieStatusLight EllieT.EllieProviderUnavailable (Just notInstalled) Nothing
-            === (EllieT.EllieLightOffline, T.pack "anthropic: anthropic CLI not installed"))
-  .&&. counterexample "Unavailable + a signed-in provider keeps 'Provider unavailable'"
+            === (EllieT.EllieLightOffline, T.pack "anthropic needs Node.js and the anthropic program"))
+  .&&. counterexample "Unavailable + a signed-in provider keeps its own words"
          (EllieT.ellieStatusLight EllieT.EllieProviderUnavailable (Just verifiedE) Nothing
-            === (EllieT.EllieLightOffline, T.pack "Provider unavailable"))
+            === (EllieT.EllieLightOffline, T.pack "Can't answer right now"))
   .&&. counterexample ("NEG: two lights share a colour: " ++ show colours)
          (Set.size (Set.fromList colours) === length colours)
   where
@@ -1524,11 +1741,11 @@ prop_ellieLight_rules = once $
 prop_ellieProvidersListing_overlay :: Property
 prop_ellieProvidersListing_overlay = once $
   counterexample ("the turn's auth mark is not shown: " ++ show marked)
-    (marked === [ T.pack "* anthropic \x2014 anthropic: sign-in expired - press Sign in"
-                , T.pack "  codex \x2014 codex: signed in" ])
+    (marked === [ T.pack "* anthropic (anthropic) \x2014 sign-in expired - press Sign in"
+                , T.pack "  codex (codex) \x2014 signed in" ])
   .&&. counterexample ("NEG: the raw entries already said expired: " ++ show raw)
-    (raw === [ T.pack "* anthropic \x2014 anthropic: signed in"
-             , T.pack "  codex \x2014 codex: signed in" ])
+    (raw === [ T.pack "* anthropic (anthropic) \x2014 signed in"
+             , T.pack "  codex (codex) \x2014 signed in" ])
   where
     probes = [ (T.pack "anthropic", EllieT.EllieAuthVerified, 1)
              , (T.pack "codex", EllieT.EllieAuthVerified, 1) ]
@@ -1600,7 +1817,7 @@ prop_ellieFault_classLights = once $
   where
     faultLight code = EllieT.ellieTurnFaultLight
       (either id (const (EllieT.ProviderMalformed (T.pack "decoded as a reply")))
-        (EllieCli.decodeCliBridgeResponse
+        (EllieCli.decodeCliBridgeResponse EllieC.AnthropicOAuth
           (BS8.pack ("{\"ok\":false,\"code\":\"" ++ code ++ "\",\"message\":\"m\"}"))))
 
 -- | [ELLIE-LOOK] bug 3 mockup A3 / A4: what the panel offers when the active provider cannot talk.
@@ -1631,15 +1848,32 @@ prop_ellieOffer_rules = once $
           === T.pack "anthropic isn't signed in. Sign in, or use your OpenAI API key."
     , counterexample "not installed, a sign-in provider offered" $
         EllieT.ellieOfferLine (e "anthropic" False False u) (e "codex" True True v)
-          === T.pack "anthropic isn't installed here. Use codex, which is signed in."
+          === T.pack "anthropic needs Node.js and the anthropic program on this PC first. Press Install, or use codex, which is signed in."
     , counterexample "not installed, a key provider offered" $
         EllieT.ellieOfferLine (e "anthropic" False False u) key
-          === T.pack "anthropic isn't installed here. Use your OpenAI API key."
+          === T.pack "anthropic needs Node.js and the anthropic program on this PC first. Press Install, or use your OpenAI API key."
+    , counterexample "only Node.js missing: only Node.js named" $
+        EllieT.ellieOfferLine onlyNode key
+          === T.pack "codex needs Node.js on this PC first. Press Install, or use your OpenAI API key."
+    , counterexample "nothing usable, one lacks only the sign-in: she asks for the sign-in" $
+        EllieT.ellieNothingUsableLine (T.pack "codex") [onlyNode, e "anthropic" True False u]
+          === T.pack "I need a sign-in before I can talk. Press Sign in, it opens your browser."
+    , counterexample "nothing installed: she names what the active provider needs, and Install" $
+        EllieT.ellieNothingUsableLine (T.pack "codex") [e "anthropic" False False u, onlyNode] === installNode
+    , counterexample "a closed provider has its programs, and does not count: Install for the open one" $
+        EllieT.ellieNothingUsableLine (T.pack "codex") [closed, onlyNode] === installNode
+    , counterexample "a closed one is picked, the open one lacks a program: why, then Install" $
+        EllieT.ellieNothingUsableLine (T.pack "anthropic") [closed, onlyNode]
+          === EllieT.ellieClosedLine EllieT.EllieClosedNotYet <> T.pack " " <> installNode
     , counterexample "a key provider (no sign-in script) is usable, so it is offered" $
         slotsOf (offerFor "anthropic" [e "anthropic" True False u, key]) === Just (0, 1)
     ]
   where
     e = ellieLookEntry
+    onlyNode = (e "codex" False False u) { EllieT.epeMissing = [T.pack "Node.js"] }
+    closed = e "anthropic" True True (EllieT.EllieAuthClosed EllieT.EllieClosedNotYet)
+    installNode = T.pack ("I need Node.js on this PC before I can talk. Press Install next to codex: a window opens, "
+      ++ "says what it would install, from whom and how big it is, asks you first, and then signs you in.")
     key = (e "openai" True False u) { EllieT.epeLabel = T.pack "OpenAI (API key)", EllieT.epeSetupScript = "" }
     u = EllieT.EllieAuthUnknown
     v = EllieT.EllieAuthVerified
@@ -1648,8 +1882,87 @@ prop_ellieOffer_rules = once $
     slotsOf (EllieT.EllieOfferSwitch ia _ ib _) = Just (ia, ib)
     slotsOf _ = Nothing
 
+-- | [ELLIE-CLOSED] (2026-12-21) Google ended the sign-in Ellie used, so that provider is never built (also with an
+-- old sign-in on disk: the builder refuses before it looks at a file), never offered, never signed in to, reads one
+-- honest line everywhere, and no probe or turn reopens it. NEG: the same config for Codex is NOT refused with that
+-- line. Anthropic is closed the same way with its own words ("not available yet").
+prop_ellieClosed_rules :: Property
+prop_ellieClosed_rules = once $
+  conjoin
+    [ counterexample "exactly Anthropic and Google are closed, each with its own reason" $
+        [(k, why) | k <- [EllieC.OpenAIResponses, EllieC.CodexOAuth, EllieC.AnthropicOAuth, EllieC.GoogleOAuth]
+             , Just why <- [EllieC.providerKindClosed k]]
+          === [(EllieC.AnthropicOAuth, EllieT.EllieClosedNotYet), (EllieC.GoogleOAuth, EllieT.EllieClosedEnded)]
+    , counterexample "no button" $
+        [EllieT.ellieProviderRowButton (T.pack a) g | a <- ["google", "codex"]] === replicate 2 EllieT.EllieRowNoButton
+    , counterexample "closed and without its program: still the reason, no Install, nothing it needs" $
+        let bare = cl { EllieT.epeMissing = [T.pack "Node.js"] }
+        in ( EllieT.ellieProviderRowButton (T.pack "anthropic") bare, fst (EllieT.ellieProviderRowStatus bare)
+           , snd (EllieT.ellieStatusLight EllieT.EllieProviderUnavailable (Just bare) Nothing)
+           , EllieT.ellieProviderEntryStatusLine bare )
+             === ( EllieT.EllieRowNoButton, T.pack "anthropic is not available yet"
+                 , T.pack "anthropic is not available yet", notYet )
+    , counterexample "not usable, and no Sign in" $
+        (EllieT.ellieEntryUsable g, EllieT.ellieEntryNeedsSignIn g) === (False, False)
+    , counterexample "never offered" $
+        EllieT.ellieSignInOffer (T.pack "anthropic") [ellieLookEntry "anthropic" True False u, g]
+          === EllieT.EllieOfferNoneUsable
+    , counterexample "a saved Google choice offers the next usable one" $
+        EllieT.ellieSignInOffer (T.pack "google") [g, codex] === EllieT.EllieOfferSwitch 0 g 1 codex
+    , counterexample "the offer says why" $
+        property (EllieT.ellieGoogleEndedLine `T.isPrefixOf` EllieT.ellieOfferLine g codex)
+    , counterexample "a verified probe or a turn does not reopen it" $
+        map (\st -> EllieT.epeAuth (EllieT.withAuthProbe [(T.pack "google", st, ())] g))
+          [EllieT.EllieAuthVerified, EllieT.EllieAuthRejected] === replicate 2 (EllieT.EllieAuthClosed EllieT.EllieClosedEnded)
+    , counterexample "never ready in the header, the light or the row" $
+        ( fst (EllieT.ellieHeaderStatus EllieT.EllieProviderReady (Just g))
+        , EllieT.ellieStatusLight EllieT.EllieProviderReady (Just g) Nothing
+        , fst (EllieT.ellieProviderRowStatus g), EllieT.ellieProviderEntryStatusLine g )
+          === ( T.pack "Provider: unavailable"
+              , (EllieT.EllieLightOffline, T.pack "google ended this sign-in")
+              , T.pack "google ended this sign-in", EllieT.ellieGoogleEndedLine )
+    , counterexample "somebody with Claude set up and picked reads the reason, and is offered Codex" $
+        ( EllieT.ellieEntryUsable cl, EllieT.ellieEntryNeedsSignIn cl
+        , fst (EllieT.ellieHeaderStatus EllieT.EllieProviderReady (Just cl))
+        , EllieT.ellieStatusLight EllieT.EllieProviderReady (Just cl) Nothing
+        , fst (EllieT.ellieProviderRowStatus cl), EllieT.ellieProviderEntryStatusLine cl
+        , EllieT.ellieSignInOffer (T.pack "anthropic") [cl, codex] )
+          === ( False, False, T.pack "Provider: unavailable"
+              , (EllieT.EllieLightOffline, T.pack "anthropic is not available yet")
+              , T.pack "anthropic is not available yet", notYet, EllieT.EllieOfferSwitch 0 cl 1 codex )
+    , counterexample "the Claude reason is its own: not Google's, and it says the account is fine" $
+        (notYet, notYet `T.isPrefixOf` EllieT.ellieOfferLine cl codex)
+          === (T.pack "Claude is not available in OpenGirl yet. Nothing is wrong with your Claude account.", True)
+    , counterexample "each login screen tile is open or closed together with Ellie's own row (same sign-in script)" $
+        [(LoginTiles.oauthProviderSetupScript t, LoginTiles.oauthProviderEnded t /= Nothing) | t <- [minBound .. maxBound]]
+          === [(EllieP.providerKindSetupScript k, EllieC.providerKindClosed k /= Nothing)
+              | k <- [EllieC.CodexOAuth, EllieC.AnthropicOAuth, EllieC.GoogleOAuth]]
+    ]
+  .&&. ioProperty (do
+         closed <- EllieCli.mkCliOAuthCompletionProvider (cfg EllieC.GoogleOAuth)
+         claude <- EllieCli.mkCliOAuthCompletionProvider (cfg EllieC.AnthropicOAuth)
+         open <- EllieCli.mkCliOAuthCompletionProvider (cfg EllieC.CodexOAuth)
+         let said = either Just (const Nothing)
+             line = Just (EllieT.ProviderUnavailable EllieT.ellieGoogleEndedLine)
+             claudeLine = Just (EllieT.ProviderUnavailable notYet)
+         pure (counterexample "Google is refused with its line" (said closed === line)
+           .&&. counterexample "Claude is refused with its own line" (said claude === claudeLine)
+           .&&. counterexample "NEG: Codex is not refused with either line"
+                  (property (said open `notElem` [line, claudeLine]))))
+  where
+    u = EllieT.EllieAuthUnknown
+    g = ellieLookEntry "google" True True (EllieT.EllieAuthClosed EllieT.EllieClosedEnded)
+    cl = ellieLookEntry "anthropic" True True (EllieT.EllieAuthClosed EllieT.EllieClosedNotYet)
+    notYet = EllieT.ellieClosedLine EllieT.EllieClosedNotYet
+    codex = ellieLookEntry "codex" True True EllieT.EllieAuthVerified
+    cfg kind = EllieC.EllieCliOAuthConfig
+      { EllieC.epcProvider = kind, EllieC.epcModel = T.pack "m", EllieC.epcNodeExecutable = "node"
+      , EllieC.epcCliExecutable = "cli", EllieC.epcBridgeScript = "ellie-closed-qc-no-such-bridge"
+      , EllieC.epcAuthHome = "ellie-closed-qc-no-such-home", EllieC.epcSandboxRoot = "ellie-closed-qc-no-such-root"
+      , EllieC.epcResponseTimeoutMs = 60000, EllieC.epcMaxResponseBytes = 4096 }
+
 -- | [ELLIE-LOOK] design A (mockup r2, Envy GO 2026-12-07): a provider row's short status word,
--- its colour and its ONE button, per state. Mockup A3 = Sign in / Use / Sign in, A4 = Sign in x3;
+-- its colour and its ONE button, per state. Mockup A3 = Sign in / Use / Install, A4 = Sign in x2 / Install;
 -- the active usable provider has no button. NEG: the ready green never sits over a sign-in or a
 -- key the provider lacks, and no word is the old "<name>: <status>" line or names the
 -- environment variable (design A drops that line).
@@ -1661,9 +1974,11 @@ prop_ellieProviderRow_rules = once $
         [ ("not signed in", ellieLookEntry "anthropic" True False u, "not signed in")
         , ("verified", ellieLookEntry "codex" True True v, "signed in")
         , ("refused", ellieLookEntry "anthropic" True True r, "sign-in expired")
-        , ("not installed", ellieLookEntry "gemini" False False u, "gemini CLI not installed")
+        , ("not installed", ellieLookEntry "gemini" False False u, "needs Node.js and the gemini program")
+        , ("only the program missing", (ellieLookEntry "codex" False True v) { EllieT.epeMissing = [T.pack "OpenAI's program"] }
+          , "needs OpenAI's program")
         , ("probe pending", ellieLookEntry "anthropic" True True u, "checking...")
-        , ("no probe", ellieLookEntry "codex" True True EllieT.EllieAuthUnverifiable, "credentials found")
+        , ("no probe", ellieLookEntry "codex" True True EllieT.EllieAuthUnverifiable, "sign-in found")
         , ("API key", apiKey u, "API key")
         , ("API key refused", apiKey r, "API key refused") ] ]
   .&&. counterexample "verified = the ready green"
@@ -1679,10 +1994,13 @@ prop_ellieProviderRow_rules = once $
          | e <- everyone, let w = fst (EllieT.ellieProviderRowStatus e) ]
   .&&. counterexample "buttons: mockup A3"
          (map (EllieT.ellieProviderRowButton (T.pack "anthropic")) ellieMockA3
-            === [EllieT.EllieRowSignIn, EllieT.EllieRowUse, EllieT.EllieRowSignIn])
+            === [EllieT.EllieRowSignIn, EllieT.EllieRowUse, EllieT.EllieRowInstall])
   .&&. counterexample "buttons: mockup A4"
          (map (EllieT.ellieProviderRowButton (T.pack "anthropic")) ellieMockA4
-            === replicate 3 EllieT.EllieRowSignIn)
+            === [EllieT.EllieRowSignIn, EllieT.EllieRowSignIn, EllieT.EllieRowInstall])
+  .&&. counterexample "signed in, but its program is gone: Install, not a row without a button"
+         (EllieT.ellieProviderRowButton (T.pack "codex") (ellieLookEntry "codex" False True v)
+            === EllieT.EllieRowInstall)
   .&&. counterexample "the active usable provider has no button"
          (EllieT.ellieProviderRowButton (T.pack "codex") (ellieLookEntry "codex" True True v)
             === EllieT.EllieRowNoButton)
@@ -1734,7 +2052,7 @@ prop_ellieProviderCard_shape = once $
           want =
             [ (fromIntegral WID.ellieProviderSignInBase, T.pack "Sign in##ellie_signin_anthropic", 112 * sc, 34 * sc)
             , (fromIntegral WID.ellieProviderUseBase + 1, T.pack "Use##ellie_use_codex", 112 * sc, 34 * sc)
-            , (fromIntegral WID.ellieProviderSignInBase + 2, T.pack "Sign in##ellie_signin_google", 112 * sc, 34 * sc) ]
+            , (fromIntegral WID.ellieProviderSignInBase + 2, T.pack "Install##ellie_install_google", 112 * sc, 34 * sc) ]
           childNames = [ t | UIT.BeginChild t _ _ _ <- cmds ]
           heights = [ h | UIT.BeginChild _ _ h _ <- cmds ]
           leftWidths = [ w | UIT.BeginChild t w _ _ <- cmds, t == T.pack "##ellie_prov_l" ]
@@ -1756,7 +2074,7 @@ prop_ellieProviderCard_shape = once $
                (property (length (nub heights) == 1 && all (\h -> h == fromIntegral (round h :: Int)) heights))
            , counterexample "anthropic's word" (wordAfter texts "anthropic" === [T.pack "not signed in"])
            , counterexample "codex's word" (wordAfter texts "codex" === [T.pack "signed in"])
-           , counterexample "google's word" (wordAfter texts "google" === [T.pack "google CLI not installed"])
+           , counterexample "google's word" (wordAfter texts "google" === [T.pack "needs Node.js and the google program"])
            , counterexample "one button per row, right column, by slot" (buttons === want)
            , counterexample "one filled (active) dot" (length lilac === 1)
            , counterexample "one Refresh, in the left child, after the rows"
@@ -1785,7 +2103,8 @@ ellieApiKeyEntry auth =
 ellieLookEntry :: String -> Bool -> Bool -> EllieT.EllieAuthState -> EllieT.EllieProviderEntry
 ellieLookEntry name runtime signedIn auth = EllieT.EllieProviderEntry
   { EllieT.epeName = T.pack name, EllieT.epeLabel = T.pack name, EllieT.epeCliName = T.pack name
-  , EllieT.epeSetupScript = "setup_ellie_" ++ name ++ ".bat", EllieT.epeRuntimeReady = runtime
+  , EllieT.epeSetupScript = "setup_ellie_" ++ name ++ ".bat"
+  , EllieT.epeMissing = if runtime then [] else [T.pack "Node.js", T.pack ("the " ++ name ++ " program")]
   , EllieT.epeSignedIn = signedIn, EllieT.epeAuth = auth }
 
 -- | ADMIT-CLEAN (lane-HPSCENE, Envy GO (b) 2026-11-20): the admit journal (default ON, OPENGIRL_ADMIT_JOURNAL;
@@ -2699,6 +3018,8 @@ viewerProperties = do
     , qc "ellieLight_rules"             prop_ellieLight_rules
     , qc "ellieFault_classLights"       prop_ellieFault_classLights
     , qc "ellieOffer_rules"             prop_ellieOffer_rules
+    -- [ELLIE-CLOSED]: a sign-in its company ended is never used, offered or signed in to (+ NEG the open ones)
+    , qc "ellieClosed_rules"            prop_ellieClosed_rules
     -- [ELLIE-LOOK] design A: one compact provider row (word + colour + one button; + NEG old line / env var)
     , qc "ellieProviderRow_rules"       prop_ellieProviderRow_rules
     , qc "ellieProviderCard_shape"      prop_ellieProviderCard_shape
@@ -2741,6 +3062,15 @@ viewerProperties = do
     , qc "replayMotion_parseAndWitness" (property prop_replayMotion_parseAndWitness)
     -- CROUCH-ON-GROUND (12-09): the stand-up ladder fires once per span, stop before flag
     , qc "standUpFinish_oncePerSpan"    (property prop_standUpFinish_oncePerSpan)
+    -- JUMP + LANDING (12-22): the sim is told that its pre-jump / landing animation is over, again until it lets go
+    , qc "autoFinish_rule"              (property prop_autoFinish_rule)
+    , qc "autoFinish_scenes"            prop_autoFinish_scenes
+    , qc "ownAnims_rule"                (property prop_ownAnims_rule)
+    , qc "ownAnims_scenes"              prop_ownAnims_scenes
+    , qc "tpHover_scenes"               prop_tpHover_scenes
+    -- JUMP TAP (12-22): a quick press of Space is in at least two AgentUpdates
+    , qc "jumpTap_rule"                 (property prop_jumpTap_rule)
+    , qc "jumpTap_heard"                (property prop_jumpTap_heard)
     -- Camera panel angle = the true view tilt (owner 2026-09-28)
     , qc "cameraView_roundTrip"         prop_cameraView_roundTrip
     , qc "cameraView_default"           (property prop_cameraView_default)
@@ -2833,6 +3163,10 @@ viewerProperties = do
     -- Profile Save: every AvatarPropertiesUpdate field goes back as read; only the About changes
     , qc "profileSave_keepsServerData"   prop_profileSave_keepsServerData
     , qc "profileSave_negctl_oldPathWipes" prop_profileSave_negctl_oldPathWipes
+    -- [PROFILE-CUT] 12-21: a text that may be only the start of the stored one is never sent back
+    , qc "profileSave_neverSendsACutText" prop_profileSave_neverSendsACutText
+    , qc "profileSave_negctl_until1221Cuts" prop_profileSave_negctl_until1221Cuts
+    , qc "profileSave_boxNeverHeldIt"    prop_profileSave_boxNeverHeldIt
     -- Profile About box (lane-ALPHA 10-26): 500 bytes whole (the server's measured cap); the old 255-byte box must fail
     , qc "profileAbout_holdsServerCap"   prop_profileAbout_holdsServerCap
     , qc "profileAbout_negctl_old255Fails" prop_profileAbout_negctl_old255Fails
@@ -2965,6 +3299,8 @@ viewerProperties = do
     , qc "bp_deRezWireRows"                 prop_bp_deRezWireRows
     , qc "bp_returnBytesUnchanged"          prop_bp_returnBytesUnchanged
     , qc "bp_objectDropLayout"              prop_bp_objectDropLayout
+    , qc "attachItemID_zeroAtTheEnd"        prop_attachItemID_zeroAtTheEnd
+    , qc "attachBridge_oursAlwaysFit"       prop_attachBridge_oursAlwaysFit
     , qc "bp_attachMenuIds"                 prop_bp_attachMenuIds
     , qc "bp_negctl_deRezWrongDestFails"    prop_bp_negctl_deRezWrongDestFails
     , qc "bp_negctl_deRezWrongPacketNumberFails" prop_bp_negctl_deRezWrongPacketNumberFails
@@ -3028,10 +3364,116 @@ viewerProperties = do
     , qc "hudRead_epochBetween"                    HCRP.prop_hudRead_epochBetween
     , qc "hudRead_negctl_epochBetween_noEpoch"     HCRP.prop_hudRead_epochBetween_negctl
     , qc "hudRead_realReader"                      HCRP.prop_hudRead_realReader
+    -- [MUDDY F1] (lane-GUI 12-20): the mesh pump's avatar lane through the 0.93 pause + its marker, each with a NEG
+    -- control that must FAIL (the 0.7.3 publish at the pause; a marker that accumulates instead of being rebuilt).
+    , qc "meshPump_avatarLaneThroughPause"          prop_avatarLaneThroughPause
+    , qc "meshPump_belowStopWaterUnchanged"         prop_belowStopWaterUnchanged
+    , qc "meshPump_laneOffIsLegacy"                 prop_meshPumpLaneOffIsLegacy
+    , qc "meshPump_legacyPublishIs073"              prop_meshPumpLegacyPublishIs073
+    , qc "meshPump_negctl_legacyStarvesAvatars"     prop_meshPump_negctl_legacyStarvesAvatars
+    , qc "meshPump_owedPartSet_twoPass"             prop_meshPumpOwedPartSetTwoPass
+    , qc "meshPump_negctl_owedAccumulateFails"      prop_meshPump_negctl_owedAccumulateFails
     ] ++ [ qc ("logMask_" ++ name) prop | (name, prop) <- LMP.logMaskProperties ]
   let n = length results; p = length (filter id results)
   putStrLn $ "  Viewer: " ++ show p ++ "/" ++ show n ++ " passed"
   return (and results)
+
+-- ================================================================
+-- [MUDDY F1] (lane-GUI 2026-12-20; plan desk/MUDDYS_FIX_PLAN_2026-12-20.md 955ADAF4 + Envy's marker ruling 17:1x).
+-- Viewer.MeshPumpBudget: at the 0.93 stop water the pump publishes the nearest 24 parts of avatars still loading and
+-- no scenery; below it the publish is the 0.7.3 one, unchanged. Items are Ints in caller (nearest-first) order.
+-- ================================================================
+
+-- | A needed list (unique, shuffled = the caller's order) and the avatar parts among it.
+mpbCase :: Gen ([Int], Set.Set Int)
+mpbCase = do
+  n <- frequency [(1, choose (0, 30)), (3, choose (0, 300))]
+  xs <- shuffle [1 .. n]
+  avs <- frequency [(1, pure []), (6, sublistOf xs), (1, pure xs)]
+  pure (xs, Set.fromList avs)
+
+-- | Pressures at or above the stop water (the edge itself drawn on purpose).
+mpbAtStop :: Gen Double
+mpbAtStop = frequency [(1, pure MPB.meshPumpStopWater), (9, choose (MPB.meshPumpStopWater, 1.5))]
+
+-- | Pressures below the stop water, band edges included.
+mpbBelowStop :: Gen Double
+mpbBelowStop = frequency
+  [ (1, elements [0, 0.5, 0.79999, 0.80, 0.87999, 0.88, 0.92999])
+  , (6, choose (0, 0.93) `suchThat` (< MPB.meshPumpStopWater)) ]
+
+-- | The 0.7.3 publish, transcribed from MeshCache.requestMeshesPumpMode at master bace8961c (:2604-2608, :2761): the
+-- reference 'MPB.legacyPublish' must equal after the extraction.
+mpb073 :: Double -> [a] -> [a]
+mpb073 p xs = take b xs
+  where b | p < 0.80 = length xs
+          | p < 0.88 = 96
+          | p < 0.93 = 24
+          | otherwise = 0
+
+-- | The spec at the stop water: min(24, #avatar parts) published, every one an avatar part (scene = 0), and they are
+-- the nearest ones in caller order (a prefix of the avatar parts as the caller ordered them).
+mpbLaneSpec :: Set.Set Int -> [Int] -> [Int] -> Bool
+mpbLaneSpec avs xs pub =
+  let avOrder = filter (`Set.member` avs) xs
+  in length pub == min MPB.avatarCapAtPause (length avOrder)
+     && all (`Set.member` avs) pub
+     && pub == take (length pub) avOrder
+
+prop_avatarLaneThroughPause :: Property
+prop_avatarLaneThroughPause = forAll mpbAtStop $ \p -> forAll mpbCase $ \(xs, avs) ->
+  mpbLaneSpec avs xs (MPB.splitPublish True (`Set.member` avs) p xs)
+
+prop_belowStopWaterUnchanged :: Property
+prop_belowStopWaterUnchanged = forAll mpbBelowStop $ \p -> forAll mpbCase $ \(xs, avs) ->
+  MPB.splitPublish True (`Set.member` avs) p xs == MPB.legacyPublish p xs
+
+-- | OPENGIRL_MESHPUMP_AVATAR_LANE=0 is the 0.7.3 publish at every pressure.
+prop_meshPumpLaneOffIsLegacy :: Property
+prop_meshPumpLaneOffIsLegacy = forAll (oneof [mpbAtStop, mpbBelowStop]) $ \p -> forAll mpbCase $ \(xs, avs) ->
+  MPB.splitPublish False (`Set.member` avs) p xs == MPB.legacyPublish p xs
+
+prop_meshPumpLegacyPublishIs073 :: Property
+prop_meshPumpLegacyPublishIs073 = forAll (oneof [mpbAtStop, mpbBelowStop]) $ \p -> forAll mpbCase $ \(xs, _) ->
+  MPB.legacyPublish p xs == mpb073 p xs
+
+-- | NEG: the 0.7.3 publish at the pause starves every avatar that still needs a part, so the lane spec must FAIL.
+prop_meshPump_negctl_legacyStarvesAvatars :: Property
+prop_meshPump_negctl_legacyStarvesAvatars = expectFailure $
+  forAll mpbAtStop $ \p -> forAll (mpbCase `suchThat` (not . Set.null . snd)) $ \(xs, avs) ->
+    mpbLaneSpec avs xs (MPB.legacyPublish p xs)
+
+-- | Two AvatarResidency passes over the same avatars: in the second some complete, some leave, some stay loading.
+-- Rows are (resolvedParts, nParts, parts); parts are disjoint between avatars.
+mpbTwoPass :: Gen ([(Int, Int, [Int])], [(Int, Int, [Int])])
+mpbTwoPass = do
+  k <- choose (0, 12)
+  let row i done n = (if done then n else n - 1, n, [ i * 100 + j | j <- [1 .. n] ])
+  rows <- mapM (\i -> do { n <- choose (1, 6); d1 <- arbitrary; d2 <- arbitrary; stay <- frequency [(4, pure True), (1, pure False)]
+                         ; pure (row i d1 n, if stay then Just (row i d2 n) else Nothing) }) [1 .. k]
+  pure (map fst rows, [ r | (_, Just r) <- rows ])
+
+-- | Every part of a still-loading avatar is in the set; no part of a complete avatar is; nothing else is.
+mpbOwedSpec :: [(Int, Int, [Int])] -> Set.Set Int -> Bool
+mpbOwedSpec rows s =
+  let allParts = Set.fromList [ p | (_, _, ps) <- rows, p <- ps ]
+  in and [ if r /= n then all (`Set.member` s) ps else not (any (`Set.member` s) ps) | (r, n, ps) <- rows ]
+     && all (`Set.member` allParts) (Set.toList s)
+
+mpbTwoPassOk :: (Set.Set Int -> [(Int, Int, [Int])] -> Set.Set Int) -> ([(Int, Int, [Int])], [(Int, Int, [Int])]) -> Bool
+mpbTwoPassOk step (p1, p2) =
+  let s1 = step Set.empty p1
+      s2 = step s1 p2
+  in mpbOwedSpec p1 s1 && mpbOwedSpec p2 s2
+
+-- | Planted check (Envy 17:1x): a never-complete avatar stays in the marker, a completed or departed one leaves it.
+prop_meshPumpOwedPartSetTwoPass :: Property
+prop_meshPumpOwedPartSetTwoPass = forAll mpbTwoPass (mpbTwoPassOk (\_ rows -> MPB.owedPartSet rows))
+
+-- | NEG: a marker that accumulates across passes keeps completed and departed avatars, so it must FAIL.
+prop_meshPump_negctl_owedAccumulateFails :: Property
+prop_meshPump_negctl_owedAccumulateFails = expectFailure $
+  forAll mpbTwoPass (mpbTwoPassOk (\prev rows -> Set.union prev (MPB.owedPartSet rows)))
 
 -- ================================================================
 -- IM dialog routing (lane-ALPHA 11-02, fix #3). Viewer.IMDialog's one table routes the wire
@@ -3647,6 +4089,28 @@ prop_bp_objectDropLayout =
   forAll bpGenUUID $ \a -> forAll bpGenUUID $ \s -> forAll arbitrary $ \lid ->
     let body = BP.objectDropBody a s lid
     in length body === 41 .&&. property (bpLayoutOk (bpDropFields [0xFF, 0xFF, 0x00, 0x72] a s lid) body)
+
+-- | The item id of a worn thing is read from the text as the server sends it: alone or after another line, with the zero
+-- byte that ends it in a full ObjectUpdate (63 bytes for the id alone) and without it (compressed update).
+prop_attachItemID_zeroAtTheEnd :: Property
+prop_attachItemID_zeroAtTheEnd =
+  forAll (bpGenUUID `suchThat` (not . isNull)) $ \u ->
+  forAll (elements ["", "Title STRING RW DS A hat\n"]) $ \before ->
+  forAll (elements ["", "\0"]) $ \end ->
+    let own  = "AttachItemID STRING RW DS " ++ uuidToString u ++ end
+        text = BS8.pack (before ++ own)
+    in length own === 62 + length end
+       .&&. UC.parseAttachItemID text === Just u .&&. UC.parseAttachItemIDSpec text === Just u
+
+-- | The list of worn things takes 8,192 of everybody's; past that ours still go in, those of a crowd do not.
+prop_attachBridge_oursAlwaysFit :: Property
+prop_attachBridge_oursAlwaysFit =
+  forAll (choose (0, 20000)) $ \size ->
+  forAll (choose (1, maxBound)) $ \ours ->
+  forAll (choose (1, maxBound) `suchThat` (/= ours)) $ \other ->
+    UC.attachBridgeTakes size ours ours === True
+      .&&. UC.attachBridgeTakes size 0 other === True
+      .&&. UC.attachBridgeTakes size ours other === (size < 8192)
 
 -- | The Attach... list: all 47 body points of our table (no HUD point), ids 4340-4386, inside
 -- the context-menu band and below the Annotation tool's 4400.
@@ -4885,10 +5349,14 @@ pfFit cap = T.pack . go 0 . T.unpack
 genPfUuid :: Gen LLUUID
 genPfUuid = frequency [(1, pure nullUUID), (5, LLUUID . BS.pack <$> vectorOf 16 arbitrary)]
 
--- | Fields as a reply can carry them: About <= 500 B (the server's cap = the box), FL text and URL <= 254 B (Var1).
+-- | An About that is surely whole when read back (<= 496 B).
+genPfAbout :: Gen T.Text
+genPfAbout = pfFit PE.aboutWholeCap <$> genUiText
+
+-- | Fields as a reply carries them when each is surely whole: About <= 496 B, FL text and URL <= 236 B.
 genProfileFields :: Gen PE.ProfileFields
 genProfileFields = PE.ProfileFields <$> genPfUuid <*> genPfUuid
-  <*> (pfFit PE.aboutEditByteCap <$> genUiText) <*> (pfFit 254 <$> genUiText) <*> (pfFit 254 <$> genUiLine)
+  <*> genPfAbout <*> (pfFit PE.fieldWholeCap <$> genUiText) <*> (pfFit PE.fieldWholeCap <$> genUiLine)
   <*> arbitrary <*> arbitrary
 
 -- | setInputBuf then getInputBuf through a box of cap bytes + NUL (strncpy cap bytes).
@@ -4903,12 +5371,15 @@ pfBufRoundTrip = pfBufRoundTripN PE.aboutEditByteCap
 data PfBoxEv = PfKeys T.Text | PfEnter deriving Show
 
 genPfBoxEvs :: Gen [PfBoxEv]
-genPfBoxEvs = resize 6 (listOf (frequency [(3, PfKeys . pfFit PE.aboutEditByteCap <$> genUiText), (1, pure PfEnter)]))
+genPfBoxEvs = resize 6 (listOf (frequency [(3, PfKeys <$> genPfAbout), (1, pure PfEnter)]))
+
+-- | What a Save decides: refused, nothing to send, or the fields to send.
+type PfSave = Either PE.ProfileSaveRefusal (Maybe PE.ProfileFields)
 
 -- | Today's flow (EventHandlers 4216/4217/4219): Edit prefills the box with the About; Enter makes the
 -- engine copy + clear the box and we put the text back; Save reads the box. Returns (box at Save, Save).
-pfNewFlow :: PE.ProfileFields -> [PfBoxEv] -> (T.Text, Either PE.ProfileSaveRefusal PE.ProfileFields)
-pfNewFlow rb evs = (box, PE.profileSave rb box)
+pfNewFlow :: PE.ProfileFields -> [PfBoxEv] -> (T.Text, PfSave)
+pfNewFlow rb evs = (box, PE.profileSave (PE.pfAbout rb) rb box)
   where
     prefill = if PE.aboutEditable (PE.pfAbout rb) then pfBufRoundTrip (PE.pfAbout rb) else T.empty
     box = foldl step prefill evs
@@ -4917,9 +5388,9 @@ pfNewFlow rb evs = (box, PE.profileSave rb box)
 
 -- | The flow until 10-24: the box opened EMPTY, Enter stored the box then cleared it, Save sent the
 -- stored text with FLImageID null, FL text "", URL "", AllowPublish 1, MaturePublish 0.
-pfOldFlow :: PE.ProfileFields -> [PfBoxEv] -> (T.Text, Either PE.ProfileSaveRefusal PE.ProfileFields)
-pfOldFlow rb evs = (box, Right rb { PE.pfFLImage = nullUUID, PE.pfAbout = stored, PE.pfFLAbout = T.empty
-                                  , PE.pfURL = T.empty, PE.pfAllowPublish = True, PE.pfMaturePublish = False })
+pfOldFlow :: PE.ProfileFields -> [PfBoxEv] -> (T.Text, PfSave)
+pfOldFlow rb evs = (box, Right (Just rb { PE.pfFLImage = nullUUID, PE.pfAbout = stored, PE.pfFLAbout = T.empty
+                                        , PE.pfURL = T.empty, PE.pfAllowPublish = True, PE.pfMaturePublish = False }))
   where
     (stored, box) = foldl step (PE.pfAbout rb, T.empty) evs
     step (st, _) (PfKeys s) = (st, s)
@@ -4947,19 +5418,18 @@ pfParseBody b0 = do
       (0 : rest) -> either (const Nothing) Just (TE.decodeUtf8' (BS.pack (reverse rest)))
       _          -> Nothing
 
--- | Save keeps the server's data: no edit -> the update body is byte-identical to the read fields and
--- carries every one of them; any keystrokes/Enter -> the About sent is the box (what the user sees) and
--- nothing else moves; an About over 500 B is refused whatever the box holds; the box round trip is
--- exact up to 500 B; the reply's flag bits 0x1/0x2 (E, protocol) map to AllowPublish/MaturePublish.
+-- | Save keeps the server's data: no edit -> nothing is sent; any keystrokes/Enter -> the About sent is
+-- the box (what the user sees), nothing else moves, and the update body carries every field; an About
+-- over 500 B is refused whatever the box holds; the box round trip is exact up to 500 B; the reply's
+-- flag bits 0x1/0x2 (E, protocol) map to AllowPublish/MaturePublish.
 prop_profileSave_keepsServerData :: Property
 prop_profileSave_keepsServerData = conjoin
   [ forAll genProfileFields $ \rb ->
-      let r = snd (pfNewFlow rb [])
-      in conjoin [ r === Right rb
-                 , fmap PE.avatarPropertiesUpdateBody r === Right (PE.avatarPropertiesUpdateBody rb)
-                 , pfParseBody (PE.avatarPropertiesUpdateBody rb) === Just rb ]
+      conjoin [ snd (pfNewFlow rb []) === Right Nothing
+              , pfParseBody (PE.avatarPropertiesUpdateBody rb) === Just rb ]
   , forAll genProfileFields $ \rb -> forAll genPfBoxEvs $ \evs ->
-      let (box, r) = pfNewFlow rb evs in r === Right rb { PE.pfAbout = box }
+      let (box, r) = pfNewFlow rb evs
+      in r === (if box == PE.pfAbout rb then Right Nothing else Right (Just rb { PE.pfAbout = box }))
   , forAll genProfileFields $ \rb -> forAll genPfBoxEvs $ \evs ->
       let long = rb { PE.pfAbout = T.replicate 600 (T.pack "a") }
       in counterexample (show evs) (either (const True) (const False) (snd (pfNewFlow long evs)))
@@ -4970,9 +5440,58 @@ prop_profileSave_keepsServerData = conjoin
 -- flags; an edit without Enter was dropped and an Enter wiped the About to the typed text.
 prop_profileSave_negctl_oldPathWipes :: Property
 prop_profileSave_negctl_oldPathWipes = expectFailure $ conjoin
-  [ forAll genProfileFields $ \rb -> snd (pfOldFlow rb []) === Right rb
+  [ forAll genProfileFields $ \rb -> fmap (fmap unedited) (snd (pfOldFlow rb [])) === Right (Just (unedited rb))
   , forAll genProfileFields $ \rb -> forAll genPfBoxEvs $ \evs ->
-      let (box, r) = pfOldFlow rb evs in fmap PE.pfAbout r === Right box ]
+      let (box, r) = pfOldFlow rb evs in fmap (fmap PE.pfAbout) r === Right (Just box) ]
+  where
+    unedited pf = (PE.pfFLImage pf, PE.pfFLAbout pf, PE.pfURL pf, PE.pfAllowPublish pf, PE.pfMaturePublish pf)
+
+-- | More than n bytes, with 1- to 4-byte characters at every possible cut.
+pfLonger :: Int -> Gen T.Text
+pfLonger n = do
+  lead <- genUiText
+  unit <- elements ["x", "\x00e9", "\x20ac", "\x1F3B5", "x\x00e9\x20ac\x1F3B5"]
+  pure (lead <> T.replicate (n + 1) (T.pack unit))
+
+-- | [PROFILE-CUT] 2026-12-21 (lane-HUNTH, WIRE-2). The grid keeps texts far longer than the old reply can
+-- carry, so what we read may be only their start, and the update REPLACES what the grid holds. A stored
+-- first life text or profile URL that the reply cut (at 240 to 254 bytes, on a whole character), or an
+-- About it cut at 500: whatever the person types, Save must refuse and send nothing.
+pfCutTextRefused :: (T.Text -> PE.ProfileFields -> T.Text -> PfSave) -> Property
+pfCutTextRefused save = conjoin
+  [ forAll genProfileFields $ \rb -> forAll (pfLonger 254) $ \stored -> forAll (choose (240, 254)) $ \cut ->
+      refused rb { PE.pfFLAbout = pfFit cut stored }
+  , forAll genProfileFields $ \rb -> forAll (pfLonger 254) $ \stored -> forAll (choose (240, 254)) $ \cut ->
+      refused rb { PE.pfURL = pfFit cut stored }
+  , forAll genProfileFields $ \rb -> forAll (pfLonger 500) $ \stored ->
+      refused rb { PE.pfAbout = pfFit 500 stored } ]
+  where
+    refused seen = forAll genPfAbout $ \box -> box /= PE.pfAbout seen ==>
+      let r = save (PE.pfAbout seen) seen box
+      in counterexample ("sent: " ++ show r) (either (const True) (const False) r)
+
+prop_profileSave_neverSendsACutText :: Property
+prop_profileSave_neverSendsACutText = pfCutTextRefused PE.profileSave
+
+-- | NEGCTL: the rule until 12-21 (refuse only the lengths no reply can carry) must FAIL it.
+prop_profileSave_negctl_until1221Cuts :: Property
+prop_profileSave_negctl_until1221Cuts = expectFailure (pfCutTextRefused old)
+  where
+    old _ rb box
+      | n (PE.pfAbout rb) > 500   = Left (PE.AboutTooLong (n (PE.pfAbout rb)))
+      | n box > 500               = Left (PE.AboutTooLong (n box))
+      | n (PE.pfFLAbout rb) > 254 = Left (PE.FieldTooLong "first life text" (n (PE.pfFLAbout rb)))
+      | n (PE.pfURL rb) > 254     = Left (PE.FieldTooLong "profile URL" (n (PE.pfURL rb)))
+      | otherwise                 = Right (Just rb { PE.pfAbout = box })
+    n = PE.aboutByteLength
+
+-- | The box must have held the About as it is read NOW: when the edit began from another text (the profile
+-- was read again meanwhile, or the box was never filled), Save refuses instead of replacing it.
+prop_profileSave_boxNeverHeldIt :: Property
+prop_profileSave_boxNeverHeldIt =
+  forAll genProfileFields $ \rb -> forAll genPfAbout $ \started -> forAll genPfAbout $ \box ->
+    started /= PE.pfAbout rb && box /= PE.pfAbout rb ==>
+      PE.profileSave started rb box === Left PE.ChangedMeanwhile
 
 -- | Abouts of 256..500 bytes: the ones the 255-byte box could not take (shots9 10-26: the server
 -- stored and returned a 300-byte About whole). Words, newlines and 2-4 byte UTF-8.
@@ -4997,20 +5516,28 @@ pfMeasured511 = T.replicate 23 (T.pack "About cap A \x00e9\x20ac\x1F3B5\n") <> T
 
 -- | The About box holds 500 bytes = the server's cap, MEASURED 10-26 on BoxName (600 ASCII bytes on the
 -- wire -> 500 kept; 500 kept whole; 501 cut to 500; the 511-byte UTF-8 seed above -> 498, i.e. the
--- longest whole-character prefix within 500 bytes). 256..500-byte Abouts are editable and Save sends
--- them whole; 500 multi-byte bytes fit, 501 do not. (LLMessage.DBStrings' 511 is not the server's.)
+-- longest whole-character prefix within 500 bytes). Abouts of up to 496 bytes are editable and Save sends
+-- the edit; one of 497..500 bytes may be the start of a longer text, so it is not ([PROFILE-CUT] 12-21; it
+-- was editable from 10-26 to then). (LLMessage.DBStrings' 511 is not the server's.)
 prop_profileAbout_holdsServerCap :: Property
 prop_profileAbout_holdsServerCap = conjoin
   [ PE.aboutEditByteCap === 500
+  , PE.aboutWholeCap === 496
   , pfAboutBoxKeeps PE.aboutEditByteCap
   , forAll genProfileFields $ \rb -> forAll genPfAboutMid $ \t ->
-      let mid = rb { PE.pfAbout = t } in snd (pfNewFlow mid []) === Right mid
+      let mid = rb { PE.pfAbout = t }
+          new = T.pack "a new About"
+      in PE.profileSave t mid new === (if PE.aboutByteLength t <= 496
+                                         then Right (Just mid { PE.pfAbout = new }) else Left PE.AboutMayBeCut)
   , PE.aboutByteLength pfMeasured511 === 511
   , PE.aboutByteLength (pfFit PE.aboutEditByteCap pfMeasured511) === 498          -- the server's measured cut
   , PE.aboutByteLength (pfFit PE.aboutEditByteCap (T.replicate 600 (T.pack "x"))) === 500
-  , let fit = pfFit 500 (T.replicate 200 (T.pack "\x20ac\x00e9"))   -- 3-byte + 2-byte chars
-        exact = fit <> T.replicate (500 - PE.aboutByteLength fit) (T.pack "a")
-    in conjoin [ PE.aboutByteLength exact === 500, property (PE.aboutEditable exact)
+  , property (not (PE.aboutEditable (pfFit PE.aboutEditByteCap pfMeasured511)))   -- that cut must not be sent back
+  , PE.aboutReadOnlyNote (T.replicate 600 (T.pack "x"))
+      === T.pack "This About is 600 bytes; editing here holds 500, so it stays read-only for now."
+  , let fit = pfFit 496 (T.replicate 200 (T.pack "\x20ac\x00e9"))   -- 3-byte + 2-byte chars
+        exact = fit <> T.replicate (496 - PE.aboutByteLength fit) (T.pack "a")
+    in conjoin [ PE.aboutByteLength exact === 496, property (PE.aboutEditable exact)
                , property (not (PE.aboutEditable (exact <> T.pack "a"))) ] ]
 
 -- | NEGCTL: the box until 10-26 (255 bytes + NUL) must FAIL it.
@@ -5454,7 +5981,7 @@ genRlvCmd = do
   name <- T.pack <$> listOf1 (elements "abcdefghijklmnopqrstuvwxyz_") `suchThat` (/= "clear")
   opt  <- oneof [ pure T.empty, T.pack <$> listOf1 (elements "abXY09;/:. _-&#") ]
   act  <- oneof [ elements [RLVEnable, RLVDisable, RLVAdd, RLVRemove, RLVForce]
-                , RLVQuery <$> arbitrary ]
+                , RLVQuery <$> choose (-2147483648, 2147483647) ]
   pure (RLVCommand name opt act)
 
 rlvParamText :: RLVAction -> T.Text
@@ -5506,21 +6033,21 @@ prop_rlv_caseInsensitive = forAll genRlvCmd $ \c ->
        let msg = T.singleton '@' <> n' <> optPart <> T.singleton '=' <> p'
        in counterexample (T.unpack msg) $ parseRLVMessage msg === RLVParsed [c]
 
--- | "=<number>" is a reply channel, any Int, NEGATIVE INCLUDED (the parser reads it with 'reads';
--- the reply is then said on that channel; only channel 0 is never answered, RLV.hs).
--- A non-integer param is not a channel: that command is rejected. Found by this prop: 'reads'
+-- | "=<number>" is a reply channel, any number of 32 bits (the chat packet's size), NEGATIVE INCLUDED (the parser
+-- reads it with 'reads'; the reply is then said on that channel; 0 and 2147483647 are never answered, RLV.hs).
+-- A bigger number or a non-integer param is not a channel: that command is rejected. Found by this prop: 'reads'
 -- also takes Haskell hex/octal literals, so "=0x10" is channel 16. Harmless (gear sends decimal),
 -- pinned here so a change is seen, not fixed.
 prop_rlv_channelParam :: Property
 prop_rlv_channelParam = conjoin
-  [ forAll (arbitrary :: Gen Int) $ \n ->
+  [ forAll (oneof [arbitrary, choose (-2147483648, 2147483647)] :: Gen Int) $ \n ->
       parseRLVMessage (T.pack ("@version=" ++ show n))
         === RLVParsed [RLVCommand (T.pack "version") T.empty (RLVQuery n)]
   , parseRLVMessage (T.pack "@getstatus=-2222")
       === RLVParsed [RLVCommand (T.pack "getstatus") T.empty (RLVQuery (-2222))]
   , parseRLVMessage (T.pack "@version=0x10")
       === RLVParsed [RLVCommand (T.pack "version") T.empty (RLVQuery 16)]
-  , forAll (elements ["1.5", "+5", "1e3", "", "yes", "12abc"]) $ \p ->
+  , forAll (elements ["1.5", "+5", "1e3", "", "yes", "12abc", "2147483648", "-2147483649", "4294967296"]) $ \p ->
       case parseRLVMessage (T.pack ("@version=" ++ p)) of
         RLVParseError _ -> property True
         r               -> counterexample (show r) False ]
@@ -6163,11 +6690,14 @@ genW3 = do
   newParts <- take 4 <$> listOf ((,) <$> genUuid16 <*> choose (0, 3))
   newClothes <- take 4 <$> listOf genUuid16
   newObjs <- take 4 <$> listOf genUuid16
+  oldGestures <- take 2 <$> listOf genUuid16
+  newGestures <- take 2 <$> listOf genUuid16
   let part (i, s) = (i, BkBodyPart, 13, 18, s)
       cloth i = (i, BkClothing, 5, 18, 0)
       obj i = (i, BkObject, 6, 6, 0)
-      linkedNow = map part oldParts ++ map cloth oldClothes ++ map obj oldObjs
-      unlinked = map part newParts ++ map cloth newClothes ++ map obj newObjs
+      gesture i = (i, BkGesture, 21, 20, 0)
+      linkedNow = map part oldParts ++ map cloth oldClothes ++ map obj oldObjs ++ map gesture oldGestures
+      unlinked = map part newParts ++ map cloth newClothes ++ map obj newObjs ++ map gesture newGestures
       own (i, _, at, it, fl) = w3Rec i nullUUID home at it fl
   linkIds <- vectorOf (length linkedNow) genUuid16
   chosen <- sublistOf (linkedNow ++ unlinked)
@@ -6180,7 +6710,7 @@ genW3 = do
     , w3CofItems = concat [ [w3Rec l i cof 24 it 0, own x] | (l, x@(i, _, _, it, _)) <- zip linkIds linkedNow ]
     , w3Own = map own (linkedNow ++ unlinked)
     , w3Parts = parts
-    , w3Targets = [ BatchTarget i k it "x" | (i, k, _, it, _) <- order ]
+    , w3Targets = [ BatchTarget i k it "x" "" | (i, k, _, it, _) <- order ]
     }
 
 -- | The COF as the one re-read after the POST shows it, when the given adds landed.
@@ -6198,7 +6728,7 @@ w3Linked :: LLUUID -> [InventoryItem] -> Set.Set LLUUID
 w3Linked cof items = Set.fromList (map crTarget (cofRecords cof items))
 
 -- | What a Load must leave linked, worked out WITHOUT the planner: every
--- clothing item and object of the outfit, the first part of each slot a fresh
+-- clothing item, object and gesture of the outfit, the first part of each slot a fresh
 -- read finds, and the current part of every slot the outfit does not fill.
 w3Expected :: W3World -> Set.Set LLUUID
 w3Expected w = Set.fromList (nonParts ++ map snd fills ++ keptParts)
@@ -6291,7 +6821,8 @@ prop_w3_failedReadRefuses =
 
 -- | (6) Saved ids resolve to BASE items: a base item is itself, a link is its
 -- target; an id we do not hold (a dead COF link id) or a link to an item we do
--- not hold is reported and never becomes a target.
+-- not hold is reported and never becomes a target. Neither does a gesture: a
+-- multi-select Wear puts nothing on for it (only a server outfit brings one).
 prop_w3_unresolvedNeverPlanned :: Property
 prop_w3_unresolvedNeverPlanned =
   forAll genW3 $ \w -> forAll (take 5 <$> listOf genUuid16) $ \strangers ->
@@ -6303,16 +6834,16 @@ prop_w3_unresolvedNeverPlanned =
         tree = Map.fromList (bases ++ links ++ orphans)
         unknown = map uuidToString strangers ++ map fst orphans
         (ts, bad) = resolveBatchIds (`Map.lookup` tree) (map fst bases ++ map fst links ++ unknown)
-        baseIds = Set.fromList (map iiItemId (w3Own w))
+        baseIds = Set.fromList [ iiItemId o | o <- w3Own w, iiType o /= 21 ]
     in counterexample "an unknown id was not reported" (all (`elem` map fst bad) unknown)
-       .&&. counterexample "the targets are not exactly the base items, once each"
+       .&&. counterexample "the targets are not exactly the wearable base items, once each"
               (map btId ts === nub (map btId ts) .&&. Set.fromList (map btId ts) === baseIds)
 
 -- | (7) NEGCTL: the old Load wrote no COF link at all. Its plan (no adds, no
 -- deletes) must FAIL (1): the property discriminates.
 prop_w3_negctl_oldLoadFails :: Property
 prop_w3_negctl_oldLoadFails = expectFailure $
-  w3ReplaceIsTheOutfit (\_ _ _ _ ts -> Right (BatchPlan [] [] [] [] [] (map btId ts) [] []))
+  w3ReplaceIsTheOutfit (\_ _ _ _ ts -> Right (BatchPlan [] [] [] [] [] (map btId ts) [] [] []))
 
 -- ================================================================
 -- Profile born date (lane-ALPHA 10-25): AvatarPropertiesReply's BornOn is "M/D/YYYY" on
@@ -6435,19 +6966,24 @@ prop_landRow_negctl_oldButtonFails = expectFailure (landRowCopyWhole oldRow)
 -- constructor, "AboutTooLong 300" (shots7b t0210). It says it in plain words now.
 -- ================================================================
 
--- | The exact sentence for an About over the box (500 bytes since 10-26, the server's cap; the 10-25
--- toast was for a 300-byte About, which the box now holds), the field and
--- both numbers for any other field, and never a constructor name.
+-- | The exact sentence for an About over the limit (496 bytes since 12-21: longer ones can't be told from a
+-- cut one when they are read back), the field and both numbers for any other field; the refusals without a
+-- number say that nothing was changed or saved; never a constructor name.
 profileRefusalPlain :: (PE.ProfileSaveRefusal -> T.Text) -> Property
 profileRefusalPlain msg = conjoin
-  [ msg (PE.AboutTooLong 600) === T.pack "About is 600 bytes, the limit is 500."
-  , forAll (choose (501, 100000)) $ \n ->
-      msg (PE.AboutTooLong n) === T.pack ("About is " ++ show n ++ " bytes, the limit is 500.")
+  [ msg (PE.AboutTooLong 600) === T.pack "About is 600 bytes, the limit is 496."
+  , forAll (choose (497, 100000)) $ \n ->
+      msg (PE.AboutTooLong n) === T.pack ("About is " ++ show n ++ " bytes, the limit is 496.")
+  , conjoin [ counterexample (T.unpack t) $ property (T.pack "Nothing was" `T.isInfixOf` t) .&&. noConstructor t
+            | r <- [PE.AboutMayBeCut, PE.FieldMayBeCut "first life text", PE.NotReadWhole, PE.ChangedMeanwhile]
+            , let t = msg r ]
   , forAll (elements ["first life text", "profile URL"]) $ \f -> forAll (choose (255, 100000)) $ \n ->
       msg (PE.FieldTooLong f n) === T.pack ("The " ++ f ++ " is " ++ show n ++ " bytes, the limit is 254.")
   , forAll (oneof [PE.AboutTooLong <$> choose (0, 100000), PE.FieldTooLong "profile URL" <$> choose (0, 100000)]) $ \r ->
-      let t = msg r in counterexample (T.unpack t) $
-        property (not (any (`T.isInfixOf` t) (map T.pack ["AboutTooLong", "FieldTooLong"]))) ]
+      noConstructor (msg r) ]
+  where
+    noConstructor t = counterexample (T.unpack t) $ property $ not $ any (`T.isInfixOf` t) $ map T.pack
+      ["AboutTooLong", "FieldTooLong", "AboutMayBeCut", "FieldMayBeCut", "NotReadWhole", "ChangedMeanwhile"]
 
 prop_profileRefusal_plainWords :: Property
 prop_profileRefusal_plainWords = profileRefusalPlain PE.refusalText

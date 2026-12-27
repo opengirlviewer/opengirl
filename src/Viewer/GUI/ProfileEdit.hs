@@ -9,13 +9,23 @@
 -- 10-26; every other field is 256; set with setInputBuf, read with getInputBuf), so an About
 -- longer than 500 bytes cannot be put in the box whole: it stays read-only and Save refuses,
 -- rather than cutting it.
+--
+-- [PROFILE-CUT] 2026-12-21: the grid keeps far longer texts than the old reply can carry (it gives at
+-- most 500 bytes of About and one length byte's worth of first life text), and the update REPLACES
+-- what the grid holds. Until 12-21 a Save, even with no edit, sent such a cut text back and the rest
+-- was gone in every viewer. Now a text that may be only the start of a longer one is never sent back:
+-- Save refuses in plain words and sends nothing. With no edit nothing is sent at all.
 module Viewer.GUI.ProfileEdit
   ( aboutEditByteCap
+  , aboutWholeCap
+  , fieldWholeCap
   , aboutByteLength
   , aboutEditable
+  , aboutReadOnlyNote
   , ProfileFields(..)
   , ProfileSaveRefusal(..)
   , refusalText
+  , sendBackRisk
   , profileSave
   , publishFlagsFromReply
   , avatarPropertiesUpdateBody
@@ -49,10 +59,32 @@ utf8Len = BS.length . TE.encodeUtf8
 aboutByteLength :: T.Text -> Int
 aboutByteLength = utf8Len
 
--- | Whether an About fits the box whole (prefill + edit); longer stays read-only.
+-- | The longest About that is surely whole when it is read back. The reply keeps at most 500 bytes, cut
+-- at a whole character (10-26: 600 -> 500, 511 -> 498) and a character has at most 4 bytes, so an About
+-- of 497 to 500 bytes may be the start of a longer one.
+aboutWholeCap :: Int
+aboutWholeCap = aboutEditByteCap - 4
+
+-- | The same for the first life text and the profile URL. Their field holds 254 bytes; where the grid
+-- cuts them is NOT measured (it cuts the About at 500, not at the old constant 511), so this keeps a
+-- margin for a cut at 240 or later.
+fieldWholeCap :: Int
+fieldWholeCap = 236
+
+-- | Whether an About can be edited here: it is surely whole and fits the box; longer stays read-only.
 {-# INLINE aboutEditable #-}
 aboutEditable :: T.Text -> Bool
-aboutEditable t = utf8Len t <= aboutEditByteCap
+aboutEditable t = utf8Len t <= aboutWholeCap
+
+-- | The line under an About that stays read-only.
+{-# INLINE aboutReadOnlyNote #-}
+aboutReadOnlyNote :: T.Text -> T.Text
+aboutReadOnlyNote t
+  | n > aboutEditByteCap = T.pack ("This About is " ++ show n ++ " bytes; editing here holds "
+                                   ++ show aboutEditByteCap ++ ", so it stays read-only for now.")
+  | otherwise = T.pack ("This About may be longer than OpenGirl can read, so it stays read-only for now: "
+                        ++ "saving it here could cut it.")
+  where n = utf8Len t
 
 -- | The fields AvatarPropertiesUpdate sends, as read back from AvatarPropertiesReply.
 data ProfileFields = ProfileFields
@@ -66,8 +98,12 @@ data ProfileFields = ProfileFields
   } deriving (Eq, Show)
 
 data ProfileSaveRefusal
-  = AboutTooLong !Int            -- ^ bytes; the stored About never fit the box
+  = AboutTooLong !Int            -- ^ bytes; the box holds more than an About that can be read back whole
   | FieldTooLong !String !Int    -- ^ a Var1 field over 254 bytes (cannot come from a reply)
+  | AboutMayBeCut                -- ^ the About read back may be only the start of the stored one
+  | FieldMayBeCut !String        -- ^ the same for the first life text or the profile URL
+  | NotReadWhole                 -- ^ the reply ended early, or a picture id could not be read
+  | ChangedMeanwhile             -- ^ the About read now is not the one the edit started from
   deriving (Eq, Show)
 
 -- | The refusal in plain words, for the toast under "Profile not saved". Never the constructor:
@@ -75,20 +111,47 @@ data ProfileSaveRefusal
 {-# INLINE refusalText #-}
 refusalText :: ProfileSaveRefusal -> T.Text
 refusalText r = T.pack $ case r of
-  AboutTooLong n   -> "About is " ++ show n ++ " bytes, the limit is " ++ show aboutEditByteCap ++ "."
+  AboutTooLong n   -> "About is " ++ show n ++ " bytes, the limit is " ++ show aboutWholeCap ++ "."
   FieldTooLong f n -> "The " ++ f ++ " is " ++ show n ++ " bytes, the limit is 254."
+  AboutMayBeCut    -> "Your About may be longer than OpenGirl can read, and saving it here could cut it. "
+                      ++ "Nothing was changed."
+  FieldMayBeCut f  -> "The " ++ f ++ " in your profile may be longer than OpenGirl can read, and a Save here "
+                      ++ "could cut it. Nothing was changed. Use another viewer to edit your profile for now."
+  NotReadWhole     -> "OpenGirl could not read your whole profile. Nothing was changed. "
+                      ++ "Close the profile, open it again and try once more."
+  ChangedMeanwhile -> "Your profile changed while you were editing. Nothing was saved. "
+                      ++ "Copy your text, press Cancel, then Edit Profile again."
 
--- | Save: the fields as last read, with only the About replaced by the box's text.
--- Refused (nothing is sent) when the stored About is longer than the box holds, so it was
--- never in the box, or when a field would not fit its wire field.
+-- | A field the person does NOT edit here (first life text, profile URL) that a Save could cut: the
+-- update sends it back as read, and what was read may be only its start. Asked before the edit begins,
+-- so nobody types an About that can't be saved, and again by 'profileSave'.
+{-# INLINE sendBackRisk #-}
+sendBackRisk :: ProfileFields -> Maybe ProfileSaveRefusal
+sendBackRisk readBack = case [ risk | (name, t) <- fields, Just risk <- [riskOf name (utf8Len t)] ] of
+    (r : _) -> Just r
+    []      -> Nothing
+  where
+    fields = [("first life text", pfFLAbout readBack), ("profile URL", pfURL readBack)]
+    riskOf name n
+      | n > 254           = Just (FieldTooLong name n)
+      | n > fieldWholeCap = Just (FieldMayBeCut name)
+      | otherwise         = Nothing
+
+-- | Save: @startedFrom@ = the About the edit began with, the fields as last read, the box's text.
+-- 'Nothing' = the box holds what the grid holds: there is nothing to send. Otherwise every field as
+-- read, with only the About replaced. Refused (nothing is sent) when a text read back may be only the
+-- start of the stored one, when the box is too long, or when the About was read again meanwhile and is
+-- different now (the box then never held it).
 {-# INLINE profileSave #-}
-profileSave :: ProfileFields -> T.Text -> Either ProfileSaveRefusal ProfileFields
-profileSave readBack box
-  | not (aboutEditable (pfAbout readBack)) = Left (AboutTooLong (utf8Len (pfAbout readBack)))
+profileSave :: T.Text -> ProfileFields -> T.Text -> Either ProfileSaveRefusal (Maybe ProfileFields)
+profileSave startedFrom readBack box
+  | box == pfAbout readBack                = Right Nothing
+  | startedFrom /= pfAbout readBack        = Left ChangedMeanwhile
+  | utf8Len (pfAbout readBack) > aboutEditByteCap = Left (AboutTooLong (utf8Len (pfAbout readBack)))
+  | not (aboutEditable (pfAbout readBack)) = Left AboutMayBeCut
   | not (aboutEditable box)                = Left (AboutTooLong (utf8Len box))
-  | utf8Len (pfFLAbout readBack) > 254     = Left (FieldTooLong "first life text" (utf8Len (pfFLAbout readBack)))
-  | utf8Len (pfURL readBack) > 254         = Left (FieldTooLong "profile URL" (utf8Len (pfURL readBack)))
-  | otherwise                              = Right readBack { pfAbout = box }
+  | Just risk <- sendBackRisk readBack     = Left risk
+  | otherwise                              = Right (Just readBack { pfAbout = box })
 
 -- | (AllowPublish, MaturePublish) from the reply's Flags word: bit 0x1 and bit 0x2.
 {-# INLINE publishFlagsFromReply #-}

@@ -5,8 +5,9 @@ import qualified Data.ByteString as B
 import Data.Bits
 import Data.Word
 import GHC.Float(castWord32ToFloat)
-import LLMessage.ZeroCoding(zeroCodeDecode)
-import Viewer.UdpCircuit(parseOneObjectBlock,parseCompressedBlob)
+import LLMessage.PacketHeader(extraHeaderLen,splitExtraHeader)
+import LLMessage.ZeroCoding(zeroCodeDecode,zeroCodeCheckRuns,ZeroRunProblem(..))
+import Viewer.UdpCircuit(parseOneObjectBlock,parseCompressedBlob,omegaGate)
 import Viewer.SceneTypes
 import LLCommon.UUID(LLUUID)
 
@@ -32,19 +33,15 @@ be b off n=foldl (\a i->(a `shiftL` 8).|.fromIntegral(B.index b(off+i))) 0 [0..n
 require True _=Right ()
 require False e=Left e
 -- Check expansion before zeroCodeDecode allocates. Zero runs include only the
--- payload after the six-byte fixed header, matching the existing codec.
-expanded b = go 6 6
- where
- go i n | n>65536=Left "child zero-code expansion limit"
-        | i>=B.length b=Right ()
-        | B.index b i/=0=go(i+1)(n+1)
-        | i+1>=B.length b=Left "truncated child zero run"
-        | B.index b(i+1)==0=Left "zero-length child zero run"
-        | otherwise=go(i+2)(n+fromIntegral(B.index b(i+1)))
+-- payload after the six-byte fixed header, read with the codec's own run rule
+-- (each extra 00 inside a run is 256 zeros); a run cut off by the end is refused.
+expanded b=case zeroCodeCheckRuns 65536 b of
+ Left ZeroRunPastLimit->Left "child zero-code expansion limit"
+ Left ZeroRunCutOff->Left "truncated child zero run"
+ Right _->Right ()
 
 decodeDatagram raw=do
  require(B.length raw>=7 && B.length raw<=65507)"child datagram extent"
- require(B.index raw 5==0)"unsupported child extra header"
  let flags=B.head raw
  (stripped,acks)<-if testBit flags 4 then do
    let n=fromIntegral(B.last raw);start=B.length raw-1-4*n
@@ -54,7 +51,11 @@ decodeDatagram raw=do
  if testBit flags 7 then expanded stripped else Right ()
  let decoded=if testBit flags 7 then zeroCodeDecode stripped else stripped
  require(B.length decoded>=7 && B.length decoded<=65536)"decoded child extent"
- pure(Datagram(be raw 1 4)(testBit flags 6)acks(B.drop 6 decoded))
+ -- Byte 5 counts extra-header bytes AFTER the message number, inside the zero-coded part
+ -- (LLMessage.PacketHeader): taken out here, so decodeMessage sees number ++ body as before.
+ (_extra,body)<-maybe(Left "child extra header past the datagram")Right
+   (splitExtraHeader(extraHeaderLen raw)(B.drop 6 decoded))
+ pure(Datagram(be raw 1 4)(testBit flags 6)acks body)
 
 decodeMessage body=do
  require(not(B.null body))"empty child message"
@@ -112,8 +113,8 @@ decodeMessage body=do
    require(len>=44)"truncated child object terse"
    let f i=castWord32ToFloat(le blob i 4)
        q i lo hi=lo+fromIntegral(le blob i 2::Word16)/65535*(hi-lo)
-       omega=[q i (-64)64|i<-[38,40,42]]
-       av=if sum(map(\v->v*v)omega)<0.0001 then [0,0,0] else omega
+       (ox,oy,oz)=omegaGate "child-terse" (128/65535) (q 38 (-64)64,q 40 (-64)64,q 42 (-64)64)
+       av=[ox,oy,oz]
        values=[f 6,f 10,f 14]++[q i (-128)128|i<-[18,20,22]]++[q i (-1)1|i<-[30,32,34,36]]++av
        tex=B.take tn(B.drop 2 tail0)
    require(all(\v->not(isNaN v||isInfinite v))values)"nonfinite child terse"

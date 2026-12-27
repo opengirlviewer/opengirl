@@ -85,6 +85,8 @@ module Viewer.NetworkReplay
   , replayStatusSummary
     -- * HC#2 self-contained test driver
   , runReplayTest
+    -- * Datagram helpers (pure; used by the extra-header live selftest)
+  , parseAgentMovementComplete
   ) where
 
 import Viewer.LaunchManifest (maskAvatarId)
@@ -116,11 +118,10 @@ import qualified Data.ByteString.Unsafe as BSU
 import Foreign.ForeignPtr (newForeignPtr)
 import LLCommon.OffHeapGauge (trackOffHeapSite, OffHeapSite(..))
 
-import Data.Bits (testBit, (.&.))
+import Data.Bits ((.&.))
 import qualified LLCommon.LLSD as LLSD
 import qualified LLCommon.LLSDSerialize as LLSDS
-import LLMessage.Circuit (pattern LL_ACK_FLAG, pattern LL_PACKET_ID_SIZE)
-import LLMessage.ZeroCoding (zeroCodeDecode)
+import LLMessage.PacketHeader (Received (..), decodeReceived)
 import Viewer.ReplayCounts (RecKind (..), PosCounts (..), zeroCounts, advanceCounts, prefixCounts)
 import qualified Viewer.MaterialReplay as MR
 import qualified Viewer.CaptureSeal as CS
@@ -977,44 +978,27 @@ firstAgentMovementComplete = go
       Just ids -> Just ids
       Nothing  -> go rest
 
--- | Decode a raw SL UDP packet exactly like 'handlePacket' does: strip
--- appended acks (if ACK_APPENDED flag set), zero-code decode (if bit 7
--- set), drop the 6-byte packet header. Then check if the message ID is
--- Low #250 (AgentMovementComplete) and extract AgentID + SessionID.
+-- | Decode a raw SL UDP packet exactly like 'handlePacket' does
+-- ('LLMessage.PacketHeader.decodeReceived': strip appended acks if the ACK flag is set,
+-- zero-decode if bit 7 is set, drop the 6-byte header and the extra header that byte 5
+-- counts after the message number). Then check if the message ID is Low #250
+-- (AgentMovementComplete) and extract AgentID + SessionID.
 parseAgentMovementComplete :: BS.ByteString -> Maybe (BS.ByteString, BS.ByteString)
-parseAgentMovementComplete raw
-  | BS.length raw < LL_PACKET_ID_SIZE = Nothing
-  | otherwise =
-      let flags    = BS.index raw 0
-          stripped = stripAcks flags raw
-          decoded  = if testBit flags 7 then zeroCodeDecode stripped else stripped
-          body     = BS.drop LL_PACKET_ID_SIZE decoded
-      in if BS.length body >= 4
-           && BS.index body 0 == 0xFF
-           && BS.index body 1 == 0xFF
-           && BS.index body 2 == 0x00
-           && BS.index body 3 == 0xFA  -- Low #250
-         then
-           let payload = BS.drop 4 body
-           in if BS.length payload >= 32
-                then Just (BS.take 16 payload, BS.take 16 (BS.drop 16 payload))
-                else Nothing
-         else Nothing
-
--- | Local copy of UdpCircuit.stripAppendedAcks (not exported there).
--- Strips trailing ack list from a packet whose ACK_APPENDED flag is set.
-stripAcks :: Word8 -> BS.ByteString -> BS.ByteString
-stripAcks flags pkt
-  | (flags .&. LL_ACK_FLAG) == 0 = pkt
-  | BS.length pkt < LL_PACKET_ID_SIZE + 1 = pkt
-  | otherwise =
-      let len = BS.length pkt
-          ackCount = fromIntegral (BS.index pkt (len - 1)) :: Int
-          ackBytes = ackCount * 4
-          ackStart = len - 1 - ackBytes
-      in if ackStart < LL_PACKET_ID_SIZE
-           then pkt
-           else BS.take ackStart pkt
+parseAgentMovementComplete raw = case decodeReceived raw of
+  Left _ -> Nothing
+  Right r ->
+    let body = rcvBody r
+    in if BS.length body >= 4
+         && BS.index body 0 == 0xFF
+         && BS.index body 1 == 0xFF
+         && BS.index body 2 == 0x00
+         && BS.index body 3 == 0xFA  -- Low #250
+       then
+         let payload = BS.drop 4 body
+         in if BS.length payload >= 32
+              then Just (BS.take 16 payload, BS.take 16 (BS.drop 16 payload))
+              else Nothing
+       else Nothing
 
 -- ============================================================
 -- Public API: lifecycle / queries

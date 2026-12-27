@@ -269,8 +269,7 @@ main = do
      _ <- processRLVMessage st "@remattach=force" collar "collar"
      _ <- processRLVMessage st "@detachall=force" collar "collar"
      d <- reverse <$> readIORef (wDetach w)
-     check res "bare @detach=force / @remattach=force: every placed worn attachment (each lock-gated downstream); bare @detachall: nothing"
-       (d == [["i-collar", "i-shirt"], ["i-collar", "i-shirt"]])
+     check res "bare @detach=force / @remattach=force / @detachall=force take nothing off as long as nobody looks for \"nostrip\"" (null d)
   do (st, w) <- freshW
      let seat = "5ea70000-0000-0000-0000-0000000000a1"
      _ <- processRLVMessage st ("@sit:" <> seat <> "=force") collar "collar"

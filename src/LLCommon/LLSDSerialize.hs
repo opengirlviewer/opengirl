@@ -187,9 +187,14 @@ deserializeXML bs = case parseXMLElement (T.unpack (TE.decodeUtf8With lenientDec
 
 -- | Simple recursive XML parser. Skips whitespace, handles self-closing tags.
 parseXMLElement :: String -> Maybe (LLSD, String)
-parseXMLElement s = case dropWhile isSpace s of
+parseXMLElement = parseXMLElementAt 0
+
+-- | [LLSD-DEPTH]: @d@ is the map/array nesting depth so far; a map or
+-- array that would go past 'maxLLSDDepth' fails the parse.
+parseXMLElementAt :: Int -> String -> Maybe (LLSD, String)
+parseXMLElementAt d s = case dropWhile isSpace s of
   '<':'l':'l':'s':'d':'>':rest ->
-    case parseXMLElement (dropWhile isSpace rest) of
+    case parseXMLElementAt d (dropWhile isSpace rest) of
       Just (val, rest2) -> case dropTag "llsd" (dropWhile isSpace rest2) of
         Just rest3 -> Just (val, rest3)
         Nothing -> Just (val, rest2)
@@ -235,30 +240,32 @@ parseXMLElement s = case dropWhile isSpace s of
         in Just (LLSDBinary decoded, rest3)
   '<':'m':'a':'p':rest
     | selfClosing rest -> Just (LLSDMap Map.empty, dropSelfClose rest)
-    | take 1 rest == ">" -> parseMapEntries (tail rest) Map.empty
+    | d >= maxLLSDDepth -> Nothing
+    | take 1 rest == ">" -> parseMapEntries (d + 1) (tail rest) Map.empty
   '<':'a':'r':'r':'a':'y':rest
     | selfClosing rest -> Just (LLSDArray V.empty, dropSelfClose rest)
-    | take 1 rest == ">" -> parseArrayEntries (tail rest) []
+    | d >= maxLLSDDepth -> Nothing
+    | take 1 rest == ">" -> parseArrayEntries (d + 1) (tail rest) []
   _ -> Nothing
 
-parseMapEntries :: String -> Map.Map String LLSD -> Maybe (LLSD, String)
-parseMapEntries s m = case dropWhile isSpace s of
+parseMapEntries :: Int -> String -> Map.Map String LLSD -> Maybe (LLSD, String)
+parseMapEntries d s m = case dropWhile isSpace s of
   '<':'/':'m':'a':'p':'>':rest -> Just (LLSDMap m, rest)
   '<':'k':'e':'y':'>':rest ->
     let (key, rest2) = breakClose "key" rest
     -- R2-31: unescape the key — the serializer xmlEscapes it (and the value/URI
     -- parse paths unescape), so a key like "a&b" round-tripped as "a&amp;b" and
     -- a later mapGet "a&b" missed.
-    in case parseXMLElement (dropWhile isSpace rest2) of
-      Just (val, rest3) -> parseMapEntries rest3 (Map.insert (xmlUnescape key) val m)
+    in case parseXMLElementAt d (dropWhile isSpace rest2) of
+      Just (val, rest3) -> parseMapEntries d rest3 (Map.insert (xmlUnescape key) val m)
       Nothing -> Nothing
   _ -> Nothing
 
-parseArrayEntries :: String -> [LLSD] -> Maybe (LLSD, String)
-parseArrayEntries s acc = case dropWhile isSpace s of
+parseArrayEntries :: Int -> String -> [LLSD] -> Maybe (LLSD, String)
+parseArrayEntries d s acc = case dropWhile isSpace s of
   '<':'/':'a':'r':'r':'a':'y':'>':rest -> Just (LLSDArray (V.fromList (reverse acc)), rest)
-  _ -> case parseXMLElement (dropWhile isSpace s) of
-    Just (val, rest) -> parseArrayEntries rest (val : acc)
+  _ -> case parseXMLElementAt d (dropWhile isSpace s) of
+    Just (val, rest) -> parseArrayEntries d rest (val : acc)
     Nothing -> Nothing
 
 -- XML helper: check if tag is self-closing (" />" or "/>")
@@ -401,6 +408,14 @@ maxBinaryFieldBytes = 16 * 1024 * 1024
 maxBinaryCollectionEntries :: Int
 maxBinaryCollectionEntries = 1 * 1024 * 1024
 
+-- | [LLSD-DEPTH]: the deepest map/array nesting any of the three
+-- parsers accepts. The length and count caps above bound one level, this one bounds
+-- the number of levels. Real SL documents nest a handful deep; the engine's own mesh
+-- header probe stops at 64 (engine/mesh_decode.cpp:932), so 128 keeps every
+-- document either side accepts today.
+maxLLSDDepth :: Int
+maxLLSDDepth = 128
+
 checkBoundedLen :: String -> Int -> Int -> Get ()
 checkBoundedLen kind n bound
   | n < 0 || n > bound = fail $ "BUG-A5-005: bounded-len check failed for "
@@ -436,7 +451,11 @@ getBinaryLLSD :: Get LLSD
 getBinaryLLSD = getBinaryLLSDWith False
 
 getBinaryLLSDWith :: Bool -> Get LLSD
-getBinaryLLSDWith strict = do
+getBinaryLLSDWith strict = getBinaryLLSDAt strict 0
+
+-- | @depth@ = map/array nesting so far ([LLSD-DEPTH]).
+getBinaryLLSDAt :: Bool -> Int -> Get LLSD
+getBinaryLLSDAt strict depth = do
   tag <- getWord8
   case tag of
     0x21 -> pure LLSDUndefined            -- '!'
@@ -472,6 +491,7 @@ getBinaryLLSDWith strict = do
       bs <- getByteString n
       pure (LLSDBinary bs)
     0x7B -> do                             -- '{' (map)
+      checkDepth depth
       count <- getWord32be
       let nc = fromIntegral count
       checkBoundedLen "LLSDMap" nc maxBinaryCollectionEntries
@@ -482,21 +502,26 @@ getBinaryLLSDWith strict = do
         let kn = fromIntegral klen
         checkBoundedLen "LLSDMap.key" kn maxBinaryFieldBytes
         kbs <- getByteString kn
-        val <- getBinaryLLSDWith strict
+        val <- getBinaryLLSDAt strict (depth + 1)
         pure (T.unpack (TE.decodeUtf8With lenientDecode kbs), val)
         ) [1..count]
       end <- getWord8
       if strict && end /= 0x7D then fail "LLSD map terminator" else pure ()
       pure (LLSDMap (Map.fromList entries))
     0x5B -> do                             -- '[' (array)
+      checkDepth depth
       count <- getWord32be
       let nc = fromIntegral count
       checkBoundedLen "LLSDArray" nc maxBinaryCollectionEntries
-      vals <- mapM (const (getBinaryLLSDWith strict)) [1..count]
+      vals <- mapM (const (getBinaryLLSDAt strict (depth + 1))) [1..count]
       end <- getWord8
       if strict && end /= 0x5D then fail "LLSD array terminator" else pure ()
       pure (LLSDArray (V.fromList vals))
     other -> fail $ "Unknown binary LLSD tag: " ++ show other
+  where
+    checkDepth dep
+      | dep >= maxLLSDDepth = fail $ "LLSD nesting deeper than " ++ show maxLLSDDepth
+      | otherwise = pure ()
 
 -- ============================================================
 -- Notation Serialization
@@ -556,7 +581,11 @@ deserializeNotation bs = case parseNotation (T.unpack (TE.decodeUtf8With lenient
   Nothing -> Left "Notation parse error"
 
 parseNotation :: String -> Maybe (LLSD, String)
-parseNotation s = case dropWhile isSpace s of
+parseNotation = parseNotationAt 0
+
+-- | @d@ = map/array nesting so far ([LLSD-DEPTH]).
+parseNotationAt :: Int -> String -> Maybe (LLSD, String)
+parseNotationAt d s = case dropWhile isSpace s of
   '!' : rest -> Just (LLSDUndefined, rest)
   't':'r':'u':'e' : rest  -> Just (LLSDBool True, rest)
   'f':'a':'l':'s':'e' : rest -> Just (LLSDBool False, rest)
@@ -570,13 +599,14 @@ parseNotation s = case dropWhile isSpace s of
   'r' : rest -> case reads rest of
     [(r, remaining)] -> Just (LLSDReal r, remaining)
     _ -> Nothing
-  'u' : rest
-    | length rest >= 36 ->
-        let (ustr, remaining) = splitAt 36 rest
-        in case uuidFromString ustr of
-          Just u -> Just (LLSDUUID u, remaining)
-          Nothing -> Nothing
-    | otherwise -> Nothing
+  -- [NOTATION-LINEAR]: splitAt + a length check on the 36-char prefix: O(36).
+  'u' : rest ->
+    let (ustr, remaining) = splitAt 36 rest
+    in if length ustr == 36
+         then case uuidFromString ustr of
+                Just u -> Just (LLSDUUID u, remaining)
+                Nothing -> Nothing
+         else Nothing
   '\'' : rest -> case parseNotationString '\'' rest of
     Just (str, remaining) -> Just (LLSDString str, remaining)
     Nothing -> Nothing
@@ -611,38 +641,44 @@ parseNotation s = case dropWhile isSpace s of
   'b' : '(' : rest ->
     let (lenStr, afterLen) = break (== ')') rest
     in case reads lenStr :: [(Int, String)] of
+      -- [NOTATION-LINEAR]: take n first and check what came back.
+      -- n is capped like the binary parser's byte fields.
       [(n, "")] -> case afterLen of
         ')' : '"' : rest2
-          | n >= 0 && n <= length rest2 ->
+          | n >= 0 && n <= maxBinaryFieldBytes ->
               let (raw, remaining) = splitAt n rest2
-              in case remaining of
+              in if length raw /= n then Nothing else case remaining of
                 '"' : r -> Just (LLSDBinary (BS8.pack raw), r)
                 _       -> Nothing
         _ -> Nothing
       _ -> Nothing
-  '{' : rest -> parseNotationMap rest Map.empty
-  '[' : rest -> parseNotationArray rest []
+  '{' : rest
+    | d >= maxLLSDDepth -> Nothing
+    | otherwise -> parseNotationMap (d + 1) rest Map.empty
+  '[' : rest
+    | d >= maxLLSDDepth -> Nothing
+    | otherwise -> parseNotationArray (d + 1) rest []
   _ -> Nothing
 
-parseNotationMap :: String -> Map.Map String LLSD -> Maybe (LLSD, String)
-parseNotationMap s m = case dropWhile isSpace s of
+parseNotationMap :: Int -> String -> Map.Map String LLSD -> Maybe (LLSD, String)
+parseNotationMap d s m = case dropWhile isSpace s of
   '}' : rest -> Just (LLSDMap m, rest)
-  ',' : rest -> parseNotationMap rest m  -- skip commas
+  ',' : rest -> parseNotationMap d rest m  -- skip commas
   '\'' : rest -> case parseNotationString '\'' rest of
     Just (key, rest2) -> case dropWhile isSpace rest2 of
-      ':' : rest3 -> case parseNotation rest3 of
-        Just (val, rest4) -> parseNotationMap rest4 (Map.insert key val m)
+      ':' : rest3 -> case parseNotationAt d rest3 of
+        Just (val, rest4) -> parseNotationMap d rest4 (Map.insert key val m)
         Nothing -> Nothing
       _ -> Nothing
     Nothing -> Nothing
   _ -> Nothing
 
-parseNotationArray :: String -> [LLSD] -> Maybe (LLSD, String)
-parseNotationArray s acc = case dropWhile isSpace s of
+parseNotationArray :: Int -> String -> [LLSD] -> Maybe (LLSD, String)
+parseNotationArray d s acc = case dropWhile isSpace s of
   ']' : rest -> Just (LLSDArray (V.fromList (reverse acc)), rest)
-  ',' : rest -> parseNotationArray rest acc
-  _ -> case parseNotation s of
-    Just (val, rest) -> parseNotationArray rest (val : acc)
+  ',' : rest -> parseNotationArray d rest acc
+  _ -> case parseNotationAt d s of
+    Just (val, rest) -> parseNotationArray d rest (val : acc)
     Nothing -> Nothing
 
 -- | Parse a delimited string with escape handling.
@@ -667,11 +703,13 @@ parseNotationString delim = go []
           [] -> Nothing
       | otherwise = go (c : acc) cs
 
--- | Parse hex string to bytes (pairs of hex chars).
+-- | Parse hex string to bytes (pairs of hex chars). Stops at the first pair that is
+-- not two hex digits, or at an odd trailing char.
+-- [NOTATION-LINEAR]: the bytes are built once.
 parseHexString :: String -> ByteString
-parseHexString [] = BS.empty
-parseHexString (h1:h2:rest)
-  | isHexDigit h1 && isHexDigit h2 =
-      BS.cons (fromIntegral (digitToInt h1 * 16 + digitToInt h2))
-              (parseHexString rest)
-parseHexString _ = BS.empty
+parseHexString = BS.pack . go
+  where
+    go (h1:h2:rest)
+      | isHexDigit h1 && isHexDigit h2 =
+          fromIntegral (digitToInt h1 * 16 + digitToInt h2) : go rest
+    go _ = []

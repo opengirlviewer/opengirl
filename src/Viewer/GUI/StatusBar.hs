@@ -5,7 +5,7 @@
 module Viewer.GUI.StatusBar
   ( StatusSnapshot(..), statusCommands, statusLegacyCommands, statusDockReserve, statusScale
   , workTopDeferLimit, workTopPlacementReady
-  , statusSLT, statusCoordinates, statusMaturityTag
+  , statusSLT, sltLocalTime, statusCoordinates, statusMaturityTag
   , statusSessionKnown, statusNearbyCount, statusSessionLabel
   , statusGameMenuAction, statusNotificationsAction
   ) where
@@ -19,7 +19,7 @@ import qualified Data.Text as T
 import Data.Time.Clock (UTCTime(..), diffUTCTime)
 import Data.Time.Calendar (toGregorian, fromGregorian, addDays)
 import Data.Time.Calendar.WeekDate (toWeekDate)
-import Data.Time.LocalTime (minutesToTimeZone, utcToLocalTime)
+import Data.Time.LocalTime (LocalTime, minutesToTimeZone, utcToLocalTime)
 import Data.Time.Format (defaultTimeLocale, formatTime)
 import Data.Word (Word32)
 import Numeric (showFFloat)
@@ -207,7 +207,11 @@ statusLegacyCommands rawScale width top snapshot
 
 -- Pacific civil time, including both DST transitions (current US rules since2007).
 statusSLT :: UTCTime -> Text
-statusSLT now = T.pack (formatTime defaultTimeLocale "%H:%M SLT" local)
+statusSLT = T.pack . formatTime defaultTimeLocale "%H:%M SLT" . sltLocalTime
+
+-- | The one Second Life clock: the top bar, chat and IM lines and /time all read it. Never the PC's own time zone.
+sltLocalTime :: UTCTime -> LocalTime
+sltLocalTime now = utcToLocalTime (minutesToTimeZone offset) now
   where
     (year,_,_) = toGregorian (utctDay now)
     firstSunday month =
@@ -217,7 +221,6 @@ statusSLT now = T.pack (formatTime defaultTimeLocale "%H:%M SLT" local)
     beginDST = UTCTime (addDays 7 (firstSunday 3)) (10*3600)
     endDST = UTCTime (firstSunday 11) (9*3600)
     offset = if now >= beginDST && now < endDST then -420 else -480
-    local = utcToLocalTime (minutesToTimeZone offset) now
 
 statusCoordinates :: Maybe (Float,Float,Float) -> Maybe Text
 statusCoordinates value = value >>= \(x,y,z) ->
@@ -316,5 +319,6 @@ statusCommands rawScale width top snapshot
 
 {-# INLINE statusCommands #-}
 {-# INLINE statusSLT #-}
+{-# INLINE sltLocalTime #-}
 {-# INLINE statusCoordinates #-}
 {-# INLINE statusMaturityTag #-}

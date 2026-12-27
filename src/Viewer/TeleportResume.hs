@@ -22,7 +22,7 @@ import qualified Viewer.ReplayHttpClient as HC
 import LLCommon.UUID (LLUUID, uuidToString, uuidFromString, nullUUID)
 import Viewer.Login (SimConnection(..), openUdpCircuit, sendCompleteAgentMovement,
                      saveCircuitState, noLibraryLogin)
-import Viewer.Capabilities (requestCapabilities)
+import Viewer.Capabilities (capsFetchDeadlineUs, requestCapabilitiesBounded)
 import Viewer.DevRoot (userBaseFile)
 
 -- | Path to the TP resume state file: <base>\OpenGirl\tp_resume.txt (Viewer.DevRoot).
@@ -118,7 +118,8 @@ resumeFromTeleport httpMgr capNames = do
                 , scLibrary = noLibraryLogin  -- a resumed circuit has no login reply: no Library row
                 }
           saveCircuitState sc
-          caps <- requestCapabilities httpMgr seedCap capNames
+          caps <- either (const Map.empty) id
+                    <$> requestCapabilitiesBounded capsFetchDeadlineUs httpMgr seedCap capNames  -- S1-1
           clearTPResume
           putStrLn "[TP-RESUME] Resume complete, entering viewer"
           pure (sc, caps)

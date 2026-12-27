@@ -44,14 +44,24 @@ module Viewer.CofWriter
   , BatchMode(..)
   , BatchKind(..)
   , BatchTarget(..)
+  , NewLink(..)
+  , batchLink
   , BatchPlan(..)
   , TreeRec(..)
+  , batchKind
+  , ItemAnswer(..)
+  , aisAskItem
   , resolveBatchIds
   , planOutfitBatch
   , batchDeletesOnRead
   , aisAddLinks
   , aisRemoveCofLinksOnRead
   , aisReplaceLinks
+  , refusedWrite
+  , OutfitLinkPlan(..)
+  , outfitLinkPlan
+  , aisUnnameOthers
+  , aisNameOutfit
   , aisReadLinks
   , cofVersionViaFetch
   , requestRebake
@@ -75,7 +85,10 @@ import qualified Network.HTTP.Types.Status as HT
 import qualified Viewer.ReplayHttpClient as HC
 import Control.Concurrent.MVar (MVar, newMVar, withMVar)
 import Control.Exception (SomeException, try)
+import Control.Monad (filterM, forM_, unless, void, when)
 import Data.Bits ((.&.))
+import Data.Either (isRight)
+import Data.List (isPrefixOf, partition)
 import Data.Maybe (listToMaybe)
 import System.IO (hFlush, stdout)
 import System.IO.Unsafe (unsafePerformIO)
@@ -83,8 +96,10 @@ import System.IO.Unsafe (unsafePerformIO)
 import LLCommon.UUID (LLUUID, uuidToString, uuidFromString, generateUUID)
 import LLCommon.LLSD
 import LLCommon.LLSDSerialize (serializeXML, deserialize)
+import Viewer.LaunchManifest (maskUuidsIn)
 import LLAppearance.WearableType (EWearableType(..))
-import Viewer.Inventory (stripXmlDecl, fetchInventoryFolder, InventoryItem(..))
+import Viewer.HttpErrorText (showHttpError)
+import Viewer.Inventory (stripXmlDecl, fetchInventoryFolder, fetchSettledFolderR, parseItem, InventoryItem(..))
 
 -- | One link record in the COF: its own item id, the item it points at, its
 -- asset type (24 = item link, 25 = folder link) and its name.
@@ -111,7 +126,7 @@ aisUrl :: String -> String -> String
 aisUrl cap path = reverse (dropWhile (== '/') (reverse cap)) ++ path
 
 -- | One LLSD-XML exchange. Right (HTTP status, parsed reply if any, first 300
--- bytes of the reply for the log).
+-- letters of the reply for the log, with a tag for every key in it).
 llsdRequest :: BS.ByteString -> String -> Maybe LLSD -> IO (Either String (Int, Maybe LLSD, String))
 llsdRequest method url mbody = do
   r <- try $ do
@@ -128,13 +143,13 @@ llsdRequest method url mbody = do
               }
     HC.httpLbs req mgr
   pure $ case r :: Either SomeException (HC.Response LBS.ByteString) of
-    Left e -> Left ("HTTP error: " ++ take 200 (show e))
+    Left e -> Left ("HTTP error: " ++ take 200 (showHttpError e))
     Right resp ->
       let status = HT.statusCode (HC.responseStatus resp)
           bodyBytes = LBS.toStrict (HC.responseBody resp)
           parsed | BS.null bodyBytes = Nothing
                  | otherwise = either (const Nothing) Just (deserialize (stripXmlDecl bodyBytes))
-          snippet = map flat (BS8.unpack (BS.take 300 bodyBytes))
+          snippet = map flat (take 300 (maskUuidsIn (BS8.unpack (BS.take 1200 bodyBytes))))
           flat c = if c == '\n' || c == '\r' then ' ' else c
       in Right (status, parsed, snippet)
 
@@ -211,13 +226,26 @@ short = take 8 . uuidToString
 -- ---------------------------------------------------------------------------
 -- Calls
 
-linkRecord :: LLUUID -> Int -> String -> LLSD
-linkRecord target invType name = LLSDMap $ Map.fromList
-  [ ("linked_id", LLSDUUID target)
-  , ("type", LLSDInteger 24)
-  , ("inv_type", LLSDInteger (fromIntegral invType))
-  , ("name", LLSDString name)
-  , ("desc", LLSDString "")
+-- | A link to write: the item it points at, its inventory type, its name and its description. Linden's viewers keep the
+-- order of the clothing layers in the descriptions of the links ("@" and a number) and carry it along whenever they
+-- copy a link (LGPL source, commit 7cf7086a, llappearancemgr.cpp:1801-1805 and 2215-2231), and so do we. Until 12-22
+-- every link got "": an outfit made in another viewer lost its order at the first Save, Update or Wear here.
+data NewLink = NewLink
+  { nlTarget  :: !LLUUID
+  , nlInvType :: !Int
+  , nlName    :: !String
+  , nlDesc    :: !String
+  } deriving (Eq, Show)
+
+-- | Inventory type 8 is a folder, and a link to a folder has an asset type of its own (LGPL source, commit 7cf7086a,
+-- llviewerinventory.cpp:1377-1416).
+linkRecord :: NewLink -> LLSD
+linkRecord l = LLSDMap $ Map.fromList
+  [ ("linked_id", LLSDUUID (nlTarget l))
+  , ("type", LLSDInteger (if nlInvType l == 8 then 25 else 24))
+  , ("inv_type", LLSDInteger (fromIntegral (nlInvType l)))
+  , ("name", LLSDString (nlName l))
+  , ("desc", LLSDString (nlDesc l))
   ]
 
 -- | Add one item link to the COF. Right (the new link's id when the reply names
@@ -225,7 +253,7 @@ linkRecord target invType name = LLSDMap $ Map.fromList
 aisAddLink :: String -> LLUUID -> LLUUID -> Int -> String -> IO (Either String (Maybe LLUUID, Maybe Int))
 aisAddLink cap cofId target invType name = do
   tid <- generateUUID
-  let body = LLSDMap (Map.fromList [("links", LLSDArray (V.singleton (linkRecord target invType name)))])
+  let body = LLSDMap (Map.fromList [("links", LLSDArray (V.singleton (linkRecord (NewLink target invType name ""))))])
       url = aisUrl cap ("/category/" ++ uuidToString cofId ++ "?tid=" ++ uuidToString tid)
   r <- llsdRequest "POST" url (Just body)
   case r of
@@ -399,7 +427,8 @@ cofOutfitMissing :: LLUUID -> [InventoryItem] -> [EWearableType]
 cofOutfitMissing cofId items =
   [ s | s <- bodyPartSlots, null (slotLinks (cofRecords cofId items) s) ]
 
--- | Delete one inventory item. Internal: only 'aisRemoveCofLink' calls it, after its guard.
+-- | Delete one inventory item. Internal: 'aisRemoveCofLink', 'aisRemoveCofLinksOnRead', 'aisUnnameOthers' and
+-- 'aisNameOutfit' call it, each after its own guard.
 aisRemoveItem :: String -> LLUUID -> LLUUID -> IO (Either String (Maybe Int))
 aisRemoveItem cap cofId linkId = do
   r <- llsdRequest "DELETE" (aisUrl cap ("/item/" ++ uuidToString linkId)) Nothing
@@ -415,13 +444,13 @@ aisRemoveItem cap cofId linkId = do
           pure (Left ("HTTP " ++ show st))
 
 -- | Replace every link in a category (an outfit folder on Update) with the given
--- (target, inv type, name) set. CategoryLinks-PUT takes a TOP-LEVEL ARRAY of link
+-- ones. CategoryLinks-PUT takes a TOP-LEVEL ARRAY of link
 -- records (public Inventory API v3 wiki), not the {"links": [...]} map POST takes:
 -- the map drew 400 "List of links required." live (A12b OF1' 11-09).
-aisReplaceLinks :: String -> LLUUID -> [(LLUUID, Int, String)] -> IO (Either String (Maybe Int))
+aisReplaceLinks :: String -> LLUUID -> [NewLink] -> IO (Either String (Maybe Int))
 aisReplaceLinks cap cofId targets = do
   tid <- generateUUID
-  let body = LLSDArray (V.fromList [ linkRecord t i n | (t, i, n) <- targets ])
+  let body = LLSDArray (V.fromList (map linkRecord targets))
       url = aisUrl cap ("/category/" ++ uuidToString cofId ++ "/links?tid=" ++ uuidToString tid)
   r <- llsdRequest "PUT" url (Just body)
   case r of
@@ -493,7 +522,12 @@ requestRebake cap ver = do
 data BatchMode = BatchReplace | BatchAdd
   deriving (Eq, Show)
 
-data BatchKind = BkClothing | BkObject | BkBodyPart
+data BatchKind
+  = BkClothing
+  | BkObject
+  | BkBodyPart
+  | BkGesture    -- ^ Only a server outfit brings one (Viewer.OutfitStore.outfitLinks). The COF links it; there is
+                 --   nothing to put on and nothing to bake.
   deriving (Eq, Show)
 
 -- | One item a batch wears: always a BASE item, never a link ('resolveBatchIds').
@@ -502,7 +536,11 @@ data BatchTarget = BatchTarget
   , btKind    :: !BatchKind
   , btInvType :: !Int
   , btName    :: !String
+  , btDesc    :: !String  -- ^ goes into the description of its link: its place among the clothing layers ('NewLink')
   } deriving (Eq, Show)
+
+batchLink :: BatchTarget -> NewLink
+batchLink t = NewLink (btId t) (btInvType t) (btName t) (btDesc t)
 
 -- | What our inventory tree holds for one record id.
 data TreeRec = TreeRec
@@ -510,7 +548,7 @@ data TreeRec = TreeRec
   , trInvType   :: !Int
   , trAssetId   :: !String  -- ^ for a link (asset type 24): the item it points at
   , trName      :: !String
-  }
+  } deriving (Eq, Show)
 
 -- | Saved or selected ids -> BASE items. A base item in our tree is itself; a
 -- link in our tree whose target is in our tree is that target; anything else
@@ -531,14 +569,58 @@ resolveBatchIds look ids = (dedupeTargets [ t | Right t <- rs ], [ (i, why) | (i
         | trAssetType r == 25 -> Left "a folder link"
         | otherwise -> target i r
     target i r = case (uuidFromString i, kindOf r) of
-      (Just u, Just k) -> Right (BatchTarget u k (trInvType r) (trName r))
+      (Just u, Just k) -> Right (BatchTarget u k (trInvType r) (trName r) "")
       (Nothing, _) -> Left "not an item id"
       (_, Nothing) -> Left "not clothing, an object or a body part"
-    kindOf r
-      | trInvType r == 6 || trAssetType r == 6 = Just BkObject
-      | trAssetType r == 13 = Just BkBodyPart
-      | trAssetType r == 5 = Just BkClothing
-      | otherwise = Nothing
+    kindOf r = batchKind (trAssetType r) (trInvType r)
+
+-- | What a person can wear, by asset type and inventory type.
+batchKind :: Int -> Int -> Maybe BatchKind
+batchKind assetType invType
+  | invType == 6 || assetType == 6 = Just BkObject
+  | assetType == 13 = Just BkBodyPart
+  | assetType == 5 = Just BkClothing
+  | otherwise = Nothing
+
+-- | What the server says about one item.
+data ItemAnswer
+  = ItemThere TreeRec      -- ^ it exists
+  | ItemGone               -- ^ it does not exist (any more): the server said so
+  | ItemNoAnswer String    -- ^ nobody knows: no usable answer, and why
+  deriving (Eq, Show)
+
+-- | Ask AISv3 for one item (GET /item/{id}). 410 means that it is gone (Linden's viewer: "Item does not exist or was
+-- already deleted from server", LGPL source, commit 7cf7086a, llaisapi.cpp:886; it takes no other number for that). 404
+-- is also what an address says to everything once it is no longer ours, after a teleport for example. So 404 counts only
+-- when the same address then shows us @known@, an item that exists. Everything else is no answer: a failure, a broken
+-- connection, 30 seconds without a reply ('llsdRequest'), a reply that is not the item.
+aisAskItem :: String -> LLUUID -> LLUUID -> IO ItemAnswer
+aisAskItem cap known item = do
+  (status, said) <- ask item
+  answer <- if status /= 404 then pure said else do
+    (_, other) <- ask known
+    pure $ case other of
+      ItemThere _ -> ItemGone
+      _           -> ItemNoAnswer "HTTP 404, and an item that exists isn't shown, either"
+  cofwLog ("item " ++ take 8 (uuidToString item) ++ ": " ++ case answer of
+    ItemThere r -> "is there (" ++ show status ++ "), type " ++ show (trAssetType r) ++ "/" ++ show (trInvType r)
+    ItemGone -> "is gone (" ++ show status ++ ")"
+    ItemNoAnswer why -> "no answer: " ++ why)
+  pure answer
+  where
+    -- The HTTP number (0: there was none) and what it means.
+    ask :: LLUUID -> IO (Int, ItemAnswer)
+    ask i = do
+      r <- llsdRequest "GET" (aisUrl cap ("/item/" ++ uuidToString i)) Nothing
+      pure $ case r of
+        Left why -> (0, ItemNoAnswer why)
+        Right (410, _, _) -> (410, ItemGone)
+        Right (st, reply, _)
+          | ok2xx st, Just v@(LLSDMap m) <- reply, Just (LLSDInteger _) <- Map.lookup "type" m
+          , it <- parseItem v, iiItemId it == i ->
+              (st, ItemThere (TreeRec (iiType it) (iiInvType it) (uuidToString (iiAssetId it)) (iiName it)))
+          | ok2xx st -> (st, ItemNoAnswer ("HTTP " ++ show st ++ ", but not the item"))
+          | otherwise -> (st, ItemNoAnswer ("HTTP " ++ show st))
 
 -- | Each target once, in first-seen order.
 dedupeTargets :: [BatchTarget] -> [BatchTarget]
@@ -559,11 +641,12 @@ data BatchPlan = BatchPlan
   , bpDetach    :: ![(LLUUID, LLUUID)]          -- ^ (link, object): detach once that link is deleted
   , bpWanted    :: ![LLUUID]                    -- ^ the items the batch ends wearing
   , bpSkipped   :: ![(LLUUID, String)]          -- ^ targets not planned, and why
-  , bpKeptOther :: ![LLUUID]                    -- ^ links REPLACE keeps: not clothing or an object
+  , bpKeptOther :: ![LLUUID]                    -- ^ links REPLACE keeps: not clothing, an object or a gesture
+  , bpGestures  :: ![LLUUID]                    -- ^ the deletes that are gestures: no bake for them
   } deriving (Eq, Show)
 
 -- | What a COF link points at, read from the same reply (finer than 'TargetKind').
-data LinkClass = LcClothing | LcObject | LcBodyPart | LcOther
+data LinkClass = LcClothing | LcObject | LcBodyPart | LcGesture | LcOther
   deriving (Eq, Show)
 
 -- | The batch plan, pure. Left = a read failed: nothing at all may be sent.
@@ -572,9 +655,12 @@ data LinkClass = LcClothing | LcObject | LcBodyPart | LcOther
 -- it and replaces the slot's other links; a part no fresh read finds is skipped,
 -- so its slot keeps what it has. REPLACE also deletes the link of every clothing
 -- item or object the batch does not wear (objects are then detached; HUDs are
--- objects too: our worn state has no attach point to tell them apart). A link
--- whose target the reply does not show as clothing, an object or a body part is
--- kept. ADD deletes nothing but the old links of the slots it fills.
+-- objects too: our worn state has no attach point to tell them apart), and of
+-- every gesture the batch does not bring, as Linden's viewer does (LGPL source,
+-- commit 7cf7086a, llappearancemgr.cpp:2131-2256, updateCOF: the COF gets the
+-- outfit's gestures and loses the old ones). A link whose target the reply does
+-- not show as one of these is kept. ADD deletes nothing but the old links of
+-- the slots it fills.
 planOutfitBatch :: BatchMode -> LLUUID -> Either String [InventoryItem] -> Either String [InventoryItem]
                 -> [BatchTarget] -> Either String BatchPlan
 planOutfitBatch mode cof cofRead partsRead targets0 = do
@@ -602,12 +688,13 @@ planOutfitBatch mode cof cofRead partsRead targets0 = do
         TkOther -> case Map.lookup (uuidToString (crTarget r)) targetRecs of
           Just it | iiInvType it == 6 || iiType it == 6 -> LcObject
                   | iiType it == 5 -> LcClothing
+                  | iiType it == 21 -> LcGesture
           _ -> LcOther
       slotDel r = case crKind r of
         TkBodyPart s | Just f <- lookup s fills -> crTarget r /= f
         _ -> False
       unwanted r = not (Set.member (crTarget r) wantedIds)
-      replaceDel r = mode == BatchReplace && unwanted r && classOf r `elem` [LcClothing, LcObject]
+      replaceDel r = mode == BatchReplace && unwanted r && classOf r `elem` [LcClothing, LcObject, LcGesture]
       dels = [ r | r <- recs, slotDel r || replaceDel r ]
   pure BatchPlan
     { bpAdds = adds
@@ -618,6 +705,7 @@ planOutfitBatch mode cof cofRead partsRead targets0 = do
     , bpWanted = map btId wanted
     , bpSkipped = skipped
     , bpKeptOther = [ crLink r | mode == BatchReplace, r <- recs, unwanted r, classOf r == LcOther ]
+    , bpGestures = [ crLink r | r <- dels, classOf r == LcGesture ]
     }
 
 -- | Which planned deletes may go, decided on the ONE re-read taken after the
@@ -644,12 +732,12 @@ batchDeletesOnRead cof items0 plan = go items0 (bpDeletes plan)
 -- | W3: link several items into the COF with ONE AISv3 POST (the `links` array
 -- 'aisAddLink' sends with one record). Right (the COF version when the reply
 -- names it). Which links landed is read back from the COF, not from this reply.
-aisAddLinks :: String -> LLUUID -> [(LLUUID, Int, String)] -> IO (Either String (Maybe Int))
+aisAddLinks :: String -> LLUUID -> [NewLink] -> IO (Either String (Maybe Int))
 aisAddLinks cap cofId targets = do
   tid <- generateUUID
-  let body = LLSDMap (Map.fromList [("links", LLSDArray (V.fromList [ linkRecord t i n | (t, i, n) <- targets ]))])
+  let body = LLSDMap (Map.fromList [("links", LLSDArray (V.fromList (map linkRecord targets)))])
       url = aisUrl cap ("/category/" ++ uuidToString cofId ++ "?tid=" ++ uuidToString tid)
-      what = "add n=" ++ show (length targets) ++ " targets=" ++ unwords [ short t | (t, _, _) <- targets ]
+      what = "add n=" ++ show (length targets) ++ " targets=" ++ unwords (map (short . nlTarget) targets)
   r <- llsdRequest "POST" url (Just body)
   case r of
     Left err -> cofwLog (what ++ " FAILED " ++ err) >> pure (Left err)
@@ -663,6 +751,11 @@ aisAddLinks cap cofId targets = do
       | otherwise -> do
           cofwLog (what ++ " status=" ++ show st ++ " body=" ++ snip)
           pure (Left ("HTTP " ++ show st))
+
+-- | The error of a failed 'aisAddLinks': did the server refuse it (a 4xx)? Then nothing was written. After any other
+-- error nobody knows: the answer was lost ('llsdRequest'), or the server broke down over the request (a 5xx).
+refusedWrite :: String -> Bool
+refusedWrite = isPrefixOf "HTTP 4"
 
 -- | W3: the batch's deletes, ALL guarded on one fresh read taken after the adds
 -- ('batchDeletesOnRead'). A refused id is never sent; the first failed DELETE
@@ -681,3 +774,63 @@ aisRemoveCofLinksOnRead ais cofId items plan = go (batchDeletesOnRead cofId item
       case r of
         Left _ -> pure (reverse done, ver, True)
         Right v -> go ds (d : done) (maybe ver Just v)
+
+-- ---------------------------------------------------------------------------
+-- The link to the outfit that is worn
+
+-- | What becomes of the COF's links to outfit FOLDERS (asset type 25). Linden's viewers keep one, to the outfit that is
+-- worn, and their "Save" writes what is worn into THAT outfit: a link to another one costs the person that outfit.
+-- Without any such link their "Save" is off and does no harm (LGPL source, commit 7cf7086a, llappearancemgr.cpp:1367,
+-- 2066, 2236, 3304, 3599).
+data OutfitLinkPlan = OutfitLinkPlan
+  { olMissing :: !Bool      -- ^ no link leads to this outfit
+  , olDeletes :: ![LLUUID]  -- ^ these links go, by their OWN ids: those to other outfits, and all but one to this one
+  , olStrange :: ![LLUUID]  -- ^ these stay: they lead to a folder that is no outfit
+  } deriving (Eq, Show)
+
+-- | The plan for this outfit, pure, on one read of the COF. @isOutfit@: is this folder an outfit (folder type 47), or can
+-- it be one?
+outfitLinkPlan :: LLUUID -> (LLUUID -> Bool) -> LLUUID -> [InventoryItem] -> OutfitLinkPlan
+outfitLinkPlan cofId isOutfit outfit items = OutfitLinkPlan
+  { olMissing = null ours
+  , olDeletes = map iiItemId (drop 1 ours ++ others)
+  , olStrange = map iiItemId strange
+  }
+  where
+    (ours, rest) = partition ((== outfit) . iiAssetId) [ l | l <- items, iiType l == 25, iiParentId l == cofId ]
+    (others, strange) = partition (isOutfit . iiAssetId) rest
+
+-- | In a Wear of this outfit, when all its things are in and before the first old thing comes off: the links to other
+-- outfits go. The old things come off one by one; if that breaks off (a teleport, the end of the program), the new things
+-- would stand under the name of the old outfit. Gives back the read without the links that are gone; 'aisNameOutfit'
+-- tries the others once more.
+aisUnnameOthers :: String -> LLUUID -> (LLUUID -> Bool) -> LLUUID -> [InventoryItem] -> IO [InventoryItem]
+aisUnnameOthers cap cofId isOutfit outfit items = do
+  gone <- filterM (fmap isRight . aisRemoveItem cap cofId) (olDeletes (outfitLinkPlan cofId isOutfit outfit items))
+  pure (filter ((`notElem` gone) . iiItemId) items)
+
+-- | After a Wear or a Save of this outfit: make the COF name it. Inside their hold of the COF lock and before the
+-- rebake, because every write raises the COF's version. @name@ = the outfit's name when it is worn whole, or when what is
+-- worn was saved in it. Nothing = its Wear changed something and did not get everything on: no outfit is worn then, so no
+-- link is added and those to other outfits go. @had@ = the last read of the COF; when that leaves nothing to do, nothing
+-- is sent or read. Else the new link goes in first, and one fresh read after it decides what goes. When that read fails
+-- @had@ decides: as long as a link to another outfit is there, that outfit is in danger. Whatever fails is a line in
+-- the log and nothing else; the next Wear finds what is left.
+aisNameOutfit :: String -> String -> LLUUID -> LLUUID -> (LLUUID -> Bool) -> LLUUID -> Maybe String -> [InventoryItem] -> IO ()
+aisNameOutfit cap fetchCap agentId cofId isOutfit outfit name had = do
+  r <- try $ if null new && null (olDeletes (plan had)) then stays (plan had) else do
+    unless (null new) $ void (aisAddLinks cap cofId new)
+    fresh <- fetchSettledFolderR fetchCap agentId cofId
+    now <- case plan . snd <$> fresh of
+      Left why -> plan had <$ say ("the last read decides what goes: " ++ why)
+      Right p  -> p <$ when (olMissing p && not (null new)) (say "the new link is not in the COF")
+    stays now
+    mapM_ (aisRemoveItem cap cofId) (olDeletes now)
+  case r :: Either SomeException () of
+    Left e   -> say ("stopped: " ++ take 200 (showHttpError e))
+    Right () -> pure ()
+  where
+    plan = outfitLinkPlan cofId isOutfit outfit
+    new = [ NewLink outfit 8 n "" | Just n <- [name], olMissing (plan had) ]
+    say what = cofwLog ("outfit link " ++ short outfit ++ ": " ++ what)
+    stays p = forM_ (olStrange p) $ \l -> say ("the link " ++ short l ++ " leads to a folder that is no outfit, it stays")

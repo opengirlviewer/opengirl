@@ -31,6 +31,8 @@ module Renderer.FFI
   , rendererDestroyTexture
   , rendererCreateTextureEx
   , rendererTextureToImGuiId
+  , rendererUiPictureSet                 -- pictures the viewer draws itself (UICmd Picture / PictureButton)
+  , rendererUiPictureClear
     -- * Material management
   , rendererCreateMaterial
   , rendererDestroyMaterial
@@ -54,6 +56,7 @@ module Renderer.FFI
   , rendererTerrainLoadHeightmap
   , rendererTerrainSetTextures
   , rendererTerrainSetParams
+  , rendererTerrainSetGroundMix
   , rendererTerrainSetOrigin
   , rendererTerrainAutoSubmit
     -- * Camera
@@ -195,6 +198,7 @@ module Renderer.FFI
   , engineSkinownBegin
   , engineBuildSkinnedDrawsOwn
   , engineSkinnedBodySplice
+  , engineL1NoteArmCause
   , engineAvBudgetSetCheap
   , engineSkinownDiff
   , engineSkinownSkipStats
@@ -236,9 +240,11 @@ module Renderer.FFI
   , rendererSnapshotResolvedTextures
   , engineSkinnedBuiltMeshIds
   , engineSkinnedBuiltMeshIdsSig
+  , engineJoinSkinnedBuild
   , rendererTextureTryClaim
   , rendererTextureReleaseClaim
   , rendererTextureClearClaims
+  , rendererDemandNumericTexture
   , rendererSnapshotInFlightTextures
   , rendererSnapshotResolution
   , rendererSnapshotPermanentlyDropped
@@ -256,6 +262,7 @@ module Renderer.FFI
   , rendererBroadcastStateVisible
   , rendererGetEnginePanelVisible        -- GUI-6: engine's own "Engine" stats window (Panels checkbox)
   , rendererSetEnginePanelVisible        -- GUI-6: ... its setter
+  , rendererAllowStartErrorBox           -- [START-WORDS] may a failed start of the graphics open a box
   , rendererForwardWndProc
   , rendererImGuiMouseMove
   , rendererImGuiMouseButton
@@ -340,6 +347,8 @@ module Renderer.FFI
     -- * Shadow quality (live shadow-map re-tier)
   , rendererSetShadowQuality
   , rendererGetShadowQuality
+  , rendererSetWaterQuality
+  , rendererGetWaterQuality
   , rendererSetShadowsOff
     -- * Shadow caster distance (Advanced Graphics > Shadows)
   , rendererSetShadowCasterDistance
@@ -655,8 +664,8 @@ foreign import ccall "renderer_destroy_texture"
 foreign import ccall "renderer_create_texture_ex"
   rendererCreateTextureEx :: Word32 -> Word32 -> Ptr () -> Word32 -> Word8 -> IO TextureHandle
 
--- | Convert TextureHandle to ImGui texture ID for use with DrawImage UICmd.
--- Call once per texture and cache the result.
+-- | Make a texture a UI picture: the id the DrawImage UICmd draws it by (0 if it is no texture).
+-- Call once per texture and cache the result. After 'rendererDestroyTexture' the id draws nothing.
 foreign import ccall "renderer_texture_to_imgui_id"
   rendererTextureToImGuiId :: TextureHandle -> IO Word64
 
@@ -736,6 +745,15 @@ foreign import ccall "renderer_terrain_set_textures"
 foreign import ccall "renderer_terrain_set_params"
   rendererTerrainSetParams :: CFloat -> CFloat -> CFloat -> IO ()
 
+-- [SL-GROUND] A region's ground settings (TerrainStartHeight 00, 01, 10, 11, then TerrainHeightRange in the same
+-- order) and its place on the grid in metres (east, north): the four ground pictures then lie where Second Life
+-- shows them. Any thread; about 66000 points are computed on the caller's, so it stays a safe call.
+foreign import ccall "renderer_terrain_set_ground_mix"
+  rendererTerrainSetGroundMix
+    :: CFloat -> CFloat -> CFloat -> CFloat
+    -> CFloat -> CFloat -> CFloat -> CFloat
+    -> Word32 -> Word32 -> IO ()
+
 -- World-space translation applied to every terrain draw.
 -- Heightmap VB is built centered at (0,0,0); this offset is injected into
 -- DrawCommand.modelMatrix[12..14] at updateLOD time. Used to place the
@@ -806,6 +824,21 @@ foreign import ccall "renderer_get_theme"
 --   World textures keep 'rendererCreateTexture' (SRGB).
 foreign import ccall "renderer_create_texture_ui"
   rendererCreateTextureUI :: Word32 -> Word32 -> Ptr () -> IO TextureHandle
+
+-- | Pictures the viewer draws itself, for the UICmds 'Picture' and 'PictureButton': slot (0..23, one set for all
+--   windows), width, height, and width * height pixels of 4 bytes (red green blue alpha, the top row first; sRGB, shown
+--   unchanged). They are copied before it returns. Call it again whenever the picture changes, with another size too:
+--   nothing is used up. 1 = taken. 0 = refused and nothing changed: a slot over 23, a null pointer, a side of 0 or over
+--   4096 pixels, or ImGui is not up yet or already down.
+--   PIN_RENDER: on the render thread only, like submitUI; inside or outside a frame. Each changed picture costs an upload
+--   at the end of the frame that waits for the GPU, so set what has changed, not every picture in every frame.
+--   Real DLL exports: a stub belongs in test/Gate/ffi_stubs.c only, never in cbits/imgui_stubs.c.
+foreign import ccall "renderer_ui_picture_set"
+  rendererUiPictureSet :: Word32 -> Word32 -> Word32 -> Ptr Word8 -> IO Word8
+
+-- | Empty a slot: 'Picture' shows a plain box again. An empty slot is fine. PIN_RENDER.
+foreign import ccall "renderer_ui_picture_clear"
+  rendererUiPictureClear :: Word32 -> IO ()
 
 -- ================================================================
 -- HUD camera (orthographic, for screen-space HUD attachments)
@@ -1935,6 +1968,13 @@ foreign import ccall "engine_skinned_body_splice"
   engineSkinnedBodySplice
     :: Float -> Float -> Float -> Float -> Word32 -> Float -> Word8 -> IO ()
 
+-- | [L1F] (Duet item 149) print-only: the caller's reason for arming this frame's skinned
+-- build (the drawCacheFireMask bits; 0x8000 = loop-delete off). Call just before
+-- 'engineSkinnedBodySplice'; the engine carries it into the build's [L1F] row and never
+-- reads it for any decision.
+foreign import ccall unsafe "engine_l1_note_arm_cause"
+  engineL1NoteArmCause :: Word32 -> IO ()
+
 -- | AVATAR BUDGET: push the over-budget (cheap-tier) avatar LocalID set to the engine
 -- BEFORE 'engineBuildSkinnedDrawsOwn'. The engine force-selects the lowest resident LOD
 -- and skips the occlusion filter for these avatars. Called every production build frame
@@ -2312,6 +2352,13 @@ foreign import ccall unsafe "engine_skinned_built_meshids_sig"
 engineSkinnedBuiltMeshIdsSig :: IO Word64
 engineSkinnedBuiltMeshIdsSig = c_engineSkinnedBuiltMeshIdsSig
 
+-- | Wait until the engine thread has finished the frame before, its skinned build included, so that
+-- what that build left behind ('engineSkinownSkipStats') may be read ahead of the frame's first joining call. No new export: with a null
+-- mesh id @engine_rigged_mesh_set_invbind@ runs its Renderer_CallerMutationBarrier and returns before it touches
+-- anything. A no-op when nothing is in flight. PIN_RENDER.
+engineJoinSkinnedBuild :: IO ()
+engineJoinSkinnedBuild = c_engine_rigged_mesh_set_invbind nullPtr 0 0
+
 -- | C1 (cache-lineage migration): engine-owned texture worker-claim / in-flight
 -- set. The 8 fetch workers claim a UUID before fetch (try_claim returns 1 iff it
 -- was NOT already claimed = the de-dup) and release it at every terminal
@@ -2336,6 +2383,14 @@ foreign import ccall unsafe "renderer_snapshot_inflight_textures"
 rendererTextureTryClaim :: BS.ByteString -> IO Bool
 rendererTextureTryClaim u16 =
   BS.useAsCString u16 $ \p -> (/= 0) <$> c_rendererTextureTryClaim (castPtr p)
+
+-- | This texture holds plain numbers (a wave picture, a bump map), not colours. Said BEFORE its download is asked
+-- for, because the engine keeps a picture the way it was wanted when it arrived. FREE: any thread, the engine's own lock.
+foreign import ccall "renderer_demand_numeric_texture"
+  c_rendererDemandNumericTexture :: Ptr Word8 -> IO ()
+
+rendererDemandNumericTexture :: BS.ByteString -> IO ()
+rendererDemandNumericTexture u16 = BS.useAsCString u16 (c_rendererDemandNumericTexture . castPtr)
 
 -- | Release a previously-claimed texture UUID (worker terminal â€” MUST be called
 -- exactly once per successful 'rendererTextureTryClaim', guaranteed by a `finally`).
@@ -2547,6 +2602,10 @@ foreign import ccall "renderer_is_imgui_enabled"
 -- toggle; default ON.
 foreign import ccall "renderer_get_engine_panel_visible" rendererGetEnginePanelVisible :: IO Word8
 foreign import ccall "renderer_set_engine_panel_visible" rendererSetEnginePanelVisible :: Word8 -> IO ()
+
+-- [START-WORDS] May the engine open a message box when the graphics cannot start (engine/start_fail.h)? Default no.
+-- Before rendererInit; see Viewer.LaunchDisposition.launchShowsStartErrors.
+foreign import ccall "renderer_allow_start_error_box" rendererAllowStartErrorBox :: Word8 -> IO ()
 
 -- Forward a Win32 message to ImGui. Returns 1 if consumed.
 foreign import ccall "renderer_forward_wndproc"
@@ -2859,6 +2918,13 @@ foreign import ccall "renderer_set_ssao_quality"
 -- Applies live: no restart, no shader recompile.
 foreign import ccall "renderer_set_shadow_quality"
   rendererSetShadowQuality :: Word32 -> IO ()
+
+-- WATER QUALITY: 1 = Standard, 2 = High. Applies live. Reading it back tells what is really drawn: on a card that
+-- can't give High what it needs the engine stays on Standard.
+foreign import ccall "renderer_set_water_quality"
+  rendererSetWaterQuality :: Word32 -> IO ()
+foreign import ccall "renderer_get_water_quality"
+  rendererGetWaterQuality :: IO Word32
 
 -- Current effective edge in texels. Read at startup so the slider reflects the real
 -- value (which OPENGIRL_SHADOW_RES may have seeded) instead of overwriting it.

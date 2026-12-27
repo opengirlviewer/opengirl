@@ -384,6 +384,7 @@ uint64_t keyOf(uint64_t assetHash, uint32_t len) {
     h = mix(h, mesh_decode_operator_version()); h = mix(h, ladder::kFormat); h = mix(h, ladderOpKeyed());
     h = mix(h, kFileFormat);
     h = mix(h, mesh_decode_tangent_convention());   /* [PRIMTAN] own field: the ladder's vertices carry tangent w */
+    if (kRiggedClass) h = mix(h, mesh_decode_worn_normal_convention());   /* [WORNNRM] worn meshes only: scenery files stay good */
     return h ? h : 1ull;
 }
 

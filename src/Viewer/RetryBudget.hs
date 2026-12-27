@@ -22,6 +22,7 @@ module Viewer.RetryBudget
   , meshRedriveBackoffFrames
   , sculptRetryBackoffFrames
   , meshDecodeReasonIsTerminal
+  , meshDecodeReasonIsBadBytes
   ) where
 
 import Data.Int (Int32)
@@ -84,3 +85,9 @@ sculptRetryBackoffFrames n
 {-# INLINE meshDecodeReasonIsTerminal #-}
 meshDecodeReasonIsTerminal :: Int32 -> Bool
 meshDecodeReasonIsTerminal r = r == 10 || r == 11 || r == 12 || r == 13
+
+-- | The mesh's bytes are bad: header (10), skin (11), no level that decodes (12). Not 13 (too big for the engine), 2 (no
+-- room in the atlas) and 3 (no memory): there the cached file is good and stays.
+{-# INLINE meshDecodeReasonIsBadBytes #-}
+meshDecodeReasonIsBadBytes :: Int32 -> Bool
+meshDecodeReasonIsBadBytes r = r >= 10 && r <= 12

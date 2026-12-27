@@ -1,0 +1,39 @@
+--- a/rts/sm/NonMovingMark.c
++++ b/rts/sm/NonMovingMark.c
+@@ -722,13 +722,19 @@
+ {
+     // TODO: Deduplicate with mark_closure
+     bdescr *bd = Bdescr((StgPtr) p);
++    /* OpenGirl backport of upstream GHC: read bd->flags via a RELAXED atomic
++     * load.  A plain field read is loop-invariant to the compiler, so clang
++     * hoists it out of the spin-wait in updateRemembSetPushStack below and the
++     * loop can never observe another thread setting BF_MARKED, so it spins
++     * forever. */
++    uint16_t bgh_flags = RELAXED_LOAD(&bd->flags);
+     if (bd->gen != oldest_gen) {
+         return false;
+-    } else if (bd->flags & BF_LARGE) {
+-        if (! (bd->flags & BF_NONMOVING_SWEEPING)) {
++    } else if (bgh_flags & BF_LARGE) {
++        if (! (bgh_flags & BF_NONMOVING_SWEEPING)) {
+             return false;
+         } else {
+-            return ! (bd->flags & BF_MARKED);
++            return ! (bgh_flags & BF_MARKED);
+         }
+     } else {
+         struct NonmovingSegment *seg = nonmovingGetSegment((StgPtr) p);
+@@ -740,8 +746,11 @@
+ static void finish_upd_rem_set_mark_large(bdescr* bd) {
+     // Someone else may have already marked it.
+     ACQUIRE_LOCK(&nonmoving_large_objects_mutex);
+-    if (! (bd->flags & BF_MARKED)) {
+-        bd->flags |= BF_MARKED;
++    /* OpenGirl backport: atomic RMW so the spin-wait in
++     * updateRemembSetPushStack (which now uses a RELAXED atomic load) is
++     * guaranteed to observe this store. */
++    if (! (RELAXED_LOAD(&bd->flags) & BF_MARKED)) {
++        __atomic_or_fetch(&bd->flags, BF_MARKED, __ATOMIC_SEQ_CST);
+         dbl_link_remove(bd, &nonmoving_large_objects);
+         dbl_link_onto(bd, &nonmoving_marked_large_objects);
+         n_nonmoving_large_blocks -= bd->blocks;

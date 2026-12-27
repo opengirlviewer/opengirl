@@ -885,6 +885,19 @@ static bool seatAttachFixEnabled() {
 }
 
 // ---------------------------------------------------------------------------
+// ROOT LIFT (lane-AVATAR 2026-12-22): every avatar stands at its own height. The rule is Viewer.Avatar.RootLift
+// (Haskell). Two pieces of it live here: an avatar seated on an object gets no standing lift (below), and each
+// avatar's own number arrives inside the joints' z (scene_joint_snapshot_publish). Default ON;
+// OPENGIRL_ROOT_LIFT=0 = the old picture, bit for bit (the Haskell side then sends 0 for everybody).
+static bool rootLiftOn() {
+    static const bool on = []{
+        const char* v = og_getenv("OPENGIRL_ROOT_LIFT");
+        return !(v && v[0] == '0' && v[1] == '\0');
+    }();
+    return on;
+}
+
+// ---------------------------------------------------------------------------
 // ATTACH BASE ORDER (lane-PET-B 2026-11-06; PETS PLACEMENT 2026-11-05 did it for DRAW-class pets only). Twin of the
 // PrimGeom.hs attachment branch's pointFrame case. EVERY attachment root on a point WITH a base rotation in our table
 // (1 Chest / 2 Skull / 9 Spine) composes in the attach point's frame, joint -> base -> local:
@@ -921,8 +934,10 @@ static bool resolveAttachment(const RObj& o, const RObj& parent, uint32_t avatar
     if (!off.has) return false;   // unknown attachment point -> Nothing (skip)
 
     Q avatarRot = parent.rot;
-    // renderZ = parent.posZ - 0.5*bodySize + pelvisToFoot  (D1: recomputed exprs)
-    float renderZ = parent.pos.z - 0.5f * bodySize() + pelvisToFoot();
+    // renderZ = parent.posZ - 0.5*bodySize + pelvisToFoot  (D1: recomputed exprs). ROOT LIFT: an avatar
+    // seated on an object has no standing part, its position is its root (PrimGeom.hs renderZ, same rule).
+    const bool onSeat = rootLiftOn() && parent.parentId != 0;
+    float renderZ = onSeat ? parent.pos.z : parent.pos.z - 0.5f * bodySize() + pelvisToFoot();
     V3 renderRootPos = { parent.pos.x, parent.pos.y, renderZ };
     Q identityRot = { 0.0f, 0.0f, 0.0f, 1.0f };
 
@@ -2172,6 +2187,7 @@ SCENE_API uint32_t scene_resolve_set_attachment_joints(const int32_t* jointIdxs,
 
 SCENE_API uint32_t scene_joint_snapshot_publish(const uint32_t* avatarLids,
                                                 const float* const* wmBufs,
+                                                const float* rootDz,
                                                 uint32_t n,
                                                 uint32_t* slotReuseNOut)
 {
@@ -2232,10 +2248,15 @@ SCENE_API uint32_t scene_joint_snapshot_publish(const uint32_t* avatarLids,
             if (!src) continue;              // no live wmBuf => omit (rest-pose fallback downstream)
             sl.lids[w] = avatarLids[i];
             float* dst = sl.mats.data() + (size_t)w * (size_t)g_jsNJ * 16;
+            // ROOT LIFT: added to the joint's z translation (row-major element 11), the same single
+            // float add as PaletteEngine.hs jointLookupFromBufs / packJointMats (raiseZ), so the
+            // [JOINTSNAP-ORACLE] stays bit for bit. 0 leaves the copy untouched.
+            const float dz = rootDz ? rootDz[i] : 0.0f;
             for (int j = 0; j < njW; ++j) {
                 const int gi = g_slotToGlobal[j];
                 if (gi < 0) { std::memset(dst + (size_t)j * 16, 0, 16 * sizeof(float)); continue; }
                 std::memcpy(dst + (size_t)j * 16, src + (size_t)gi * 16, 16 * sizeof(float));
+                if (dz != 0.0f) dst[(size_t)j * 16 + 11] += dz;
             }
             ++w;
         }
@@ -2305,7 +2326,7 @@ SCENE_API void scene_joint_snapshot_intent(void) {
     g_jsIntent.store(1, std::memory_order_release);
 }
 
-SCENE_API uint32_t scene_joint_snapshot_abi(void) { return 2; }
+SCENE_API uint32_t scene_joint_snapshot_abi(void) { return 3; }
 
 SCENE_API uint32_t scene_resolve_num_attach_joints(void) {
     return (uint32_t)g_numAttachJoints;

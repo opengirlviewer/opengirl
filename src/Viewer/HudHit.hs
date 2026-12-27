@@ -61,8 +61,11 @@ module Viewer.HudHit
   , hudIsRootPrim
   , hudFindRoot
   , hudFindRootAP
-  , hudSnapScreen
+  , hudCorner
+  , hudRoots
+  , hudPlacesFromMiddle
   , hudRootDeltas
+  , hudWayOf
   , hudPrimRect
     -- * Picking
   , HudCandidate(..)
@@ -78,7 +81,7 @@ import Numeric (showFFloat)
 import Viewer.Camera (Vec3)
 import Viewer.SceneTypes (SceneObject(..))
 import Viewer.PrimGeom (llPcodeAvatar)
-import Viewer.Skeleton (isHUDAttachment)
+import Viewer.Skeleton (attachmentIDFromState, isHUDAttachment)
 import Renderer.FFI (rendererGetUiScale)
 import Viewer.UIFFI (getWorkAreaTop)
 
@@ -93,7 +96,8 @@ data HudLayout = HudLayout
   , hlTopBarBot :: !Float  -- ^ px y of the bottom of the menu bar + stats strip
   , hlBotBarTop :: !Float  -- ^ px y of the top of the toolbar strip
   , hlGap       :: !Float  -- ^ visual gap left when a HUD snaps to a boundary, px
-  , hlSnapPx    :: !Float  -- ^ how close to an edge a HUD root must be to snap, px
+  , hlSnapPx    :: !Float  -- ^ how close the edge of a dragged HUD must come to a boundary to snap, px
+  , hlSeenPx    :: !Float  -- ^ a HUD is in the picture when more than this of it shows on every side, px
   } deriving (Eq, Show)
 
 -- | Pure layout. Mirrors @Viewer.Frame.HudRender@'s bar-strip arithmetic exactly
@@ -117,7 +121,8 @@ hudLayout winW winH uiScaleRaw workTop =
        , hlTopBarBot = workTop + stripPx 24
        , hlBotBarTop = winHf - stripPx 23
        , hlGap       = 5 * uiScaleEff / 1.5
-       , hlSnapPx    = 300
+       , hlSnapPx    = 20 * uiScaleEff / 1.5
+       , hlSeenPx    = 5 * uiScaleEff / 1.5
        }
 
 -- | 'hudLayout' with the two engine-side reads done for you. The pick paths use
@@ -190,59 +195,174 @@ hudFindRoot objectsRaw = go (64 :: Int)
           Nothing -> so'
 
 -- | Attach-point byte of the linkset root a prim belongs to. This is the key
--- the drag offsets, the lock state and 'hudRootDeltas' are all keyed by.
+-- the drag offsets and the lock state are keyed by.
 {-# INLINE hudFindRootAP #-}
 hudFindRootAP :: Map.Map Word32 SceneObject -> SceneObject -> Word8
 hudFindRootAP objectsRaw so = soState (hudFindRoot objectsRaw so)
 
--- | Edge-snap for a HUD ROOT: a root sitting within 'hlSnapPx' of a screen edge
--- is pushed flush against that edge (or against the menu\/stats bar at the top
--- and the toolbar at the bottom), leaving 'hlGap' px of air.
-{-# INLINE hudSnapScreen #-}
-hudSnapScreen :: HudLayout
-              -> Float -> Float   -- ^ raw centre px (x, y)
-              -> Float -> Float   -- ^ half extents px (w, h)
-              -> (Float, Float)
-hudSnapScreen hl sx sy halfW halfH =
-  let snapPx = hlSnapPx hl
-      winWf  = hlWinW hl
-      gap    = hlGap hl
-      sx' | sx < snapPx                       = halfW + gap
-          | sx > winWf - snapPx               = winWf - halfW - gap
-          | otherwise                         = sx
-      sy' | sy < hlTopBarBot hl + snapPx      = hlTopBarBot hl + halfH + gap
-          | sy > hlBotBarTop hl - snapPx      = hlBotBarTop hl - halfH - gap
-          | otherwise                         = sy
-  in (sx', sy')
-
--- | Total HUD-space screen delta (user drag offset + edge snap) for every
--- linkset root, keyed by attach point.
+-- | Where the corner of an attachment point lies, in HUD units from the middle of the window: SL y (to the
+-- LEFT) and SL z (up). A HUD's own position counts from there. Argument: the raw State byte.
 --
--- Edge-snap is a LINKSET-level decision, never per-prim: a child that snapped on
--- its own position detached from its parent and landed in the corner behind it
--- (yeuph, 2026-07-10). Compute the delta ONCE per root, then every prim of the
--- linkset rides that same delta.
+-- Linden's numbers and units (Second Life Viewer, Copyright Linden Research, Inc., LGPL-2.1; commit 7cf7086a):
+--
+--   * @indra\/newview\/character\/avatar_lad.xml@, the position of the points 31-38 on the joint @mScreen@:
+--     31 Center 2 (line 344) and 35 Center (392) @0 0 0@; 32 Top Right (356) @0 -0.5 0.5@; 33 Top (368)
+--     @0 0 0.5@; 34 Top Left (380) @0 0.5 0.5@; 36 Bottom Left (404) @0 0.5 -0.5@; 37 Bottom (416) @0 0 -0.5@;
+--     38 Bottom Right (428) @0 -0.5 -0.5@. Every rotation is 0.
+--   * @indra\/newview\/llvoavatarself.cpp:668-677@: @mScreen@ gets the scale (1, aspect, 1) in every frame, so y
+--     counts in halves of the picture's WIDTH and moves with the shape of the window.
+--   * @indra\/newview\/llviewerdisplay.cpp:1407@: the HUD camera shows x from -0.5 to 0.5 times the aspect and
+--     -0.5 to 0.5 upward: the same box as ours ("Viewer.Frame.HudRender").
+--   * That box is the world picture only, and it starts under the menu bar
+--     (@skins\/default\/xui\/en\/main_view.xml:19-60@). So a top corner is the lower edge of OUR menu bar + stats
+--     strip.
+--
+-- One difference: a bottom corner is the upper edge of our toolbar. Linden's toolbars lie over the picture and let
+-- it through beside their buttons (@main_view.xml:95-103@); ours is a closed strip, and nobody could click a HUD
+-- behind it.
+{-# INLINE hudCorner #-}
+hudCorner :: HudLayout -> Word8 -> (Float, Float)
+hudCorner hl st = case attachmentIDFromState st of
+  32 -> (right, top)
+  33 -> (0, top)
+  34 -> (left, top)
+  36 -> (left, bottom)
+  37 -> (0, bottom)
+  38 -> (right, bottom)
+  _  -> (0, 0)
+  where
+    left   = 0.5 * hlAspect hl
+    right  = negate left
+    top    = 0.5 - hlTopBarBot hl / hlWinH hl
+    bottom = 0.5 - hlBotBarTop hl / hlWinH hl
+
+-- | A HUD linkset's root as the scene has it: local id and, in HUD units, centre x, centre y, half width, half height.
+type HudRoot = (Word32, (Float, Float, Float, Float))
+
+-- | The roots by the State byte of their attachment point. The last one of the list comes first.
+{-# INLINE hudRoots #-}
+hudRoots :: Map.Map Word32 SceneObject -> [(SceneObject, M44 Float, Vec3, Float)] -> Map.Map Word8 [HudRoot]
+hudRoots objectsRaw hudRes = Map.fromListWith (++)
+  [ (soState so, [(soLocalID so, (wcx, wcy, soScaleY so * 0.5, soScaleZ so * 0.5))])
+  | (so, _mm, (wcx, wcy, _), _wr) <- hudRes
+  , hudIsRootPrim objectsRaw so ]
+
+-- | A HUD root on the screen, px: centre x, centre y, half width, half height.
+data HudBox = HudBox !Float !Float !Float !Float
+
+-- | The root on the screen after a way (HUD units, right and up).
+hudBoxAt :: HudLayout -> (Float, Float) -> HudRoot -> HudBox
+hudBoxAt hl (dx, dy) (_, (wcx, wcy, halfW, halfH)) =
+  HudBox (((wcx + dx) / hlAspect hl + 0.5) * hlWinW hl) ((0.5 - (wcy + dy)) * hlWinH hl)
+         (halfW * hlUnitPx hl) (halfH * hlUnitPx hl)
+
+-- | Places saved before 2026-12-23 count from the MIDDLE of the window, because every HUD was drawn around it. The
+-- same places counted from the corners, for this window: a dragged HUD stays on the pixel where the old program
+-- showed it. The old program showed a HUD flush to an edge once its middle was within 300 px of it, so the place that
+-- was SHOWN is what counts, not the raw number. (Of several HUDs on one point the last of the list decided.)
+-- Points without a HUD on the screen are left out: the size of their HUD is not known.
+{-# INLINE hudPlacesFromMiddle #-}
+hudPlacesFromMiddle :: HudLayout
+                    -> Map.Map Word32 SceneObject                -- ^ objectsRaw
+                    -> [(SceneObject, M44 Float, Vec3, Float)]   -- ^ hudResolved
+                    -> Map.Map Word8 (Float, Float)              -- ^ counted from the middle
+                    -> Map.Map Word8 (Float, Float)
+hudPlacesFromMiddle hl objectsRaw hudRes old = Map.intersectionWithKey change old (hudRoots objectsRaw hudRes)
+  where
+    change st (y, z) rs =
+      let (cornerY, cornerZ) = hudCorner hl st
+          (pushX, pushY) = case rs of
+            []    -> (0, 0)
+            r : _ -> let HudBox sx sy halfW halfH = hudBoxAt hl (negate y, z) r
+                     in (flush sx halfW 0 (hlWinW hl), flush sy halfH (hlTopBarBot hl) (hlBotBarTop hl))
+      in (y - pushX / hlUnitPx hl - cornerY, z - pushY / hlUnitPx hl - cornerZ)
+    flush at half lo hi
+      | at < lo + 300 = lo + hlGap hl + half - at
+      | at > hi - 300 = hi - hlGap hl - half - at
+      | otherwise     = 0
+
+-- | Edge-snap of a DRAGGED attachment point. A HUD whose own edge comes within 'hlSnapPx' of a screen edge (at the top
+-- the menu\/stats bar, at the bottom the toolbar), or lies beyond it, is pushed flush, leaving 'hlGap' px of air.
+-- Answer: the push in px, to the right and down. All HUDs of the point take the same push, so they keep their places
+-- beside each other; what is wider or higher than the picture is only kept from leaving it, 'hlSnapPx' of it stay.
+--
+-- Until 2026-12-23 the MIDDLE of the HUD counted, within 300 px. That was made for HUDs that all began in the middle
+-- of the window. From a corner it would take hold at the first pull and throw the HUD against the edge.
+hudSnapPush :: HudLayout -> [HudBox] -> (Float, Float)
+hudSnapPush hl boxes = ( push 0 (hlWinW hl) [ (x - w, x + w) | HudBox x _ w _ <- boxes ]
+                       , push (hlTopBarBot hl) (hlBotBarTop hl) [ (y - h, y + h) | HudBox _ y _ h <- boxes ] )
+  where
+    push _ _ [] = 0
+    push lo hi spans
+      | end - begin > hi - lo - 2 * hlGap hl = max (lo + hlSnapPx hl - end) (min 0 (hi - hlSnapPx hl - begin))
+      | begin < lo + hlSnapPx hl             = lo + hlGap hl - begin
+      | end > hi - hlSnapPx hl               = hi - hlGap hl - end
+      | otherwise                            = 0
+      where begin = minimum (map fst spans)
+            end   = maximum (map snd spans)
+
+-- | Our picture is lower than Linden's, because our bars are closed strips: on the middle points they cut off both
+-- ends of it, on a corner point the end away from the corner. A HUD that would lie under a bar there moves just clear
+-- of it, but never further than the bar cuts. So what shows in Linden's picture shows in ours, what is cut by the edge
+-- there is cut by our bar as much, and what was parked outside the picture stays outside. Px, down.
+hudClearOfBars :: HudLayout -> Float -> HudBox -> Float
+hudClearOfBars hl cornerZ (HudBox _ y _ h)
+  | 2 * h > hlBotBarTop hl - hlTopBarBot hl = 0   -- higher than the picture: there is no place clear of the bars
+  | down > 0  = down
+  | otherwise = negate up
+  where
+    -- The upper edge of Linden's picture, px, as seen from the HUD's corner.
+    top | cornerZ > 0 = hlTopBarBot hl
+        | cornerZ < 0 = hlBotBarTop hl - hlWinH hl
+        | otherwise   = 0
+    down = min (hlTopBarBot hl - top)               (max 0 (hlTopBarBot hl - (y - h)))
+    up   = min (top + hlWinH hl - hlBotBarTop hl)   (max 0 (y + h - hlBotBarTop hl))
+
+-- | The way every HUD goes on the screen (HUD units, right and up), keyed by the local id of its ROOT: the corner of
+-- its attachment point, the user's drag of that point, clear of our bars, and the edge snap when the point has a drag.
+--
+-- * A HUD nobody dragged stands where its maker put it: corner + own position, no snap. The snap would pile up HUDs
+--   that sit beside each other in one corner, and pull in what was parked outside the picture on purpose (some HUDs
+--   without a face do that).
+-- * One answer per linkset, never per prim: a child that snapped on its own position detached from its parent and
+--   landed in the corner behind it (yeuph, 2026-07-10). Every prim rides its root's way, once ('hudWayOf').
+-- * On a point with several HUDs those a user can see decide about the snap, the parked ones ride along.
 {-# INLINE hudRootDeltas #-}
 hudRootDeltas :: HudLayout
-              -> Map.Map Word8 (Float, Float)              -- ^ hudPosOffsets (drag)
+              -> Map.Map Word8 (Float, Float)              -- ^ hudPosOffsets (drags, counted from the corner)
               -> Map.Map Word32 SceneObject                -- ^ objectsRaw
               -> [(SceneObject, M44 Float, Vec3, Float)]   -- ^ hudResolved
-              -> Map.Map Word8 (Float, Float)
-hudRootDeltas hl hudOffsets objectsRaw hudRes = Map.fromList
-  [ (soState so, (ddx, ddy))
-  | (so, _mm, (wcx, wcy, _), _wr) <- hudRes
-  , hudIsRootPrim objectsRaw so
-  , let (dpy, dpz) = Map.findWithDefault (0, 0) (soState so) hudOffsets
-        rawWcx = wcx + (-dpy); rawWcy = wcy + dpz
-        rawSx  = (rawWcx / hlAspect hl + 0.5) * hlWinW hl
-        rawSy  = (-rawWcy + 0.5) * hlWinH hl
-        halfW  = soScaleY so * 0.5 * hlWinH hl
-        halfH  = soScaleZ so * 0.5 * hlWinH hl
-        (snSx, snSy) = hudSnapScreen hl rawSx rawSy halfW halfH
-        snWcx  = (snSx / hlWinW hl - 0.5) * hlAspect hl
-        snWcy  = -(snSy / hlWinH hl - 0.5)
-        ddx    = snWcx - wcx
-        ddy    = snWcy - wcy ]
+              -> Map.Map Word32 (Float, Float)
+hudRootDeltas hl hudOffsets objectsRaw hudRes =
+  Map.fromList (concatMap (uncurry ways) (Map.toList (hudRoots objectsRaw hudRes)))
+  where
+    unit = hlUnitPx hl
+    ways st rs =
+      let (cornerY, cornerZ) = hudCorner hl st
+          standing (dragY, dragZ) =
+            [ (lid, (right, up - clear / unit), HudBox x (y + clear) w h)
+            | r@(lid, _) <- rs
+            , let right = negate (cornerY + dragY)
+                  up    = cornerZ + dragZ
+                  box@(HudBox x y w h) = hudBoxAt hl (right, up) r
+                  clear = hudClearOfBars hl cornerZ box ]
+          atRest = standing (0, 0)
+          -- More than a touch: the edge of a HUD parked exactly on the border lands on either side of it by rounding.
+          px = hlSeenPx hl
+          inPicture (HudBox x y w h) =
+            x + w > px && x - w < hlWinW hl - px && y + h > hlTopBarBot hl + px && y - h < hlBotBarTop hl - px
+      in case Map.lookup st hudOffsets of
+           Nothing   -> [ (lid, way) | (lid, way, _) <- atRest ]
+           Just drag ->
+             let now  = standing drag
+                 seen = [ box | ((_, _, rest), (_, _, box)) <- zip atRest now, inPicture rest ]
+                 (pushX, pushY) = hudSnapPush hl (if null seen then [ box | (_, _, box) <- now ] else seen)
+             in [ (lid, (right + pushX / unit, up - pushY / unit)) | (lid, (right, up), _) <- now ]
+
+-- | The way of a prim: its root's.
+{-# INLINE hudWayOf #-}
+hudWayOf :: Map.Map Word32 (Float, Float) -> Map.Map Word32 SceneObject -> SceneObject -> (Float, Float)
+hudWayOf ways objectsRaw so = Map.findWithDefault (0, 0) (soLocalID (hudFindRoot objectsRaw so)) ways
 
 -- | The rectangle a HUD prim actually covers on screen, in client px.
 --
@@ -303,8 +423,7 @@ hudPickAt hl hudOffsets objectsRaw hudRes click =
       prims  = [ HudCandidate so mm wc wr dd rect
                | (so, mm, wc, wr) <- hudRes
                , soPCode so /= llPcodeAvatar
-               , let dd   = Map.findWithDefault (0, 0)
-                              (hudFindRootAP objectsRaw so) deltas
+               , let dd   = hudWayOf deltas objectsRaw so
                      rect = hudPrimRect hl dd mm wc ]
       hits   = sortOn ordKey [ c | c <- prims, hudRectContains (hcRect c) click ]
       ordKey c = ( hudRectArea (hcRect c)

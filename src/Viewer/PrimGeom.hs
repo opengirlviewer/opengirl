@@ -30,6 +30,7 @@ import LLCommon.UUID (LLUUID, uuidBytes)
 import Renderer.Types (PBRVertex(..))
 import TransformModel (Pos(..), Rot(..), Scale(..), SL, buildModelMatrix, childWorldTransform, hamiltonProduct, quatToMatrix)
 import Viewer.Animesh (animeshDrawEnabled, soAnimeshDrawsOwn)
+import Viewer.Avatar.RootLift (rootOnSeat)
 import Viewer.Camera (Vec3, slToEnginePos)
 import Viewer.SceneTypes
 import Viewer.Skeleton (defaultBodySize, defaultPelvisToFoot, attachmentIDFromState, isHUDAttachment, attachmentPelvisOffset, attachmentPelvisRotation, attachmentJointIndex, attachmentJointLocalOffset)
@@ -181,6 +182,14 @@ attachBaseOrderEnabled = unsafePerformIO $ do
   v <- lookupEnv "OPENGIRL_ATTACH_BASE_ORDER"
   pure $! v /= Just "0"
 
+-- | The engine resolver's switch for composing a seated avatar through its seat before its attachments
+-- (scene_resolve.cpp seatAttachFixEnabled, rung D10, default ON). This twin follows it while the root lift is on.
+{-# NOINLINE seatAttachFixEnabled #-}
+seatAttachFixEnabled :: Bool
+seatAttachFixEnabled = unsafePerformIO $ do
+  v <- lookupEnv "OPENGIRL_SEAT_ATTACH_FIX"
+  pure $! v /= Just "0"
+
 {-# INLINE resolveWorldTransform #-}
 -- | Resolve world-space transform for a SceneObject using rest-pose
 -- attachment offsets. Wrapper around 'resolveWorldTransformAnimated'
@@ -239,15 +248,15 @@ resolveWorldTransformAnimatedGo depth jointLookup objects so
       | isHUDAttachment (soState parent) -> Nothing
       -- Attachment on avatar: position relative to attachment joint
       | soState so > 0 && soPCode parent == llPcodeAvatar ->
-        case attachmentPelvisOffset (attachmentIDFromState (soState so)) of
-          Nothing -> Nothing  -- unknown attachment point
-          Just (jx, jy, jz) ->
-            let avatarRot = soRot parent
-                avatarUUID = soFullID parent
-                pxp = soPosX parent
-                pyp = soPosY parent
-                pzp = soPosZ parent
-                renderZ = pzp - 0.5 * defaultBodySize + defaultPelvisToFoot
+        case (attachmentPelvisOffset (attachmentIDFromState (soState so)), wearerWorld parent) of
+          (Nothing, _) -> Nothing  -- unknown attachment point
+          (_, Nothing) -> Nothing  -- the wearer's seat is not here yet
+          (Just (jx, jy, jz), Just (Pos (V3 pxp pyp pzp), avatarRot)) ->
+            let avatarUUID = soFullID parent
+                -- [ROOTLIFT] No standing part for a wearer seated on an object (scene_resolve.cpp
+                -- resolveAttachment, same rule). Each avatar's own lift comes inside the joints' z.
+                renderZ | rootOnSeat (soParentID parent) = pzp
+                        | otherwise = pzp - 0.5 * defaultBodySize + defaultPelvisToFoot
                 renderRootPos = Pos (V3 pxp pyp renderZ) :: Pos SL
                 identityRot = Rot (Quaternion 1 (V3 0 0 0)) :: Rot SL
                 attachID = attachmentIDFromState (soState so)
@@ -322,6 +331,13 @@ resolveWorldTransformAnimatedGo depth jointLookup objects so
           Nothing -> Nothing  -- parent is HUD, unresolvable, or depth-capped: skip
           Just (parentPos, parentRot) ->
             Just (childWorldTransform parentRot parentPos (soPos so) (soRot so))
+  where
+    -- The wearer's world position and rotation. A seated wearer's own numbers are relative to its seat, so they
+    -- go through the seat's chain first (scene_resolve.cpp resolveWalk, rung D10). Standing: its own numbers.
+    wearerWorld av
+      | rootOnSeat (soParentID av) && seatAttachFixEnabled =
+          resolveWorldTransformAnimatedGo (depth - 1) jointLookup objects av
+      | otherwise = Just (soPos av, soRot av)
 
 {-# INLINE resolveHUDTransform #-}
 -- | Resolve HUD-space transform for HUD attachment objects.

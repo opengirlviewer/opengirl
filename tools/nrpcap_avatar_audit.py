@@ -358,14 +358,20 @@ def decode_packet(packet: bytes) -> tuple[str, bytes]:
     if flags & ZERO_CODE_FLAG:
         packet = zero_decode(packet)
     body = packet[PACKET_HEADER_SIZE:]
+    # Byte 5 (plain) counts extra-header bytes AFTER the message number, inside the
+    # zero-coded part: skipped after the number, before the payload.
+    extra = packet[5]
     need(body, 0, 1, "message id")
     if body[0] != 0xFF:
-        return f"High{body[0]}", body[1:]
+        need(body, 1, extra, "extra header")
+        return f"High{body[0]}", body[1 + extra:]
     need(body, 0, 2, "medium/low message id")
     if body[1] != 0xFF:
-        return f"Medium{body[1]}", body[2:]
+        need(body, 2, extra, "extra header")
+        return f"Medium{body[1]}", body[2 + extra:]
     need(body, 0, 4, "low message id")
-    return f"Low{(body[2] << 8) | body[3]}", body[4:]
+    need(body, 4, extra, "extra header")
+    return f"Low{(body[2] << 8) | body[3]}", body[4 + extra:]
 
 
 def iter_capture(path: Path) -> Iterator[tuple[str, dict, bytes]]:

@@ -218,7 +218,10 @@ public:
     // Updates LRU timestamp for eviction tracking.
     TextureHandle lookupTexture(const uint8_t uuid[16]);
     uint8_t uploadRoleMask(const uint8_t uuid[16]);
-    void demandNumericRole(const uint8_t uuid[16]);
+    bool wantsAllSizes(const uint8_t uuid[16]) const;   // demandNumericRole(uuid, true) was called
+    // allSizes: keep every smaller copy down to one point (a region's wave picture: its last copy is the mean, and the far sea needs the
+    // small ones). Such an upload isn't packed: BC7 stops at MAX_BC7_MIPS copies.
+    void demandNumericRole(const uint8_t uuid[16], bool allSizes = false);
     // RICH2 MAT1: a declared colour use (material albedo/emissive). Keeps or restores
     // the colour role; turns a numeric-only texture into a pair on its next upload.
     void demandColourRole(const uint8_t uuid[16]);
@@ -474,6 +477,13 @@ public:
     void markFailed(const uint8_t uuid[16]);
     uint32_t snapshotFailed(uint8_t* outBuf, uint32_t maxOut) const;
     void clearFailed();
+    // [MUDDY P v3 DROP] per-uuid readers for the change-driven cloud-keep drop (avatar_wait.cpp): the SAME membership
+    // the bulk snapshots copy, one uuid at a time, so the drop never snapshots a whole set per frame. isResolved =
+    // snapshotResolved's predicate (resolvedRoleOk, shared with it); isFailed / isPermanentlyDropped = membership of the
+    // sets snapshotFailed / snapshotPermanentlyDropped copy. The same locks, in the same order, as those bulk readers.
+    bool isResolved(const uint8_t uuid[16]) const;
+    bool isFailed(const uint8_t uuid[16]) const;
+    bool isPermanentlyDropped(const uint8_t uuid[16]) const;
 
     // --- Lookup diagnostics ---
     void getLookupStats(uint32_t& hits, uint32_t& misses, uint32_t& nullIds);
@@ -559,6 +569,10 @@ public:
         uint8_t  stageActed = 0;    // highest stage that changed anything (0 = none)
     };
     ShedStats shedPass(uint64_t frameNumber, float neededMB, bool allowProtected, bool offFrustumOnly = false);
+    // [AVDEMAND] the banded stage for band b: <= VRAM_SHED_MAX_DOWN_IN one-mip drops, farthest first; outputs the drops,
+    // their MB, the band's droppable remainder, and the in-frustum residents with no distance key (held as NEVER).
+    void avDemandBandStage(uint64_t frameNumber, uint8_t band, float aimMB, uint32_t& drops, float& freedMB,
+                           uint32_t& left, uint32_t& unkeyed, uint32_t& never);
 
     // ================= [VRAM-GOV] the device-wide residency governor =================
     // Every threshold that used to steer texture residency was a fraction of the WHOLE
@@ -597,6 +611,9 @@ public:
         float shedMB      = 0.0f;
     };
     VramGovernor computeVramGovernor() const;
+    // [AVDEMAND] F2: one reading's B0 (off-frustum, existing stages) + the open band's 1-mip drops. Returns true when it
+    // ran a shed. Render thread, inside processQueue's governor block.
+    bool avDemandPass(uint64_t frameNumber, const VramGovernor& gov, bool shedRan);
 
     // PIN a texture against LRU eviction (2026-06-09 cloud-sprite fix): system
     // textures bound OUTSIDE the material system (the particle set-2 cloud
@@ -610,6 +627,13 @@ public:
         for (const auto& kv : m_textureMap) {
             if (kv.second == h) { m_pinnedUUIDs.insert(kv.first); m_systemPinnedUUIDs.insert(kv.first); return; }
         }
+    }
+
+    // A region's own wave picture (VulkanEngine::updateWaterWavesForFrame). Its pin is no system pin: taking it back leaves the cloud sprite's,
+    // the sun's, the moon's or a HUD's pin of the same picture alone. Render thread only.
+    void pinWaterTexture(const TexUUID& id, bool on) {
+        if (on) m_pinnedUUIDs.insert(id);
+        else if (!m_systemPinnedUUIDs.count(id) && !m_hudPinnedUUIDs.count(id)) m_pinnedUUIDs.erase(id);
     }
 
     // [HUDPIN] (2026-09-27, owner 27b "white HUDs after every TP"): the HUD-referenced texture
@@ -1040,6 +1064,21 @@ private:
     uint64_t m_govAtlasRefCumSeen = 0, m_govAtlasRefLastReading = 0;   // both pools (the witness's atlasRefused*)
     uint64_t m_govAtlasRefIdxSeen = 0, m_govAtlasRefVtxSeen = 0, m_govAtlasRefIdxLast = 0, m_govAtlasRefVtxLast = 0;
 
+    // [AVDEMAND] F2 (Muddy's fix, lane-GUI 2026-12-20; engine/tex_band_policy.h): the avatar-demand latch and its band
+    // progress. Stepped once per driver reading inside processQueue's governor block; PIN_RENDER (render thread only).
+    // Separate from m_vramShedding on purpose: an avDemand-only episode never sets the shed latch, so the atlas shed
+    // request (Renderer_AtlasShedRequest) stays false and the mesh atlas keeps the room it is waiting for.
+    bool     m_avdNow = false;            // this reading's avDemandNow
+    bool     m_avdArmed = false;          // the latch (texband::Latch, mirrored)
+    uint32_t m_avdFalseRun = 0;
+    uint8_t  m_avdBand = 0;               // texband::Band
+    uint32_t m_avdBandReadings = 0;
+    uint32_t m_avdHeldAv = 0;             // the census's atlas-held avatars at this reading
+    uint32_t m_avdEpisodes = 0;
+    uint64_t m_avdDropsCum[5] = {0, 0, 0, 0, 0};   // per band (B0 = stage ops), cumulative
+    double   m_avdFreedCumMB[5] = {0, 0, 0, 0, 0};
+    uint64_t m_avdNeverCum = 0;           // banded drops of a texture whose own band is NEVER: POS bar 0, by construction
+
     // [VRAM-GOV] shed latch. ARMS at usedMB > budget*shedPct, RELEASES at
     // usedMB <= budget*targetPct. Two DIFFERENT thresholds on purpose: the 2026-08-03
     // evictfix result (see the DO-NOT-RE-PROPOSE block in processQueue) killed
@@ -1161,8 +1200,14 @@ private:
     // from a declared colour use (demandColourRole), not the default assumption every
     // unknown upload gets -- only an ASSUMED colour bit may be dropped by a numeric
     // demand (RICH2 MAT1: authored maps become numeric-only, one image).
-    struct RoleState1176 { uint8_t demanded=1,resident=0,colourExplicit=0; int32_t discard=0; };
+    struct RoleState1176 { uint8_t demanded=1,resident=0,colourExplicit=0,allSizes=0; int32_t discard=0; };
     std::unordered_map<TexUUID,RoleState1176,TexUUIDHasher> m_textureRoles;
+    // [MUDDY P v3 DROP] the resolved-set role clause, shared by snapshotResolved and isResolved: a texture whose
+    // demanded role is not resident is not resolved. Caller holds m_resolutionMutex (shared).
+    bool resolvedRoleOk(const TexUUID& id) const {
+        const auto role = m_textureRoles.find(id);
+        return role == m_textureRoles.end() || !(role->second.demanded & ~role->second.resident);
+    }
     static constexpr size_t ROLE_STATE_CAP1176=4096;
     // PIN_RENDER/resolution mutex: upload decisions, not unique UUIDs or GPU completions.
     uint64_t m_rolePairCapacity4396=0, m_rolePairResident4396=0, m_roleDemandRefused4396=0;

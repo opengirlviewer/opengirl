@@ -27,14 +27,25 @@
 --      null / absent / = owner (us) -> none; = creator and a third party -> "last owner: <name>",
 --      the bare id until the name reply lands. last_owner_id comes as a <string> (and as a uuid).
 --   NEGCTL 7: master (never a last-owner note) fails 7; a note that ignores our own id fails 7.
+--   8. (lane-HUNTH, INV-4) Give: a link offers its TARGET (id and type), never itself; a link to a
+--      folder, a broken link, a no-transfer item and a no-copy item we wear are refused with a reason;
+--      a no-copy item is asked about as the only one; no permissions read yet = no answer yet.
+--   8b. (A6) The person is fixed by id when the window opens: whatever the radar list does next, a
+--      click on a row picks the person that row shows.
+--   8c. The question names the item and the person, and says what a no-copy gift costs; a person whose
+--      name is still an id has no name to ask with; a row past the end picks nobody.
+--   NEGCTL 8: master's Give (the clicked row as it is, no warning) fails 8.
+--   NEGCTL 8b: master's pick (the row's place in the list as it is by then) fails 8b.
 module Main (main) where
 
 import qualified OpenGirl.Env
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
+import Data.Bits (testBit)
 import Data.Char (toLower)
 import Data.Either (isLeft)
 import Data.Maybe (fromJust, isJust, isNothing, listToMaybe)
+import Data.Word (Word32)
 import System.Exit (exitFailure, exitSuccess)
 import Test.QuickCheck
 import Text.Printf (printf)
@@ -43,8 +54,10 @@ import LLCommon.UUID (LLUUID, uuidFromString, uuidToString)
 import Viewer.Inventory (InventoryItem(..), fetchReplyFor)
 import LLCommon.LLSD (LLSD(..), llsdMap, llsdArray)
 import Viewer.InventoryModel (InvEntry(..), ItemPlayAction(..), itemPlayAction, sendableAssetId, buildInventoryIndex,
-                              findMyOutfitsFolder, invItemEntry, receivedLastOwnerLabel)
-import Viewer.CofWriter (TreeRec(..), BatchTarget(..))
+                              findMyOutfitsFolder, invItemEntry, receivedLastOwnerLabel,
+                              InventoryIndex, WornState, emptyWornState, markWornPending,
+                              ItemGive(..), itemGive, GivePending(..), givePick, giveName, giveQuestion)
+import Viewer.CofWriter (TreeRec(..), BatchTarget(..), NewLink(..))
 import Viewer.OutfitStore
 
 u :: Int -> LLUUID
@@ -78,7 +91,7 @@ genCofRead = do
   nFolderLinks <- choose (0, 2)
   stray <- sublistOf bases
   inline <- arbitrary
-  let links = [ item "link" (1000 + k) (100 + n) 1 24 (iiInvType b)
+  let links = [ (item "link" (1000 + k) (100 + n) 1 24 (iiInvType b)) { iiDesc = "@" ++ show (400 + k) }
               | (k, b) <- zip [0 ..] (linked ++ dupes), let n = baseNo b ]
       folderLinks = [ item "flink" (2000 + k) 3 1 25 8 | k <- [1 .. nFolderLinks] ]
       strayLinks = [ item "stray" (3000 + k) (100 + baseNo b) 4 24 18 | (k, b) <- zip [0 ..] stray ]
@@ -87,17 +100,29 @@ genCofRead = do
   pure (reply, Set.fromList [ us (100 + baseNo b) | b <- linked ])
 
 -- 1 + NEGCTL
-planWritesLinkTargets :: (LLUUID -> Either String [InventoryItem] -> Either String [(LLUUID, Int, String)]) -> Property
+planWritesLinkTargets :: (LLUUID -> Either String [InventoryItem] -> Either String [NewLink]) -> Property
 planWritesLinkTargets plan = forAll genCofRead $ \(reply, want) ->
   case plan cofId (Right reply) of
     Left _ -> property (Set.null want)
     Right ts ->
-      let got = map (\(t, _, _) -> uuidToString t) ts
+      let got = map (uuidToString . nlTarget) ts
       in counterexample (show (got, Set.toList want)) $
            not (Set.null want) && Set.fromList got == want && length got == Set.size want
 
+-- 1b + NEGCTL. Which shirt lies over which stands in the description of the link ("@" and a number). Of two links to one
+-- item the first counts.
+planKeepsLayers :: (LLUUID -> Either String [InventoryItem] -> Either String [NewLink]) -> Property
+planKeepsLayers plan = forAll genCofRead $ \(reply, _) ->
+  let layer t = listToMaybe [ iiDesc l | l <- reply, iiType l == 24, iiParentId l == cofId, iiAssetId l == t ]
+      got = either (const []) id (plan cofId (Right reply))
+  in counterexample (show got) (map (Just . nlDesc) got == map (layer . nlTarget) got)
+
+-- | Master's Save wrote every link with an empty description.
+masterNoLayers :: LLUUID -> Either String [InventoryItem] -> Either String [NewLink]
+masterNoLayers cof = fmap (map (\l -> l { nlDesc = "" })) . savePlan cof
+
 -- | Master's Save wrote outfits.txt and nothing to the server.
-masterLocalSavePlan :: LLUUID -> Either String [InventoryItem] -> Either String [(LLUUID, Int, String)]
+masterLocalSavePlan :: LLUUID -> Either String [InventoryItem] -> Either String [NewLink]
 masterLocalSavePlan _ _ = Right []
 
 -- 2
@@ -323,12 +348,86 @@ lastOwnerNotes label =
               Left why -> [ ("reply refused: " ++ why, Nothing) ]
   in got === [ (n, want) | (n, _, want) <- lastOwnerCases ]
 
+-- 8: (asset type, 0 = the item / 1 = a link to it / 2 = a link to a folder, target loaded?, owner mask, worn?)
+type GiveCase = (Int, Int, Bool, Word32, Bool)
+
+genGiveCase :: Gen GiveCase
+genGiveCase = (,,,,) <$> elements [0, 1, 3, 5, 6, 7, 10, 13, 20, 21] <*> choose (0, 2) <*> arbitrary
+                     <*> (sum <$> sublistOf [0x2000, 0x4000, 0x8000, 0x80000]) <*> arbitrary
+
+-- | Right (item id, asset type, the only one) = the question; Left = why there is none.
+expectedGive :: GiveCase -> Either String (String, Int, Bool)
+expectedGive (at, kind, loaded, mask, worn)
+  | kind == 2 || (kind == 1 && not loaded) = Left "refused"
+  | mask == 0 = Left "unread"
+  | not (testBit mask 13) || (only && worn) = Left "refused"
+  | otherwise = Right (us 700, at, only)
+  where only = not (testBit mask 15)
+
+giveRule :: (InventoryIndex -> WornState -> InvEntry -> Either String (String, Int, Bool)) -> Property
+giveRule decide = forAll genGiveCase $ \c@(at, kind, loaded, mask, worn) ->
+  let base = InvEntryItem "base" (us 700) at 0 (us 7000) "" "" mask 0 0 "" 0
+      linkTo t target = InvEntryItem "link" (us 701) t 0 target "" "" 0xE000 0 0 "" 0   -- its own mask plays no part
+      row = case kind of 0 -> base
+                         1 -> linkTo 24 (us 700)
+                         _ -> linkTo 25 (us 710)
+      index = buildInventoryIndex (Map.fromList [("f", row : [ base | kind == 1, loaded ])])
+      wornNow = if worn then markWornPending index base emptyWornState else emptyWornState
+  in counterexample (show c) (decide index wornNow row === expectedGive c)
+
+productGive :: InventoryIndex -> WornState -> InvEntry -> Either String (String, Int, Bool)
+productGive index worn row = case itemGive index worn row of
+  GiveAsk t only -> Right (ieItemId t, ieAssetType t, only)
+  GiveRefuse why -> Left (if null why then "refused without a reason" else "refused")
+  GiveUnread _ -> Left "unread"
+
+-- | Master: the clicked row's own id and type went out at the click on a name.
+masterGive :: InventoryIndex -> WornState -> InvEntry -> Either String (String, Int, Bool)
+masterGive _ _ row = Right (ieItemId row, ieAssetType row, False)
+
+-- 8b: the list as the window drew it, the radar list as it is at the click, the row clicked
+personStaysFixed :: ([(String, String)] -> [(String, String)] -> Int -> Maybe (String, String)) -> Property
+personStaysFixed pick = forAll gen $ \(drawn, byThen, row) ->
+  pick (map person drawn) (map person byThen) row === Just (person (drawn !! row))
+  where
+    person i = (us (800 + i), "Person " ++ show i)
+    gen = do
+      n <- choose (1, 20)
+      drawn <- take n <$> shuffle [0 .. 30 :: Int]
+      byThen <- shuffle [0 .. 30] >>= sublistOf
+      row <- choose (0, n - 1)
+      pure (drawn, byThen, row)
+
+giveWindow :: [(String, String)] -> GivePending
+giveWindow people = GivePending (InvEntryItem "Red Dress" (us 700) 5 18 (us 7000) "" "" 0xE000 0 0 "" 0) False people Nothing
+
+productPick, masterPick :: [(String, String)] -> [(String, String)] -> Int -> Maybe (String, String)
+productPick drawn _ row = gpChosen (givePick row (giveWindow drawn))
+masterPick _ byThen row = listToMaybe (drop row byThen)
+
+-- 8c
+questionNames :: Property
+questionNames = conjoin
+  [ giveQuestion "Red Dress" "Jane Doe" False === [ "Give Red Dress to Jane Doe?" ]
+  , giveQuestion "Red Dress" "Jane Doe" True
+      === [ "Give Red Dress to Jane Doe?", "You have only this one. It will leave your inventory." ]
+  , giveName Map.empty (us 801, "Jane Doe") === Just "Jane Doe"
+  , giveName Map.empty (us 801, us 801) === Nothing
+  , giveName Map.empty (us 801, "") === Nothing
+  , giveName (Map.fromList [(us 801, "Jane Doe"), (us 802, "John Roe")]) (us 801, us 801) === Just "Jane Doe"
+  , gpChosen (givePick 1 (giveWindow [(us 801, "Jane Doe")])) === Nothing
+  , gpChosen (givePick (-1) (giveWindow [(us 801, "Jane Doe")])) === Nothing
+  ]
+
 main :: IO ()
 main = do
   OpenGirl.Env.adoptLegacyEnv  -- [NAME-SCRUB] pre-rename setting names still read (OpenGirl.Env)
   let args = stdArgs { maxSuccess = 500 }
   rs <- sequence
     [ quickCheckWithResult args (counterexample "1 save plan = COF item-link targets" (planWritesLinkTargets savePlan))
+    , quickCheckWithResult args (counterexample "1b save plan keeps the order of the layers" (planKeepsLayers savePlan))
+    , quickCheckWithResult args (counterexample "NEGCTL links without a description fail 1b"
+                                   (expectFailure (planKeepsLayers masterNoLayers)))
     , quickCheckWithResult args (counterexample "2 failed read writes nothing" failedReadWritesNothing)
     , quickCheckWithResult args (counterexample "3 save target rule" saveTargetRule)
     , quickCheckWithResult args (counterexample "4 import plans only resolvable, new, unimported" importPlansOnlyResolvable)
@@ -353,6 +452,11 @@ main = do
                                    (expectFailure (lastOwnerNotes (\_ _ _ -> Nothing))))
     , quickCheckWithResult (args { maxSuccess = 1 }) (counterexample "NEGCTL 7 a note blind to our own id"
                                    (expectFailure (lastOwnerNotes (\_ r e -> receivedLastOwnerLabel "" r e))))
+    , quickCheckWithResult args (counterexample "8 INV-4 give: the target, refusals, the only one" (giveRule productGive))
+    , quickCheckWithResult args (counterexample "8b A6 the person is fixed by id" (personStaysFixed productPick))
+    , quickCheckWithResult (args { maxSuccess = 1 }) (counterexample "8c the question's words" questionNames)
+    , quickCheckWithResult args (counterexample "NEGCTL 8 master gives the row as it is" (expectFailure (giveRule masterGive)))
+    , quickCheckWithResult args (counterexample "NEGCTL 8b master picks by the row's place" (expectFailure (personStaysFixed masterPick)))
     ]
   let ok = all isSuccess rs
   putStrLn ("[OFQC] " ++ (if ok then "PASS" else "FAIL") ++ " " ++ show (length (filter isSuccess rs)) ++ "/" ++ show (length rs))

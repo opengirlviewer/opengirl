@@ -109,8 +109,9 @@ connect, and how, is on Anthropic's page below.
   before writing it (AES-256-GCM-SIV), and every file in the `.assets` folder, with a key that Windows protects for the
   Windows user who recorded it (DPAPI, kept in `%LOCALAPPDATA%\OpenGirl\capture_seal.key`, or `%LOCALAPPDATA%\Babygirl\`
   on an install from before the rename). On that machine, for that user, the recording replays complete. The rest of
-  the recording (what happened, where, which objects and asset IDs, and the session's access links) is not encrypted:
-  share a capture only after that session has logged out.
+  the recording (what happened, where, which objects and asset IDs, any ID of a person or a group the filter missed, and
+  the session's access links) is not encrypted: share a capture only after that session has logged out, and only with
+  someone you trust.
 - **The record build signs in as OpenGirlDev.** That is the name it gives Second Life at login; the normal OpenGirl
   viewer signs in as OpenGirl.
 - **Only the record build seals.** A recording made with the development build is not sealed at all, so the Suite's

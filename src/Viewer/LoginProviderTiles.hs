@@ -7,10 +7,12 @@ module Viewer.LoginProviderTiles
   ( OAuthProviderId(..)
   , OAuthRuntimeStatus(..)
   , OAuthProviderState(..)
+  , OAuthSignIn(..)
   , oauthProviderTiles
   , oauthProviderForWidgetId
   , oauthProviderSetupScript
   , oauthProviderWidgetIds
+  , oauthProviderEnded
   , classifyOAuthRuntime
   , detectOAuthRuntimeStatus
   , detectOAuthProviderStates
@@ -20,6 +22,7 @@ module Viewer.LoginProviderTiles
   ) where
 
 import qualified Viewer.DevRoot as DevRoot   -- [NAME-SCRUB] per-user folder names
+import Data.Maybe (isNothing)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Word (Word32)
@@ -27,6 +30,8 @@ import System.Directory (doesFileExist, findExecutable, getHomeDirectory)
 import System.Environment (lookupEnv)
 import System.FilePath ((</>))
 
+import qualified Viewer.Ellie.Config as EllieC
+import Viewer.Ellie.Types (EllieClosedWhy(..))
 import Viewer.UITypes (UICmd(..))
 
 
@@ -49,11 +54,15 @@ data OAuthRuntimeStatus
 -- | One provider's render-time truth: is its runtime installed, and has its
 -- browser sign-in already happened. Sign-in is the presence of that CLI's own
 -- credential file inside Ellie's private auth home; its contents are never
--- opened.
+-- opened. A file whose sign-in the company has refused since it was written
+-- ('EllieC.signInRefused') does not count as signed in.
+data OAuthSignIn = OAuthNotSignedIn | OAuthSignInRefused | OAuthSignedIn
+  deriving (Eq, Show)
+
 data OAuthProviderState = OAuthProviderState
   { opsProvider :: !OAuthProviderId
   , opsRuntime :: !OAuthRuntimeStatus
-  , opsSignedIn :: !Bool
+  , opsSignIn :: !OAuthSignIn
   } deriving (Eq, Show)
 
 data OAuthProviderTile = OAuthProviderTile
@@ -69,21 +78,21 @@ oauthProviderTiles =
   [ OAuthProviderTile
       { optProvider = ChatGPTOAuth
       , optButtonId = 60400
-      , optTitle = "ChatGPT OAuth"
+      , optTitle = EllieC.providerKindLabel EllieC.CodexOAuth   -- [ELLIE-NAMES] as in her window
       , optSubtitle = "browser sign-in, no API key"
       , optAction = "Sign in / refresh"
       }
   , OAuthProviderTile
       { optProvider = AnthropicOAuth
       , optButtonId = 60401
-      , optTitle = "Anthropic OAuth"
+      , optTitle = EllieC.providerKindLabel EllieC.AnthropicOAuth
       , optSubtitle = "Claude subscription sign-in, no API key"
       , optAction = "Sign in / refresh"
       }
   , OAuthProviderTile
       { optProvider = GoogleOAuth
       , optButtonId = 60402
-      , optTitle = "Google OAuth"
+      , optTitle = EllieC.providerKindLabel EllieC.GoogleOAuth
       , optSubtitle = "Gemini subscription sign-in, no API key"
       , optAction = "Sign in / refresh"
       }
@@ -105,6 +114,22 @@ oauthProviderSetupScript provider = case provider of
   ChatGPTOAuth -> "setup_ellie_oauth.bat"
   AnthropicOAuth -> "setup_ellie_claude.bat"
   GoogleOAuth -> "setup_ellie_gemini.bat"
+
+-- | The provider in Ellie's own list that this tile signs in to.
+oauthProviderKind :: OAuthProviderId -> EllieC.EllieProviderKind
+oauthProviderKind provider = case provider of
+  ChatGPTOAuth -> EllieC.CodexOAuth
+  AnthropicOAuth -> EllieC.AnthropicOAuth
+  GoogleOAuth -> EllieC.GoogleOAuth
+
+-- | [ELLIE-CLOSED] A closed provider's tile is grey, with the reason and no button. WHICH ones are
+-- closed is decided in one place, 'EllieC.providerKindClosed': opening one there opens its tile too.
+oauthProviderEnded :: OAuthProviderId -> Maybe Text
+oauthProviderEnded provider = tileReason <$> EllieC.providerKindClosed (oauthProviderKind provider)
+  where
+    tileReason why = case why of
+      EllieClosedNotYet -> "not available in OpenGirl yet"
+      EllieClosedEnded -> "sign-in ended for personal accounts on June 18, 2026"
 
 -- | The CLI each provider drives, exactly as @where <name>@ would find it.
 oauthProviderCli :: OAuthProviderId -> (String, Text)
@@ -150,15 +175,19 @@ detectOAuthProviderStates = do
       let (cliName, _) = oauthProviderCli provider
       cliPath <- findFirstExecutable [cliName, cliName ++ ".cmd"]
       credentialPath <- oauthCredentialPath provider
-      signedIn <- maybe (pure False) doesFileExist credentialPath
+      signIn <- maybe (pure OAuthNotSignedIn) signInAt credentialPath
       pure OAuthProviderState
         { opsProvider = provider
         , opsRuntime = classifyProviderRuntime provider nodePath cliPath
-        , opsSignedIn = signedIn
+        , opsSignIn = signIn
         }
+    signInAt credential = do
+      there <- doesFileExist credential
+      refused <- if there then EllieC.signInRefused credential else pure False
+      pure (if not there then OAuthNotSignedIn else if refused then OAuthSignInRefused else OAuthSignedIn)
 
 -- | Where each CLI keeps the session its browser sign-in produced, inside the
--- private auth home the viewer gives it. Presence is the only signal read.
+-- private auth home the viewer gives it. Its presence and its time are the only signals read.
 oauthCredentialPath :: OAuthProviderId -> IO (Maybe FilePath)
 oauthCredentialPath provider = do
   localAppData <- lookupEnv "LOCALAPPDATA"
@@ -197,7 +226,7 @@ oauthRuntimeReady OAuthRuntimeMissing{} = False
 oauthProviderReady :: [OAuthProviderState] -> OAuthProviderId -> Bool
 oauthProviderReady states provider =
   or [oauthRuntimeReady (opsRuntime state)
-     | state <- states, opsProvider state == provider]
+     | state <- states, opsProvider state == provider, isNothing (oauthProviderEnded provider)]
 
 renderOAuthProviderTiles :: [OAuthProviderState] -> [UICmd]
 renderOAuthProviderTiles states =
@@ -209,23 +238,29 @@ renderOAuthProviderTiles states =
   -- 2026-11-04 (Envy, friends' kit): Ellie is optional, so a missing runtime is ONE muted
   -- note under the keyring (not a red error per tile). The classifier's exact reason stays
   -- for the Ellie gate/tooling; the login screen no longer prints it.
-  ++ [ ColorText "  Ellie is optional: see the README to set her up." 0.68 0.61 0.72
-     | any (not . oauthRuntimeReady . opsRuntime . stateFor . optProvider) oauthProviderTiles
+  ++ [ ColorText "  Ellie is optional. You can set her up after you log in: open her window." 0.68 0.61 0.72
+     | any (not . oauthRuntimeReady . opsRuntime . stateFor)
+         [p | p <- map optProvider oauthProviderTiles, isNothing (oauthProviderEnded p)]
      ]
   where
     stateFor provider =
       case [state | state <- states, opsProvider state == provider] of
         (state : _) -> state
         [] -> OAuthProviderState provider
-          (OAuthRuntimeMissing "Ellie runtime has not been probed.") False
-    renderTile tile = case stateFor (optProvider tile) of
-      OAuthProviderState _ OAuthRuntimeReady signedIn ->
+          (OAuthRuntimeMissing "Ellie runtime has not been probed.") OAuthNotSignedIn
+    renderTile tile
+      | Just reason <- oauthProviderEnded (optProvider tile) =
+          [ ColorText ("  " <> optTitle tile <> " - " <> reason) 0.52 0.48 0.54 ]
+      | otherwise = renderOpenTile tile
+    renderOpenTile tile = case stateFor (optProvider tile) of
+      OAuthProviderState _ OAuthRuntimeReady signIn ->
         [ ColorText ("  " <> optTitle tile) 0.95 0.78 0.90
         , SameLine
         , ColorText ("- " <> optSubtitle tile) 0.68 0.61 0.72
-        , if signedIn
-            then ColorText "    signed in" 0.52 0.80 0.66
-            else ColorText "    not set up" 0.82 0.72 0.48
+        , case signIn of
+            OAuthSignedIn -> ColorText "    signed in" 0.52 0.80 0.66
+            OAuthSignInRefused -> ColorText "    sign-in expired" 0.82 0.72 0.48
+            OAuthNotSignedIn -> ColorText "    not set up" 0.82 0.72 0.48
         , ColorButton (optButtonId tile) (optAction tile) 0.55 0.22 0.46
         ]
       OAuthProviderState _ (OAuthRuntimeMissing _) _ ->

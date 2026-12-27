@@ -213,4 +213,10 @@ void stats(uint32_t* outThreads, uint32_t* outQueued, uint64_t* outBytesInFlight
 // had ZERO callers and no C export, so the workers were never joined at all.
 void shutdown();
 
+// True from the first line of shutdown() on: the viewer is closing and nobody waits for a decode any more. For callers
+// that decode on their own thread (renderer_queue_texture_upload_j2c); submit() refuses from then on.
+bool stopped();
+// A new session of the same process (the login menu again after a refused login). Called by Renderer_Init.
+void reopen();
+
 }  // namespace j2c

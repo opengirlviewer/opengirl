@@ -68,6 +68,7 @@ module Viewer.MeshCache
   , takeFpMaskDrift               -- FP-RELOCATE rung 1: C3 mask-oracle drift + comparisons
   , setAvatarAdmitSet             -- AVLOAD (2026-09-03): off-frustum avatar admit set → widens the request-load gate
   , getAvatarAdmitSet             -- AVLOAD: read the admit set (eviction protect union)
+  , setAvatarOwedPartSet          -- [MUDDY F1] incomplete-avatar part set → the pump's avatar lane at the stop water
   , noteMeshBudget, bdAdmitRelease, bdAdmitHold, bdAdmitNres  -- [M6k-W2] PRESSURE LOADGATE witness: log a budget refusal
   , meshPumpStopWater             -- [PUMP-STOP] the 0.93 pause threshold, shared with the eviction headroom guard
   , rendererMeshSnapshotResolved  -- AVLOAD: engine RESOLVED mesh-UUID snapshot (avatar load-progress scoring)
@@ -126,6 +127,7 @@ module Viewer.MeshCache
   , buildJointRemap
   , sampleUVsPerFace
   , meshDiskReadWith              -- [MESH-HIT] lane-HPFEED: the live disk read + its hit note (selftest seam)
+  , dropUndecodable               -- a cached mesh file whose bytes are bad (mesh-hit-selftest)
   , lodWorkerAssetBytesWith       -- [MESH-HIT] lane-HPFEED: the LOD worker read + its hit note (selftest seam)
   , getLodRetryTelemetry          -- [MESH-HEAL STEP 1] lane-HPFEED: (lodMiss, lodRetryOther) for [LODRecon]
   ) where
@@ -268,7 +270,7 @@ import Renderer.MeshBuffersFFI
   , c_mesh_buffers_promote_epoch
   , c_mesh_redrive_flags  -- [lane-HPSCENE RQM-L2 fused 2026-11-29] runMeshRedrive's one engine flags call
   )
-import Viewer.MeshDecode (decodeMeshAsset, decodeMeshAssetAll, decodeMeshAssetSingleLOD, MeshLOD(..), MeshAllLODs(..), MeshSubmesh(..), defaultBoneWeight, BoneWeight(..), SkinInfo(..))
+import Viewer.MeshDecode (bindShapeDirs, turnDirs, wornNormalsBound, decodeMeshAsset, decodeMeshAssetAll, decodeMeshAssetSingleLOD, MeshLOD(..), MeshAllLODs(..), MeshSubmesh(..), defaultBoneWeight, BoneWeight(..), SkinInfo(..))
 import Viewer.Mesh.Decimation (decimateMeshLODGridWeldStats)
 -- MESH RE-DRIVE (2026-08-16): pure retry-budget rules, re-exported below.
 -- lodRecon burst-variance rung (2026-09-08): the per-LOD state maps are keyed by
@@ -282,10 +284,12 @@ import qualified Viewer.EvictStage as ES
 import qualified Viewer.EvictStageRun as ESR
 import qualified Viewer.EvictStageOracle as ESO
 import Viewer.RetryBudget (meshRedrivePeriod, meshRedriveBatch, meshRedriveMaxBackoff,
-                           meshRedriveBackoffFrames, meshDecodeReasonIsTerminal)
+                           meshRedriveBackoffFrames, meshDecodeReasonIsTerminal, meshDecodeReasonIsBadBytes)
 import qualified Viewer.PoolSizing as PS   -- C3: the ONE sizing authority
 import qualified Viewer.NetworkReplay as NetReplay
 import qualified Viewer.QueueMerge as QM   -- [TEXQ-MERGE] the pure publish rules
+import qualified Viewer.MeshPumpBudget as MPB   -- [MUDDY F1] the pure pump budget + avatar lane
+import Viewer.MeshPumpBudget (meshPumpStopWater)   -- re-exported: its definition moved there
 import qualified Viewer.QueueForce as QF   -- PIN_SOLE_FORCER queue writes
 import qualified Viewer.NetworkCapture as NetCapture
 import qualified Viewer.ReplayAssets as RA
@@ -1327,6 +1331,7 @@ snapshotMeshCache mc distMap = do
                 -- thread itself). bytes viewed zero-copy (valid until we free below).
                 -- try-guarded → CEFailed on any decode exception (fail-safe, no crash).
                 bytesBS <- BSU.unsafePackCStringLen (castPtr (msiBytes it), fromIntegral (msiLen it))
+                tRead0 <- getMonotonicTime
                 mdm <- try (do
                           dm <- case decodeMeshAssetAll bytesBS of
                                   Nothing -> ioError (userError "C3 unparseable: decodeMeshAssetAll failed")
@@ -1335,8 +1340,13 @@ snapshotMeshCache mc distMap = do
                                     Just dmHigh -> pure (populateRiggedLowerLODs allLODs (malHigh allLODs) dmHigh)
                           _ <- evaluate (VS.length (dmStaticVerts dm) + VS.length (dmSkinnedVerts dm))
                           pure dm) :: IO (Either SomeException DecodedMesh)
+                noteMeshHaskellRead k (fromIntegral (msiLen it)) tRead0
+                  (case mdm of { Right _ -> True; Left _ -> False })
                 case mdm of
-                  Left _  -> do c_mesh_staging_free (msiBytes it); pure (k, AssetTerminal)
+                  Left _  -> do
+                    c_mesh_staging_free (msiBytes it)
+                    dropUndecodable (diskCachePath mc k)
+                    pure (k, AssetTerminal)
                   Right dm -> do
                     mh <- promoteDecodedToGPU dm
                     c_mesh_staging_free (msiBytes it)
@@ -1439,6 +1449,7 @@ snapshotMeshCache mc distMap = do
                         -- attempt and re-fetched (bytes freed either way, so this can
                         -- never become a re-decode storm — see AssetSoftFail's note).
                         c_mesh_staging_free (msiBytes it)
+                        when (meshDecodeReasonIsBadBytes reason) $ dropUndecodable (diskCachePath mc k)
                         pure (k, if meshDecodeReasonIsTerminal reason
                                    then AssetTerminal else AssetSoftFail)
                   else do
@@ -2209,13 +2220,25 @@ meshPumpEarlyoutEnabled = unsafePerformIO $ do
   v <- lookupEnv "OPENGIRL_MESHPUMP_EARLYOUT"
   pure $! case v of { Just "0" -> False; Just "false" -> False; _ -> True }
 
--- | [PUMP-STOP] atlas pressure (max of vertex/index used/cap) at which the pump PAUSES and
--- publishes nothing ('budgetFor' below). One definition, also read by the eviction headroom
--- guard in "Viewer.Frame.MeshEviction", so its "the pump is paused" test cannot drift from the
--- pump's own (lane-PUMP 2026-10-17). Same value as the literal it replaces: no behaviour change.
-{-# INLINE meshPumpStopWater #-}
-meshPumpStopWater :: Double
-meshPumpStopWater = 0.93
+-- [PUMP-STOP] 'meshPumpStopWater' (0.93) now lives in "Viewer.MeshPumpBudget" (pure, QuickChecked) and is
+-- re-exported from here unchanged, so the eviction headroom guard reads the same definition as before.
+
+-- | [MUDDY F1] the avatar lane through the pump pause, __DEFAULT-ON__; @OPENGIRL_MESHPUMP_AVATAR_LANE=0@ restores the
+-- 0.7.3 publish ('MPB.legacyPublish') byte-identically at every pressure.
+{-# NOINLINE meshPumpAvatarLaneOn #-}
+meshPumpAvatarLaneOn :: Bool
+meshPumpAvatarLaneOn = unsafePerformIO $ do
+  v <- lookupEnv "OPENGIRL_MESHPUMP_AVATAR_LANE"
+  pure $! v /= Just "0"
+
+-- | [MUDDY F1] negative control, __DEFAULT-OFF__ (oracle legs only): the lane splits on the off-frustum admit set (the
+-- plan's first marker) instead of the incomplete-avatar set. The admit set is empty at every pressure >= 0.92
+-- (AvatarAdmitSelect BandRelease), so this arm must publish no avatar part while the pump is paused.
+{-# NOINLINE meshPumpAvatarLaneNegCtlOn #-}
+meshPumpAvatarLaneNegCtlOn :: Bool
+meshPumpAvatarLaneNegCtlOn = unsafePerformIO $ do
+  v <- lookupEnv "OPENGIRL_MESHPUMP_AVATAR_LANE_NEGCTL"
+  pure $! v == Just "1"
 
 -- ================================================================
 -- MESHPUMP-RELOCATE rung 6 (2026-09-09): the pump's `needed` filter runs in the engine
@@ -2320,7 +2343,8 @@ bdAdmitNres    = 9   -- off-frustum avatar admission: beyond the VRAM-derived N_
 foreign import ccall unsafe "engine_budget_note_mesh"
   c_engine_budget_note_mesh :: Word8 -> Ptr Word8 -> Word32 -> IO ()
 foreign import ccall unsafe "engine_budget_mesh_pump"
-  c_engine_budget_mesh_pump :: Word8 -> Word32 -> Word8 -> Word8 -> Ptr Word8 -> Word32 -> IO ()
+  c_engine_budget_mesh_pump :: Word8 -> Word32 -> Word8 -> Word8 -> Ptr Word8 -> Word32
+                            -> Word8 -> Ptr Word8 -> Word32 -> IO ()   -- [MUDDY F1] atStop, published uuids, count
 
 -- | One budget decision for a batch of meshes, one crossing. NOINLINE: new cold-path code (the same deliberate
 -- exception as 'runHostAtlasEvictCheck').
@@ -2333,12 +2357,15 @@ noteMeshBudget reason us =
 
 -- | The pump's decision for this call as ONE epoch (mode 0 full / 1 delta / 2 paused). On the engine arm the lists
 -- never cross back (mesh_pump_filter_impl stashed them); only the Haskell arm sends its 'needed'.
+-- [MUDDY F1] @atStop@ = this call ran at the stop water; @pub@ = what the avatar lane published (empty otherwise).
 {-# NOINLINE noteMeshPumpDecision #-}
-noteMeshPumpDecision :: Word8 -> Int -> Word8 -> Bool -> [LLUUID] -> IO ()
-noteMeshPumpDecision mode published reason fromEngine needed =
+noteMeshPumpDecision :: Word8 -> Int -> Word8 -> Bool -> [LLUUID] -> Bool -> [LLUUID] -> IO ()
+noteMeshPumpDecision mode published reason fromEngine needed atStop pub =
   BS.useAsCStringLen (if fromEngine then BS.empty else BS.concat (map uuidBytes needed)) $ \(p, len) ->
+  BS.useAsCStringLen (BS.concat (map uuidBytes pub)) $ \(q, qlen) ->
     c_engine_budget_mesh_pump mode (fromIntegral published) reason (if fromEngine then 1 else 0)
                               (castPtr p) (fromIntegral (len `div` 16))
+                              (if atStop then 1 else 0) (castPtr q) (fromIntegral (qlen `div` 16))
 
 -- | Render frame of the last paused-pump witness filter (see 'requestMeshesPumpMode').
 {-# NOINLINE pumpPauseWitnessRef #-}
@@ -2458,6 +2485,21 @@ setAvatarAdmitSet = writeIORef avatarAdmitSetRef
 getAvatarAdmitSet :: IO (Set.Set LLUUID)
 getAvatarAdmitSet = readIORef avatarAdmitSetRef
 {-# INLINE getAvatarAdmitSet #-}
+
+-- | [MUDDY F1] the mesh UUIDs of every delivered avatar that is NOT mesh-complete (resolved parts /= parts), in or
+-- off the frustum: the pump's avatar marker at the stop water ('MPB.splitPublish'). Replaced whole by each
+-- AvatarResidency pass (so a departed or completed avatar leaves it at the next pass, and the set cannot grow beyond
+-- the delivered avatars' parts) and emptied on TP ('resetAvatarResidency'). Publisher and reader both run on
+-- hs-render (AvatarResidency's pass and 'requestMeshesPumpMode', PIN_RENDER): no cross-thread forcing. The setter
+-- forces the set before the write anyway (Data.Set is spine- and element-strict, so WHNF is the whole set).
+{-# NOINLINE avatarOwedPartSetRef #-}
+avatarOwedPartSetRef :: IORef (Set.Set LLUUID)
+avatarOwedPartSetRef = unsafePerformIO (newIORef Set.empty)
+
+-- | Publish the incomplete-avatar part set (once per AvatarResidency pass), fully forced.
+setAvatarOwedPartSet :: Set.Set LLUUID -> IO ()
+setAvatarOwedPartSet s = evaluate s >>= writeIORef avatarOwedPartSetRef
+{-# INLINE setAvatarOwedPartSet #-}
 
 -- | [DebugObj] watchProbe support (2026-06-10): human-readable residency state for
 -- one mesh UUID. C5 cache-migration: reads the ENGINE g_mesh_by_uuid + tier (the
@@ -2584,6 +2626,12 @@ requestMeshesPumpMode prepend captureDemand mc getMeshCap uuids = do
   -- enough continuous in-view time under rapid frustum churn otherwise). Empty when
   -- the feature is off / cold-start → 'inFrustumOK' is byte-identical to before.
   admitSet <- readIORef avatarAdmitSetRef
+  -- [MUDDY F1] the avatar marker at the stop water: the parts of every delivered avatar still loading (the NEGCTL arm
+  -- uses the admit set, empty at every pressure >= 0.92). Empty with the lane off, so every F1 term below is inert.
+  avLaneSet <- if not meshPumpAvatarLaneOn then pure Set.empty
+               else if meshPumpAvatarLaneNegCtlOn then pure admitSet
+               else readIORef avatarOwedPartSetRef
+  let isAvPart u = Set.member u avLaneSet
   -- C3/C4: the parked-bytes brake reads the engine staging-queue byte total (raw bytes
   -- live there, not in mcEntries). The engine push-reject is the HARD cap (byte+depth);
   -- this is the SOFT upstream brake. Cheap ccall unsafe atomic load.
@@ -2601,12 +2649,13 @@ requestMeshesPumpMode prepend captureDemand mc getMeshCap uuids = do
             vRP = if vCapP > 0 then fromIntegral (ausVertexUsedBytes atStats) / fromIntegral vCapP else 0 :: Double
             iRP = if iCapP > 0 then fromIntegral (ausIndexUsedBytes atStats) / fromIntegral iCapP else 0 :: Double
         in max vRP iRP
-      budgetFor atlasPressure needed
-        | atlasPressure < 0.80 = length needed   -- ample headroom: load at full speed
-        | atlasPressure < 0.88 = 96              -- below high-water: brisk
-        | atlasPressure < meshPumpStopWater = 24 -- near high-water (0.93): trickle, let eviction keep pace
-        | otherwise            = 0               -- at the cliff: PAUSE — the validated 77afd10 behavior
-                                                 -- that held the atlas in the 85-93% GATED band.
+      -- The 0.7.3 budget, now 'MPB.budgetFor' (same four bands): full speed < 0.80, 96 < 0.88, 24 < 0.93, else
+      -- 0 = at the cliff: PAUSE — the validated 77afd10 behavior that held the atlas in the 85-93% GATED band.
+      -- [MUDDY F1] the pause now holds SCENERY only: at the stop water 'MPB.splitPublish' publishes the nearest 24
+      -- parts of avatars still loading (avLaneSet) and nothing else; below it the publish is byte-identical.
+      budgetFor :: Double -> [LLUUID] -> Int
+      budgetFor = MPB.budgetFor
+                                                 -- History of the 0 at the cliff:
                                                  -- REVERTED from 8 (7462861) 2026-06-02: publishing 8
                                                  -- nearest EVERY frame at >93% kept feeding the atlas
                                                  -- past the 95% severePressure cliff on a TP + turn
@@ -2624,9 +2673,12 @@ requestMeshesPumpMode prepend captureDemand mc getMeshCap uuids = do
                                                  -- wins (yeuph A/B). See HANDOFF-BoxName-overnight.
       -- Only the bounded bands can decide before 'needed' exists. The low
       -- band still uses length needed, exactly as on the legacy arm.
+      -- [MUDDY F1] the cliff skip would skip the avatar lane too, so it fires only while no avatar is still loading
+      -- (avLaneSet empty: lane off, NEGCTL at >= 0.92, or every delivered avatar mesh-complete). The steady full cliff
+      -- with complete avatars keeps today's dead-work skip.
       skipNeeded0 = maybe False (\stats ->
         let pressure = pressureOf stats
-        in pressure >= 0.80 && budgetFor pressure [] == 0) earlyAtlas
+        in pressure >= 0.80 && budgetFor pressure [] == 0 && Set.null avLaneSet) earlyAtlas
   -- [M6k-W2 lane M 10-02] PRESSURE LOADGATE witness: a paused pump (atlas >= 0.93) never builds 'needed', so it
   -- could not say what the pause defers. At most once per 30 render frames a paused FULL call on the engine arm runs
   -- the filter anyway and still publishes nothing (budget 0: the same [] the skip publishes); the epoch it commits
@@ -2758,7 +2810,11 @@ requestMeshesPumpMode prepend captureDemand mc getMeshCap uuids = do
   tPumpAtlas <- getMonotonicTime
   let atlasPressure = pressureOf atStats
       pumpBudget = budgetFor atlasPressure needed
-      needed' = take pumpBudget needed
+      -- [MUDDY F1] at the stop water the nearest 24 parts of avatars still loading, no scenery; below it (or with the
+      -- lane off) 'MPB.splitPublish' IS the 0.7.3 @take pumpBudget needed@.
+      atStop = atlasPressure >= meshPumpStopWater
+      avSplit = meshPumpAvatarLaneOn && atStop
+      needed' = MPB.splitPublish meshPumpAvatarLaneOn isAvPart atlasPressure needed
       nPublished = length needed'
   -- R9 PRE-TRIGGER witness. An issued-only counter is silent when the failure
   -- occurs in this decision funnel, exactly like the retired-cloud counter was
@@ -2807,14 +2863,22 @@ requestMeshesPumpMode prepend captureDemand mc getMeshCap uuids = do
   if prepend && meshQMergeOn
     then atomically $ do
       old <- readTVar (mcNeededQueue mc)
-      writeTVar (mcNeededQueue mc) (QM.prependCapped (budgetFor atlasPressure) old needed')
+      -- [MUDDY F1] at the stop water the merged queue is split the same way (avatar parts only, 24); below it the
+      -- 0.7.3 expression, untouched.
+      writeTVar (mcNeededQueue mc)
+        (if avSplit then MPB.splitPublish True isAvPart atlasPressure (QM.prependCapped length old needed')
+                    else QM.prependCapped (budgetFor atlasPressure) old needed')
     else atomically $ writeTVar (mcNeededQueue mc) needed'
   -- [M6k-W2 lane M 10-02] log this call's budget decision as one epoch: the first nPublished of 'needed' went to the
   -- workers (pending, not budget), the rest were deferred by the atlas budget (pause at 0, taper at 96 / 24), and the
   -- engine stash adds what the parked-bytes brake alone kept out. A paused call re-stamps the last list.
+  -- [MUDDY F1] a call at the stop water also hands over what it published (<= 24 uuids): the engine moves those to the
+  -- epoch's head (they are not the first nPublished of 'needed' once the split skips scenery) and the census classifies
+  -- them against its own avatar part list ([PRESSURE-LOADGATE] stopCalls / stopPub / avPub / scenePub).
   noteMeshPumpDecision (if skipNeeded then 2 else if prepend then 1 else 0) nPublished
                        (if pumpBudget == 0 then bdAtlasPause else bdAtlasTaper)
                        (isJust mNeededE) (if skipNeeded || isJust mNeededE then [] else needed)
+                       atStop (if avSplit then needed' else [])
   -- Diagnostic: log pipeline state when the needed-count changes. 'active' now
   -- hovers near 'meshFetchWorkers' under load (was ~0 in the batch design).
   when (not (null needed)) $ do
@@ -3461,6 +3525,30 @@ meshCapacityRetryRef = unsafePerformIO (newIORef Map.empty)
 {-# NOINLINE meshDropCountRef #-}
 meshDropCountRef :: IORef Int
 meshDropCountRef = unsafePerformIO (newIORef 0)
+
+-- | [MESHHSREAD] the meshes read by the Haskell reader on the render thread because the
+-- engine's header probe did not take them. Render thread only (the staging drain).
+{-# NOINLINE meshHaskellReadSeenRef #-}
+meshHaskellReadSeenRef :: IORef (Set.Set LLUUID)
+meshHaskellReadSeenRef = unsafePerformIO (newIORef Set.empty)
+
+-- | One line for each such mesh, the first time it happens in a session; a mesh that is tried
+-- again says nothing new. Until now the only witness was the count in the [Stage7] line, and
+-- that line shows good reads on every 60th frame only, so a mesh read this way could pass
+-- unseen. Silent under OPENGIRL_ENGINE_MESH_DECODE=0, where every mesh is read this way.
+noteMeshHaskellRead :: LLUUID -> Int -> Double -> Bool -> IO ()
+noteMeshHaskellRead u nBytes t0 ok = when engineMeshDecodeEnabled $ do
+  seen <- readIORef meshHaskellReadSeenRef
+  unless (Set.member u seen) $ do
+    t1 <- getMonotonicTime
+    let !seen' = Set.insert u seen
+    writeIORef meshHaskellReadSeenRef seen'
+    putStrLn $ "[MESHHSREAD] uuid=" ++ take 8 (uuidToString u)
+            ++ " bytes=" ++ show nBytes
+            ++ " ok=" ++ (if ok then "1" else "0")
+            ++ " ms=" ++ show (round ((t1 - t0) * 1000) :: Int)
+            ++ " total=" ++ show (Set.size seen')
+    hFlush stdout
 
 meshCapacityRetryFrames :: Word64
 meshCapacityRetryFrames = 120
@@ -4217,7 +4305,7 @@ lodWorkerAssetBytesWith :: (FilePath -> IO ()) -> FilePath -> LLUUID -> IO BS.By
 lodWorkerAssetBytesWith note path uuid = do
   replayActive <- NetReplay.isReplayActive
   if not replayActive
-    then diskRead
+    then SF.intactOrEmpty "MeshCache.meshLodWorker" path =<< diskRead
     else do
       mb <- RA.lookupBundleAsset RA.ACMesh (uuidToString uuid)
       case mb of
@@ -4235,7 +4323,8 @@ lodWorkerAssetBytesWith note path uuid = do
 {-# INLINE meshDiskReadWith #-}
 meshDiskReadWith :: (FilePath -> IO ()) -> FilePath -> IO BS.ByteString
 meshDiskReadWith note path = do
-  d <- SF.missOnIOError "MeshCache.fetchMeshDataObserved" path BS.empty (readFileOffHeap path)
+  d <- SF.intactOrEmpty "MeshCache.fetchMeshDataObserved" path
+         =<< SF.missOnIOError "MeshCache.fetchMeshDataObserved" path BS.empty (readFileOffHeap path)
   when (BS.length d >= 32) (note path)
   pure d
 
@@ -4477,7 +4566,7 @@ downloadMeshAndCache mc getMeshCap uuid cachePath = do
   _ <- atomicModifyIORef' (mcDiskMiss mc) (\x -> (x+1, ()))
   let url = getMeshCap ++ "/?mesh_id=" ++ uuidToString uuid
   req <- HC.parseRequest url
-  (status, meshData) <- withHttpSlot (mcThrottle mc) $
+  (status, meshData) <- withHttpSlot (mcThrottle mc)
     httpResponseToOffHeapBS req (mcManager mc)
   if status < 200 || status >= 300
     then fail $ "HTTP " ++ show status
@@ -4517,9 +4606,10 @@ decodeMeshLOD (MeshLOD submeshes rigged bsm mSkinInfo) =
       allIdxs  = VS.concat idxVecs
       -- Patch 21: per-submesh NormalizedScale list, length-aligned to ranges
       submeshScales = map msNormalizedScale submeshes
-      -- Reverse winding if BSM has negative determinant (mirrors geometry)
+      -- A mirrored bind shape does not turn the triangles round: the file's own winding is right as worn (Linden draws it as
+      -- it is; mesh_decode.cpp mergeInto has the numbers). The reversal lives on in the before arm only.
       fixedIdxs = case bsm of
-        Just bsmM44 | det3x3ofM44 bsmM44 < 0 -> reverseTriWinding allIdxs
+        Just bsmM44 | not wornNormalsBound, det3x3ofM44 bsmM44 < 0 -> reverseTriWinding allIdxs
         _ -> allIdxs
       -- UV samples for diagnostics
       uvSamples = sampleUVsPerFace allVerts fixedIdxs ranges
@@ -4586,7 +4676,7 @@ decodeMeshLODSimple rigged bsm mSkinInfo (MeshLOD submeshes _ _ _) =
       allVerts = VS.concat vertVecs
       allIdxs  = VS.concat idxVecs
       fixedIdxs = case bsm of
-        Just bsmM44 | det3x3ofM44 bsmM44 < 0 -> reverseTriWinding allIdxs
+        Just bsmM44 | not wornNormalsBound, det3x3ofM44 bsmM44 < 0 -> reverseTriWinding allIdxs
         _ -> allIdxs
       (staticVerts, skinnedVerts)
         | rigged =
@@ -5910,19 +6000,22 @@ getLODReconTelemetry = allocaArray 7 $ \p -> do
   case xs of
     [n,h,m,l,lo,k,swaps] -> pure (n,(h,m,l,lo),k,swaps)
     _ -> ioError (userError "LOD telemetry ABI")
--- | Apply bind shape matrix to a vertex position (affine transform).
+-- | Apply bind shape matrix to a vertex: the position (affine transform) and, [WORNNRM], its normal and tangent.
 -- Moves vertex from mesh object space into bind space at load time,
 -- matching Firestorm's llface.cpp:1541 (BSM pre-multiply during VBO fill).
+-- The directions' matrices are made once per mesh: apply it to the matrix first, then map the result over the vertices.
 applyBSMToVertex :: M44 Float -> PBRVertex -> PBRVertex
-applyBSMToVertex (V4 (V4 m00 m01 m02 m03)
-                     (V4 m10 m11 m12 m13)
-                     (V4 m20 m21 m22 m23)
-                     _) v =
-  let (px, py, pz) = pvPos v
-      x' = m00*px + m01*py + m02*pz + m03
-      y' = m10*px + m11*py + m12*pz + m13
-      z' = m20*px + m21*py + m22*pz + m23
-  in v { pvPos = (x', y', z') }
+applyBSMToVertex bsm@(V4 (V4 m00 m01 m02 m03)
+                         (V4 m10 m11 m12 m13)
+                         (V4 m20 m21 m22 m23)
+                         _) =
+  let !dirs = bindShapeDirs bsm
+  in \v ->
+    let (px, py, pz) = pvPos v
+        x' = m00*px + m01*py + m02*pz + m03
+        y' = m10*px + m11*py + m12*pz + m13
+        z' = m20*px + m21*py + m22*pz + m23
+    in turnDirs dirs v { pvPos = (x', y', z') }
 
 -- | Build remap table from per-mesh joint indices to global skeleton indices.
 -- Each entry maps mesh-local joint index i to the global skeleton index for
@@ -6129,3 +6222,12 @@ sampleUVsPerFace verts idxs ranges =
 -- | Show float with 4 decimal places for diagnostic logging.
 showF :: Float -> String
 showF f = show (fromIntegral (round (f * 10000) :: Int) / 10000 :: Float)
+
+-- | The bytes of this cached mesh file are bad. Delete it, so the next fetch gets the mesh from the server instead of the
+-- same bytes in every later session. Not in a replay: its bytes don't come back. On its own thread, because the caller is
+-- the render thread.
+{-# INLINE dropUndecodable #-}   -- like the two readers above: mesh-hit-selftest links without the engine
+dropUndecodable :: FilePath -> IO ()
+dropUndecodable path = do
+  replayActive <- NetReplay.isReplayActive
+  unless replayActive $ void $ forkIO $ void (try (SF.remove path) :: IO (Either SomeException ()))

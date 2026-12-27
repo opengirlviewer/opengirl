@@ -13,6 +13,7 @@ module Viewer.MeshDecode
   , decodeMeshAssetAll
   , decodeMeshAssetSingleLOD
   , decodeLOD
+  , decodeSubmeshCapped
   , BoneWeight(..)
   , defaultBoneWeight
   , rowMajorToM44
@@ -20,6 +21,10 @@ module Viewer.MeshDecode
   , decodeSkinInfo
   , computeTangents
   , meshTangentWSign
+  , BindShapeDirs(..)
+  , bindShapeDirs
+  , turnDirs
+  , wornNormalsBound
   ) where
 
 import Control.Applicative ((<|>))
@@ -36,6 +41,7 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Vector as V
 import qualified Data.Vector.Mutable as MV
 import qualified Data.Vector.Storable as VS
+import GHC.Float (double2Float, float2Double)
 import System.IO.Unsafe (unsafePerformIO)
 import System.Environment (lookupEnv)
 import Linear (V4(..), M44)
@@ -336,7 +342,7 @@ decodeLOD compressed = do
         -- T1: with slot-preservation on, keep one slot per array entry (empty for
         -- NoGeometry/degenerate) so every LOD has identical submesh count+order;
         -- off = drop empties as before (HIGH path unchanged).
-        let rawDecodes = map decodeSubmesh (V.toList arr)
+        let rawDecodes = decodeSubmeshesCapped (V.toList arr)
             submeshes = if preserveSubmeshSlots
                           then map (fromMaybe emptySubmesh) rawDecodes
                           else [sm | Just sm <- rawDecodes]
@@ -424,9 +430,30 @@ decodeSkinInfo compressed = do
         else Just (SkinInfo bsm jointNames invBindMats altInvBindMats)
     _ -> Nothing
 
--- | Decode one submesh from an LLSD map.
-decodeSubmesh :: LLSD -> Maybe MeshSubmesh
-decodeSubmesh (LLSDMap m) = do
+-- | [MESH-VCAP]: the merged-LOD vertex limit. Must equal the H16 guard in
+-- Viewer.MeshCache.decodeMeshLOD / decodeMeshLODSimple (VS.length allVerts > 65536 ->
+-- reject: the engine has Word16 indices only).
+meshMergedVertexCap :: Int
+meshMergedVertexCap = 65536
+
+-- | Decode a LOD's submeshes, never decoding more than 'meshMergedVertexCap' + 1
+-- vertices in total. A LOD within the cap decodes exactly as before (every per-submesh
+-- cap is then at least its real count). A LOD over the cap is still rejected by both
+-- merge guards, because the decoded total is exactly cap + 1.
+decodeSubmeshesCapped :: [LLSD] -> [Maybe MeshSubmesh]
+decodeSubmeshesCapped = go meshMergedVertexCap
+  where
+    go _ [] = []
+    go left (x:xs) =
+      let cap  = if left < 0 then 0 else left + 1
+          r    = decodeSubmeshCapped cap x
+          used = maybe 0 (VS.length . msVertices) r
+      in r : go (left - used) xs
+
+-- | Decode one submesh from an LLSD map, decoding at most @vcap@ vertices
+-- ([MESH-VCAP]; was decodeSubmesh with no cap).
+decodeSubmeshCapped :: Int -> LLSD -> Maybe MeshSubmesh
+decodeSubmeshCapped vcap (LLSDMap m) = do
   -- Check for NoGeometry flag
   case Map.lookup "NoGeometry" m of
     Just (LLSDBool True) -> Nothing
@@ -456,7 +483,7 @@ decodeSubmesh (LLSDMap m) = do
   -- output PBRVertex/index vectors are byte-identical. (decodeSubmesh measured
   -- as the dominant slice of the ~207 MB/mesh decode transient.)
   -- Decode positions: 6 bytes per vertex (3 x U16 LE)
-  let numVerts = BS.length posBytes `div` 6
+  let numVerts = min vcap (BS.length posBytes `div` 6)
       posV = V.generate numVerts $ \i ->
                dequantizePos posMin posMax
                  (getU16LE posBytes (i*6))
@@ -485,7 +512,19 @@ decodeSubmesh (LLSDMap m) = do
   -- Decode indices: 2 bytes per index (U16 LE), rounded down to a multiple of 3
   let numIdx = BS.length idxBytes `div` 2
       triIdx = (numIdx `div` 3) * 3
-      indicesVec = VS.generate triIdx $ \i -> getU16LE idxBytes (i*2)
+      rawIdxVec = VS.generate triIdx $ \i -> getU16LE idxBytes (i*2)
+      -- [MESH-IDXRANGE]: every index must be one of this submesh's own vertices.
+      -- Drop just the triangles that are not. Checked against the REAL vertex count
+      -- (not the [MESH-VCAP] cap), so an over-cap LOD is still rejected as before.
+      -- A submesh whose indices are all in range (every well-formed mesh) is unchanged.
+      realVerts = BS.length posBytes `div` 6
+      indicesVec
+        | VS.all (\ix -> fromIntegral ix < realVerts) rawIdxVec = rawIdxVec
+        | otherwise = VS.fromList
+            [ ix | t <- [0 .. VS.length rawIdxVec `div` 3 - 1]
+                 , let tri = [rawIdxVec VS.! (t*3 + k) | k <- [0, 1, 2]]
+                 , all (\i -> fromIntegral i < realVerts) tri
+                 , ix <- tri ]
 
   -- Compute tangent vectors from UV gradients (consumes the parsed Vectors)
   let tangV = computeTangents posV normV tcV indicesVec numVerts
@@ -507,7 +546,7 @@ decodeSubmesh (LLSDMap m) = do
     then Nothing
     else Just (MeshSubmesh vertices indicesVec weights normalizedScale)
 
-decodeSubmesh _ = Nothing
+decodeSubmeshCapped _ _ = Nothing
 
 -- | Zip four lists together.
 zip4 :: [a] -> [b] -> [c] -> [d] -> [(a,b,c,d)]
@@ -607,6 +646,74 @@ meshTangentWSign :: Float
 meshTangentWSign = unsafePerformIO $ do
   v <- lookupEnv "OPENGIRL_TANGENT_GREEN_UP"
   pure $! if v == Just "0" then 1.0 else (-1.0)
+
+-- | [WORNNRM] (lane-LOOK 2026-12-22) What the bind shape does to a worn vertex's normal and tangent. A mesh file stores
+-- worn vertices in a squashed and sometimes turned box; the bind shape M brings the positions back
+-- (Viewer.MeshCache.applyBSMToVertex). The directions used to be copied raw, so every worn mesh was lit as if it still
+-- stood in that box. Now: normal' = the inverse transpose of M3 (Linden: llface.cpp:1565-1577), taken as
+-- sign(det) * cofactor(M3); tangent' = M3 * tangent, squared against normal'; a mirrored M turns w round.
+-- 'KeepDirs' = nothing changes, bit for bit: M3 is a positive multiple of the identity, or flat, or not finite.
+-- Twin of engine/mesh_decode.cpp bindShapeDirs / turnDirs: the same operations in the same order.
+data BindShapeDirs
+  = KeepDirs
+  | TurnDirs !Float !Float !Float !Float !Float !Float !Float !Float !Float   -- rows of sign(det) * cofactor(M3), largest 1
+             !Float !Float !Float !Float !Float !Float !Float !Float !Float   -- rows of M3, largest 1
+             !Float                                                           -- sign(det)
+
+-- NOINLINE: once per mesh. (GHC takes plain arithmetic for cheap and would move it into the loop over the vertices.)
+{-# NOINLINE bindShapeDirs #-}
+bindShapeDirs :: M44 Float -> BindShapeDirs
+bindShapeDirs (V4 (V4 f0 f1 f2 _) (V4 f3 f4 f5 _) (V4 f6 f7 f8 _) _)
+  | not wornNormalsBound = KeepDirs
+  | m1 == 0 && m2 == 0 && m3 == 0 && m5 == 0 && m6 == 0 && m7 == 0 && m0 == m4 && m4 == m8 && m0 > 0 = KeepDirs
+  | not (abs det > 1.0e-6 * box) = KeepDirs     -- flat, or not a number
+  | otherwise = TurnDirs (n c0) (n c1) (n c2) (n c3) (n c4) (n c5) (n c6) (n c7) (n c8)
+                         (t m0) (t m1) (t m2) (t m3) (t m4) (t m5) (t m6) (t m7) (t m8)
+                         (if det < 0 then -1 else 1)
+  where
+    m0 = float2Double f0; m1 = float2Double f1; m2 = float2Double f2
+    m3 = float2Double f3; m4 = float2Double f4; m5 = float2Double f5
+    m6 = float2Double f6; m7 = float2Double f7; m8 = float2Double f8
+    c0 = m4*m8 - m5*m7; c1 = m5*m6 - m3*m8; c2 = m3*m7 - m4*m6      -- row y x row z
+    c3 = m7*m2 - m8*m1; c4 = m8*m0 - m6*m2; c5 = m6*m1 - m7*m0      -- row z x row x
+    c6 = m1*m5 - m2*m4; c7 = m2*m3 - m0*m5; c8 = m0*m4 - m1*m3      -- row x x row y
+    det = m0*c0 + m1*c1 + m2*c2
+    box = sqrt ((m0*m0 + m1*m1 + m2*m2) * (m3*m3 + m4*m4 + m5*m5) * (m6*m6 + m7*m7 + m8*m8))
+    cMax = maximum (map abs [c0, c1, c2, c3, c4, c5, c6, c7, c8])
+    mMax = maximum (map abs [m0, m1, m2, m3, m4, m5, m6, m7, m8])
+    s = if det < 0 then -1 else 1 :: Double
+    n c = double2Float (s * c / cMax)
+    t m = double2Float (m / mMax)
+
+-- | The directions of one vertex through 'bindShapeDirs'. A normal without a length keeps normal and tangent.
+turnDirs :: BindShapeDirs -> PBRVertex -> PBRVertex
+turnDirs KeepDirs v = v
+turnDirs (TurnDirs n0 n1 n2 n3 n4 n5 n6 n7 n8 t0 t1 t2 t3 t4 t5 t6 t7 t8 w) v
+  | not (ln > 1.0e-10) = v
+  | otherwise = v { pvNormal = (hx, hy, hz)
+                  , pvTangent = if lt > 1.0e-10 then (ox / lt, oy / lt, oz / lt, w * tw) else (tx, ty, tz, w * tw) }
+  where
+    (nx, ny, nz) = pvNormal v
+    (tx, ty, tz, tw) = pvTangent v
+    ax = n0*nx + n1*ny + n2*nz
+    ay = n3*nx + n4*ny + n5*nz
+    az = n6*nx + n7*ny + n8*nz
+    ln = sqrt (ax*ax + ay*ay + az*az)
+    hx = ax / ln; hy = ay / ln; hz = az / ln
+    bx = t0*tx + t1*ty + t2*tz
+    by = t3*tx + t4*ty + t5*tz
+    bz = t6*tx + t7*ty + t8*tz
+    hb = hx*bx + hy*by + hz*bz
+    ox = bx - hx*hb; oy = by - hy*hb; oz = bz - hz*hb
+    lt = sqrt (ox*ox + oy*oy + oz*oz)
+
+-- | DEFAULT ON; OPENGIRL_WORN_NORMALS=0 = the raw copy (the before arm of a picture pair, the test's NEG arm).
+-- mesh_decode.cpp reads the same variable; the band and ladder cache keys carry it.
+{-# NOINLINE wornNormalsBound #-}
+wornNormalsBound :: Bool
+wornNormalsBound = unsafePerformIO $ do
+  v <- lookupEnv "OPENGIRL_WORN_NORMALS"
+  pure $! v /= Just "0"
 
 -- ================================================================
 -- Dequantization

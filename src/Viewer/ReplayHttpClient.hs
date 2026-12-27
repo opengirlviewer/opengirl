@@ -8,6 +8,7 @@ module Viewer.ReplayHttpClient
   , withResponse
   , withResponseHistory
   , synthResponse
+  , withBodyWatch
   ) where
 
 import qualified Data.ByteString.Char8 as BS8
@@ -81,6 +82,19 @@ synthResponse req status ctype body = Internal.Response
   , Internal.responseClose'          = Internal.ResponseClose (pure ())
   , Internal.responseOriginalRequest = req
   , Internal.responseEarlyHints      = []
+  }
+
+-- | A manager on the same connection pool that reports a response's progress: @tick@ runs when the headers are in
+-- and after every body read, @keepClose@ gets the action that closes the response's connection. That action may run
+-- on another thread and more than once: http-client releases a pooled connection exactly once.
+{-# INLINE withBodyWatch #-}
+withBodyWatch :: IO () -> (IO () -> IO ()) -> Raw.Manager -> Raw.Manager
+withBodyWatch tick keepClose mgr = mgr
+  { Internal.mModifyResponse = \r0 -> do
+      r <- Internal.mModifyResponse mgr r0
+      keepClose (Raw.responseClose r)
+      tick
+      pure r { Internal.responseBody = Internal.responseBody r <* tick }
   }
 
 guardHttpRequest req action = do

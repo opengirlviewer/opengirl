@@ -4,6 +4,7 @@
 // owner box's post-quiesce vertex shape) would cut below live. [IDXKEEP lane-CLOUD 10-25] the Index load keep holds at
 // most ONE chunk above the old test on any history (NEGCTL: an unbounded keep holds more). Prints PASS ..., exits 0.
 #include "atlas_release_policy.h"
+#include "atlas_va_policy.h"
 #include <algorithm>
 #include <cstdio>
 #include <random>
@@ -123,8 +124,34 @@ int main() {
         uint64_t rKeep = 384 * MiB; while (carve_within_75(live, rKeep, ich, 0, ich)) rKeep -= ich;
         if (rKeep - rOld != ich) return 37;                                   // the one-chunk keep holds exactly one
     }
+    // [F4 lane-GUI 12-20, Muddy's] (a) the index never carves below its initial commit (608 MB on his 8 GB card);
+    // NEGCTL: with the floor off, the same idle trajectory falls far below it (his log: 608 -> 128).
+    {
+        const uint64_t init = 608 * MiB, live = 40 * MiB;
+        if (!index_keeps_initial(init + ich, 0, ich, init, true)) return 40;      // one chunk above: one carve allowed
+        if (index_keeps_initial(init, 0, ich, init, true)) return 41;             // at the floor: none
+        if (index_keeps_initial(init + ich, 1, ich, init, true)) return 42;       // the 2nd carve of a burst would cross it
+        if (!index_keeps_initial(init, 0, ich, init, false)) return 43;           // off = 0.7.3: always allowed
+        auto settle = [&](bool on) { uint64_t r = init;
+            while (r >= ich && r - ich >= live + idle_live_headroom(ich, true, true) && index_keeps_initial(r, 0, ich, init, on)) r -= ich;
+            return r; };
+        if (settle(true) != init) return 44;
+        if (settle(false) > 160 * MiB) return 45;                                 // NEGCTL: the floor is what holds it
+    }
+    // (b) STEP-A recommit headroom: the governor's texture floor on every card; explicit env still wins.
+    // His numbers: budget 6784, used 5275, chunk 32 -> refused with the default (32 + 1696 > 1509), passes with F4 (32 + 384).
+    {
+        const uint64_t bud = 6784 * MiB, occ = 5275 * MiB, d = 32 * MiB; const char* why = nullptr;
+        if (atlaspolicy::recommitHeadroomBytes(0, bud, 384, true) != 384 * MiB) return 46;
+        if (atlaspolicy::recommitHeadroomBytes(0, bud, 384, false) != bud / 4) return 47;
+        if (atlaspolicy::recommitHeadroomBytes(3000, bud, 384, true) != 3000 * MiB) return 48;   // plant / env wins
+        if (atlaspolicy::recommitHeadroomBytes(0, 1024 * MiB, 384, false) != 512 * MiB) return 49;
+        if (!atlaspolicy::bindWithinBudget(bud, occ, d, atlaspolicy::recommitHeadroomBytes(0, bud, 384, true), 1.0, &why)) return 50;
+        if (atlaspolicy::bindWithinBudget(bud, occ, d, atlaspolicy::recommitHeadroomBytes(0, bud, 384, false), 1.0, &why)) return 51;
+    }
     std::printf("PASS carveLimit=PASS floor(owner vertex)=PASS negctl(noFloorBurst)=PASS idleFloors=PASS unbindHold=PASS"
                 " negctl(holdOff)=PASS idxKeep(table,f604,atMostOneChunk)=PASS negctl(unboundedKeep)=PASS"
+                " f4IndexInitial=PASS negctl(f4FloorOff)=PASS f4RecommitHeadroom(muddy)=PASS"
                 " randomized=%llu trajSteps=%llu keptOneSteps=%llu afterLoad(converged=%llu heldByOldTest=%llu)\n",
                 checks, trajSteps, keptOne, keptConverged, keptHeldByOld);
     return 0;

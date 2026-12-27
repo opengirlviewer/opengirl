@@ -20,6 +20,7 @@ module Viewer.Camera
   , InputState(..), defaultInput
   , CameraState(..), defaultThirdPersonPitch, cameraFramingLine, orbitWallCam
   , updateCamera, inputToControlFlags, computeCameraParams
+  , JumpTap(..), jumpTapStart, jumpTapHold, jumpTapStep
   , orbitIdealCam, applyCollisionSlide
     -- * Orbit follow (alt-click focus tracks its target)
   , QuatSL, OrbitFollow(..), quatRotateSL, orbitFollowOffset, orbitFollowPointSL
@@ -396,6 +397,36 @@ inputToControlFlags inp flying running =
   .|. f flying               agentControlFly
   .|. f (running && (isForward inp || isBack inp))       agentControlFastAt
   .|. f (running && (isStrafeLeft inp || isStrafeRight inp)) agentControlFastLeft
+
+-- ================================================================
+-- JUMP TAP (2026-12-22): a quick press of the jump key is not lost
+-- ================================================================
+-- The control flags go to the sim ten times a second ('Viewer.UdpCircuit.agentUpdateHeartbeat'), so a tap of Space that
+-- begins and ends between two of them was never sent and she did not jump: with a tap of 60 ms four times in ten.
+-- (Second Life's viewer sends at once when a flag changes.) A press now counts for 'jumpTapHold' seconds from the
+-- key-down on, which is at least two of the ten. While flying the key is taken as it is: there it lifts her for as long
+-- as it counts. PIN_RENDER: stepped from the frame loop.
+
+-- | Seconds for which a press of the jump key counts at least.
+jumpTapHold :: Float
+jumpTapHold = 0.25
+
+data JumpTap = JumpTap
+  { jtDown :: !Bool   -- ^ was the key down in the last frame?
+  , jtLeft :: !Float  -- ^ seconds for which the last press still counts
+  } deriving (Eq, Show)
+
+jumpTapStart :: JumpTap
+jumpTapStart = JumpTap False 0
+
+-- | One frame: is the key down, is she flying, the frame time. True = the up flag goes out.
+{-# INLINE jumpTapStep #-}
+jumpTapStep :: Bool -> Bool -> Float -> JumpTap -> (JumpTap, Bool)
+jumpTapStep key flying dt (JumpTap was left) = (JumpTap key left', key || left' > 0)
+  where
+    left' | flying         = 0
+          | key && not was = jumpTapHold
+          | otherwise      = max 0 (left - max 0 dt)
 
 -- ================================================================
 -- Self-motion prediction (LL-style dead reckoning)

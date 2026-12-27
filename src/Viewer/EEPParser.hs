@@ -14,19 +14,47 @@ module Viewer.EEPParser
   , parseWaterSettings
   , defaultSkyParams
   , defaultWaterParams
+    -- * The sun's light on things
+  , fullSunLight
+  , limitSunLight
+  , sunLimitFactor
     -- * Day/night cycle (LLSettingsDay)
   , DayCycle(..)
   , SkyKeyframe(..)
   , parseDayCycleSky
+  , dayPosition
   , interpSkyAt
   , interpSkyAtPos
   , interpSkyAtAltitude
   , interpSkyAtPosAltitude
   , blendSky
+    -- * Water over the day (track 0)
+  , WaterKeyframe(..)
+  , parseWaterDay
+  , waterInForce
+  , waterDayAt
+  , interpWaterAt
+  , interpWaterAtPos
+  , easeWater
+  , stepWaveClock
+  , waveClockDay
+  , waveClockSpeed
+    -- * Handing a sky to another thread
+  , workedOutSky
+    -- * A region's one fixed sky, kept apart from the sky on show
+  , FixedSky
+  , newFixedSky
+  , keepFixedSky
+  , forgetFixedSky
+  , coverFixedSky
+  , uncoverFixedSky
   ) where
 
+import Control.DeepSeq (rnf)
 import LLCommon.LLSD (LLSD(..), mapGet, mapHas, mapKeys, arrayGet, arraySize, asReal, asString, asUUID)
-import LLCommon.UUID (LLUUID, nullUUID, isNull)
+import LLCommon.UUID (LLUUID, defaultWaterNormal, nullUUID, isNull)
+import Control.Monad (when)
+import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.List (sortBy)
 import Data.Ord (comparing)
 import Renderer.Types (SkyParams(..), WaterParams(..))
@@ -75,15 +103,14 @@ parseExtEnvironment llsd = case llsd of
       LLSDMap _ ->
         -- Try direct sky/water under environment
         let skyLLSD = findSkyMap env
-            waterLLSD = findWaterMap env
         in case skyLLSD of
-          Just skyMap -> Just (parseSkySettings skyMap, parseWaterSettings waterLLSD)
+          Just skyMap -> Just (parseSkySettings skyMap, firstWater llsd)
           Nothing -> Nothing
       _ ->
         -- Maybe the top-level IS the environment (some sims)
         let skyLLSD = findSkyMap llsd
         in case skyLLSD of
-          Just skyMap -> Just (parseSkySettings skyMap, parseWaterSettings (mapGet "water" llsd))
+          Just skyMap -> Just (parseSkySettings skyMap, firstWater llsd)
           Nothing -> Nothing
   LLSDArray _ -> parseExtEnvironment (arrayGet 0 llsd)
   _ -> Nothing
@@ -135,13 +162,71 @@ findSkyMap env =
             LLSDMap _ -> Just ss
             _ -> Nothing
 
--- | Find water settings map.
-findWaterMap :: LLSD -> LLSD
-findWaterMap env =
-  let w = mapGet "water" env
-  in case w of
-    LLSDMap _ -> w
-    _ -> mapGet "waterSettings" env
+-- | One water keyframe: day-cycle time (0..1) and the water it asks for.
+data WaterKeyframe = WaterKeyframe
+  { wkfTime  :: !Float
+  , wkfWater :: !WaterParams
+  } deriving (Eq, Show)
+
+-- | The water a region's or parcel's reply asks for, over the day; [] when it
+-- holds none (the caller then keeps the viewer's own default water).
+--
+-- A real reply keeps its water in @day_cycle.frames@ beside the sky frames, and
+-- track 0 of the cycle says which of them is used when. Older replies carry one
+-- @water@ (or @waterSettings@) map at the top; that one wins, as for the sky. A
+-- cycle whose track 0 names no usable water falls back to its first water frame.
+{-# INLINE parseWaterDay #-}
+parseWaterDay :: LLSD -> [WaterKeyframe]
+parseWaterDay llsd = case llsd of
+  LLSDArray _ -> parseWaterDay (arrayGet 0 llsd)
+  LLSDMap _   ->
+    let env = case mapGet "environment" llsd of { e@(LLSDMap _) -> e; _ -> llsd }
+        dc     = mapGet "day_cycle" env
+        frames = mapGet "frames" dc
+        direct = [ w | w@(LLSDMap _) <- [mapGet "water" env, mapGet "waterSettings" env] ]
+        named  = sortBy (comparing wkfTime)
+          [ WaterKeyframe (clampF 0 1 (rf time)) (parseWaterSettings fm)
+          | (tv, nm) <- trackEntries (arrayGet 0 (mapGet "tracks" dc))
+          , let fm = mapGet nm frames
+          , isWaterFrame fm
+          , let time = asReal tv
+          , not (isNaN time)
+          ]
+        loose  = [ fm | k <- mapKeys frames, let fm = mapGet k frames, isWaterFrame fm ]
+        fixed w = [WaterKeyframe 0 (parseWaterSettings w)]
+    in case (direct, named, loose) of
+      (w:_, _, _)   -> fixed w
+      ([], _:_, _)  -> named
+      ([], [], w:_) -> fixed w
+      _             -> []
+  _ -> []
+  where
+    isWaterFrame fm = case fm of
+      LLSDMap _ -> asString (mapGet "type" fm) == "water" || mapHas "water_fog_density" fm
+      _         -> False
+
+-- | Where the water in force comes from, and its values at a region time. A
+-- parcel's own water wins over the region's; a parcel that sets only a sky
+-- leaves the region's water as it is (held at its value of this moment). Without
+-- either it is the viewer's default.
+{-# INLINE waterInForce #-}
+waterInForce :: LLSD -> Maybe LLSD -> Double -> (String, WaterParams)
+waterInForce inForce region tSec = case (has inForce, region) of
+  (True, _)               -> ("own", at inForce)
+  (_, Just r) | has r     -> ("region", at r)
+  _                       -> ("default", defaultWaterParams)
+  where
+    has = not . null . parseWaterDay
+    at reply = case parseDayCycleSky reply of
+      Just dc -> interpWaterAt dc tSec
+      Nothing -> firstWater reply
+
+-- | The water at the start of the day, or the default when the reply has none.
+{-# INLINE firstWater #-}
+firstWater :: LLSD -> WaterParams
+firstWater llsd = case parseWaterDay llsd of
+  (k:_) -> wkfWater k
+  []    -> defaultWaterParams
 
 -- | Parse a sky settings map into SkyParams.
 -- Handles BOTH legacy Windlight keys (lightnorm) and EEP keys (sun_rotation).
@@ -278,37 +363,53 @@ parseWaterSettings :: LLSD -> WaterParams
 parseWaterSettings m = case m of
   LLSDMap _ -> WaterParams
     { wpWaterHeight      = 20.0
-    , wpFogColor         = getRGB3 "waterFogColor" m
-                           (getRGB3 "water_fog_color" m (0.05, 0.18, 0.27))
-    , wpFogDensity       = let v = getScalarDirect "waterFogDensity" m 0
-                           in if v == 0
-                                then getScalarDirect "water_fog_density" m
-                                       (getScalarDirect "water_fog_density_exponent" m 1.07)
-                                else v
-    , wpNormalScale      = getRGB3 "normal_scale" m
-                           (let !s = getScalar "normScale" m 0
-                            in if s == 0 then (0.0, 4.3, 4.4) else (s, s, s))
-    , wpFresnelScale     = getScalarDirect "fresnelScale" m
-                           (getScalarDirect "fresnel_scale" m 1.0)
-    , wpFresnelOffset    = getScalarDirect "fresnelOffset" m
-                           (getScalarDirect "fresnel_offset" m 0.48)
+    , wpFogColor         = triple ["waterFogColor", "water_fog_color"] 1 (wpFogColor def)
+    , wpFogDensity       = num ["waterFogDensity", "water_fog_density", "water_fog_density_exponent"]
+                             0.001 100 (wpFogDensity def)
+    , wpNormalScale      = case mapGet "normScale" m of
+                             v | Just !x <- number 0 10 v, not (isArray v) -> (x, x, x)
+                             _ -> triple ["normScale", "normal_scale"] 10 (wpNormalScale def)
+    , wpFresnelScale     = num ["fresnelScale", "fresnel_scale"] 0 1 (wpFresnelScale def)
+    , wpFresnelOffset    = num ["fresnelOffset", "fresnel_offset"] 0 1 (wpFresnelOffset def)
     , wpPhaseTime        = 0.0
-    , wpBlurMultiplier   = getScalarDirect "blurMultiplier" m
-                           (getScalarDirect "blur_multiplier" m 0.04)
-    , wpWaveDir1         = getXY "wave1Dir" m
-                           (getXY "wave1_direction" m
-                             (getXY "normal_map_wave1" m (1.0, 0.0)))
-    , wpWaveDir2         = getXY "wave2Dir" m
-                           (getXY "wave2_direction" m
-                             (getXY "normal_map_wave2" m (0.7, 0.7)))
-    , wpScaleAbove       = getScalarDirect "scaleAbove" m
-                           (getScalarDirect "scale_above" m 0.38)
-    , wpScaleBelow       = getScalarDirect "scaleBelow" m
-                           (getScalarDirect "scale_below" m 0.15)
-    , wpUnderwaterFogMod = getScalarDirect "underwaterFogMod" m
-                           (getScalarDirect "underwater_fog_mod" m 0.0)
+    , wpBlurMultiplier   = num ["blurMultiplier", "blur_multiplier"] (-0.5) 0.5 (wpBlurMultiplier def)
+    , wpWaveDir1         = pair ["wave1Dir", "wave1_direction", "normal_map_wave1"] (wpWaveDir1 def)
+    , wpWaveDir2         = pair ["wave2Dir", "wave2_direction", "normal_map_wave2"] (wpWaveDir2 def)
+    , wpScaleAbove       = num ["scaleAbove", "scale_above"] 0 3 (wpScaleAbove def)
+    , wpScaleBelow       = num ["scaleBelow", "scale_below"] 0 3 (wpScaleBelow def)
+    , wpUnderwaterFogMod = num ["underwaterFogMod", "underWaterFogMod", "underwater_fog_mod"]
+                             0 20 (wpUnderwaterFogMod def)
+    -- The standard wave picture counts as none: our own waves stand in for it.
+    , wpWaveTextureId    = let own = getTextureId "normal_map" m
+                           in if own == defaultWaterNormal then nullUUID else own
     }
   _ -> defaultWaterParams
+  where
+    def = defaultWaterParams
+    isArray v = case v of { LLSDArray _ -> True; _ -> False }
+    -- A usable number, held to the range the setting may have. Zero counts: flat
+    -- or black water is a creator's choice. Text, NaN or nothing does not.
+    number :: Double -> Double -> LLSD -> Maybe Float
+    number lo hi v = case v of
+      LLSDReal r | isNaN r   -> Nothing
+                 | otherwise -> Just (rf (max lo (min hi r)))
+      LLSDInteger i -> Just (rf (max lo (min hi (fromIntegral i))))
+      LLSDArray _   -> number lo hi (arrayGet 0 v)
+      _             -> Nothing
+    firstOf fallback found = case found of { (x:_) -> x; [] -> fallback }
+    num keys lo hi fallback =
+      firstOf fallback [ x | k <- keys, Just !x <- [number lo hi (mapGet k m)] ]
+    triple keys hi fallback = firstOf fallback
+      [ (x, y, z)
+      | k <- keys, let v = mapGet k m, isArray v
+      , Just !x <- [number 0 hi (arrayGet 0 v)]
+      , Just !y <- [number 0 hi (arrayGet 1 v)]
+      , Just !z <- [number 0 hi (arrayGet 2 v)] ]
+    pair keys fallback = firstOf fallback
+      [ (x, y)
+      | k <- keys, let v = mapGet k m, isArray v
+      , Just !x <- [number (-20) 20 (arrayGet 0 v)]
+      , Just !y <- [number (-20) 20 (arrayGet 1 v)] ]
 
 -- | Default sky parameters (matches SkyCompute.hs hardcoded defaults).
 {-# INLINE defaultSkyParams #-}
@@ -356,6 +457,7 @@ defaultWaterParams = WaterParams
   , wpScaleAbove       = 0.38
   , wpScaleBelow       = 0.15
   , wpUnderwaterFogMod = 0.0
+  , wpWaveTextureId    = nullUUID
   }
 
 -- ---- Day/night cycle (LLSettingsDay) ----
@@ -376,18 +478,25 @@ data SkyKeyframe = SkyKeyframe
 -- | A parsed EEP day cycle. @dcFrames@ retains the ground-track view used by
 -- pre-altitude callers; @dcSkyTracks@ preserves sky tracks 1..4 positionally
 -- (including empty tracks), and @dcTrackAltitudes@ holds their three transition
--- heights in metres.
+-- heights in metres. The settings worker hands it to the render thread, so
+-- 'parseDayCycleSky' leaves no work in it that both threads could start. The PIN
+-- class of that hand-over stands at
+-- CallbackWiring.applyEnvironmentToExistingRenderer:
+-- PIN_SOLE_FORCER(eep-effective-environment) for the working out, then
+-- PIN_SEQ(eep-apply -> frame-read).
 data DayCycle = DayCycle
   { dcFrames         :: ![SkyKeyframe]
   , dcSkyTracks      :: ![[SkyKeyframe]]
   , dcTrackAltitudes :: ![Float]
+  , dcWaterFrames    :: ![WaterKeyframe]  -- ^ track 0; [] = the reply holds no water
   , dcDayLength      :: !Float  -- ^ seconds (EEP day_length; default 14400 = 4h SL day)
   , dcDayOffset      :: !Float  -- ^ seconds (EEP day_offset; default 57600)
   }
 
 -- | Parse the sky day cycle from an ExtEnvironment LLSD response. A lone
 -- single-keyframe ground track remains a static environment, as before. Two or
--- more altitude tracks are a cycle even when each track contains one fixed sky.
+-- more altitude tracks are a cycle even when each track contains one fixed sky,
+-- and so is water that changes over the day under one fixed sky.
 {-# INLINE parseDayCycleSky #-}
 parseDayCycleSky :: LLSD -> Maybe DayCycle
 parseDayCycleSky llsd = case llsd of
@@ -411,12 +520,15 @@ parseDayCycleSky llsd = case llsd of
                 groundFrames = firstNonEmpty skyTracks
                 hasTimedTrack = any ((>= 2) . length) skyTracks
                 hasAltitudeTracks = length nonEmptyTracks >= 2
+                waterFrames = parseWaterDay llsd
+                hasTimedWater = length waterFrames >= 2
             in case groundFrames of
               Just ground
-                | hasTimedTrack || hasAltitudeTracks -> Just DayCycle
+                | hasTimedTrack || hasAltitudeTracks || hasTimedWater -> Just $! DayCycle
                     { dcFrames         = ground
-                    , dcSkyTracks      = skyTracks
-                    , dcTrackAltitudes = lookupTrackAltitudes llsd env
+                    , dcSkyTracks      = workedOut (rnf . map skyNumbers) skyTracks
+                    , dcTrackAltitudes = workedOut rnf (lookupTrackAltitudes llsd env)
+                    , dcWaterFrames    = workedOut waterNumbers waterFrames
                     , dcDayLength      = lookupSeconds "day_length" env dc 14400.0
                     , dcDayOffset      = lookupSeconds "day_offset" env dc 57600.0
                     }
@@ -424,6 +536,63 @@ parseDayCycleSky llsd = case llsd of
           _ -> Nothing
       _ -> Nothing
   _ -> Nothing
+
+-- | A list that is worked out to the last number of its last entry as soon as
+-- anyone looks at it.
+{-# INLINE workedOut #-}
+workedOut :: (a -> ()) -> [a] -> [a]
+workedOut numbers entries = rnf (map numbers entries) `seq` entries
+
+-- | The fields of a keyframe are strict, but not the numbers inside its tuples.
+{-# INLINE waterNumbers #-}
+waterNumbers :: WaterKeyframe -> ()
+waterNumbers (WaterKeyframe _ w) =
+  rnf (wpFogColor w, wpNormalScale w, wpWaveDir1 w, wpWaveDir2 w)
+
+{-# INLINE skyNumbers #-}
+skyNumbers :: SkyKeyframe -> ()
+skyNumbers (SkyKeyframe _ s) = workedOutSky s `seq` ()
+
+-- | A sky that is worked out to its last number as soon as anyone looks at it.
+{-# INLINE workedOutSky #-}
+workedOutSky :: SkyParams -> SkyParams
+workedOutSky s = rnf
+  [ spSunDirection s, spMoonDirection s, spSunlightColor s, spAmbientColor s
+  , spBlueDensity s, spBlueHorizon s, spCloudColor s, spGlow s ] `seq` s
+
+-- | The sun's light on things when a sky's sunlight is 1: every sky's colour is
+-- handed to the light list three times as strong (EnvironmentParams, epSunColor).
+{-# INLINE fullSunLight #-}
+fullSunLight :: Float
+fullSunLight = 3
+
+-- | The sun's light on things, held at 'fullSunLight'. A sky may carry a sun
+-- above 1: Second Life's own Midday has (1.74, 1.74, 1.93), saved region skies go
+-- up to 2.84, and light like that bleaches skin, cloth and ground white. When the
+-- largest of the three parts is above the limit, all three are divided by the
+-- same number, so the sun keeps its colour. Any other light comes back as it is,
+-- bit for bit. The Second Life viewer holds every sky's sun the same way (release
+-- 26.4, e960123, indra/newview/pipeline.cpp:5792-5797: divided by its largest
+-- part when that is above 1).
+--
+-- Only for what the sun shines ON. The sky itself, its clouds and what the water
+-- mirrors of them keep the sky's own colour.
+{-# INLINE limitSunLight #-}
+limitSunLight :: (Float, Float, Float) -> (Float, Float, Float)
+limitSunLight light@(r, g, b)
+  | top > fullSunLight = (held r, held g, held b)
+  | otherwise          = light
+  where
+    top = max r (max g b)
+    held part = part / top * fullSunLight
+
+-- | How far 'limitSunLight' turns a light down: 1 = not at all.
+{-# INLINE sunLimitFactor #-}
+sunLimitFactor :: (Float, Float, Float) -> Float
+sunLimitFactor (r, g, b)
+  | top > fullSunLight = fullSunLight / top
+  | otherwise          = 1
+  where top = max r (max g b)
 
 -- | First non-empty sky track, preserving the old first-usable-track fallback
 -- when track 1 is absent or malformed.
@@ -466,31 +635,151 @@ lookupTrackAltitudes root env =
 trackKeyframes :: LLSD -> LLSD -> [SkyKeyframe]
 trackKeyframes frames track =
   [ SkyKeyframe (realToFrac (asReal tv)) (parseSkySettings fm)
-  | i <- [0 .. arraySize track - 1]
-  , let e  = arrayGet i track
-  , let tv = keyframeTime e
-  , let nm = keyframeName e
+  | (tv, nm) <- trackEntries track
   , let fm = mapGet nm frames
   , isSkyFrame fm
+  ]
+  where
+    isSkyFrame fm = case fm of
+      LLSDMap _ -> mapHas "sun_rotation" fm || mapHas "blue_density" fm
+                     || asString (mapGet "type" fm) == "sky"
+      _         -> False
+
+-- | A track's entries: when (a number 0..1) and which frame (its name).
+{-# INLINE trackEntries #-}
+trackEntries :: LLSD -> [(LLSD, String)]
+trackEntries track =
+  [ (keyframeTime e, keyframeName e)
+  | i <- [0 .. arraySize track - 1]
+  , let e = arrayGet i track
   ]
   where
     keyframeTime e = let a = mapGet "key_keyframe" e
                      in case a of { LLSDUndefined -> mapGet "key" e; _ -> a }
     keyframeName e = let a = mapGet "key_name" e
                      in case a of { LLSDUndefined -> asString (mapGet "name" e); _ -> asString a }
-    isSkyFrame fm = case fm of
-      LLSDMap _ -> mapHas "sun_rotation" fm || mapHas "blue_density" fm
-                     || asString (mapGet "type" fm) == "sky"
-      _         -> False
+
+-- | The region's water at a region time (seconds), on the same clock as the sky.
+{-# INLINE interpWaterAt #-}
+interpWaterAt :: DayCycle -> Double -> WaterParams
+interpWaterAt dc tSec =
+  waterDayAt (dcWaterFrames dc) (dayPosition (dcDayLength dc) (dcDayOffset dc) tSec)
+
+-- | The region's water at a day position (0..1), for the time-of-day buttons.
+{-# INLINE interpWaterAtPos #-}
+interpWaterAtPos :: DayCycle -> Float -> WaterParams
+interpWaterAtPos dc = waterDayAt (dcWaterFrames dc)
+
+-- | Blend the two water keyframes around a day position (wrapped into 0..1).
+{-# INLINE waterDayAt #-}
+-- PIN class: FREE. Pure keyframe interpolation over strict parsed values.
+waterDayAt :: [WaterKeyframe] -> Float -> WaterParams
+waterDayAt [] _  = defaultWaterParams
+waterDayAt [k] _ = wkfWater k
+waterDayAt ks@(firstK:_) p0 =
+  let pos   = p0 - fromIntegral (floor p0 :: Int)
+      lastK = last ks
+      (before, after) = span ((<= pos) . wkfTime) ks
+      mix ta a tb b = blendWater (if tb <= ta then 0 else clampF 0 1 ((pos - ta) / (tb - ta)))
+                                 (wkfWater a) (wkfWater b)
+  in case (reverse before, after) of
+       (a:_, b:_) -> mix (wkfTime a) a (wkfTime b) b
+       ([],  b:_) -> mix (wkfTime lastK - 1) lastK (wkfTime b) b          -- before the day's first
+       (a:_, [])  -> mix (wkfTime a) a (wkfTime firstK + 1) firstK        -- after its last
+       ([],  [])  -> wkfWater firstK
+
+-- | One frame of the way from the water on the screen to the water that belongs
+-- there: most of the way in the first half second, exactly there after a second
+-- or so. A region border, a teleport, a parcel or a time-of-day button never
+-- swaps one water for another between two frames. Only the wave directions are
+-- taken at once, see 'blendWater'.
+{-# INLINE easeWater #-}
+-- PIN class: FREE. Pure arithmetic over strict parsed values.
+easeWater :: Float -> WaterParams -> WaterParams -> WaterParams
+easeWater dtSec was wanted
+  | shown == wanted = wanted
+  | and (zipWith close (numbers shown) (numbers wanted)) = wanted
+  | otherwise = blendWater (1 - exp (negate (max 0 dtSec) / 0.2)) shown wanted
+  where
+    shown = was { wpWaveDir1 = wpWaveDir1 wanted, wpWaveDir2 = wpWaveDir2 wanted
+                , wpWaveTextureId = wpWaveTextureId wanted }
+    close a b = abs (a - b) <= 0.005 * max 0.1 (abs b)
+    numbers w =
+      let (r, g, b)    = wpFogColor w
+          (nx, ny, nz) = wpNormalScale w
+      in [ r, g, b, wpFogDensity w, nx, ny, nz, wpFresnelScale w, wpFresnelOffset w
+         , wpBlurMultiplier w, wpScaleAbove w, wpScaleBelow w
+         , wpUnderwaterFogMod w, wpWaterHeight w, wpPhaseTime w ]
+
+-- | Seconds on the wave clock until it starts over (4.7 hours): a number that
+-- grows for days gets too coarse for smooth waves. engine/shaders/water.vert and
+-- water.frag hold the same length: over its last seconds they turn the sea into
+-- the one after the start-over, so nothing jumps.
+waveClockDay :: Double
+waveClockDay = 16384
+
+-- | How fast the waves run: seconds on the wave clock for one real second. This is
+-- the only place. 0.96 is what the old clock (0.016 a frame) came to at 60 frames
+-- per second; for the speed it had at F frames per second, write 0.016 * F.
+waveClockSpeed :: Double
+waveClockSpeed = 0.96
+
+-- | The wave clock after one more frame of this many seconds. Real time, so the
+-- waves run at one speed at every frame rate. A hitch counts for 0.1 s at most, so
+-- the sea doesn't jump.
+{-# INLINE stepWaveClock #-}
+-- PIN class: FREE. Pure arithmetic.
+stepWaveClock :: Double -> Double -> Double
+stepWaveClock dtSec t
+  | t' >= waveClockDay = t' - waveClockDay
+  | otherwise          = t'
+  where t' = t + waveClockSpeed * min 0.1 (max 0 dtSec)
+
+-- | The water between two waters (0 -> a, 1 -> b). Every number is blended but the
+-- two wave directions, which change over at the middle: the shader has a wave at
+-- "speed x the whole wave time", and the speed is the length of its direction. A
+-- direction on its way from one water to the other would sweep that product
+-- through hundreds of turns, and the waves would race and spin.
+{-# INLINE blendWater #-}
+blendWater :: Float -> WaterParams -> WaterParams -> WaterParams
+blendWater f a b = WaterParams
+  { wpWaterHeight      = one wpWaterHeight
+  , wpFogColor         = three wpFogColor
+  , wpFogDensity       = one wpFogDensity
+  , wpNormalScale      = three wpNormalScale
+  , wpFresnelScale     = one wpFresnelScale
+  , wpFresnelOffset    = one wpFresnelOffset
+  , wpPhaseTime        = one wpPhaseTime
+  , wpBlurMultiplier   = one wpBlurMultiplier
+  , wpWaveDir1         = nearer wpWaveDir1
+  , wpWaveDir2         = nearer wpWaveDir2
+  , wpScaleAbove       = one wpScaleAbove
+  , wpScaleBelow       = one wpScaleBelow
+  , wpUnderwaterFogMod = one wpUnderwaterFogMod
+  , wpWaveTextureId    = if f < 0.5 then wpWaveTextureId a else wpWaveTextureId b
+  }
+  where
+    -- Banged: the render thread must get numbers, not work left over from here.
+    one g   = lerpF f (g a) (g b)
+    nearer g = case if f < 0.5 then g a else g b of (!x, !y) -> (x, y)
+    three g = let { (x1, y1, z1) = g a; (x2, y2, z2) = g b
+                  ; !x = lerpF f x1 x2; !y = lerpF f y1 y2; !z = lerpF f z1 z2 } in (x, y, z)
+
+-- | Where in its day (0..1) a region stands: day length, day offset and the region's clock, all in seconds. The clock
+-- counts from 1970 and a Float holds such a number only in steps of 128 seconds: the sums are done in Double, or the sun
+-- stands still and jumps every two minutes.
+{-# INLINE dayPosition #-}
+dayPosition :: Float -> Float -> Double -> Float
+dayPosition dayLength dayOffset clock =
+  let p = (clock + realToFrac dayOffset) / realToFrac dayLength
+  in realToFrac (p - fromIntegral (floor p :: Int))
 
 -- | Interpolate the sky for a given region time (seconds) from the day cycle.
 -- Existing callers deliberately retain the ground-track behaviour.
 {-# INLINE interpSkyAt #-}
-interpSkyAt :: DayCycle -> Float -> SkyParams
+interpSkyAt :: DayCycle -> Double -> SkyParams
 interpSkyAt dc tSec =
-  let p0  = (tSec + dcDayOffset dc) / dcDayLength dc
-      pos = p0 - fromIntegral (floor p0 :: Int)
-  in blendAtPos (dcFrames dc) pos
+  blendAtPos (dcFrames dc) (dayPosition (dcDayLength dc) (dcDayOffset dc) tSec)
 
 -- | Interpolate the active sky track at the camera's SL altitude in metres.
 -- Track 1 is the ground fallback below the first transition; track 2 covers
@@ -499,11 +788,9 @@ interpSkyAt dc tSec =
 {-# INLINE interpSkyAtAltitude #-}
 -- PIN class: FREE. Pure track selection and keyframe interpolation over a
 -- strict DayCycle snapshot; no renderer state, FFI publication, or IO ownership.
-interpSkyAtAltitude :: DayCycle -> Float -> Float -> SkyParams
+interpSkyAtAltitude :: DayCycle -> Float -> Double -> SkyParams
 interpSkyAtAltitude dc cameraAltitude tSec =
-  let p0  = (tSec + dcDayOffset dc) / dcDayLength dc
-      pos = p0 - fromIntegral (floor p0 :: Int)  -- fractional part in [0,1)
-  in blendAtPos (skyFramesAtAltitude dc cameraAltitude) pos
+  blendAtPos (skyFramesAtAltitude dc cameraAltitude) (dayPosition (dcDayLength dc) (dcDayOffset dc) tSec)
 
 -- | Interpolate the sky at an explicit day-cycle position (0..1), wrapping into
 -- range. Used by the manual time-of-day override (Sunrise/Midday/Sunset/Midnight)
@@ -662,20 +949,6 @@ getScalarDirect key m def =
     LLSDArray _   -> let !x = rf (asReal (arrayGet 0 v)) in x
     _             -> def
 
--- | Extract XY pair from a [X,Y] array.
-{-# INLINE getXY #-}
-getXY :: String -> LLSD -> (Float, Float) -> (Float, Float)
-getXY key m def =
-  let v = mapGet key m
-  in case v of
-    LLSDArray _ ->
-      -- Fix#3 Path A: bang each component before tuple construction
-      -- (tuple constructors force WHNF of the tuple only, not elements).
-      let !x = rf (asReal (arrayGet 0 v))
-          !y = rf (asReal (arrayGet 1 v))
-      in (x, y)
-    _ -> def
-
 -- | Convert Windlight max_y (meters, ~1605) to engine brightness clamp (~1.6).
 {-# INLINE convertMaxY #-}
 convertMaxY :: Float -> Float
@@ -701,3 +974,41 @@ clampF lo hi x = max lo (min hi x)
 orDefault :: Float -> Float -> Float
 orDefault v def = if v == 0 then def else v
 {-# INLINE orDefault #-}
+
+-- | A region with ONE fixed sky sends it once. The render loop writes a sky of its own over it while a time button is
+-- on (and until the settings are there), so the region's own is kept here and put back when the button says Auto.
+data FixedSky s = FixedSky
+  { fsOwn     :: !(IORef (Maybe s))  -- the region's sky as its settings gave it
+  , fsCovered :: !(IORef Bool)       -- the sky on show may be another one
+  }
+
+newFixedSky :: IO (FixedSky s)
+newFixedSky = FixedSky <$> newIORef Nothing <*> newIORef False
+{-# INLINE newFixedSky #-}
+
+-- | The region's settings arrived (on another thread than the loop). Call it BEFORE the region counts as having
+-- settings. The loop may be putting an older sky back at this very moment, so the new one counts as covered.
+keepFixedSky :: FixedSky s -> s -> IO ()
+keepFixedSky fs !s = writeIORef (fsOwn fs) (Just s) >> writeIORef (fsCovered fs) True
+{-# INLINE keepFixedSky #-}
+
+-- | The region has a day cycle: there is no one sky to put back.
+forgetFixedSky :: FixedSky s -> IO ()
+forgetFixedSky fs = writeIORef (fsOwn fs) Nothing
+{-# INLINE forgetFixedSky #-}
+
+-- | The loop writes a sky of its own.
+coverFixedSky :: FixedSky s -> IO ()
+coverFixedSky fs = writeIORef (fsCovered fs) True
+{-# INLINE coverFixedSky #-}
+
+-- | The loop shows the region's fixed sky: if one of its own lies over it, the region's is put back with the given
+-- writer, once. Otherwise nothing is written. The mark goes BEFORE the sky is read: settings that arrive in between set
+-- it again and the next picture has them.
+uncoverFixedSky :: FixedSky s -> (s -> IO ()) -> IO ()
+uncoverFixedSky fs put = do
+  covered <- readIORef (fsCovered fs)
+  when covered $ do
+    writeIORef (fsCovered fs) False
+    readIORef (fsOwn fs) >>= mapM_ put
+{-# INLINE uncoverFixedSky #-}

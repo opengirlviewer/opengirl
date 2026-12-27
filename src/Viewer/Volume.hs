@@ -11,6 +11,8 @@
 module Viewer.Volume
   ( VolumeMesh(..)
   , generateVolume
+  , primDetail
+  , generatePrim
   , primTangentsEnabled
   , withSweepTangents   -- [PRIMTAN-CPP] the Haskell reference, kept ONLY for Materials.hs's oracle
   , dequantizeParams
@@ -300,9 +302,7 @@ generateProfile dp detail pathOpen =
       let sides = circleSides detail
           outer = genNGon sides 0 1.0 begin end
           nOuter = length outer
-          sideFace = if isOpen && not hasHollow
-                     then [FdSide 0 (nOuter - 1)]
-                     else [FdSide 0 nOuter]
+          sideFace = [FdSide 0 nOuter]   -- all outer points; the centre of a cut profile is not one of them
           inner = if hasHollow then hollowProfile outer hollow else []
           innerFace = if hasHollow then [FdInnerSide nOuter (length inner)] else []
           (edgePts, edgeCaps) = profileEdgeCaps isOpen hasHollow nOuter (length inner) outer
@@ -499,8 +499,9 @@ generateCirclePath dp detail =
             twistQ = (0, 0, sin (twistAngle / 2), cos (twistAngle / 2))
             -- Path angle quaternion (around X)
             angQ = (sin (ang / 2), 0, 0, cos (ang / 2))
-            -- Combined rotation: C++ does twist*qang (Hamilton product)
-            (qx, qy, qz, qw) = quatMul twistQ angQ
+            -- Twist the slice in its own plane first, then turn it around the ring.
+            -- quatMul is the Hamilton product: the right-hand side acts first.
+            (qx, qy, qz, qw) = quatMul angQ twistQ
             -- Scale with taper
             sx = hole_x * lerp taper_x_begin taper_x_end t
             sy = hole_y * lerp taper_y_begin taper_y_end t
@@ -1038,6 +1039,18 @@ buildFaceRanges faceLists =
 -- ================================================================
 -- Main entry point
 -- ================================================================
+
+-- | The one detail level of every prim we draw, pick or show in a HUD: 4 = 24 sides on a full circle, the highest
+-- level of the Second Life Viewer (indra/llmath/llvolumemgr.cpp:42 mDetailScales, llvolume.h:65 MIN_DETAIL_FACES,
+-- commit 6ecec638). No distance levels, so nothing pops. Until 2026-12-23 straight prims had 1 = six-sided cylinders.
+primDetail :: Int
+primDetail = 4
+{-# INLINE primDetail #-}
+
+-- | A prim at 'primDetail'. Drawing, HUDs and picking all call this, so a click meets the shape on the screen.
+generatePrim :: VolumeParams -> VolumeMesh
+generatePrim vp = generateVolume vp primDetail
+{-# INLINE generatePrim #-}
 
 -- | Generate volume mesh from raw wire VolumeParams.
 -- detail controls tessellation quality (higher = more triangles).

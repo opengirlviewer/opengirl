@@ -198,19 +198,25 @@ parseV1 bs = do
           handPose = getS32LE bs (off1 + 20)
           numJoints = fromIntegral (getS32LE bs (off1 + 24)) :: Int
           off2 = off1 + 28
-      -- Parse joints
-      joints <- parseJointsLoop bs off2 numJoints duration []
-      Right AnimAsset
-        { aaPriority = priority
-        , aaDuration = duration
-        , aaLoopIn   = loopIn
-        , aaLoopOut  = loopOut
-        , aaLoop     = loop
-        , aaEaseIn   = easeIn
-        , aaEaseOut  = easeOut
-        , aaHandPose = handPose
-        , aaJoints   = joints
-        }
+      -- [ANIM-COUNTS]: the count must not be negative. Every
+      -- non-negative count is bounded by the asset
+      -- length (each joint consumes >= 13 bytes, so the loop ends Truncated).
+      if numJoints < 0
+        then Left $ "Bad joint count " ++ show numJoints
+        else do
+          -- Parse joints
+          joints <- parseJointsLoop bs off2 numJoints duration []
+          Right AnimAsset
+            { aaPriority = priority
+            , aaDuration = duration
+            , aaLoopIn   = loopIn
+            , aaLoopOut  = loopOut
+            , aaLoop     = loop
+            , aaEaseIn   = easeIn
+            , aaEaseOut  = easeOut
+            , aaHandPose = handPose
+            , aaJoints   = joints
+            }
 
 parseJointsLoop :: ByteString -> Int -> Int -> Float -> [JointAnim] -> Either String [JointAnim]
 parseJointsLoop _ _ 0 _ acc = Right (reverse acc)
@@ -229,7 +235,10 @@ parseJointsLoop bs off remaining dur acc = do
               off2 = off1 + 8
           -- Rotation keys: U16 time + U16 x + U16 y + U16 z = 8 bytes each
           let rotKeySize = 8
-          if BS.length bs < off2 + numRotKeys * rotKeySize
+          -- [ANIM-COUNTS]: the counts are signed on the wire and must not be negative.
+          if numRotKeys < 0
+            then Left $ "Bad rot key count for " ++ name
+          else if BS.length bs < off2 + numRotKeys * rotKeySize
             then Left $ "Truncated at rot keys for " ++ name
             else do
               let rotKeys = map (\i ->
@@ -250,7 +259,9 @@ parseJointsLoop bs off remaining dur acc = do
                   let numPosKeys = fromIntegral (getS32LE bs off3) :: Int
                       off4 = off3 + 4
                       posKeySize = 8
-                  if BS.length bs < off4 + numPosKeys * posKeySize
+                  if numPosKeys < 0
+                    then Left $ "Bad pos key count for " ++ name
+                  else if BS.length bs < off4 + numPosKeys * posKeySize
                     then Left $ "Truncated at pos keys for " ++ name
                     else do
                       let posKeys = map (\i ->

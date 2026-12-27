@@ -138,7 +138,7 @@ referenceRows BrowseInputs{ biNodes = nodes, biIndex = inventoryIndex, biRootKey
             label = if isLoading then ftIcon ++ name ++ " ..." else ftIcon ++ name ++ countStr
             rowLabel = prefix <> T.pack (arrow ++ label) <> "##f" <> T.pack fid
         in (case inventoryActionId actionFrame (InventoryFolderAction fid) of
-              Just btnId -> [Button btnId rowLabel]
+              Just btnId -> [ButtonRow btnId rowLabel]
               Nothing -> [ColorText (prefix <> T.pack (arrow ++ label ++ " [action unavailable]")) 0.8 0.3 0.3])
           ++ if (isOpen || (filtering && nodeMatches (InvEntryFolder name fid ftype)))
                 && Set.notMember fid seen
@@ -160,7 +160,7 @@ referenceRows BrowseInputs{ biNodes = nodes, biIndex = inventoryIndex, biRootKey
             rowLabel = prefix <> "  " <> T.pack icon <> " " <> T.pack (pirName projected)
                        <> wornBadge <> "##i" <> T.pack iid
         in case inventoryActionId actionFrame (InventoryItemAction iid) of
-             Just itemBtnId -> [Button itemBtnId rowLabel]
+             Just itemBtnId -> [ButtonRow itemBtnId rowLabel]
              Nothing -> [ColorText (prefix <> "  [action unavailable] " <> T.pack (pirName projected)) 0.8 0.3 0.3]
       rootNodes = case Map.lookup rootKey nodes of
         Just children ->
@@ -551,7 +551,7 @@ check tl name ok detail = do
   hFlush stdout
 
 countItemRows :: [UICmd] -> Int
-countItemRows rows = length [ () | Button _ l <- rows, "##i" `T.isInfixOf` l ]
+countItemRows rows = length [ () | ButtonRow _ l <- rows, "##i" `T.isInfixOf` l ]
 
 runChecks :: IO Bool
 runChecks = do

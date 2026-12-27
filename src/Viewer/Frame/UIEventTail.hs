@@ -14,18 +14,16 @@
 --
 -- Wave 9 lifts the UI-event /tail/ block out of the @app\/OpenGirl.hs@
 -- main do-block (verbatim from @app\/OpenGirl.hs:6513-6554@, the
--- @lastInput <- getLastInputText@ line through the mesh-upload
--- @ButtonClicked 14020@ handler's trailing @_ -> pure ()@). It runs,
--- in order:
+-- @lastInput <- getLastInputText@ line through the handler of the old
+-- mesh-upload button). It runs, in order:
 --
 --   1. 'getLastInputText' + 'processAreaSearchEvents' (area-search panel
 --      events; derender callback via 'guiDerender').
 --   2. 'handleInventoryEvents' (inventory panel events).
---   3. The mesh-upload button (@ButtonClicked 14020@): reads
---      'gsMeshUpload', and on a loaded model + present
---      @NewFileAgentInventory@ cap builds an 'UploadRequest' and FORKS a
---      thread (via 'forkIO') that runs 'uploadMesh' and writes
---      results back to 'musLoading' \/ 'musError' (+ logs).
+--
+-- (The old mesh-upload button was here until 2026-12-22. It sent a model
+-- without showing a price. The new window has its events in
+-- "Viewer.GUI.UploadPanel".)
 --
 -- The block is purely side-effecting: every binding it introduces is
 -- scoped inside a nested @do@\/@case@\/@forM_@ and nothing escapes to
@@ -35,12 +33,7 @@
 --
 -- == /CRITICAL — DO NOT RE-INTRODUCE these bugs/
 --
--- > **The mesh-upload 'forkIO' is preserved VERBATIM.** It is an
--- > intentional async upload: the forked thread runs 'uploadMesh' then
--- > writes results to @musLoading@ \/ @musError@ and logs. It captures
--- > @mus@ (from @gsMeshUpload guiState@), @guiState@, @capUrl@ and
--- > @uploadReq@ — all threaded through this Ctx so the closure still
--- > compiles. No /new/ 'forkIO' is added.
+-- > **No 'forkIO' anywhere** since the old mesh-upload button is gone.
 --
 -- > **'paletteInvalidQueueRef' is NOT touched here.** This block does
 -- > not reference palette state at all.
@@ -51,7 +44,7 @@
 -- == Effect-ordering preservation
 --
 -- The statements fire in exactly the original order: area-search events
--- → inventory events → mesh-upload button (per-event @forM_@).
+-- → inventory events.
 --
 -- == GHC INLINE discipline
 --
@@ -69,20 +62,14 @@ module Viewer.Frame.UIEventTail
   ) where
 
 import Data.IORef
-import Control.Monad (forM_, unless)
+import Control.Monad (unless)
 import qualified Data.Map.Strict as Map
-import qualified Data.Text as T
-
-import Control.Concurrent (forkIO)
 
 import Viewer.UITypes (UIEvent(..))
 import Viewer.UIFFI (getLastInputText)
 import Viewer.UdpCircuit (UdpConfig, sendRequestObjectProperties)
 import qualified Viewer.NetworkReplay as NetReplay
 import Viewer.Login (SimConnection(..))
-
-import Viewer.Mesh.Upload (uploadMesh, UploadRequest(..))
-import Viewer.Mesh.Types (MeshModel(..), MeshLODSet(..))
 
 import Viewer.GUI.AreaSearch (AreaSearchState(..), processAreaSearchEvents)
 import Viewer.InventoryHandler (handleInventoryEvents, InvActions)
@@ -91,8 +78,7 @@ import Viewer.RLVState (RLVStateData)
 import Viewer.GUI.PanelState
   ( GUIState
   , InventoryState
-  , guiDerender, guiLog, guiLogInfo, guiLogWarn
-  , gsMeshUpload, musModel, musPhysicsShape, musLoading, musError
+  , guiDerender
   )
 
 -- ---------------------------------------------------------------------------
@@ -107,8 +93,7 @@ import Viewer.GUI.PanelState
 data UIEventTailCtx = UIEventTailCtx
   { -- | Area-search panel state (for 'processAreaSearchEvents').
     utAreaSearchState :: !AreaSearchState
-    -- | GUI state aggregate (derender callback, log helpers,
-    -- mesh-upload state via 'gsMeshUpload').
+    -- | GUI state aggregate (derender callback).
   , utGuiState        :: !GUIState
     -- | Inventory panel state (for 'handleInventoryEvents').
   , utInvState        :: !InventoryState
@@ -117,8 +102,7 @@ data UIEventTailCtx = UIEventTailCtx
     -- | The item menu's Teleport / Play / Stop routes (for 'handleInventoryEvents';
     -- built once in @app\/OpenGirl.hs@, lane-OUTFIT A1).
   , utInvActions      :: !InvActions
-    -- | Capability URL map (inventory caps + @NewFileAgentInventory@
-    -- mesh-upload cap).
+    -- | Capability URL map (inventory caps).
   , utCaps            :: !(Map.Map String String)
     -- | Sim connection; only @scAgentId@ is read (our agent UUID, for
     -- 'handleInventoryEvents').
@@ -169,40 +153,6 @@ runUIEventTail UIEventTailCtx{..} uiEvents = do
 
   -- Handle inventory events
   handleInventoryEvents guiState invState udpCfg utInvActions caps (scAgentId sc) myFirstName myLastName uiEvents
-
-  -- Handle mesh upload button
-  forM_ uiEvents $ \evt -> case evt of
-    ButtonClicked 14020 -> do
-      let mus = gsMeshUpload guiState
-      mModel <- readIORef (musModel mus)
-      case mModel of
-        Nothing -> guiLogWarn guiState "[MeshUpload] No mesh loaded"
-        Just model -> do
-          case Map.lookup "NewFileAgentInventory" caps of
-            Nothing -> guiLogWarn guiState "[MeshUpload] This region does not offer mesh upload right now"
-            Just capUrl -> do
-              mPhys <- readIORef (musPhysicsShape mus)
-              let uploadReq = UploadRequest
-                    { urName = mmName model
-                    , urDescription = "Uploaded via OpenGirl"
-                    , urLODs = MeshLODSet model Nothing Nothing Nothing Nothing
-                    , urPhysics = mPhys
-                    }
-              guiLogInfo guiState "[MeshUpload] Starting upload..."
-              writeIORef (musLoading mus) True
-              _ <- forkIO $ do
-                result <- uploadMesh capUrl uploadReq
-                writeIORef (musLoading mus) False
-                case result of
-                  Left err -> do
-                    writeIORef (musError mus) (Just (T.pack err))
-                    guiLogWarn guiState $ "[MeshUpload] " ++ err
-                  Right (assetId, invId) -> do
-                    writeIORef (musError mus) Nothing
-                    guiLogInfo guiState $ "[MeshUpload] Success! Asset: " ++ assetId
-                    guiLog guiState $ "[MeshUpload] Inventory item: " ++ invId
-              pure ()
-    _ -> pure ()
 -- INLINABLE (not INLINE): coarse once-per-frame body; force-inlining into main was
 -- a build-OOM driver, ~no perf benefit. UI event tail, not TP-scene-resolve.
 {-# INLINABLE runUIEventTail #-}

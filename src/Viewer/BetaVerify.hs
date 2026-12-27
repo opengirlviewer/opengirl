@@ -28,6 +28,7 @@ module Viewer.BetaVerify
   , checkSignature
   , CheckedFile (..)
   , checkInstallerFile
+  , checkInstallerFileWith
   , HeldFile
   , heldPath
   , withHeldFile
@@ -35,6 +36,7 @@ module Viewer.BetaVerify
   , checkHeldInstaller
   , launchCopyRoot
   , clearLaunchCopies
+  , launchCopiesLeft
   , withVerifiedInstaller
   , withCheckedCopy
   ) where
@@ -178,10 +180,18 @@ data CheckedFile = CheckedFile
 -- | Every check, in the order that costs least first: size, sha256, then the signature and the pin. @Left@ names
 -- the first one that failed; the file must then not be run (the caller deletes it).
 checkInstallerFile :: SignerPin -> Bool -> FilePath -> Integer -> Text -> IO (Either Text CheckedFile)
-checkInstallerFile pin allowNetwork path expectSize expectSha = do
-  h <- sha256File path
-  judgeInstaller pin expectSize expectSha h (checkSignature allowNetwork path)
+checkInstallerFile pin allowNetwork = checkInstallerFileWith (checkSignature allowNetwork) pin
 {-# INLINE checkInstallerFile #-}
+
+-- | 'checkInstallerFile' with the signature scheme handed in: the viewer hands in WinVerifyTrust
+-- ('checkSignature'); beta-update-selftest a scheme whose keys it makes at test time. Size and sha256 are read from
+-- disk here, and the pin is judged here ('judgeSigner'), whatever the scheme.
+checkInstallerFileWith :: (FilePath -> IO SignatureReport) -> SignerPin -> FilePath -> Integer -> Text
+                       -> IO (Either Text CheckedFile)
+checkInstallerFileWith signature pin path expectSize expectSha = do
+  h <- sha256File path
+  judgeInstaller pin expectSize expectSha h (signature path)
+{-# INLINE checkInstallerFileWith #-}
 
 -- | The verdict both checks share: size, then sha256, then (only then) the signature and the pin.
 judgeInstaller :: SignerPin -> Integer -> Text -> Either Text (Integer, Text) -> IO SignatureReport
@@ -276,6 +286,13 @@ clearLaunchCopies updatesDir = do
     Left (_ :: SomeException) -> pure ()
     Right subs -> forM_ subs $ \d -> void (try (removeDirectoryRecursive (root </> d)) :: IO (Either SomeException ()))
 {-# INLINE clearLaunchCopies #-}
+
+-- | After 'clearLaunchCopies': is one still there, so the installer started from it still runs?
+launchCopiesLeft :: FilePath -> IO Bool
+launchCopiesLeft updatesDir = do
+  r <- try (listDirectory (launchCopyRoot updatesDir))
+  pure (either (\(_ :: SomeException) -> False) (not . null) r)
+{-# INLINE launchCopiesLeft #-}
 
 -- | The launch-time check. Copies @staged@ into a fresh private folder, holds the copy, runs every check through
 -- the held handle, and only if all pass runs @launch@ (given the copy's path, to start) while the copy is STILL

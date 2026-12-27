@@ -16,7 +16,7 @@
 module Audio.WorkerMain (audioWorkerMain) where
 
 import System.IO (hSetBuffering, BufferMode(..), hFlush, stdout, stderr, stdin,
-                   hPutStrLn, hReady)
+                   hPutStrLn, hReady, hSetEncoding, utf8)
 import Data.IORef
 import Control.Monad (when)
 import Control.Exception (SomeException, try)
@@ -26,11 +26,12 @@ import Numeric (showFFloat)
 import qualified Data.Map.Strict as Map
 import Viewer.LaunchManifest (redactStreamUrl, redactUrlsIn)
 
+import Audio.SoundFile (soundFileProblem, lengthProblem)
 import Audio.Engine (AudioEngine, initAudioEngine, shutdownAudioEngine,
                      setMasterVolume, audioHasVorbis,
                      setListenerPosition, setListenerDirection,
                      setListenerWorldUp,
-                     Sound, loadSound, freeSound, startSound, stopSound, setSoundVolume,
+                     Sound, loadSound, freeSound, soundSeconds, startSound, stopSound, setSoundVolume,
                      setSoundLooping)
 import Audio.Stream (ParcelStream, startParcelStream, stopParcelStream,
                      setStreamVolume, streamIsAlive, specBands, getStreamSpectrum,
@@ -82,6 +83,7 @@ sfxRingSize = 24
 {-# INLINE audioWorkerMain #-}
 audioWorkerMain :: IO ()
 audioWorkerMain = do
+  hSetEncoding stdin utf8   -- the viewer writes its commands in UTF-8 (Audio.WorkerClient)
   hSetBuffering stdout LineBuffering
   hSetBuffering stderr LineBuffering
   hPutStrLn stderr "[AudioWorker] Starting..."
@@ -210,6 +212,8 @@ dispatch as line = case parseCommand (takeWhile (/= '\r') line) of  -- a CRLF pi
     case state of
       FadeIdle -> pure ()  -- nothing playing, ignore
       _ -> hPutStrLn stderr "[AudioWorker] STOP ignored (music sticky, TP kills worker)"
+
+  Just CmdEndMusic -> endMusic as
 
   Just (CmdPlayFile path) ->
     -- One-shot sound effect at the current SFX volume (independent of music).
@@ -395,6 +399,20 @@ startFadeOut as = do
   writeIORef (asFadeState as) FadeOut
   hPutStrLn stderr "[AudioWorker] Fade-out started"
 
+-- | The person switched music off or pressed Stop: close the connection to the music server now, without a fade.
+-- Sent again about once a second while music is off, so it says something only when it ends something.
+endMusic :: AudioState -> IO ()
+endMusic as = do
+  writeIORef (asNextURI as) ""
+  state <- readIORef (asFadeState as)
+  when (state /= FadeIdle) $ do
+    hPutStrLn stderr "[AudioWorker] Music off: ending the stream"
+    readIORef (asStream as) >>= mapM_ stopParcelStream
+    writeIORef (asStream as) Nothing
+    writeIORef (asCurrentURI as) ""
+    writeIORef (asVolume as) 0.0
+    writeIORef (asFadeState as) FadeIdle
+
 -- | Tick the fade state machine (called every 20ms).
 tickFade :: AudioState -> IO ()
 tickFade as = do
@@ -453,6 +471,17 @@ setStreamVol as vol = do
     Just ps -> setStreamVolume ps vol
     Nothing -> pure ()
 
+-- | Open a sound file to play it looped or once, or say why not. 'soundFileProblem' looks at the file before the
+-- decoder does, 'lengthProblem' at the length the decoder found.
+openSound :: AudioState -> Bool -> FilePath -> IO (Either String Sound)
+openSound as looped path = soundFileProblem path >>= \problem -> case problem of
+  Just why -> pure (Left why)
+  Nothing  -> loadSound (asEngine as) path >>= \loaded -> case loaded of
+    Nothing  -> pure (Left "decoder refused it")
+    Just snd -> lengthProblem looped <$> soundSeconds snd >>= \bad -> case bad of
+      Just why -> freeSound snd >> pure (Left why)
+      Nothing  -> pure (Right snd)
+
 -- | Play a one-shot sound effect at the current SFX volume. Uses a managed
 -- sound (the fire-and-forget engine API has no per-sound gain) so SFX can be
 -- attenuated independently of music. A bounded ring frees old sounds on
@@ -461,15 +490,15 @@ playSfx :: AudioState -> Float -> FilePath -> IO ()
 playSfx as gain path = do
   sfx <- readIORef (asSfxVol as)
   let vol = sfx * gain
-  mSound <- loadSound (asEngine as) path
+  mSound <- openSound as False path
   case mSound of
-    Nothing  -> do
+    Left why -> do
       -- Decode/init failed: skip, but say so. The silent skip hid that no Ogg Vorbis sound could load at all
       -- (2026-09-30). Bounded: the first 20, then every 100th.
       n <- atomicModifyIORef' (asSfxFail as) (\k -> (k + 1, k + 1))
       when (n <= 20 || n `mod` 100 == 0) $
-        hPutStrLn stderr $ "[AudioWorker] SFX load FAILED #" ++ show n ++ ": " ++ path
-    Just snd -> do
+        hPutStrLn stderr $ "[AudioWorker] SFX load FAILED #" ++ show n ++ " (" ++ why ++ "): " ++ path
+    Right snd -> do
       n <- atomicModifyIORef' (asSfxOk as) (\k -> (k + 1, k + 1))
       when (n <= 20 || n `mod` 100 == 0) $
         hPutStrLn stderr $ "[AudioWorker] SFX play #" ++ show n ++ " vol=" ++ showFFloat (Just 2) vol "" ++ ": " ++ path
@@ -498,12 +527,12 @@ loopStart as key gain path = do
       case old of
         Just (s, _, _) -> stopSound s >> freeSound s
         Nothing        -> pure ()
-      mSound <- loadSound (asEngine as) path
+      mSound <- openSound as True path
       case mSound of
-        Nothing -> do
+        Left why -> do
           writeIORef (asLoops as) (Map.delete key loops)
-          hPutStrLn stderr $ "[AudioWorker] LOOP load FAILED " ++ key ++ ": " ++ path
-        Just s -> do
+          hPutStrLn stderr $ "[AudioWorker] LOOP load FAILED " ++ key ++ " (" ++ why ++ "): " ++ path
+        Right s -> do
           setSoundLooping s True
           setSoundVolume s (gain * sfx)
           _ <- startSound s
@@ -517,6 +546,7 @@ loopStart as key gain path = do
 data WorkerCmd
   = CmdPlayStream !String
   | CmdStopStream
+  | CmdEndMusic                       -- ^ Music switched off: end the stream now
   | CmdPlayFile !FilePath
   | CmdPlaySfx !Float !FilePath       -- ^ One-shot world sound: gain (x SFX volume), file
   | CmdLoopStart !String !Float !FilePath  -- ^ Object loop: object key, gain (x SFX volume), file
@@ -534,6 +564,7 @@ parseCommand :: String -> Maybe WorkerCmd
 parseCommand line
   | take 12 line == "PLAY_STREAM " = Just (CmdPlayStream (drop 12 line))
   | line == "STOP_STREAM"          = Just CmdStopStream
+  | line == "END_MUSIC"            = Just CmdEndMusic
   | take 10 line == "PLAY_FILE "   = Just (CmdPlayFile (drop 10 line))
   -- The file path is the REST of the line (it may contain spaces); the key and gain are single words before it.
   | take 9 line == "PLAY_SFX "     = case splitWords 1 (drop 9 line) of

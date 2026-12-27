@@ -698,6 +698,15 @@ uint64_t mesh_warm_members_batch_impl(const uint8_t* uuids, uint32_t n,
  * bulk-snapshot census once per call (it is one bulk inventory read). Render thread only. */
 void mesh_resolved_mask_impl(const uint8_t* uuids, uint32_t n, uint8_t* out);
 
+/* [MUDDY P v3 DROP] the change-driven cloud-keep drop's per-uuid mesh reads (engine/avatar_wait.cpp), so it never copies
+ * a whole set per frame. peek: out[i] = g_mesh_by_uuid's handle for uuid i, or nullptr (the SAME value the census reads
+ * from mesh_snapshot_resolved_pairs_impl: absent and null-handle keys both read nullptr); BORROWED, valid on the render
+ * thread (the sole releaser). dropped_mask: out[i] = 1 iff uuid i is in the terminal-DROP set mesh_snapshot_dropped_impl
+ * copies. Each takes its ONE leaf lock alone, as the bulk readers do (no new lock, no new edge). Neither bumps the lookup
+ * or snapshot counters: an observer's read, not a draw lookup or a bulk inventory read. Render thread only. */
+void mesh_peek_batch_impl(const uint8_t* uuids, uint32_t n, MeshBuffersC_S** out);
+void mesh_dropped_mask_impl(const uint8_t* uuids, uint32_t n, uint8_t* out);
+
 /* Query the oldest-N HOT meshes by last_used_frame, ASCending (oldest first), for
  * the Tier1/Tier2 LRU demote pick. EXCLUDES: non-HOT, uuid_registered==0 (the
  * create-window handle whose zero UUID can never round-trip to Haskell), the

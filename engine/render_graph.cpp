@@ -17,6 +17,7 @@
 #include "tests/material_oracle/joint_recorder_vulkan.h"
 #include "vram_ledger.h"   // [VRAM-LEDGER] device-memory attribution (see header)
 #include "render_graph.h"
+#include "start_fail.h"    // [START-WORDS] words when the graphics cannot start
 
 #include <algorithm>
 #include <cstdio>
@@ -37,6 +38,7 @@
         VkResult err = (x);                                                      \
         if (err != VK_SUCCESS) {                                                 \
             fprintf(stderr, "Vulkan error %d at %s:%d\n", (int)err, __FILE__, __LINE__); \
+            startfail::beforeAbort((int)err);                                     \
             abort();                                                              \
         }                                                                         \
     } while (0)
@@ -710,5 +712,6 @@ uint32_t RenderGraph::findMemoryType(uint32_t typeFilter, VkMemoryPropertyFlags 
         }
     }
     fprintf(stderr, "[RenderGraph] Failed to find suitable memory type.\n");
+    startfail::beforeAbort(VK_ERROR_FEATURE_NOT_PRESENT);
     abort();
 }

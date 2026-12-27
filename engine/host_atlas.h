@@ -89,6 +89,8 @@ struct HostAtlasBuffer {
      * cost (sub-ms to a few ms) on first demote. Per dispatch on TAM
      * α-deep-minus-Bug1 arc Session-43. */
     std::atomic<bool>   materialized{false};
+    /* The driver said no to this much memory. The viewer goes on without this atlas; nobody asks again. */
+    std::atomic<bool>   refused{false};
     VulkanContext*      deferredCtx           = nullptr;
     VkBufferUsageFlags  deferredUsage         = 0;
     HostAtlasPath_t     deferredPath          = HOST_ATLAS_PATH_UNINITIALIZED;
@@ -146,8 +148,13 @@ void hostAtlasInit(VulkanContext*    ctx,
  * call (first-demote-fire); subsequent calls are no-ops. Thread-safe via a
  * double-checked-lock on atlas.mutex.
  *
- * Aborts on Vulkan error (matches engine convention). */
+ * When the driver refuses, `materialized` stays false, `buffer` stays VK_NULL_HANDLE and hostAtlasSuballocate() returns
+ * UINT32_MAX, as for a full atlas. */
 void hostAtlasEnsureMaterialized(HostAtlasBuffer& atlas);
+
+/* Both atlases, or none: a mesh moves with its vertices and its indices, and a card that has no room for one of the two needs
+ * the other one's memory for its textures. Only at the start, on one thread: nothing may be in either of them yet. */
+void hostAtlasEnsureBothOrNone(HostAtlasBuffer& vertex, HostAtlasBuffer& index);
 
 /* Tear down a host atlas. Unmaps + destroys VkBuffer + frees VkDeviceMemory.
  * Caller must guarantee no outstanding suballocs reference this atlas. No-op

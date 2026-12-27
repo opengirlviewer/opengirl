@@ -7,11 +7,14 @@
 module Main (main) where
 
 import qualified OpenGirl.Env
+import Control.Monad (forM_)
 import Data.IORef
 import qualified Data.IntSet as IntSet
 import qualified Data.Vector.Storable as VS
 import Data.Word (Word64)
 import Foreign.Marshal.Array (allocaArray, peekArray, pokeArray)
+import Foreign.Ptr (Ptr)
+import Foreign.Storable (pokeElemOff)
 import System.Exit (exitFailure, exitSuccess)
 import Test.QuickCheck
 
@@ -75,6 +78,20 @@ propModel refreshOnHit = go (emptyTerrainCache terrainCacheRegions) []
     mRestore h m = case lookup h m of
       Nothing -> (Nothing, m)
       Just x  -> (Just x, if refreshOnHit then (h, x) : filter ((/= h) . fst) m else m)
+
+-- [SL-GROUND] What the engine gets, in order, for a row of messages from the program's start on.
+type GroundRule = GroundNews Char -> GroundKnown Char -> (GroundKnown Char, Maybe (Char, Word64))
+
+groundSent :: GroundRule -> [GroundNews Char] -> [(Char, Word64)]
+groundSent rule = go groundUnknown
+  where
+    go _ [] = []
+    go k (n : ns) = let (k', out) = rule n k in maybe id (:) out (go k' ns)
+
+-- The rule before 2026-12-24: a place is taken once per clear. It must be told apart (NEG).
+groundOldRule :: GroundRule
+groundOldRule (GroundPlace _) k@(GroundKnown _ h) | h /= 0 = (k, Nothing)
+groundOldRule n k = groundStep n k
 
 main :: IO ()
 main = do
@@ -140,18 +157,18 @@ main = do
   -- asymmetric one, so a transposed key shows), 17 (rows/cols 16-31) and 255 (rows/cols 240-255).
   let cov = IntSet.fromList [1, 17, 255]
   (n8, b8) <- withBuffer (flat 7) cov (flat 3)
-  record "restoreCells: cells written = 66049 - 3 fresh patches x 256"
-    (n8 == heightfieldLen - 3 * 256)
-  record "restoreCells: exactly the 3 fresh patches keep their LAND values"
-    (VS.length (VS.filter (== 7) b8) == 3 * 256 && VS.length (VS.filter (== 3) b8) == heightfieldLen - 3 * 256)
+  record "restoreCells: cells written = 66049 - 3 fresh patches x 256 - the 33 border cells of the corner patch"
+    (n8 == heightfieldLen - 3 * 256 - 33)
+  record "restoreCells: exactly the 3 fresh patches and the corner patch's border keep their LAND values"
+    (VS.length (VS.filter (== 7) b8) == 3 * 256 + 33 && VS.length (VS.filter (== 3) b8) == heightfieldLen - 3 * 256 - 33)
   record "restoreCells: patch key = patchY * 16 + patchX (row 0 col 16 fresh, row 16 col 0 cached)"
     (cellAt b8 0 16 == 7 && cellAt b8 15 31 == 7 && cellAt b8 16 0 == 3 && cellAt b8 0 0 == 3
      && cellAt b8 0 15 == 3 && cellAt b8 0 32 == 3)
   record "restoreCells: patches 17 and 255 fresh, their neighbours cached"
     (cellAt b8 16 16 == 7 && cellAt b8 31 31 == 7 && cellAt b8 32 32 == 3
      && cellAt b8 240 240 == 7 && cellAt b8 255 255 == 7 && cellAt b8 239 255 == 3)
-  record "restoreCells: the shared edge (row 256, col 256) always comes from the cache"
-    (all (\i -> cellAt b8 256 i == 3 && cellAt b8 i 256 == 3) [0 .. 256])
+  record "restoreCells: the shared edge (row 256, col 256) comes from the cache, but beside a fresh patch"
+    (all (\i -> let v = if i >= 240 then 7 else 3 in cellAt b8 256 i == v && cellAt b8 i 256 == v) [0 .. 256])
 
   (n9, b9) <- withBuffer (flat 7) IntSet.empty (field 4)
   record "restoreCells: no fresh patch = the whole cached heightfield, cell for cell"
@@ -162,8 +179,23 @@ main = do
     (n10 == 0 && b10 == flat 7)
 
   (n11, b11) <- withBuffer (flat 7) (IntSet.fromList [0 .. 255]) (flat 3)
-  record "restoreCells: all 256 patches fresh = only the 513 edge cells come from the cache"
-    (n11 == 513 && VS.length (VS.filter (== 7) b11) == 256 * 256)
+  record "restoreCells: all 256 patches fresh = nothing comes from the cache"
+    (n11 == 0 && b11 == flat 7)
+
+  -- [SL-GROUND] The ground pictures: settings 'a' / 'b' / 'c', places 1 / 2 (the region handles).
+  let login = [GroundSettings 'a', GroundPlace 1]
+      liveTp = login ++ [GroundCleared, GroundSettings 'b', GroundPlace 2]
+      replayTp = login ++ [GroundSettings 'b', GroundPlace 2, GroundCleared]
+  record "ground: settings and place in either order go out once, together"
+    (groundSent groundStep login == [('a', 1)] && groundSent groundStep (reverse login) == [('a', 1)])
+  record "ground: a live teleport (clear first) never sends one region's settings with the other's place"
+    (groundSent groundStep liveTp == [('a', 1), ('b', 2)])
+  record "ground: a replayed teleport (arrival ahead of the clear) ends on the new region's settings and place"
+    (last (groundSent groundStep replayTp) == ('b', 2))
+  record "ground NEG: a place taken once per clear ends on the old region's place there (must be told apart)"
+    (last (groundSent groundOldRule replayTp) == ('b', 1))
+  record "ground: the same place again sends nothing; changed settings go out at once; place 0 is ignored"
+    (groundSent groundStep (login ++ [GroundPlace 1, GroundPlace 0, GroundSettings 'c']) == [('a', 1), ('c', 1)])
 
   -- QuickCheck against the model, with its NEG control.
   let qargs = stdArgs { maxSuccess = 2000, chatty = False }
@@ -172,6 +204,32 @@ main = do
   record "QC POS: 2000 op sequences agree with the MRU model (restore, eviction, order)" (isSuccess rPos)
   rNeg <- quickCheckWithResult qargs (forAll genOps (propModel False))
   record "QC NEG: a model whose hits do not refresh recency is told apart (must fail)" (not (isSuccess rNeg))
+
+  -- The border: the 257th row and column repeat the last ones of the region's own ground.
+  let height x y = fromIntegral (y * 300 + x) :: Float
+      patches n = [(px, py) | py <- [0 .. 256 `div` n - 1], px <- [0 .. 256 `div` n - 1]]
+      ground :: (Ptr Float -> Int -> Int -> Int -> IO ()) -> Int -> [(Int, Int)] -> IO (VS.Vector Float)
+      ground border n order = allocaArray heightfieldLen $ \p -> do
+        pokeArray p (replicate heightfieldLen 20)
+        forM_ order $ \(px, py) -> do
+          forM_ [(x, y) | y <- [py * n .. py * n + n - 1], x <- [px * n .. px * n + n - 1]] $ \(x, y) ->
+            pokeElemOff p (y * 257 + x) (height x y)
+          border p n (px * n) (py * n)
+        VS.fromList <$> peekArray heightfieldLen p
+      want = VS.generate heightfieldLen (\i -> let (y, x) = i `divMod` 257 in height (min 255 x) (min 255 y))
+  grounds <- sequence [ground borderCells n o | n <- [16, 32], o <- [patches n, reverse (patches n)]]
+  record "border: the last row and column repeat the region's own last ones (patches of 16 and 32, both orders)" (all (== want) grounds)
+  bare <- ground (\_ _ _ _ -> pure ()) 16 (patches 16)
+  record "border NEG: without it the border stays at the base height (must be told apart)" (bare /= want && bare VS.! 256 == 20)
+
+  back <- allocaArray heightfieldLen $ \p -> do      -- a region seen before, its ground changed in the meantime
+    pokeArray p (replicate heightfieldLen 20)
+    forM_ [(x, y) | y <- [48 .. 63], x <- [240 .. 255]] $ \(x, y) -> pokeElemOff p (y * 257 + x) 7
+    borderCells p 16 240 48
+    _ <- restoreCells (IntSet.singleton (3 * 16 + 15)) (flat 3) p
+    VS.fromList <$> peekArray heightfieldLen p
+  record "border: beside a fresh patch it keeps the fresh heights through a restore with other ones"
+    (and [cellAt back y 256 == (if y >= 48 && y <= 63 then 7 else 3) | y <- [0 .. 256]])
 
   oks <- readIORef results
   let nFail = length (filter not oks)

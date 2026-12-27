@@ -31,6 +31,7 @@ import qualified Data.ByteString.Lazy as LBS
 import qualified Data.Map.Strict as Map
 import qualified Data.Vector as V
 import qualified Viewer.ReplayHttpClient as HC
+import Viewer.HttpErrorText (showHttpError)
 import qualified Network.HTTP.Types.Status as HT
 import System.IO (hFlush, stdout)
 
@@ -41,7 +42,7 @@ import LLMessage.RegionHandle (regionHandleFromBinary)
 import qualified Viewer.NetworkCapture as NetCap
 import qualified Viewer.NetworkReplay as NetReplay
 import Viewer.InventoryDirty (notifyInventoryDirty)
-import Viewer.ParcelMusicCore (markUnreadNumbers, ParcelGeneral, parcelGeneralFromReply, generalSummary)
+import Viewer.ParcelMusicCore (markUnreadNumbers, ParcelGeneral, parcelGeneralFromReply, generalSummary, replyIsOwnLand)
 import Viewer.ParcelMusicTap (offerParcelReply)
 import qualified Viewer.CircuitHealth as CH
 import Viewer.TeleportFailurePolicy (selectTeleportFailureReason)
@@ -64,6 +65,8 @@ data EQCallback = EQCallback
     -- ^ sessionID, fromID, fromName, message, dialogType
   , eqOnChatterBoxSessionStart :: !(String -> Bool -> IO ())
     -- ^ sessionID, success
+  , eqOnChatterBoxSessionEvent :: !(String -> String -> String -> Bool -> IO ())
+    -- ^ sessionID, event, error code, success
   , eqOnChatterBoxAgentListUpdate :: !(String -> [(String, String)] -> IO ())
     -- ^ sessionID, [(agentID, transition "ENTER"/"LEAVE")]
   , eqOnCrossedRegion    :: !(String -> Int -> Word64 -> String -> Int -> IO ())
@@ -129,7 +132,7 @@ runEventQueue mgr label eqgUrl aliveRef circuitHealth cb = do
                   Right () -> say $ "released queue (done=true, ack=" ++ show ack
                                    ++ ", " ++ reason ++ ")"
                   Left e   -> say $ "release attempt failed (" ++ reason ++ "): "
-                                   ++ take 80 (show e)
+                                   ++ take 80 (showHttpError e)
               pure ()
       markDead = writeIORef releasedRef True  -- sim closed it; nothing to release
   loop loopId tag say releaseQueue markDead lastAckRef mgr 0 0 0 0
@@ -194,7 +197,7 @@ runEventQueue mgr label eqgUrl aliveRef circuitHealth cb = do
                       continue ackId 0 0  -- retry immediately, reset error counts
                     else do
                       let ec = errCount + 1
-                      say $ "error (#" ++ show ec ++ "): " ++ show exc
+                      say $ "error (#" ++ show ec ++ "): " ++ showHttpError exc
                       if ec >= 10
                         then say "too many consecutive errors, stopping"
                         else do
@@ -484,6 +487,7 @@ dispatchOne' cb event = do
     "LargeGenericMessage"   -> eqOnGenericMessage cb body
     "ChatterBoxInvitation"  -> handleChatterBoxInvitation cb body
     "ChatterBoxSessionStartReply" -> handleChatterBoxSessionStart cb body
+    "ChatterBoxSessionEventReply" -> handleChatterBoxSessionEvent cb body
     "ChatterBoxSessionAgentListUpdates" -> handleChatterBoxAgentList cb body
     "CrossedRegion"         -> handleCrossedRegion cb body
     "ObjectAnimation"       -> handleObjectAnimation cb body
@@ -582,6 +586,13 @@ handleParcelProperties :: EQCallback -> LLSD -> IO ()
 handleParcelProperties cb body = do
   -- The DJ parcel music write matches its own snapshot/readback replies here (by SequenceID).
   offerParcelReply body
+  if replyIsOwnLand body
+    then ownLandReply cb body
+    else putStrLn "[EQG] ParcelProperties: a parcel the avatar bumped into, not its own land: ignored" >> hFlush stdout
+
+-- | The land the avatar is in: its name, rights and music are the ones the viewer shows and plays.
+ownLandReply :: EQCallback -> LLSD -> IO ()
+ownLandReply cb body = do
   -- Fix#3 Path A: force each asString at decode-time so parcel data
   -- passed to the callback doesn't retain the body LLSD parse-tree.
   let parcelData = arrayGet 0 (mapGet "ParcelData" body)
@@ -617,16 +628,31 @@ handleChatterBoxInvitation cb body = do
   eqOnChatterBoxInvitation cb sessionId fromId fromName message dialogType
 
 -- | Handle ChatterBoxSessionStartReply.
--- Body: { session_id, success, temp_session_id }
+-- Body: { session_id, success, temp_session_id, error }.  [IMC-3] A no names the chat by temp_session_id, the ID our
+-- start carried (for a group: its own ID); Linden's viewer reads only that one then (llimview.cpp:4071 and :4112).
 handleChatterBoxSessionStart :: EQCallback -> LLSD -> IO ()
 handleChatterBoxSessionStart cb body = do
   -- Fix#3 Path A: force both extractors at decode-time.
-  let !sessionId = force (asString (mapGet "session_id" body))
-      !success = asBoolean (mapGet "success" body)
+  let !success = asBoolean (mapGet "success" body)
+      !sessionId = force (asString (mapGet (if success then "session_id" else "temp_session_id") body))
+      !err = force (asString (mapGet "error" body))
   putStrLn $ "[EQG] ChatterBoxSessionStart: session=" ++ maskGroupId sessionId
-           ++ " success=" ++ show success
+           ++ " success=" ++ show success ++ (if success then "" else " error=" ++ show err)
   hFlush stdout
   eqOnChatterBoxSessionStart cb sessionId success
+
+-- | [IMC-3] Handle ChatterBoxSessionEventReply: the grid's answer to something we did in a chat, a typed line above all.
+-- Body: { session_id, event, success, error }
+handleChatterBoxSessionEvent :: EQCallback -> LLSD -> IO ()
+handleChatterBoxSessionEvent cb body = do
+  let !sessionId = force (asString (mapGet "session_id" body))
+      !event = force (asString (mapGet "event" body))
+      !err = force (asString (mapGet "error" body))
+      !success = asBoolean (mapGet "success" body)
+  putStrLn $ "[EQG] ChatterBoxSessionEvent: session=" ++ maskGroupId sessionId ++ " event=" ++ show event
+           ++ " success=" ++ show success ++ " error=" ++ show err
+  hFlush stdout
+  eqOnChatterBoxSessionEvent cb sessionId event err success
 
 -- | Handle ChatterBoxSessionAgentListUpdates.
 -- Body: { session_id, agent_updates: { UUID: { transition: "ENTER"|"LEAVE" } } }

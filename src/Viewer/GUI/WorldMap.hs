@@ -16,21 +16,27 @@
 module Viewer.GUI.WorldMap
   ( renderWorldMapPanel
   , panelZoomToApiZoom
+  , mapViewOrigin
   , mapZoomLevels
   , mapZoomMax
   , mapDefaultCanvas
   , mapSearchTimeoutSecs
   , worldMapCanvasFor
+  , mapTilesToFree
+  , worldMapTrimTiles
+  , worldMapDropTiles
   , mapTargetOf
   ) where
 
-import Control.Monad (when)
+import Control.Monad (when, unless)
 import Data.IORef
 import Data.Word
-import Data.List (foldl')
+import Data.List (foldl', sortOn)
+import Data.Ord (Down(..))
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Map.Strict as Map
+import qualified Data.Set as Set
 import GHC.Clock (getMonotonicTime)
 
 import Viewer.UITypes
@@ -79,16 +85,29 @@ mapSearchTimeoutSecs :: Double
 mapSearchTimeoutSecs = 8
 
 -- | Map panel zoom (px per region) to SL map API zoom level.
--- API zoom 1 = 1 region per tile, 2 = 2x2, 3 = 4x4, etc.
--- Chosen so that ~8 tiles are visible per axis at any panel zoom.
+-- API zoom 1 = 1 region per tile, 2 = 2x2, 3 = 4x4, etc.; a tile is always a picture of 256 x 256.
+-- Chosen so that a tile is drawn pixel for pixel: about 25 of them fill the map at any panel zoom.
 {-# INLINE panelZoomToApiZoom #-}
 panelZoomToApiZoom :: Int -> Int
 panelZoomToApiZoom pz
-  | pz >= 64  = 1
-  | pz >= 32  = 2
-  | pz >= 16  = 3
-  | pz >= 8   = 4
-  | otherwise = 5
+  | pz >= 256 = 1
+  | pz >= 128 = 2
+  | pz >= 64  = 3
+  | pz >= 32  = 4
+  | pz >= 16  = 5
+  | pz >= 8   = 6
+  | otherwise = 7
+
+-- | Grid coordinates, in regions, of the left and the lower edge of the map. The region that the map is centred on is in the
+-- middle of the canvas, on whole pixels, so that a tile is drawn pixel for pixel. The drawing and the double click
+-- ("Viewer.GUI.EventHandlers", 18100) both start here.
+{-# INLINE mapViewOrigin #-}
+mapViewOrigin :: (Float, Float) -> Int -> Int -> Int -> (Float, Float)
+mapViewOrigin (mapW, mapH) zoom centerX centerY =
+  (fromIntegral centerX - before mapW / cell, fromIntegral centerY + 1 - (mapH - before mapH) / cell)
+  where
+    cell = fromIntegral zoom
+    before size = fromIntegral (floor ((size - cell) / 2) :: Int)   -- pixels from the left or upper edge to that region
 
 -- | Render the full world map panel.
 -- Reads WorldMapState from GUIState; all interaction events are handled
@@ -133,13 +152,14 @@ renderWorldMapPanel gs uiS (mapW, mapH) regionHandle regionName avPos avatars yo
   zoom      <- readIORef (wmsZoom wms)
 
   let cellSize = fromIntegral zoom :: Float  -- pixels per region
-      -- Grid range visible on screen
+      -- Grid range visible on screen, and at least one region more on every side
       halfCellsX = ceiling (mapW / cellSize / 2) + 1 :: Int
       halfCellsY = ceiling (mapH / cellSize / 2) + 1 :: Int
       minGX = centerX - halfCellsX
       maxGX = centerX + halfCellsX
       minGY = centerY - halfCellsY
       maxGY = centerY + halfCellsY
+      (viewGX, viewGY) = mapViewOrigin (mapW, mapH) zoom centerX centerY
 
   -- Our grid position from region handle
   let (ourGX, ourGY) = if regionHandle > 0
@@ -158,6 +178,7 @@ renderWorldMapPanel gs uiS (mapW, mapH) regionHandle regionName avPos avatars yo
       tileMaxX  = maxGX `div` rpt
       tileMinY  = max 0 minGY `div` rpt
       tileMaxY  = maxGY `div` rpt
+  writeIORef (wmsTileView wms) (tileMinX, tileMaxX, tileMinY, tileMaxY, apiZoom)
   tileCache <- readIORef (wmsTileCache wms)
   fetcher   <- readIORef (wmsTileFetcher wms)
   let tilePairs = [(tx, ty) | tx <- [tileMinX..tileMaxX]
@@ -168,10 +189,10 @@ renderWorldMapPanel gs uiS (mapW, mapH) regionHandle regionName avPos avatars yo
         let key = (tx, ty, apiZoom)
             originGX = tx * rpt
             originGY = ty * rpt
-            px = fromIntegral (originGX - minGX) * cellSize
-            py = mapH - fromIntegral (originGY + rpt - minGY) * cellSize
+            px = (fromIntegral originGX - viewGX) * cellSize
+            py = mapH - (fromIntegral (originGY + rpt) - viewGY) * cellSize
         in case Map.lookup key tileCache of
-          Just (MTEReady texId) ->
+          Just (MTEReady texId _) ->
             (DrawImage texId px py tileScreenSz tileScreenSz : imgs, need)
           Just _ -> (imgs, need)           -- fetching or failed
           Nothing -> (imgs, key : need)    -- need to request
@@ -222,18 +243,18 @@ renderWorldMapPanel gs uiS (mapW, mapH) regionHandle regionName avPos avatars yo
 
   -- Build draw commands
   let bgCmds     = [DrawRectFilled 0 0 mapW mapH 0.04 0.06 0.09]
-      gridCmds   = renderGridLines mapW mapH cellSize minGX maxGX minGY maxGY
-      tileCmds   = renderRegionTiles mapW mapH regions cellSize minGX minGY
-      highlightCmds = renderRegionOutline mapW mapH ourGX ourGY cellSize minGX minGY (0.2, 1.0, 0.2)
+      gridCmds   = renderGridLines mapW mapH cellSize viewGX viewGY minGX maxGX minGY maxGY
+      tileCmds   = renderRegionTiles mapW mapH regions cellSize viewGX viewGY
+      highlightCmds = renderRegionOutline mapW mapH ourGX ourGY cellSize viewGX viewGY (0.2, 1.0, 0.2)
       foundCmds  = case found of
         Just (fgx, fgy) ->
           (if (fgx, fgy) /= (ourGX, ourGY)
-             then renderRegionOutline mapW mapH fgx fgy cellSize minGX minGY (1.0, 0.85, 0.2) else [])
-          ++ maybe [] (\p -> renderRegionDot mapW mapH fgx fgy cellSize minGX minGY p (1.0, 0.85, 0.2)) target
+             then renderRegionOutline mapW mapH fgx fgy cellSize viewGX viewGY (1.0, 0.85, 0.2) else [])
+          ++ maybe [] (\p -> renderRegionDot mapW mapH fgx fgy cellSize viewGX viewGY p (1.0, 0.85, 0.2)) target
         _ -> []
-      youCmds    = renderYouMarker mapW mapH ourGX ourGY cellSize minGX minGY avPos
-      radarCmds  = renderRadarDots mapW mapH avatars youIdx ourGX ourGY cellSize minGX minGY
-      labelCmds  = renderRegionLabels uiS mapW mapH regions cellSize minGX minGY zoom
+      youCmds    = renderYouMarker mapW mapH ourGX ourGY cellSize viewGX viewGY avPos
+      radarCmds  = renderRadarDots mapW mapH avatars youIdx ourGX ourGY cellSize viewGX viewGY
+      labelCmds  = renderRegionLabels uiS mapW mapH regions cellSize viewGX viewGY zoom
       -- Info row (M4): where we are, once; where the map is looking when that is somewhere else.
       (avX, avY, avZ) = avPos
       rnd :: Float -> Text
@@ -301,13 +322,13 @@ renderWorldMapPanel gs uiS (mapW, mapH) regionHandle regionName avPos avatars yo
 
 -- | Grid lines at region boundaries (only drawn at zoom >= 8).
 {-# INLINE renderGridLines #-}
-renderGridLines :: Float -> Float -> Float -> Int -> Int -> Int -> Int -> [UICmd]
-renderGridLines mapW mapH cellSize minGX maxGX minGY maxGY
+renderGridLines :: Float -> Float -> Float -> Float -> Float -> Int -> Int -> Int -> Int -> [UICmd]
+renderGridLines mapW mapH cellSize viewGX viewGY minGX maxGX minGY maxGY
   | cellSize < 8 = []
   | otherwise =
       -- Vertical lines
       concatMap (\gx ->
-        let px = fromIntegral (gx - minGX) * cellSize
+        let px = (fromIntegral gx - viewGX) * cellSize
         in if px >= 0 && px <= mapW
            then [DrawLine px 0 px mapH 0.08 0.10 0.13]
            else []
@@ -315,7 +336,7 @@ renderGridLines mapW mapH cellSize minGX maxGX minGY maxGY
       ++
       -- Horizontal lines
       concatMap (\gy ->
-        let py = mapH - fromIntegral (gy - minGY) * cellSize
+        let py = mapH - (fromIntegral gy - viewGY) * cellSize
         in if py >= 0 && py <= mapH
            then [DrawLine 0 py mapW py 0.08 0.10 0.13]
            else []
@@ -324,25 +345,23 @@ renderGridLines mapW mapH cellSize minGX maxGX minGY maxGY
 -- | Draw filled region tiles colored by access level and population.
 {-# INLINE renderRegionTiles #-}
 renderRegionTiles :: Float -> Float -> Map.Map (Word16, Word16) MapRegionInfo
-                  -> Float -> Int -> Int -> [UICmd]
-renderRegionTiles mapW mapH regions cellSize minGX minGY
+                  -> Float -> Float -> Float -> [UICmd]
+renderRegionTiles mapW mapH regions cellSize viewGX viewGY
   -- Skip individual region tiles at very low zoom (too many draw commands)
   | cellSize < 4 = []
   | otherwise = take 2000 $ concatMap (\((gx, gy), ri) ->
-    let px = fromIntegral (fromIntegral gx - minGX) * cellSize
-        py = mapH - fromIntegral (fromIntegral gy - minGY + 1) * cellSize
+    let px = (fromIntegral gx - viewGX) * cellSize
+        py = mapH - (fromIntegral gy + 1 - viewGY) * cellSize
         agents = mriAgents ri
         -- Color by access level
         (r, g, b) = accessColor (mriAccess ri)
         -- Brighten based on population
         brightness = min 1.0 (0.5 + fromIntegral agents * 0.05)
         tileGap = max 1 (cellSize * 0.05)
-    in if px >= (-cellSize) && px < mapW + cellSize
-          && py >= (-cellSize) && py < mapH + cellSize
-       then [DrawRectFilled (max 0 px) (max 0 py)
-              (min (cellSize - tileGap) (mapW - max 0 px))
-              (min (cellSize - tileGap) (mapH - max 0 py))
-              (r * brightness) (g * brightness) (b * brightness)]
+        (x0, y0) = (max 0 px, max 0 py)   -- of a region at the edge only the part inside the map
+        (x1, y1) = (min mapW (px + cellSize - tileGap), min mapH (py + cellSize - tileGap))
+    in if x1 > x0 && y1 > y0
+       then [DrawRectFilled x0 y0 (x1 - x0) (y1 - y0) (r * brightness) (g * brightness) (b * brightness)]
        else []
   ) (Map.toList regions)
 
@@ -351,13 +370,13 @@ renderRegionTiles mapW mapH regions cellSize minGX minGY
 -- reads over any tile image.
 {-# INLINE renderRegionLabels #-}
 renderRegionLabels :: Float -> Float -> Float -> Map.Map (Word16, Word16) MapRegionInfo
-                   -> Float -> Int -> Int -> Int -> [UICmd]
-renderRegionLabels uiS mapW mapH regions cellSize minGX minGY zoom
+                   -> Float -> Float -> Float -> Int -> [UICmd]
+renderRegionLabels uiS mapW mapH regions cellSize viewGX viewGY zoom
   | zoom < 64 = []
   | otherwise =
       concatMap (\((gx, gy), ri) ->
-        let px = fromIntegral (fromIntegral gx - minGX) * cellSize
-            py = mapH - fromIntegral (fromIntegral gy - minGY + 1) * cellSize
+        let px = (fromIntegral gx - viewGX) * cellSize
+            py = mapH - (fromIntegral gy + 1 - viewGY) * cellSize
             charW = 7.5 * uiS
             lineH = 22 * uiS
             maxChars = max 0 (floor ((cellSize - 8) / charW)) :: Int
@@ -377,10 +396,10 @@ renderRegionLabels uiS mapW mapH regions cellSize minGX minGY zoom
 
 -- | Outline one region (ours in green; a search result in gold).
 {-# INLINE renderRegionOutline #-}
-renderRegionOutline :: Float -> Float -> Int -> Int -> Float -> Int -> Int -> (Float, Float, Float) -> [UICmd]
-renderRegionOutline mapW mapH gx gy cellSize minGX minGY (cr, cg, cb) =
-  let px = fromIntegral (gx - minGX) * cellSize
-      py = mapH - fromIntegral (gy - minGY + 1) * cellSize
+renderRegionOutline :: Float -> Float -> Int -> Int -> Float -> Float -> Float -> (Float, Float, Float) -> [UICmd]
+renderRegionOutline mapW mapH gx gy cellSize viewGX viewGY (cr, cg, cb) =
+  let px = (fromIntegral gx - viewGX) * cellSize
+      py = mapH - (fromIntegral gy + 1 - viewGY) * cellSize
       bw = 2.0  -- border width
   in if px >= (-cellSize) && px < mapW + cellSize
         && py >= (-cellSize) && py < mapH + cellSize
@@ -393,21 +412,21 @@ renderRegionOutline mapW mapH gx gy cellSize minGX minGY (cr, cg, cb) =
 
 -- | Green "you are here" dot at our avatar's position in the region (G5 M4: the avatar, not the camera).
 {-# INLINE renderYouMarker #-}
-renderYouMarker :: Float -> Float -> Int -> Int -> Float -> Int -> Int
+renderYouMarker :: Float -> Float -> Int -> Int -> Float -> Float -> Float
                 -> (Float, Float, Float) -> [UICmd]
-renderYouMarker mapW mapH ourGX ourGY cellSize minGX minGY (avX, avY, _avZ) =
-  renderRegionDot mapW mapH ourGX ourGY cellSize minGX minGY (avX, avY) (0.2, 1.0, 0.2)
+renderYouMarker mapW mapH ourGX ourGY cellSize viewGX viewGY (avX, avY, _avZ) =
+  renderRegionDot mapW mapH ourGX ourGY cellSize viewGX viewGY (avX, avY) (0.2, 1.0, 0.2)
 
 -- | A dot at a region-local (x, y) of region (gx, gy): our avatar (green) or a "Show on map" target
 -- (gold, G5 M5b). Nothing when it falls outside the canvas.
 {-# INLINE renderRegionDot #-}
-renderRegionDot :: Float -> Float -> Int -> Int -> Float -> Int -> Int
+renderRegionDot :: Float -> Float -> Int -> Int -> Float -> Float -> Float
                 -> (Float, Float) -> (Float, Float, Float) -> [UICmd]
-renderRegionDot mapW mapH gx gy cellSize minGX minGY (lx, ly) (cr, cg, cb) =
+renderRegionDot mapW mapH gx gy cellSize viewGX viewGY (lx, ly) (cr, cg, cb) =
   let intraX = lx / 256.0  -- fraction within region (0..1)
       intraY = ly / 256.0
-      tileBaseX = fromIntegral (gx - minGX) * cellSize
-      tileBaseY = mapH - fromIntegral (gy - minGY + 1) * cellSize
+      tileBaseX = (fromIntegral gx - viewGX) * cellSize
+      tileBaseY = mapH - (fromIntegral gy + 1 - viewGY) * cellSize
       px = tileBaseX + intraX * cellSize
       py = tileBaseY + (1.0 - intraY) * cellSize  -- flip Y
   in if px >= 0 && px < mapW && py >= 0 && py < mapH
@@ -418,10 +437,10 @@ renderRegionDot mapW mapH gx gy cellSize minGX minGY (lx, ly) (cr, cg, cb) =
 -- Each avatar is shown as a colored dot at their position within the region.
 {-# INLINE renderRadarDots #-}
 renderRadarDots :: Float -> Float -> [NearbyAvatar] -> Int -> Int -> Int
-                -> Float -> Int -> Int -> [UICmd]
-renderRadarDots mapW mapH avatars youIdx ourGX ourGY cellSize minGX minGY =
-  let tileBaseX = fromIntegral (ourGX - minGX) * cellSize
-      tileBaseY = mapH - fromIntegral (ourGY - minGY + 1) * cellSize
+                -> Float -> Float -> Float -> [UICmd]
+renderRadarDots mapW mapH avatars youIdx ourGX ourGY cellSize viewGX viewGY =
+  let tileBaseX = (fromIntegral ourGX - viewGX) * cellSize
+      tileBaseY = mapH - (fromIntegral ourGY + 1 - viewGY) * cellSize
   in if cellSize < 8  -- too small to show dots
      then []
      else concatMap (\(i, av) ->
@@ -443,3 +462,30 @@ accessColor 13 = (0.2, 0.6, 0.2)   -- PG (green)
 accessColor 21 = (0.6, 0.5, 0.2)   -- Mature (yellow)
 accessColor 42 = (0.6, 0.2, 0.2)   -- Adult (red)
 accessColor _  = (0.3, 0.3, 0.3)   -- Unknown (grey)
+
+-- | Loaded tiles to free: none while at most 300 of them are off screen, else the 200 farthest ones (tiles of other
+-- zoom levels first). A tile on screen is never freed. View = (minX, maxX, minY, maxY, apiZoom).
+mapTilesToFree :: (Int, Int, Int, Int, Int) -> [(Int, Int, Int)] -> [(Int, Int, Int)]
+mapTilesToFree (x0, x1, y0, y1, z) loaded
+  | length hidden <= 300 = []
+  | otherwise            = take 200 (sortOn (Down . far) hidden)
+  where
+    hidden = filter (\(x, y, tz) -> tz /= z || x < x0 || x > x1 || y < y0 || y > y1) loaded
+    far (x, y, tz) = (tz /= z, max (abs (2 * x - x0 - x1)) (abs (2 * y - y0 - y1)))
+
+-- | Take the tiles nobody looks at out of the cache. Each loaded tile holds a texture and one of the UI's descriptor
+-- sets: without a limit a long browse fills the video memory and the pool (a driver crash at 1024 on AMD).
+worldMapTrimTiles :: WorldMapState -> IO ()
+worldMapTrimTiles wms = do
+  view <- readIORef (wmsTileView wms)
+  freed <- atomicModifyIORef' (wmsTileCache wms) $ \m ->
+    let ready = [(k, h) | (k, MTEReady _ h) <- Map.toList m]
+        gone  = Set.fromList (mapTilesToFree view (map fst ready))
+    in (Map.withoutKeys m gone, [h | (k, h) <- ready, Set.member k gone])
+  unless (null freed) $ modifyIORef' (wmsTileRetire wms) (freed ++)
+
+-- | Empty the tile cache (Reload). The textures go to the render thread, which destroys them.
+worldMapDropTiles :: WorldMapState -> IO ()
+worldMapDropTiles wms = do
+  old <- atomicModifyIORef' (wmsTileCache wms) (\m -> (Map.empty, m))
+  modifyIORef' (wmsTileRetire wms) ([h | MTEReady _ h <- Map.elems old] ++)

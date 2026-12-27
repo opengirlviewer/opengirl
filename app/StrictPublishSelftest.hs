@@ -133,10 +133,11 @@ mkLazyId n = LLUUID (BS.pack [fromIntegral (n + i) | i <- [0 .. 15 :: Int]])
 type Publish = forall a. IORef a -> (a -> (a, ())) -> IO ()
 
 -- | src/Viewer/CallbackWiring.hs ucOnAppearance, its three publishes in their order (bodies verbatim).
-appearanceReplica :: Publish -> LLUUID -> [Word8] -> IORef (Map.Map LLUUID AvatarDistortions)
+appearanceReplica :: Publish -> LLUUID -> [Word8] -> Maybe (V3 Float) -> IORef (Map.Map LLUUID AvatarDistortions)
                   -> IORef [LLUUID] -> IORef [LLUUID] -> IO ()
-appearanceReplica publish senderId vpBytes avatarDistortionsRef paletteInvalidQueueRef avatarSlotFeedQueueRef = do
-  let !distortions = decodeVisualParams vpBytes
+appearanceReplica publish senderId vpBytes mHover avatarDistortionsRef paletteInvalidQueueRef avatarSlotFeedQueueRef = do
+  let !distortions = (decodeVisualParams vpBytes)
+        { adAppearanceHover = case mHover of { Just (V3 _ _ hz) -> hz; Nothing -> 0 } }
   _ <- evaluate (V.foldl' (\a (V3 x y z) -> a + x + y + z) 0 (adScales distortions))
   _ <- evaluate (V.foldl' (\a (V3 x y z) -> a + x + y + z) 0 (adOffsets distortions))
   publish avatarDistortionsRef (\m -> (Map.insert senderId distortions m, ()))
@@ -267,19 +268,20 @@ main = do
   atomicModifyIORef' p1n terseStep
   negHeap tally "P1N ucTerseMovedRef IntSet atomicModifyIORef'" p1n
 
-  -- P2-P4: the AvatarAppearance callback; one lazily built sender id per arm, 253 visual-param bytes.
+  -- P2-P4: the AvatarAppearance callback; one lazily built sender id per arm, 253 visual-param bytes, a hover height.
   let vp = replicate 253 (fromIntegral nIn) :: [Word8]
+      hov = Just (V3 0 0 (fromIntegral nIn / 1000))
   pd <- newIORef Map.empty
   pp <- newIORef []
   ps <- newIORef []
-  appearanceReplica atomicModifyIORefForced (mkLazyId nIn) vp pd pp ps
+  appearanceReplica atomicModifyIORefForced (mkLazyId nIn) vp hov pd pp ps
   posRoot tally "P2 avatarDistortionsRef Map forced" pd
   posRoot tally "P3 paletteInvalidQueueRef [LLUUID] forced" pp
   posRoot tally "P4 avatarSlotFeedQueueRef [LLUUID] forced" ps
   pdn <- newIORef Map.empty
   ppn <- newIORef []
   psn <- newIORef []
-  appearanceReplica atomicModifyIORef' (mkLazyId (nIn + 1)) vp pdn ppn psn
+  appearanceReplica atomicModifyIORef' (mkLazyId (nIn + 1)) vp hov pdn ppn psn
   negHeap tally "P2N avatarDistortionsRef atomicModifyIORef'" pdn
   negHeap tally "P3N paletteInvalidQueueRef atomicModifyIORef'" ppn
   negHeap tally "P4N avatarSlotFeedQueueRef atomicModifyIORef'" psn

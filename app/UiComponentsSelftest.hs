@@ -97,4 +97,5 @@ main=do
  let tabs=countedTabs [(31030,"All",Just 7,True),(31031,"Online",Just 2,False),(31032,"Friends",Nothing,False)]
  check ([t|Kit KitTab _ t _ _ _<-tabs]==["All  7","Online  2","Friends"]) "actual counts are preserved and unknown count is omitted"
  check (fromEnum KitStatusSeparator==31) "append-only wire enum remains aligned with native header"
+ check (fromEnum KitShapeSlider==66) "the shape slider row is op 66, as in engine/ui_components.h"
  putStrLn "PASS shared components: UTF-8, wire encoding, interaction ownership, omission, counts"

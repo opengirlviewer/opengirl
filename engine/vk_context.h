@@ -7,6 +7,7 @@
 #define VK_USE_PLATFORM_WIN32_KHR
 #endif
 #include "opengirl_env.h"  /* [NAME-SCRUB] og_getenv: OPENGIRL_* settings, pre-rename names still read */
+#include "start_fail.h"    // [START-WORDS] words when the graphics cannot start
 #include <vulkan/vulkan.h>
 
 #include <vector>
@@ -112,6 +113,7 @@ inline const char* opengirlSkinnedCullModeName() {
         VkResult err = (x);                                                      \
         if (err != VK_SUCCESS) {                                                 \
             fprintf(stderr, "Vulkan error %d at %s:%d\n", (int)err, __FILE__, __LINE__); \
+            startfail::beforeAbort((int)err);                                     \
             abort();                                                              \
         }                                                                         \
     } while (0)
@@ -440,7 +442,7 @@ struct VulkanContext {
 };
 
 // Free functions
-std::string getExeDir();
+std::string getExeDir();   // UTF-8: open files under it with bgWidePath (user_paths.h)
 bool isLayerAvailable(const char* layerName);
 uint32_t getValidationErrorCount();
 void resetValidationErrorCount();

@@ -174,7 +174,7 @@ inventoryBrowseRows ixNodes BrowseInputs{ biIndex, biRootKey, biOpenFolders, biL
                 label = if isLoading then ftIcon ++ name ++ " ..." else ftIcon ++ name ++ countStr
                 rowLabel = prefix <> T.pack (arrow ++ label) <> "##f" <> T.pack fid
             in (case inventoryActionId biActionFrame (InventoryFolderAction fid) of
-                  Just btnId -> [Button btnId rowLabel]
+                  Just btnId -> [ButtonRow btnId rowLabel]
                   Nothing -> [ColorText (prefix <> T.pack (arrow ++ label ++ " [action unavailable]")) 0.8 0.3 0.3])
               ++ if (isOpen || (filtering && matches ix)) && Set.notMember fid seen
                    then case Map.lookup fid ixNodes of
@@ -190,7 +190,7 @@ inventoryBrowseRows ixNodes BrowseInputs{ biIndex, biRootKey, biOpenFolders, biL
             rowLabel = prefix <> "  " <> T.pack icon <> " " <> T.pack (pirName projected)
                        <> wornBadge <> "##i" <> T.pack iid
         in case inventoryActionId biActionFrame (InventoryItemAction iid) of
-             Just itemBtnId -> [Button itemBtnId rowLabel]
+             Just itemBtnId -> [ButtonRow itemBtnId rowLabel]
              Nothing -> [ColorText (prefix <> "  [action unavailable] " <> T.pack (pirName projected)) 0.8 0.3 0.3]
 
 -- | The memoised Browse rows and the inputs they were built from (Panels.renderInventory).

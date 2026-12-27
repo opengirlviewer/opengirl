@@ -27,12 +27,12 @@
 -- > 5010-5511   BuildTools / land-tools          (keep clear of 5000-5099/5200-5299)
 -- > 7100-7140   menu-bar items  (music=7136, RLV=7137 — M3)
 -- > 7000-7099   console/status; 7200-7599 toolbar/minimap/script-dialog
--- > 8000-8999   IM + group-chat (100-wide per action)
+-- > 8500 the tab bar of Messages; 8600 its search box; 8950 "Mark All Read" (the buttons of a conversation: 2100000000)
 -- > 9000-9099   friend IM ; 9200-9299 nearby IM ; 9300-9399 nearby profile ;
 -- >             9400-9499 group chat ; 9500-9599 friend profile ; etc.
 -- > 10000-10099 chat clickable-name      (idx `mod` 100 — was mod 200, §10.1)
 -- > 10100-10199 nearby mute
--- > 11500-11999 toasts / notifications
+-- > 11500-11999 free (the toasts' buttons until 12-22)
 -- > 12000-12899 legacy inventory folder band (unused)
 -- > 13000-13139 inventory action buttons + give-picker
 -- > 14000-14499 inventory multi-select / drag-drop / tabs / mesh-upload
@@ -44,16 +44,14 @@
 -- > 22000-22499 universal quick-find
 -- > 23000-23399 unified search                   (Outfits MOVED OUT — §10.1)
 -- > 25000-25203 dock manager ; 26000-26499 emoji ; 27000-27099 quick-actions
--- > 28000-28199 URL launcher (hash mod 200)
 -- > 31000-31401 PEOPLE SEARCH   (RELOCATED off 16400-16699 — §10.1)
 -- > 32000-32299 OUTFITS         (RELOCATED off 23000-23399 — §10.1)
 -- > 33000-33199 RLV             (RELOCATED off 9100-9399 + wired — §10.1)
 -- > 34000-34099 SCRIPT DIALOG   (llDialog reply buttons + Ignore — RELOCATED off the
 -- >             7100-7199 menu-bar overlap; ImGui active-id clash, routing already safe)
 -- > 34100-34105 SCRIPT PROMPTS  (llTextBox input + Submit; llLoadURL Open + Ignore; llMapDestination Teleport + Ignore — Viewer.ScriptPrompts)
--- > 35000-35053 ELLIE           (input/send/confirm/reject; providers 35010-35031; try-asking 35040-35053)
--- > 35100-35299 TELEPORT REQUEST (Friends / P2P IM, 100-wide per surface)
--- > 35300-35499 IM CAMERA       (Camera button 35300-35399; partner name 35400-35499)
+-- > 35000-35053 ELLIE           (input/send/confirm/reject; providers 35010-35031; notice 35032-35033; try-asking 35040-35053)
+-- > 35200-35499 free (a conversation's teleport request, Camera and name until 12-23)
 -- > 35500-35699 ON AIR BROADCAST (private input buffers 35540-35547)
 -- > 36000-36099 ABOUT LAND > MEDIA + its tabs (Viewer.GUI.ParcelMediaForm; boxes 36001-36006)
 -- > 36200-36399 GROUP NOTICES: per-row "Read" (asks for the notice text; 200 = list cap)
@@ -65,10 +63,21 @@
 -- > 45000-45999 LANDMARKS: per-row Teleport (lane-GUI 2026-12-17; idx into the rows drawn, landmarkRowSpan wide)
 -- > 46000-46999 LIBRARY: Inventory-panel Library rows (lane-GUI 2026-12-18; idx into the rows drawn)
 -- > 47000-47009 LIBRARY: the Library item menu (Copy to My Inventory, Copy, Properties, Close)
+-- > 48300-49299 GROUPS: per-row Chat / Active / Leave / Members / Info (200 rows each; an account holds up to 140 groups)
+-- > 49300-49499 SEND NOTICE: per-group "send to" button (200)
+-- > 49500       FRIENDS: the All / [Online] filter button (was 9950 = the Remove button of friend row 51)
+-- > 49501-49503 GROUP JOIN question: Join, Try again, Cancel (Panels.renderGroupJoin)
+-- > 49504-49505 SCRIPT TAKES L$ question: Yes, Cancel (Panels.renderDebitAsk)
 -- > 1000000000-1099999999 INVENTORY exact item-action registry
 -- > 1100000000-1199999999 INVENTORY exact folder-action registry
 -- > 1200000000-1299999999 PEOPLE exact UUID/action registry (never reused across queries)
--- > 50000-59999 AvatarEditor shape sliders (aeSliderBase, +param; not yet routed here)
+-- > 1300000000-1399999999 FRIENDS row buttons: person slot * 8 + action (a slot is one person's for the session)
+-- > 1400000000-1499999999 LINK buttons in chat, conversations and groups (a number is one link's for the session)
+-- > 1500000000-1899999999 TOASTS: the toast's own number (never used twice) * 4 + button
+-- > 1900000000-1999999999 GROUP CHAT panel: (person slot * 100 + place of the conversation's text box) * 8 + action
+-- > 2000000000-2099999999 MUTE LIST Unmute: person slot (the same slots)
+-- > 2100000000-2147483647 CONVERSATIONS (Messages and their own windows): the conversation's slot * 16 + button
+-- > 50000-59999 "My avatar" (Viewer.GUI.AvatarEditor.sliderId, groupId and the ids below them)
 --
 -- Bands not yet routed through this module are stable + collision-free today;
 -- they migrate incrementally. The RELOCATED/exact-registry bands above are active
@@ -95,8 +104,7 @@ module Viewer.GUI.WidgetIds
   , chatNameId, nearbyMute, nearbyMuteBase
     -- * Menu items (M3: music vs RLV)
   , menuMusic, menuRLV
-    -- * URL launcher
-  , urlId
+    -- * Link buttons
   , urlBase
   , urlSpan
     -- * Script dialog (llDialog reply buttons + Ignore)
@@ -107,12 +115,11 @@ module Viewer.GUI.WidgetIds
     -- * Ellie v2
   , ellieInput, ellieSend, ellieConfirm, ellieReject
   , ellieProviderSlots, ellieProviderUseBase, ellieProviderSignInBase
-  , ellieProviderRefresh
+  , ellieProviderRefresh, ellieProviderSignOut
   , ellieProvidersToggle, ellieTryAskBase, ellieTryAskDeadBase
-    -- * Teleport request controls (offer controls retain their established bands)
-  , friendTpRequest, friendTpRequestBase, imTpRequest, imTpRequestBase, tpRequestSpan
-    -- * IM camera controls (Camera button + double-clickable partner name)
-  , imCamera, imCameraBase, imName, imNameBase, imCameraSpan
+  , ellieNoticeOk, ellieNoticeNo
+    -- * The buttons and the tab of a conversation in Messages
+  , IMButton(..), imButton, imButtonAt
   , broadcastBase, broadcastSpan
     -- * Group notices: per-row "Read"
   , noticeRead, noticeReadBase, noticeReadSpan
@@ -127,6 +134,20 @@ module Viewer.GUI.WidgetIds
     -- * Library (Inventory panel): rows + the item menu
   , libRow, libRowBase, libRowSpan
   , libMenuBase, libMenuSpan, libMenuCopyToInv, libMenuCopy, libMenuProperties, libMenuClose
+    -- * Groups panel: per-row buttons + the Send Notice group list
+  , groupRowSpan, groupChatBase, groupActiveBase, groupLeaveBase, groupMembersBase, groupInfoBase, groupNoticeToBase
+  , groupMemberSpan
+    -- * Friends panel: the All / [Online] filter
+  , friendsOnlineToggle
+    -- * Group join question (fee first, then Join)
+  , groupJoinYes, groupJoinRetry, groupJoinCancel
+    -- * The second question before a script may take L$
+  , debitAskYes, debitAskCancel
+    -- * Friends row buttons, by person
+  , FriendButton (..), friendButton, friendButtonAt
+  , GroupChatButton (..), groupChatButton, groupChatButtonAt
+  , ToastButton (..), toastButton, toastButtonAt
+  , unmuteButton, unmuteButtonAt
   ) where
 
 -- (foldl' comes from Prelude on GHC 9.12 via Data.Foldable.)
@@ -136,24 +157,6 @@ module Viewer.GUI.WidgetIds
 {-# INLINE widgetHash #-}
 widgetHash :: String -> Int
 widgetHash = abs . foldl' (\h c -> h * 31 + fromEnum c) 0
-
--- ---------------------------------------------------------------------------
--- Teleport request controls. Offers retain the established Friends 9700 and
--- P2P IM 8800 bands; these dedicated bands keep the distinct request actions
--- out of the crowded legacy 8000-9999 surface map.
--- ---------------------------------------------------------------------------
-friendTpRequestBase, imTpRequestBase, tpRequestSpan :: Int
-friendTpRequestBase = 35100
-imTpRequestBase     = 35200
-tpRequestSpan       = 100
-
-{-# INLINE friendTpRequest #-}
-friendTpRequest :: Int -> Int
-friendTpRequest i = friendTpRequestBase + i
-
-{-# INLINE imTpRequest #-}
-imTpRequest :: Int -> Int
-imTpRequest i = imTpRequestBase + i
 
 -- ---------------------------------------------------------------------------
 -- Group notices (BoxName-A 2026-10-24): one "Read" button per notice row that has a
@@ -246,31 +249,155 @@ libMenuCopy       = 47001
 libMenuProperties = 47002
 libMenuClose      = 47003
 
+-- | Groups panel rows: id = base + the row in 'Viewer.GUI.PanelState.groupsRenderOrder', groupRowSpan rows at most.
+-- The old bands were 100 wide (9400 / 10300 / 10400 / 20000 / 20300) and an account can hold more groups than that;
+-- the 9400 one also covered the Notices tab's own buttons (9454, 9455), which therefore never worked.
+groupRowSpan, groupChatBase, groupActiveBase, groupLeaveBase, groupMembersBase, groupInfoBase, groupNoticeToBase :: Int
+groupRowSpan      = 200
+groupChatBase     = 48300     -- 48300-48499
+groupActiveBase   = 48500     -- 48500-48699
+groupLeaveBase    = 48700     -- 48700-48899
+groupMembersBase  = 48900     -- 48900-49099
+groupInfoBase     = 49100     -- 49100-49299
+groupNoticeToBase = 49300     -- 49300-49499
+
+-- | Members tab rows with buttons: IM 20100 + row, Profile 20200 + row.
+groupMemberSpan :: Int
+groupMemberSpan = 100
+
+-- | Friends panel: the All / [Online] filter button. Was 9950, inside the Remove band (9900 + row): a click on the
+-- filter was also a click on Remove of friend row 51, and the 2nd one within 5 s ended that friendship.
+-- 49500 is free: 48000-48299 is taken by the docked-panel and teleport-history buttons, 49900 up by the AvatarEditor.
+friendsOnlineToggle :: Int
+friendsOnlineToggle = 49500
+
+-- | The question a Join Group click opens. Yes is drawn only while the group's own reply gives the fee.
+groupJoinYes, groupJoinRetry, groupJoinCancel :: Int
+groupJoinYes    = 49501
+groupJoinRetry  = 49502
+groupJoinCancel = 49503
+
+-- | The question before a script may take L$ (Panels.renderDebitAsk).
+debitAskYes, debitAskCancel :: Int
+debitAskYes    = 49504
+debitAskCancel = 49505
+
+-- | A Friends row's buttons carry the PERSON's slot (PanelState.guiFriendSlots), not the row: a friend who logs on
+-- between the drawing and the click moves the rows, and a row number then meant somebody else.
+data FriendButton = FriendIM | FriendProfile | FriendRequestTP | FriendOfferTP | FriendRemove
+  deriving (Eq, Show, Enum, Bounded)
+
+friendButtonBase, friendButtonSpan :: Int
+friendButtonBase = 1300000000
+friendButtonSpan = 100000000
+
+{-# INLINE friendButton #-}
+friendButton :: Int -> FriendButton -> Int
+friendButton slot b = friendButtonBase + slot * 8 + fromEnum b
+
+-- | (slot, button) of a friend button's id.
+{-# INLINE friendButtonAt #-}
+friendButtonAt :: Int -> Maybe (Int, FriendButton)
+friendButtonAt i
+  | i < friendButtonBase || i >= friendButtonBase + friendButtonSpan = Nothing
+  | b > fromEnum (maxBound :: FriendButton) = Nothing
+  | otherwise = Just (slot, toEnum b)
+  where (slot, b) = (i - friendButtonBase) `divMod` 8
+
+-- | [TOAST-BTN] A button of a toast carries the toast's own number ('Viewer.GUI.PanelState.tnId', never used twice), so a
+-- click answers the toast it was drawn on, or nothing when that one is gone.
+data ToastButton = ToastYes | ToastNo | ToastDismiss
+  deriving (Eq, Show, Enum, Bounded)
+
+toastButtonBase, toastButtonSpan :: Int
+toastButtonBase = 1500000000
+toastButtonSpan = 400000000
+
+{-# INLINE toastButton #-}
+toastButton :: Int -> ToastButton -> Int
+toastButton toast b = toastButtonBase + toast * 4 + fromEnum b
+
+-- | (the toast's number, button) of such a button's id.
+{-# INLINE toastButtonAt #-}
+toastButtonAt :: Int -> Maybe (Int, ToastButton)
+toastButtonAt i
+  | i < toastButtonBase || i >= toastButtonBase + toastButtonSpan = Nothing
+  | b > fromEnum (maxBound :: ToastButton) = Nothing
+  | otherwise = Just (toast, toEnum b)
+  where (toast, b) = (i - toastButtonBase) `divMod` 4
+
+-- | [GCPANEL] A button of the Group Chat panel carries its conversation (the place of the text box, 0-99, which stays the
+-- same while the conversation is open) and, in the list of people, the person's slot, as in Friends. They used to be
+-- 9200-9399, the IM and Profile buttons of the people nearby: the X opened a conversation with the first of them.
+data GroupChatButton
+  = GroupChatPeople | GroupChatMute | GroupChatPopOut | GroupChatClose | GroupChatMutePerson
+  deriving (Eq, Show, Enum, Bounded)
+
+groupChatButtonBase, groupChatButtonSpan :: Int
+groupChatButtonBase = 1900000000
+groupChatButtonSpan = 100000000
+
+{-# INLINE groupChatButton #-}
+groupChatButton :: Int -> Int -> GroupChatButton -> Int
+groupChatButton place slot b = groupChatButtonBase + (slot * 100 + place) * 8 + fromEnum b
+
+-- | (the conversation's place, person slot, button) of such a button's id.
+{-# INLINE groupChatButtonAt #-}
+groupChatButtonAt :: Int -> Maybe (Int, Int, GroupChatButton)
+groupChatButtonAt i
+  | i < groupChatButtonBase || i >= groupChatButtonBase + groupChatButtonSpan = Nothing
+  | b > fromEnum (maxBound :: GroupChatButton) = Nothing
+  | otherwise = Just (place, slot, toEnum b)
+  where (whose, b) = (i - groupChatButtonBase) `divMod` 8
+        (slot, place) = whose `divMod` 100
+
+-- | Mute List: a row's Unmute carries the PERSON's slot, as above. It was 10200 + row, 100 wide: the button of row 100
+-- and up belonged to somebody else's band, and the account's own list can hold hundreds.
+unmuteBase, unmuteSpan :: Int
+unmuteBase = 2000000000
+unmuteSpan = 100000000
+
+{-# INLINE unmuteButton #-}
+unmuteButton :: Int -> Int
+unmuteButton slot = unmuteBase + slot
+
+{-# INLINE unmuteButtonAt #-}
+unmuteButtonAt :: Int -> Maybe Int
+unmuteButtonAt i | i >= unmuteBase && i < unmuteBase + unmuteSpan = Just (i - unmuteBase)
+                 | otherwise = Nothing
+
 {-# INLINE oldBookmarkRow #-}
 oldBookmarkRow :: Int -> Int
 oldBookmarkRow i = oldBookmarkRowBase + i
 
--- ---------------------------------------------------------------------------
--- IM camera controls (yeuph 2026-09-13): "double click the name in an IM to set
--- orbit position to that person ... also a 'Camera' button in the IM panel".
--- Both surfaces (docked tab + popped-out window) key off the SAME stable
--- key-order slot (Map.findIndex / Map.elemAt), exactly like the 8100/8800 IM
--- bands, so the id round-trips to the same partner across the message-count
--- re-sort. Only one of the two surfaces renders a given slot per frame (a
--- popped-out session is skipped in the tab body), so the ids never collide.
--- ---------------------------------------------------------------------------
-imCameraBase, imNameBase, imCameraSpan :: Int
-imCameraBase = 35300          -- 35300-35399  "Camera" button
-imNameBase   = 35400          -- 35400-35499  partner-name (double-click target)
-imCameraSpan = 100
+-- | [IM-WHOSE] A button of a conversation, in Messages or in the conversation's own window, carries the CONVERSATION's
+-- slot (PanelState.guiIMSlots), not its place in the list. It used to be band + place in bands of 100: from the 101st
+-- conversation on a button had the number of another button of another conversation ("Profile" cleared somebody else's
+-- messages, "Save" offered somebody else a teleport), and a new conversation between the drawing and the click moved
+-- every place behind it. 'IMTab' is the conversation's tab, 'IMName' the name above the buttons (a double click).
+-- 'IMGroupTab' is its tab in the Group Chat panel: a number of its own, because the engine reports a tab only when that
+-- number was selected nowhere in the last picture.
+data IMButton
+  = IMTab | IMName | IMProfile | IMClear | IMClearYes | IMClearNo | IMClose | IMPopOut | IMSave | IMMute
+  | IMOfferTP | IMRequestTP | IMCamera | IMGroupTab
+  deriving (Eq, Show, Enum, Bounded)
 
-{-# INLINE imCamera #-}
-imCamera :: Int -> Int
-imCamera i = imCameraBase + i
+imButtonBase, imButtonSpan :: Int
+imButtonBase = 2100000000
+imButtonSpan = 47483648        -- up to the last number the engine's 32 bits hold: 2,967,728 conversations in a session
 
-{-# INLINE imName #-}
-imName :: Int -> Int
-imName i = imNameBase + i
+{-# INLINE imButton #-}
+imButton :: Int -> IMButton -> Int
+imButton slot b = imButtonBase + slot * 16 + fromEnum b
+
+-- | (the conversation's slot, button) of such a button's id.
+{-# INLINE imButtonAt #-}
+imButtonAt :: Int -> Maybe (Int, IMButton)
+imButtonAt i
+  | i < imButtonBase || i >= imButtonBase + imButtonSpan = Nothing
+  | b > fromEnum (maxBound :: IMButton) = Nothing
+  | otherwise = Just (slot, toEnum b)
+  where (slot, b) = (i - imButtonBase) `divMod` 16
 
 -- ---------------------------------------------------------------------------
 -- Inventory item/folder action bands. Viewer.InventoryModel assigns sequential
@@ -401,19 +528,13 @@ menuMusic = 7136
 menuRLV   = 7137
 
 -- ---------------------------------------------------------------------------
--- URL buttons in chat and IM text. ONE hash for the render and the click
--- (bug batch 2, section 1). Moved out of 28000-28199: that band is also the
--- voice panel (28000-28099 controls incl. "Leave Voice" 28010, 28100-28199
--- participant mutes) and the BabyGrid panel, so a URL whose hash landed there
--- fired a voice action too. 29400-29599 is unused.
+-- Link buttons in chat, conversations and groups. The drawing marks one with urlBase; Panels.numberLinks gives it
+-- urlBase + n, n = 1, 2, .. in the order the links are first seen. A number belongs to one link for the session.
+-- Never a hash of the text: two links must not share a number.
 -- ---------------------------------------------------------------------------
 urlBase, urlSpan :: Int
-urlBase = 29400
-urlSpan = 200
-
-{-# INLINE urlId #-}
-urlId :: String -> Int
-urlId url = urlBase + (widgetHash url `mod` urlSpan)
+urlBase = 1400000000
+urlSpan = 100000000
 
 -- ---------------------------------------------------------------------------
 -- Script dialog (LSL llDialog) — reply buttons + Ignore. Was 7100+idx / 7199,
@@ -467,6 +588,10 @@ ellieProviderUseBase = 35010     -- 35010-35017
 ellieProviderSignInBase = 35020  -- 35020-35027
 ellieProviderRefresh = 35030
 
+-- "Sign out" beside Refresh: the provider that is live, when its sign-in is on this PC.
+ellieProviderSignOut :: Int
+ellieProviderSignOut = 35034
+
 -- [ELLIE-LOOK] bug 3 (2026-12-07): the header's Providers fold, and the "try asking me"
 -- buttons (slot i = 'Viewer.Ellie.Types.ellieTryAsking' !! i). The dead band draws the
 -- same buttons dimmed when nothing can talk; no handler listens on it.
@@ -474,6 +599,11 @@ ellieProvidersToggle, ellieTryAskBase, ellieTryAskDeadBase :: Int
 ellieProvidersToggle = 35031
 ellieTryAskBase = 35040      -- 35040-35043
 ellieTryAskDeadBase = 35050  -- 35050-35053
+
+-- The two buttons under the notice before the first question ('Viewer.Ellie.Notice').
+ellieNoticeOk, ellieNoticeNo :: Int
+ellieNoticeOk = 35032
+ellieNoticeNo = 35033
 
 -- Exact People targets; separate from both inventory registry bands.
 psActionBase, psActionSpan :: Int

@@ -160,7 +160,8 @@ bumpDrawCache hit
 gateBitNames :: [String]
 gateBitNames =
   [ "upload", "standIn", "mouseLk", "visFP", "noDraws", "mod31", "resync"
-  , "avMove", "postTP", "evictDelta", "evictCap", "nrReady", "pendReady" ]
+  , "avMove", "postTP", "evictDelta", "evictCap", "nrReady", "pendReady"
+  , "matEvent", "texAnim", "bit15", "skinPair" ]
 
 nGateBits :: Int
 nGateBits = length gateBitNames

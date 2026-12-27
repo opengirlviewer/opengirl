@@ -59,6 +59,7 @@ module Viewer.TextureCache
   , snapshotResolvedTextures
   , snapshotFailedTextures
   , clearTextureCache
+  , dropWaitingTextures
     -- RE-FIT (Increment 3): adaptive-texture re-fit policy.
   , runTextureRefitPass
   , texRefitEnabled
@@ -76,6 +77,11 @@ module Viewer.TextureCache
   , textureAllocBracketReadout
     -- [UPLREJECT-TOTAL] exit-time reject totals by kind (row 69 v3, 2026-12-17).
   , uplRejectFinal
+    -- For the Gate's damaged-cache rows (HUNTC 2026-12-22): the real fetches and the real decode-failure path.
+  , fetchJ2CData
+  , fetchFromUrl
+  , noteDecodeFailure
+  , texDiskCachePath
   ) where
 
 import Control.Monad (when, unless, forever, foldM, forM_)
@@ -123,7 +129,7 @@ import qualified Network.HTTP.Client.TLS as TLS
 import LLCommon.UUID (LLUUID(..), uuidBytes, uuidToString, isNull, nullUUID)
 import LLImage.OpenJPEG (decodeJ2K, decodeJ2KDiscard)
 import Renderer.Types (defaultVfov)
-import Renderer.FFI (rendererGetPendingTextureUploadBytes, rendererGetPendingTextureUploadBytesCap, rendererTextureMarkBake, rendererGetUploadRejectDiag, rendererQueueTextureUpload,rendererQueueTextureUploadJ2C, rendererGpuVendorId, rendererGetTextureResolution, rendererTextureMaxRepeat, rendererSnapshotMaxRepeats, rendererGetPendingTextureUploadCount, rendererSnapshotResolvedTextures, rendererSnapshotInFlightTextures, rendererSnapshotResolution, rendererSnapshotPermanentlyDropped, rendererTextureTryClaim, rendererTextureReleaseClaim, rendererTextureClearClaims, rendererTextureMarkFailed, rendererSnapshotFailedTextures, rendererTextureClearFailed, rendererJ2cDrainCompletions, rendererJ2cSubmit, rendererJ2cStats, rendererSetHudPinnedTextures, rendererDrainTextureDiscardEvents, rendererUpdateTextureDistances)
+import Renderer.FFI (rendererDemandNumericTexture, rendererGetPendingTextureUploadBytes, rendererGetPendingTextureUploadBytesCap, rendererTextureMarkBake, rendererGetUploadRejectDiag, rendererQueueTextureUpload,rendererQueueTextureUploadJ2C, rendererGpuVendorId, rendererGetTextureResolution, rendererTextureMaxRepeat, rendererSnapshotMaxRepeats, rendererGetPendingTextureUploadCount, rendererSnapshotResolvedTextures, rendererSnapshotInFlightTextures, rendererSnapshotResolution, rendererSnapshotPermanentlyDropped, rendererTextureTryClaim, rendererTextureReleaseClaim, rendererTextureClearClaims, rendererTextureMarkFailed, rendererSnapshotFailedTextures, rendererTextureClearFailed, rendererJ2cDrainCompletions, rendererJ2cSubmit, rendererJ2cStats, rendererSetHudPinnedTextures, rendererDrainTextureDiscardEvents, rendererUpdateTextureDistances)
 import Viewer.HttpThrottle (HttpThrottle, withHttpSlot, httpResponseToOffHeapBS, readFileOffHeap)
 import qualified Viewer.NetworkReplay as NetReplay
 import qualified Viewer.ReplayAssets as RA
@@ -197,6 +203,9 @@ data TextureCache = TextureCache
     -- several callback threads) forces every cell before the write ('QF.writeQueue');
     -- the fetch workers only match evaluated cells. Never write this TVar with an
     -- unforced list (2026-11-06: the old @queued ++ added@ left the spine to the workers).
+  , tcEnvironmentWanted :: !(TVar (Set.Set LLUUID))
+    -- ^ The pictures of the newest environment. No face in the world asks for one of them
+    -- again, so after a failed answer or a refused upload it goes back into 'tcEnvironmentQueue' ('environmentAgain').
   -- t3 async-refit (2026-07-04): the render-thread refit pass SELECTS + stamps cooldown +
   -- enqueues strict (uuid,target,distSqF,allowDowngrade,gen) jobs here; a dedicated pool of
   -- 'refitWorker's drains it (disk-read + GPU decode + queueUpload OFF the render thread),
@@ -317,6 +326,7 @@ newTextureCache throttle = do
   neededQueue   <- newTVarIO []
   stickyRef     <- newIORef []
   environmentQueue <- newTVarIO []
+  environmentWanted <- newTVarIO Set.empty
   refitQueue    <- newTVarIO []            -- t3 async-refit: render→worker job queue
   getTexCapRef  <- newIORef ""
   inflightSince <- newIORef Map.empty
@@ -362,6 +372,7 @@ newTextureCache throttle = do
         , tcNeededQueue       = neededQueue
         , tcStickyRef         = stickyRef
         , tcEnvironmentQueue  = environmentQueue
+        , tcEnvironmentWanted = environmentWanted
         , tcRefitQueue        = refitQueue
         , tcGetTexCapRef      = getTexCapRef
         , tcInflightSince     = inflightSince
@@ -413,7 +424,8 @@ setRefitVendorGate tc = do
   putStrLn $ "[TEX] GPU vendor 0x" ++ showHex vid ""
           ++ (case vid of { 0x10DE -> " (NVIDIA)"; 0x1002 -> " (AMD)"; 0x8086 -> " (Intel)"; 0 -> " (NO DEVICE YET)"; _ -> "" })
           ++ (if gate then " -> re-fit vendor gate ON (re-fit / sharpen / demote / F2 / side)"
-                      else " -> re-fit vendor gate OFF (re-fit is NVIDIA-only)")
+                      else " -> re-fit vendor gate OFF (re-fit is NVIDIA-only), own avatar "
+                             ++ (if selfTexAnyCardEnabled then "ON" else "OFF (OPENGIRL_SELFTEX_ANYCARD=0)"))
   hFlush stdout
 
 -- | Slot 3: refresh the camera-relative distSq map.
@@ -1618,17 +1630,32 @@ requestTexturesMode prio tc getTexCap uuids _maxConcurrent = do
 -- workers used by scene textures.  This separate priority lane is event-driven:
 -- unlike 'tcNeededQueue', it cannot be replaced by the next frame's visibility
 -- list before a worker observes it.
+-- 'waves' (some of 'assetIds') are the regions' own wave pictures: numbers, not
+-- colours. The engine keeps a picture the way it was wanted when it arrived, and
+-- no face in the world would ask for one of these again, so that is said first.
 {-# INLINE requestEnvironmentTextures #-}
-requestEnvironmentTextures :: TextureCache -> String -> [LLUUID] -> IO Int
-requestEnvironmentTextures tc getTexCap assetIds = do
-  let wanted = Set.toList . Set.fromList $ filter (not . isNull) assetIds
+requestEnvironmentTextures :: TextureCache -> String -> [LLUUID] -> [LLUUID] -> IO Int
+requestEnvironmentTextures tc getTexCap waves assetIds = do
+  forM_ waves (rendererDemandNumericTexture . uuidBytes)
   writeIORef (tcGetTexCapRef tc) getTexCap
-  atomically $ do
-    queued <- readTVar (tcEnvironmentQueue tc)
-    let already = Set.fromList queued
-        added = filter (`Set.notMember` already) wanted
-    QF.writeQueue (tcEnvironmentQueue tc) (queued ++ added)
-    pure $! length added
+  atomically $ QF.wantNow (tcEnvironmentQueue tc) (tcEnvironmentWanted tc) (tcAttempts tc) (filter (not . isNull) assetIds)
+
+-- | No face in the world asks for an environment picture again: @wait@ seconds after a failed answer or a refused upload it
+-- goes back into its queue, if it still belongs to the newest environment.
+environmentAgain :: TextureCache -> LLUUID -> Double -> IO ()
+environmentAgain tc uuid wait = do
+  let still = Set.member uuid <$> readTVar (tcEnvironmentWanted tc)
+  ofEnvironment <- atomically still
+  when ofEnvironment $ QF.requeueAfter (tcEnvironmentQueue tc) still wait uuid
+
+-- | The same after an upload the engine refused ('noteBackpressure' has counted it): after the longest hold, and at most five times in a row,
+-- because the refusal can also mean that waiting helps nothing.
+refusedAgain :: TextureCache -> LLUUID -> IO ()
+refusedAgain tc uuid = do
+  held <- Map.lookup uuid <$> readIORef uplRejectHoldRef
+  case held of
+    Just (UplHold n _) | n <= 5 -> environmentAgain tc uuid 8.2
+    _                           -> pure ()
 
 -- ---------------------------------------------------------------------------
 -- [ALLOCBRACKET] — GHC-heap allocation attribution for 'tcInflightSince'
@@ -2085,6 +2112,7 @@ handleTexFetchFailure tc uuid reason = do
     rnow <- getMonotonicTime
     let backoff = if nextAttempt == 1 then 5.0 else 15.0 :: Double
     modifyIORef' (tcRetryReady tc) (Map.insert uuid (rnow + backoff))
+    environmentAgain tc uuid (backoff + 0.2)
 
 -- | Wall-clock reaper: a claim stuck > 60s (hung HTTP, or a worker that died after
 -- claiming but before its `finally` could run — the latter shouldn't happen, this is
@@ -2536,7 +2564,8 @@ fetchJ2CDataLive tc getTexCap uuid = do
     then do
       -- [SAFEFILE] a read that throws (a fresh file still held by its writer, an evicted file) = empty = the
       -- re-download branch below, never a fetch failure (Envy [130957] 2026-11-06).
-      j2cData <- SF.missOnIOError "TextureCache.fetchJ2CDataLive" cachePath BS.empty (readFileOffHeap cachePath)
+      j2cData <- SF.intactOrEmpty "TextureCache.fetchJ2CDataLive" cachePath
+                   =<< SF.missOnIOError "TextureCache.fetchJ2CDataLive" cachePath BS.empty (readFileOffHeap cachePath)
       if BS.length j2cData >= 16
         then do
           _ <- atomicModifyIORef' (tcDiskHits tc) (\x -> (x+1, x+1))
@@ -2573,7 +2602,7 @@ fetchJ2CDataLive tc getTexCap uuid = do
                : [ ("Range", BS8.pack ("bytes=0-" ++ show (texPrefixBytes - 1)))
                  | ranged ]
           req' = req { HC.requestHeaders = hdrs }
-      (status, j2cData) <- withHttpSlot (tcThrottle tc) $
+      (status, j2cData) <- withHttpSlot (tcThrottle tc)
         httpResponseToOffHeapBS req' (tcManager tc)
       if status == 403
         then do
@@ -2633,7 +2662,8 @@ fetchFromUrlLive tc uuid url = do
   if onDisk && not partialOnDisk
     then do
       -- [SAFEFILE] a read that throws = empty = the re-download branch below (see fetchJ2CDataLive).
-      j2cData <- SF.missOnIOError "TextureCache.fetchFromUrlLive" cachePath BS.empty (readFileOffHeap cachePath)
+      j2cData <- SF.intactOrEmpty "TextureCache.fetchFromUrlLive" cachePath
+                   =<< SF.missOnIOError "TextureCache.fetchFromUrlLive" cachePath BS.empty (readFileOffHeap cachePath)
       if BS.length j2cData >= 16
         then do
           _ <- atomicModifyIORef' (tcDiskHits tc) (\x -> (x+1, x+1))
@@ -2651,7 +2681,7 @@ fetchFromUrlLive tc uuid url = do
       _ <- atomicModifyIORef' (tcDiskMiss tc) (\x -> (x+1, x+1))
       req <- HC.parseRequest url
       let req' = req { HC.requestHeaders = [("Accept", "image/x-j2c")] }
-      (status, j2cData) <- withHttpSlot (tcThrottle tc) $
+      (status, j2cData) <- withHttpSlot (tcThrottle tc)
         httpResponseToOffHeapBS req' (tcManager tc)
       if status < 200 || status >= 300
         then fail $ "HTTP " ++ show status
@@ -3513,6 +3543,31 @@ vramBufferSteps = unsafePerformIO $ do
   mv <- lookupEnv "OPENGIRL_VRAM_BUFFER_STEPS"
   pure $! case mv >>= readMaybe of { Just n | n >= 0 -> n; _ -> 1 }
 
+-- | [AVDEMAND] F2 B0(a) (Muddy's fix, lane-GUI 2026-12-20): the engine's avatar-demand latch (texture_manager.cpp,
+-- published through avatar_wait.cpp). While it is up 'runTextureRefitPass' targets the bare screen floor (buffer
+-- steps 0): the mips finer than the screen needs give way first, invisibly. One relaxed atomic load, any thread.
+-- The engine opt-out OPENGIRL_TEX_AVDEMAND=0 keeps it 0, which is today's refit exactly.
+foreign import ccall unsafe "engine_avdemand_active"
+  c_engine_avdemand_active :: IO Word8
+
+-- | [AVDEMAND-REFIT] witness: one line on each edge of the latch as the refit sees it, with the passes run at
+-- buffer 0 in the episode that just ended. hs-render only (the refit pass).
+{-# NOINLINE avDemandRefitRef #-}
+avDemandRefitRef :: IORef (Bool, Int)   -- ^ (active at the last pass, passes at buffer 0 this episode)
+avDemandRefitRef = unsafePerformIO (newIORef (False, 0))
+
+noteAvDemandRefit :: Int -> Bool -> IO ()
+noteAvDemandRefit frameCount active = do
+  (was, n) <- readIORef avDemandRefitRef
+  let n' = if active then n + 1 else n
+  when (active /= was) $ do
+    putStrLn $ "[AVDEMAND-REFIT] f=" ++ show frameCount ++ " active=" ++ show (fromEnum active)
+      ++ " bufSteps=" ++ show (if active then 0 else vramBufferSteps)
+      ++ " passesAtZero=" ++ show n
+    hFlush stdout
+  writeIORef avDemandRefitRef $! (active, if active then n' else 0)
+{-# INLINE noteAvDemandRefit #-}
+
 -- | Cumulative count of textures re-fit (for the [QualBias] telemetry line).
 {-# NOINLINE refitCountRef #-}
 refitCountRef :: IORef Int
@@ -3672,6 +3727,53 @@ noteRefitFail tc uuid = do
       case Map.lookup uuid m of
         Just stamp -> (Map.insert uuid (stamp + max 0 (refitFailCooldownFrames - refitCooldownFrames)) m, ())
         Nothing    -> (m, ())
+
+-- | [SELFTEX-ANYCARD] (lane-LOOK 2026-12-23) The own avatar's sharper load on cards that aren't NVIDIA; the rule and
+-- its reasons are at 'RDQ.selfSide'. Default ON; OPENGIRL_SELFTEX_ANYCARD=0 = the old behaviour (NVIDIA only).
+{-# NOINLINE selfTexAnyCardEnabled #-}
+selfTexAnyCardEnabled :: Bool
+selfTexAnyCardEnabled = unsafePerformIO $ (/= Just "0") <$> lookupEnv "OPENGIRL_SELFTEX_ANYCARD"
+
+-- | The own-avatar textures a re-fit worker may sharpen on a card that isn't NVIDIA. Written only by the re-fit pass on
+-- the render thread, already evaluated (a Data.Set is complete once '$!' has run), so the workers never force
+-- anything. Stays empty on NVIDIA and with the switch off.
+{-# NOINLINE selfAnyCardSetRef #-}
+selfAnyCardSetRef :: IORef (Set.Set LLUUID)
+selfAnyCardSetRef = unsafePerformIO (newIORef Set.empty)
+
+-- | Failures in a row per own texture, and the totals (asked, finished, not now, failed). Such a card only. Jobs dropped
+-- at a teleport or because the texture got sharper on its own are in none of the last three.
+{-# NOINLINE selfAnyCardFailRef #-}
+selfAnyCardFailRef :: IORef (Map.Map LLUUID Int)
+selfAnyCardFailRef = unsafePerformIO (newIORef Map.empty)
+
+{-# NOINLINE selfAnyCardCountRef #-}
+selfAnyCardCountRef :: IORef (Int, Int, Int, Int)
+selfAnyCardCountRef = unsafePerformIO (newIORef (0, 0, 0, 0))
+
+-- | A sharpen job for a texture of the own avatar on a card that isn't NVIDIA?
+isSelfAnyCardJob :: LLUUID -> Word8 -> IO Bool
+isSelfAnyCardJob uuid allowDowngrade
+  | allowDowngrade /= 0 = pure False
+  | otherwise           = Set.member uuid <$> readIORef selfAnyCardSetRef
+
+-- | Outcome of such a job (call AFTER 'noteRefitFail' when it isn't sharp). The count of failures in a row and the wait
+-- follow 'RDQ.selfFails' and 'RDQ.selfWait': sharp = the count is dropped, "not now" = it stays and the wait is a short
+-- fixed one, failed = it goes up and the wait doubles. No-op for every other job.
+noteSelfAnyCard :: TextureCache -> LLUUID -> Word8 -> RDQ.SelfAnswer -> IO ()
+noteSelfAnyCard tc uuid allowDowngrade ans = do
+  own <- isSelfAnyCardJob uuid allowDowngrade
+  when own $ do
+    atomicModifyIORef' selfAnyCardCountRef $ \(!a, !d, !l, !f) -> case ans of
+      RDQ.SelfSharp  -> let !d' = d + 1 in ((a, d', l, f), ())
+      RDQ.SelfNotNow -> let !l' = l + 1 in ((a, d, l', f), ())
+      RDQ.SelfFailed -> let !f' = f + 1 in ((a, d, l, f'), ())
+    n <- atomicModifyIORef' selfAnyCardFailRef $ \m ->
+           let !k = RDQ.selfFails ans (Map.findWithDefault 0 uuid m)
+           in (if k == 0 then Map.delete uuid m else Map.insert uuid k m, k)
+    let !extra = RDQ.selfWait refitFailCooldownFrames ans n - refitFailCooldownFrames
+    when (ans /= RDQ.SelfSharp && extra > 0) $
+      atomicModifyIORef' (tcRefitCooldownRef tc) (\m -> (Map.adjust (+ extra) uuid m, ()))
 
 -- | Snapshot the async-refit verification counters:
 -- (enqueued, completed, rejected, staleSkips, genDrops, pendingUploadHighWater).
@@ -3977,6 +4079,7 @@ decodeAndUploadJ2KCore tc uuid j2cData mAsyncOwned
                 -- non-success.)
                 nR <- atomicModifyIORef' texUploadRejectRef (\x -> (x+1, x+1))
                 holdS <- noteBackpressure uuid   -- [UPLREJECT-HOLD]
+                refusedAgain tc uuid
                 when (nR <= 5 || nR `mod` 100 == 0) $ do
                   putStrLn $ "[TEX-UPLREJECT #" ++ show nR ++ "] " ++ uuidToString uuid
                            ++ " engine backpressure (backlog/cooldown) — will retry" ++ holdS
@@ -5045,6 +5148,7 @@ drainJ2cCompletions tc =
           -- still see this texture as not-uploaded so it comes back.
           nR <- atomicModifyIORef' texUploadRejectRef (\x -> (x+1, x+1))
           holdS <- noteBackpressure uuid   -- [UPLREJECT-HOLD]
+          refusedAgain tc uuid
           when (nR <= 5 || nR `mod` 100 == 0) $ do
             putStrLn $ "[TEX-UPLREJECT #" ++ show nR ++ "] " ++ uuidToString uuid
                      ++ " engine backpressure (async, backlog/cooldown) — will retry" ++ holdS
@@ -5053,6 +5157,20 @@ drainJ2cCompletions tc =
           -- 0 = decode failed. srcLen is echoed from the submit precisely so this
           -- path has a real prefix length; the codestream itself is long gone.
           noteDecodeFailure tc uuid (fromIntegral srcLen)
+
+-- | The cached file didn't decode. Delete it at the first failure, so the retry gets the texture from the server instead of
+-- the same bytes in this session and in every later one. A texture that is broken on the server too is saved again by that
+-- one extra download and stays. Not in a replay: its bytes don't come back. On its own thread, because the caller is the
+-- render thread. A retry that comes before the delete is done fails once more, and the next one asks the server.
+dropUndecodable :: TextureCache -> LLUUID -> IO ()
+dropUndecodable tc uuid = do
+  attempts <- atomically $ Map.findWithDefault 0 uuid <$> readTVar (tcAttempts tc)
+  replayActive <- NetReplay.isReplayActive
+  when (attempts <= 1 && not replayActive) $ do
+    _ <- forkIO $ do
+      _ <- (try (SF.remove (texDiskCachePath tc uuid)) :: IO (Either SomeException ()))
+      pure ()
+    pure ()
 
 -- | Terminal-failure policy for a J2C that would not decode. Factored out so the
 -- engine path and the Haskell control arm cannot drift: this is the ONLY code
@@ -5070,6 +5188,7 @@ noteDecodeFailure tc uuid srcLen = do
     then prefixFailFallback tc uuid srcLen
     else do
       markFailed tc uuid "J2K decode failed"
+      dropUndecodable tc uuid
       n <- atomicModifyIORef' (tcFailed tc) (\x -> (x+1, x+1))
       when (n <= 5) $ do
         putStrLn $ "[TEX FAIL #" ++ show n ++ "] " ++ uuidToString uuid
@@ -5251,11 +5370,18 @@ readRefitJ2C tc uuid = do
 -- on decode error, which for an ALREADY-RESIDENT texture would flip its entry to
 -- CEFailed and trigger a spurious re-request (a regression). On a non-NVIDIA box
 -- re-fit is a no-op (False); the decode-time adaptive path still applies there.
+-- [SELFTEX-ANYCARD] One exception on such a box: a SHARPEN of an own-avatar texture ('selfAnyCardSetRef').
 -- Both routes land in 'engineDecodeAndUploadJ2C', which records the new discard
 -- into tcDecodedDiscardRef on success (sharpen LOWERS the recorded level, so the
 -- decode-path sticky clamp stays honest).
 refitDecodeAndUpload :: TextureCache -> LLUUID -> BS.ByteString -> Int -> Float -> Word8 -> IO Bool
-refitDecodeAndUpload tc uuid j2cData targetDiscard distSqF allowDowngrade = do
+refitDecodeAndUpload tc uuid j2cData targetDiscard distSqF allowDowngrade =
+  (== 1) <$> refitDecodeAndUploadRc tc uuid j2cData targetDiscard distSqF allowDowngrade
+
+-- | The same with the engine's answer (RENDERER_TEXUP_*; 0 when the vendor gate says no): the worker tells "not now" (2)
+-- from a failure for the own avatar's requests.
+refitDecodeAndUploadRc :: TextureCache -> LLUUID -> BS.ByteString -> Int -> Float -> Word8 -> IO Word8
+refitDecodeAndUploadRc tc uuid j2cData targetDiscard distSqF allowDowngrade = do
   -- INC-1c: gated on the re-fit vendor gate (tcRefitVendorGate; was tcNvjAvailable
   -- until NVJ-DELETE r2), NOT on tcEngineJ2cAvailable, and that separation is
   -- deliberate. Re-fit is a different feature from decode routing; flipping it on
@@ -5269,11 +5395,12 @@ refitDecodeAndUpload tc uuid j2cData targetDiscard distSqF allowDowngrade = do
   -- RESIDENT, so marking it failed would flip it to CEFailed and trigger a
   -- spurious re-request. That is the regression the comment above guards.
   gate <- readIORef (tcRefitVendorGate tc)
-  if gate
+  own  <- if gate then pure False else isSelfAnyCardJob uuid allowDowngrade
+  if gate || own
     then do
       atomicModifyIORef' texDecodeRefitRef (\x -> (x + 1, ()))  -- storm-war C: RE-FIT attribution
-      (== 1) <$> engineDecodeAndUploadJ2C tc uuid j2cData targetDiscard distSqF allowDowngrade
-    else pure False
+      engineDecodeAndUploadJ2C tc uuid j2cData targetDiscard distSqF allowDowngrade
+    else pure 0
 
 -- | Enqueue a batch of refit jobs onto the STM 'tcRefitQueue' (t3 async, 2026-07-04).
 -- STRICTNESS-CRITICAL (CLAUDE.md forkIO / lazy-SceneObject ban): each tuple element is
@@ -5383,6 +5510,7 @@ refitWorker tc = forever $ do
   -- NOT fails, so they don't extend the cooldown).
   -- Returns True only when the re-decode was queued for upload ([REFIT-DEMOTE] latency).
   processJob (uuid, target, distSqF, allowDowngrade, jobGen) = do
+    let jobFailed = noteRefitFail tc uuid >> noteSelfAnyCard tc uuid allowDowngrade RDQ.SelfFailed
     -- (b) generation guard (§3c): a TP cache-clear (clearTextureCache) bumps tcGeneration;
     -- a job minted before it now targets an evicted texture → drop (re-uploading a dead
     -- texture is strictly worse thrash). Mirrors the fetch worker's curGen /= spawnGen check.
@@ -5406,7 +5534,7 @@ refitWorker tc = forever $ do
           else do
             mJ2C <- readRefitJ2C tc uuid
             case mJ2C of
-              Nothing  -> noteRefitFail tc uuid >> pure False   -- disk miss / corrupt: fail-cooldown + rej
+              Nothing  -> jobFailed >> pure False   -- disk miss / corrupt: fail-cooldown + rej
               Just j2c -> do
                 -- Ranged-prefix insufficiency (sharpen route only; DEAD by default, live
                 -- under OPENGIRL_TEX_PREFIX_KB): if this uuid is a PARTIAL disk prefix that
@@ -5424,20 +5552,21 @@ refitWorker tc = forever $ do
                                     target < calcDiscardForBytes w h (BS.length j2c)
                                   Nothing -> True)
                       if insufficient
-                        then scheduleRefineRefetch tc uuid >> noteRefitFail tc uuid >> pure False
+                        then scheduleRefineRefetch tc uuid >> jobFailed >> pure False
                         else pure True
                     else pure True
                 if not proceed then pure False else do
-                  ok <- refitDecodeAndUpload tc uuid j2c target distSqF allowDowngrade
+                  rc <- refitDecodeAndUploadRc tc uuid j2c target distSqF allowDowngrade
                   -- On success the atomic completions (recordDecodedDiscard, noteUploadSuccess,
                   -- tcDecoded) already landed INSIDE engineDecodeAndUploadJ2C — do NOT
                   -- double-write them here (inv#7, scout hazard #1). Only the cumulative
                   -- side-counters remain: refitDone (verify) + the SAME per-side cumulative
                   -- the sync path bumped (demote → refitCountRef; sharpen → sharpenCountRef;
                   -- selfbake → neither). On FAIL (admission-latch reject) → noteRefitFail.
-                  if ok
+                  if rc == 1
                     then do
                       atomicModifyIORef' refitDoneRef (\x -> (x + 1, ()))
+                      noteSelfAnyCard tc uuid allowDowngrade RDQ.SelfSharp
                       if allowDowngrade == 1
                         then bumpRefitCount 1
                         else do
@@ -5445,7 +5574,10 @@ refitWorker tc = forever $ do
                           unless (Set.member uuid selfSet) $
                             atomicModifyIORef' sharpenCountRef (\x -> (x + 1, ()))
                       pure True
-                    else noteRefitFail tc uuid >> pure False   -- admission-latch reject: fail-cooldown + rej
+                    else do                        -- admission-latch reject: fail-cooldown + rej
+                      noteRefitFail tc uuid
+                      noteSelfAnyCard tc uuid allowDowngrade (RDQ.selfAnswer rc)
+                      pure False
   -- (The STM pop is 'RDQ.popRefitJob': the demote lane first, then this shared queue; it
   -- blocks at zero CPU when both are empty — texFetchWorker's pullNext idiom.)
 
@@ -5613,6 +5745,12 @@ runTextureRefitPass tc selfTexUUIDs0 selfAttachTex frameCount demoteEligible epN
   vramP    <- getTextureVramPressure  -- lagged driver heap (OFF/legacy path + slow backstop)
   vramFast <- getTextureVramFast      -- fast synchronous byte sensor (residency steer)
   vramDev  <- readIORef vramDeviceRef -- [SENSOR-TRUTH] F2 sharpen-gate input (witness text only here)
+  -- [AVDEMAND] F2 B0(a) (Muddy's fix): while the engine's avatar-demand latch is up, every target in THIS pass (the
+  -- legacy comprehensions, the kernel params, the map-save filter) uses buffer steps 0 = the bare screen floor, so
+  -- the oracle still compares like with like. Read once per pass.
+  avDemand <- c_engine_avdemand_active
+  let bufSteps = if avDemand /= 0 then 0 else vramBufferSteps
+  noteAvDemandRefit frameCount (avDemand /= 0)
   refitGate <- readIORef (tcRefitVendorGate tc) -- NVJ-DELETE r2: re-fit vendor gate (NVIDIA), set after renderer_init
   distMap  <- readIORef (tcDistMapRef tc)
   sizeMap  <- readIORef (tcSizeMapRef tc)
@@ -5697,7 +5835,7 @@ runTextureRefitPass tc selfTexUUIDs0 selfAttachTex frameCount demoteEligible epN
       -- (the far-first batchSort), so the backstop degrades by priority.
       refitTargetOn nativeDim objRadius distSqF =
         let screenFloor  = screenFloorDiscard nativeDim objRadius hpx distSqF
-            screenTarget = max 0 (min 4 (screenFloor - vramBufferSteps))
+            screenTarget = max 0 (min 4 (screenFloor - bufSteps))   -- [AVDEMAND] B0(a)
             fillsScreen  = screenTarget <= 0
             effFloor     = if fillsScreen && vramFast < refitSevereVramP then 0 else pressureFloor
         in max screenTarget effFloor
@@ -5715,6 +5853,7 @@ runTextureRefitPass tc selfTexUUIDs0 selfAttachTex frameCount demoteEligible epN
       -- J2C reads per demote pass on THIS thread). F2 reopens sharpen there, so with the switch on
       -- no side builds candidates where re-fit can't run: nothing queued, nothing read. The pass
       -- itself still runs (the [BLURFIX] drain + witnesses). Switch off = master.
+      -- [SELFTEX-ANYCARD] (2026-12-23): this guard now covers demote and sharpen only; the own-avatar side has its rule.
       refitVendorOk = refitGate || not sensorTruthEnabled
       demoteOn      = demoteEligible && refitVendorOk
       candidates
@@ -5795,17 +5934,18 @@ runTextureRefitPass tc selfTexUUIDs0 selfAttachTex frameCount demoteEligible epN
       -- SELFTEX-RECOVER F2: the same side, over selfRecoverSet — the bakes always, plus the
       -- rest of the SELF set (HUD-pinned excluded) while sharpenOk holds. Switch off, or the
       -- gate closed, = selfBakedSet exactly (the old batch).
-      -- refitGate (tcRefitVendorGate): the refit re-decode exists on the NVIDIA path only
-      -- (refitDecodeAndUpload); elsewhere every request would fail into the fail-cooldown and
-      -- repeat, so F2 asks nothing.
-      f2On = selfTexRecoverEnabled && sharpenOk && refitGate
+      -- [SELFTEX-ANYCARD]: on a card that isn't NVIDIA this side is the ONLY one that asks, bakes included,
+      -- and only while there is room; on NVIDIA the rule is the old one ('RDQ.selfSide' has both).
+      selfSideNow = RDQ.selfSide (texSharpenEnabled && vramResidencyEnabled) selfTexRecoverEnabled
+                                 selfTexAnyCardEnabled sensorTruthEnabled refitGate
+                                 (sharpenGateOpen vramFast vramDev) (Set.size inflight)
+      f2On = RDQ.ssWorn selfSideNow
       selfRecoverSet
         | f2On =
             Set.union selfBakedSet (Set.difference selfAllTex hudPinnedSet)
         | otherwise = selfBakedSet
       selfBakedSharpenBatchLegacy
-        | not (texSharpenEnabled && vramResidencyEnabled) = []
-        | not refitVendorOk = []                         -- [SENSOR-TRUTH] (f) waste guard
+        | not (RDQ.ssAsk selfSideNow) = []               -- both sharpen switches + the (f) waste guard
         | Set.null selfRecoverSet = []
         | otherwise =
             [ (uuid, curDiscard, 0 :: Int, Map.findWithDefault 0.0 uuid distMap)
@@ -5843,8 +5983,7 @@ runTextureRefitPass tc selfTexUUIDs0 selfAttachTex frameCount demoteEligible epN
     if not refitScanEnabled
       then pure (batchLegacy, sharpenBatchLegacy, selfBakedSharpenBatchLegacy, Nothing)
       else do
-        let selfBakeOk = texSharpenEnabled && vramResidencyEnabled && not (Set.null selfRecoverSet)
-                         && refitVendorOk   -- [SENSOR-TRUTH] (f) waste guard
+        let selfBakeOk = RDQ.ssAsk selfSideNow && not (Set.null selfRecoverSet)   -- as the legacy list
             -- The exact Float subexpression of 'screenFloorDiscard' (same literals, same
             -- ops, same GHC), so the kernel receives its BITS, not a re-derivation.
             kProj = hpx / (2 * tan (defaultVfov / 2)) :: Float
@@ -5856,7 +5995,7 @@ runTextureRefitPass tc selfTexUUIDs0 selfAttachTex frameCount demoteEligible epN
               , rspSharpenOk      = sharpenOn
               , rspSelfBakeOk     = selfBakeOk
               , rspPressureFloor  = pressureFloor
-              , rspBufferSteps    = vramBufferSteps
+              , rspBufferSteps    = bufSteps   -- [AVDEMAND] B0(a): 0 while avatars wait on room
               , rspRefitBatch     = refitBatch
               , rspSharpenBatchN  = sharpenBatchN
               , rspVramP          = vramP
@@ -5958,7 +6097,7 @@ runTextureRefitPass tc selfTexUUIDs0 selfAttachTex frameCount demoteEligible epN
             [ cand'
             | cand@(u, cd, t, d) <- sharpenBatch
             , let saveMap = Set.member u mapSaveSet
-                  t'      = min 4 (t + vramBufferSteps)
+                  t'      = min 4 (t + bufSteps)   -- [AVDEMAND] B0(a): the same steps the targets used
             , not saveMap || t' < cd
             , let cand' = if saveMap then (u, cd, t', d) else cand ]
   -- t2 END / t3 START. Force the candidate batches here so all candidate-prep cost (the
@@ -6042,7 +6181,14 @@ runTextureRefitPass tc selfTexUUIDs0 selfAttachTex frameCount demoteEligible epN
   -- stamped, so the next pass re-selects it. The oracles above keep comparing the selected
   -- lists. Flag off: inFlAfter = 0, nothing is held, both lists pass through unchanged.
   inFlAfter <- if refitDemoteAsyncEnabled then atomically (RDQ.demoteInFlight refitDemoteQ) else pure 0
-  let (sharpenGo, selfBakeGo, growthHeldNow) = RDQ.gateGrowth inFlAfter sharpenBatchSent selfBakedSharpenBatch
+  let (sharpenGo, selfBakeGo0, growthHeldNow) = RDQ.gateGrowth inFlAfter sharpenBatchSent selfBakedSharpenBatch
+      selfBakeGo = RDQ.selfCut selfSideNow selfBakeGo0   -- [SELFTEX-ANYCARD] at most 8 under way; NVIDIA: all
+  -- [SELFTEX-ANYCARD] the whole own set, room or not, so that a request under way may still finish.
+  unless refitGate $ do
+    writeIORef selfAnyCardSetRef $!
+      if selfTexAnyCardEnabled then Set.union selfBakedSet (Set.difference selfAllTex hudPinnedSet) else Set.empty
+    unless (null selfBakeGo) $ atomicModifyIORef' selfAnyCardCountRef $ \(!a, !d, !l, !f) ->
+      let !a' = a + length selfBakeGo in ((a', d, l, f), ())
   when refitDemoteAsyncEnabled $
     noteGrowthHold frameCount inFlAfter growthHeldNow (length sharpenBatchSent) (length selfBakedSharpenBatch)
   -- SHARPEN side. t3 async (default ON): SELECT + STAMP-COOLDOWN + ENQUEUE only — the
@@ -6179,7 +6325,7 @@ runTextureRefitPass tc selfTexUUIDs0 selfAttachTex frameCount demoteEligible epN
         summ     = (Set.size selfAllTex, Map.size selfRes, Map.size coarseM, sum (Map.elems coarseM))
         ruleRows s = Set.fromList [ u | (u, cd) <- Map.toList (Map.restrictKeys decoded s)
                                       , not (Set.member u inflight), cd > 0, cooledOut u ]
-        sideOn   = texSharpenEnabled && vramResidencyEnabled && refitVendorOk   -- (f) guard, as the batch
+        sideOn   = RDQ.ssAsk selfSideNow   -- as the batch
         oldSel0  = if sideOn then ruleRows selfBakedSet else Set.empty
         oldSel   = if selfTexRecoverNegctl then Set.insert nullUUID oldSel0 else oldSel0
         expAdd   = if sideOn && f2On
@@ -6214,6 +6360,21 @@ runTextureRefitPass tc selfTexUUIDs0 selfAttachTex frameCount demoteEligible epN
               ++ " cmpTot=" ++ show oCmp ++ " driftTot=" ++ show oDrift
               ++ (if selfTexRecoverNegctl then " NEGCTL" else "")
               ++ " | coarse8=" ++ (if null coarse8 then "-" else coarse8)
+      -- [SELFTEX-OWN]: the same textures by sharpness, and 'px' = the sum of the widths the ENGINE holds for them (its
+      -- own record, not our level bookkeeping), so a request that ended without a sharper image shows.
+      px <- sum <$> mapM engNativeMaxOne (take 256 (Map.keys selfRes))
+      (ownAsk, ownDone, ownLater, ownFail) <- readIORef selfAnyCardCountRef
+      ownFails <- readIORef selfAnyCardFailRef
+      let lvls = Map.elems selfRes
+      putStrLn $ "[SELFTEX-OWN] f=" ++ show frameCount
+              ++ " full=" ++ show (length (filter (<= 0) lvls)) ++ " half=" ++ show (length (filter (== 1) lvls))
+              ++ " lower=" ++ show (length (filter (> 1) lvls)) ++ " px=" ++ show px
+              ++ " asked=" ++ show ownAsk ++ " done=" ++ show ownDone ++ " later=" ++ show ownLater
+              ++ " failed=" ++ show ownFail
+              ++ " holding=" ++ show (Map.size ownFails) ++ " underway=" ++ show (Set.size inflight)
+              ++ " card=" ++ (if refitGate then "nvidia" else "other")
+              ++ " anycard=" ++ (if selfTexAnyCardEnabled then "1" else "0")
+              ++ " room=" ++ (if sharpenOk then "1" else "0")
       hFlush stdout
       when (drift > 0) $ do
         let m = "[SELFTEX-RECOVER-ORACLE] DRIFT f=" ++ show frameCount
@@ -6351,6 +6512,15 @@ textureCacheCensus tc = do
        ]
 {-# INLINE textureCacheCensus #-}
 
+-- | The viewer is closing: nothing that still waits in a queue is fetched, read or decoded any more. A fetch that has
+-- started ends by itself.
+{-# INLINE dropWaitingTextures #-}
+dropWaitingTextures :: TextureCache -> IO ()
+dropWaitingTextures tc = atomically $ do
+  writeTVar (tcNeededQueue tc) []
+  writeTVar (tcEnvironmentQueue tc) []
+  writeTVar (tcRefitQueue tc) []
+
 -- | Clear all texture cache entries and reset counters.
 -- Called on teleport to allow GPU texture cleanup.
 -- C1 (cache-lineage migration): returns [] — the engine owns GPU-handle destruction
@@ -6373,6 +6543,7 @@ clearTextureCache tc = do
     writeTVar (tcAttempts tc) Map.empty
     writeTVar (tcNeededQueue tc) []   -- texture pump: drop the old region's queue on TP
     writeTVar (tcEnvironmentQueue tc) [] -- EEP: discard prior-region celestial requests
+    writeTVar (tcEnvironmentWanted tc) Set.empty
     writeTVar (tcRefitQueue tc) []    -- t3 async-refit: drop old region's refit jobs (gen guard also catches in-flight)
     RDQ.demoteClearQueued refitDemoteQ >> pure ()  -- [REFIT-DEMOTE] FIX 1: queued demotes leave the in-flight
                                              -- count with the queue; started ones drop in their worker's
@@ -6391,6 +6562,7 @@ clearTextureCache tc = do
   writeIORef uplRejectHoldRef Map.empty       -- [UPLREJECT-HOLD] old region's holds are gone
   writeIORef (tcDecodedDiscardRef tc) Map.empty  -- RE-FIT: old region's residency is gone
   writeIORef (tcRefitCooldownRef tc) Map.empty
+  writeIORef selfAnyCardFailRef Map.empty        -- [SELFTEX-ANYCARD] a new place starts with short waits again
   writeIORef refitInFlightRef Set.empty          -- t3 async-refit: queued jobs dropped above,
                                                  -- so their in-flight uuids must be released too
                                                  -- (else they'd block re-selection forever)

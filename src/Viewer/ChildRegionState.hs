@@ -2,7 +2,7 @@
 module Viewer.ChildRegionState
  ( Endpoint(..), Offer(..), Lease(..), Registry(..), emptyRegistry, admitOffer
  , retireLease, allocateLocal, reserveHome, translatedPosition, validLease, beginEpoch
- , endpointFromDotted ) where
+ , endpointFromDotted, releaseForbidden ) where
 import Data.Word
 import Data.Bits
 import qualified Data.Map.Strict as M
@@ -22,6 +22,13 @@ endpointFromDotted host port = do
   else Just(Endpoint(foldl (\v n->v*256+fromIntegral n) 0 octets) port)
  where
  split s=case break (=='.') s of (a,[])->[a];(a,_:b)->a:split b
+-- | [SEED404] C3 (lane-NET 2026-12-25): may a dying child's event queue still send its done=true? Not when the child
+-- was retired as the teleport destination (C2), and not when its sim is the one the root went to last: a child's
+-- blocked long poll outlives its home by up to a minute, so the child can belong to a home before the last one,
+-- where the retire no longer finds it. Its late release then closed the queue we had just arrived on.
+{-# INLINE releaseForbidden #-}
+releaseForbidden :: Bool -> Maybe Endpoint -> Endpoint -> Bool
+releaseForbidden retired rootDest child=retired || rootDest==Just child
 data Offer=Offer {offerHandle:: !Word64,offerEndpoint:: !Endpoint} deriving(Eq,Show)
 data Lease=Lease {leaseEpoch:: !Word64,leaseGeneration:: !Word64,leaseOffer:: !Offer} deriving(Eq,Show)
 data Registry=Registry

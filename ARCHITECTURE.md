@@ -117,6 +117,9 @@ use-after-free crashes.
 * the out-of-process texture, mesh and audio workers described above;
 * a few dedicated Haskell workers, such as the scene resolve worker in
   `Viewer.SceneDoubleBuffer`;
+* two threads behind the window "Upload a model" while it is open (`Viewer.Upload.Look`):
+  one reads the model file, the other draws pictures of it. Each texture is read in a short
+  thread of its own, so that it can be stopped;
 * thread pools inside the engine, all sized from one rule (`pool_sizing()` in
   `engine/job_system.cpp`, mirrored in `Viewer.PoolSizing`).
 
@@ -786,6 +789,7 @@ header comment.
 - `Viewer.Frame.TpShed` — Drops scene data for the region left after a teleport.
 - `Viewer.Frame.UIEventDispatch` — Dispatches the frame's UI events.
 - `Viewer.Frame.UIEventTail` — Handles the remaining UI events after the main dispatch.
+- `Viewer.Frame.UploadWork` — Starts and ends the work behind the window "Upload a model", and hands its pictures to the engine.
 - `Viewer.Frame.ViewerStateInit` — Creates per-session state references.
 - `Viewer.Frame.VisCore` — Visible-set computation in one merge pass.
 - `Viewer.Frame.VisPhase` — Visible-set phase run in the engine.
@@ -816,7 +820,6 @@ header comment.
 - `Viewer.GUI.ImportDialog` — First-launch "bring over from another viewer" window.
 - `Viewer.GUI.InventoryRows` — Inventory panel browse rows, rebuilt only when inventory changes.
 - `Viewer.GUI.LandRows` — About Land table rows, pure.
-- `Viewer.GUI.MeshUpload` — Mesh Upload panel: file loading, wireframe preview, physics decomposition.
 - `Viewer.GUI.MessageWiring` — Inbound message wiring: UDP callbacks → GUIState mutations.
 - `Viewer.GUI.OnAir` — Now-playing info read from the stream.
 - `Viewer.GUI.PanelContext` — Existing per-frame view data, isolated to let view modules avoid importing Panels.
@@ -836,6 +839,8 @@ header comment.
 - `Viewer.GUI.StatusBar` — Status bar view (pure).
 - `Viewer.GUI.TieredFilter` — Type-to-filter ranking for list panels (Favorites / Saved Locations).
 - `Viewer.GUI.UnifiedSearch` — Unified search window.
+- `Viewer.GUI.UploadPanel` — The window "Upload a model" inside the viewer: its state, its events, the file dialog.
+- `Viewer.GUI.UploadWindow` — The window "Upload a model", pure: what it shows and what a click means.
 - `Viewer.GUI.ViewRect` — The visible world rectangle left between docked panels.
 - `Viewer.GUI.WidgetIds` — Widget-ID band allocation.
 - `Viewer.GUI.WorldMap` — World Map panel — zoomable 2D region grid with search and click-to-teleport.
@@ -852,6 +857,7 @@ header comment.
 - `Viewer.Mesh.GLTFLoader` — Pure Haskell glTF 2.0 loader (.gltf + .glb).
 - `Viewer.Mesh.HullSerialize` — SL-format hull serialization to LLSD.
 - `Viewer.Mesh.OBJLoader` — Pure Haskell OBJ mesh loader.
+- `Viewer.Mesh.SiblingFile` — Which files a model file may name: only those beside it, or in a folder beside it.
 - `Viewer.Mesh.Types` — Triangle mesh types for import and upload.
 - `Viewer.Mesh.Upload` — Mesh upload request construction.
 
@@ -869,3 +875,30 @@ header comment.
 - `Viewer.Suite.Menu` — Suite menu model read from the menu file.
 - `Viewer.Suite.Render` — Suite window frame (pure, state to UI commands).
 - `Viewer.Suite.Run` — Runs Suite actions.
+
+### `src/Viewer/Upload/`
+
+- `Viewer.Upload.Accessor` — The number tables of a glTF file, checked once against the end of their buffer and then read.
+- `Viewer.Upload.Asset` — What a mesh asset is made from, what comes out, and why a model may not become one.
+- `Viewer.Upload.Bones` — The bone names a rigged mesh may use in Second Life.
+- `Viewer.Upload.Check` — What a creator should know about a model before it is uploaded, and how to put it right in Blender.
+- `Viewer.Upload.Corners` — What happens to the points and triangles of one part on the way from the file into the scene.
+- `Viewer.Upload.Cost` — How heavy a mesh is: two of the three weights that make its land impact.
+- `Viewer.Upload.Encode` — Writes a checked model as the bytes of a Second Life mesh asset.
+- `Viewer.Upload.Glb` — Reads the files Blender writes (.glb, .gltf) into a scene.
+- `Viewer.Upload.Leaves` — Fewer and larger leaves for the lower levels of a tree, or of anything else that is mostly loose cards.
+- `Viewer.Upload.Levels` — Makes the lower levels of detail that a model does not bring (over `engine/upload_levels.cpp`).
+- `Viewer.Upload.Look` — The work behind the upload window: reads the file, reads it again when it changes, and draws the pictures.
+- `Viewer.Upload.Model` — What a model file holds once it is read.
+- `Viewer.Upload.Pack` — Numbers the way a mesh asset stores them: 16 bits each, lowest byte first.
+- `Viewer.Upload.Picture` — The kind and size of a picture from the first bytes of its file.
+- `Viewer.Upload.Plan` — From the objects of a file to the assets that have to be uploaded, and where each object goes.
+- `Viewer.Upload.Preview` — Pictures of a model for the upload window, drawn without the graphics card.
+- `Viewer.Upload.Prove` — The proof that an asset holds what it was made from.
+- `Viewer.Upload.Rig` — Hangs a mesh with bones on the body that everybody wears in Second Life.
+- `Viewer.Upload.SafeJson` — Looks over JSON written by strangers before the parser gets it.
+- `Viewer.Upload.Shape` — Small work on points and triangles that the writer of assets, the rig and the plan share.
+- `Viewer.Upload.Shown` — The plain data that the upload window and the work behind it exchange.
+- `Viewer.Upload.Solid` — The physics shapes that a creator can choose from, and the numbers and words beside a model.
+- `Viewer.Upload.Words` — Words for creators: numbers the way people say them, and what the reader of model files has to say.
+- `Viewer.Upload.Wrap` — The few points that wrap a shape.

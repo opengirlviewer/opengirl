@@ -9,6 +9,7 @@
 #include "tam_admit.h"         // TAM INC-2b: the admission clamp, applied at submit
 #include "thread_ledger.h"     // L0: name the 8 decode workers (were anonymous tid-N)
 #include "job_system.h"        // C3: pool_sizing() — the ONE sizing authority
+#include "j2c_header_guard.h"  // header checks before OpenJPEG allocates (SIZ costs, tile-part lengths)
 #include "vendor/openjpeg/openjpeg.h"
 
 #include <algorithm>
@@ -384,6 +385,7 @@ struct Pool {
 
 Pool*          g_pool = nullptr;
 std::once_flag g_poolInit;
+std::atomic<bool> g_stopped{false};   // see stopped()
 
 int envInt(const char* name, int fallback) {
     const char* v = og_getenv(name);
@@ -622,6 +624,18 @@ bool decodeToRGBA(const uint8_t* j2c, size_t len, int discardLevel,
                   std::vector<uint8_t>& outRGBA, uint32_t& outW, uint32_t& outH) {
     if (!j2c || len == 0) return false;
 
+    // Before OpenJPEG sees the bytes (j2c_header_guard.h): refuse a SIZ whose tile x component grid
+    // or total samples would make opj_read_header / opj_decode allocate far past any texture, and
+    // hand OpenJPEG a copy whose tile-part length (Psot) does not run past the bytes we hold.
+    if (j2c_guard::sizRefusal(j2c, len, (uint32_t)std::max(0, discardLevel)) != j2c_guard::kAccept)
+        return false;
+    std::vector<uint8_t> clamped;
+    if (const size_t sot = j2c_guard::psotOverrunAt(j2c, len)) {
+        try { clamped.assign(j2c, j2c + len); } catch (...) { return false; }
+        j2c_guard::clampPsot(clamped.data(), clamped.size(), sot);
+        j2c = clamped.data();
+    }
+
     opj_dparameters_t params;
     std::memset(&params, 0, sizeof(params));
     opj_set_default_decoder_parameters(&params);
@@ -699,6 +713,7 @@ bool submit(const uint8_t uuid[16], const uint8_t* j2c, uint32_t len,
             int32_t discardLevel, float distSq, bool inFrustum,
             bool allowDowngrade, int32_t screenFloorLevel) {
     if (!uuid || !j2c || len == 0) return false;
+    if (stopped()) return false;      // also: never build the pool after the end
     Pool* p = pool();
 
     // TAM INC-2b — THE ADMISSION CLAMP (design sec 2.1, hook H1).
@@ -726,7 +741,7 @@ bool submit(const uint8_t uuid[16], const uint8_t* j2c, uint32_t len,
 
     {
         std::lock_guard<std::mutex> lk(p->m);
-        if (p->stop) return false;
+        if (p->stop || stopped()) return false;   // stopped(): shutdown() came before this call built the pool
         // INC-2a: bound TOTAL work held on the caller's behalf — queued jobs plus
         // completions the caller has not drained yet. This is what makes
         // "a completion is never dropped" true rather than aspirational: the
@@ -840,7 +855,11 @@ void stats(uint32_t* outThreads, uint32_t* outQueued, uint64_t* outBytesInFlight
     if (outRejected)     *outRejected     = p->rejected.load(std::memory_order_relaxed);
 }
 
+bool stopped() { return g_stopped.load(std::memory_order_acquire); }
+void reopen()  { g_stopped.store(false, std::memory_order_release); }
+
 void shutdown() {
+    g_stopped.store(true, std::memory_order_release);
     Pool* p = g_pool;
     if (!p) return;
     {

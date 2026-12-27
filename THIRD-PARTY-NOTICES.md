@@ -38,9 +38,9 @@ separate files:
 | libffi | 3.3 | `opengirl.exe`, `dj-broadcast-worker.exe` | MIT | in this file |
 | mingw-w64 runtime | (mingw-w64) | `opengirl.exe`, `dj-broadcast-worker.exe`, `sl-engine-dll.dll` | ZPL-2.1, with other parts | `licenses/mingw-w64-runtime-COPYING.txt` |
 | miniaudio | 0.11.25 | `opengirl.exe` | public domain or MIT-0 | in this file |
-| stb_vorbis | 1.22 | `opengirl.exe` | MIT or public domain | in this file |
+| stb_vorbis | 1.25, 2026-12-08 | `opengirl.exe` | MIT or public domain | in this file |
 | Dear ImGui | 1.92.7 WIP (docking) | `sl-engine-dll.dll` | MIT | `licenses/ImGui-LICENSE.txt` |
-| stb_image, stb_truetype, stb_rect_pack, stb_textedit | 2.30, 1.26, 1.01, 1.14 | `sl-engine-dll.dll` | MIT or public domain | in this file |
+| stb_image, stb_truetype, stb_rect_pack, stb_textedit | 2.30, 1.26, 1.01, 1.14 | `sl-engine-dll.dll`; stb_image also in `opengirl.exe` | MIT or public domain | in this file |
 | FreeType | 2.15.0 | `sl-engine-dll.dll` | FreeType License (FTL) | `licenses/FreeType-FTL.txt` |
 | RenderDoc in-application API header | (header only) | `sl-engine-dll.dll` | MIT | in this file |
 | cgltf (with the jsmn JSON tokenizer inside it) | 1.15 | `sl-engine-dll.dll` | MIT | in this file |
@@ -48,12 +48,14 @@ separate files:
 | xxHash (bundled in the Haskell package hashable 1.5.1.0) | 0.8.3 | `opengirl.exe` | BSD-2-Clause | in this file |
 | Dear ImGui built-in fonts: ProggyClean, ProggyForever (minimal) | as in Dear ImGui 1.92.7 WIP | `sl-engine-dll.dll` | MIT | in this file |
 | Vulkan headers (Khronos Group) | Vulkan SDK headers | `sl-engine-dll.dll` | Apache-2.0 | `licenses/Apache-2.0.txt` |
+| Ground mix of the Second Life viewer (ported, changed) | commit 6ecec638 | `sl-engine-dll.dll` (`engine/sl_ground_mix.h`), the engine's shaders (`engine/shaders/terrain_gbuffer.frag`) | LGPL-2.1 | `licenses/LGPL-2.1.txt` |
 | AMD FidelityFX Super Resolution 1.0: RCAS sharpening (adapted) | FSR 1.0 | the engine's shaders (`engine/shaders/fsr_rcas.frag`) | MIT | `licenses/MIT-AMD-FidelityFX-FSR.txt` |
 | Khronos PBR Neutral tone mapper (adapted, from the glTF Sample Viewer) | (as published) | the engine's shaders (`engine/shaders/composite.frag`) | Apache-2.0 | `licenses/Apache-2.0.txt` |
 | ACES filmic tone curve fit (Krzysztof Narkowicz) | (2016) | the engine's shaders (`engine/shaders/composite.frag`) | public domain (CC0) or MIT | in this file |
 
 `opengirl.exe` itself also contains avatar parameter data from the Second Life viewer: see
-"Second Life avatar parameter data" below.
+"Second Life avatar parameter data" below. It contains code ported from that viewer too: see "Second Life
+viewer code" below.
 
 ### Source code for the LGPL and GPL components
 
@@ -69,15 +71,62 @@ compatible version.
 
 ---
 
+## Second Life viewer: how many particles are shown (Linden Research, Inc.)
+
+`thinWire` and `stepWireShare` in `engine/particle_wire_methods.inc` limit the particles of one source and of all
+sources together. The way of thinning (fewer particles per burst, all sources at one common rate) and the two
+numbers (4,096 and 8,192, there both for all sources together) are those of
+`indra/newview/llviewerpartsource.cpp`, `llviewerpartsim.cpp` and `app_settings/settings.xml` of the Second Life
+viewer (https://github.com/secondlife/viewer, commit 6ecec6386d172cf074d7b5ee7cf7ce41a4f3f7d7), written anew in
+C++. The limit for a single source is our own.
+
+```
+llviewerpartsource.cpp, llviewerpartsim.cpp: Copyright (C) 2010, Linden Research, Inc.
+Licensed under the GNU Lesser General Public License, version 2.1.
+```
+
+The full text of that license is in `licenses/LGPL-2.1.txt`.
+
+---
+
+## Second Life's ground mix (Linden Research, Inc.)
+
+`engine/sl_ground_mix.h` is a port of the part of the Second Life viewer that decides which of a region's four ground
+pictures shows where, so that sand, grass and rock lie on the same spots as in its Windows build. It is compiled into
+`sl-engine-dll.dll`. `engine/shaders/terrain_gbuffer.frag` puts the four pictures together the way that viewer's ground
+shader does; it is compiled into `shaders/terrain_gbuffer.frag.spv`, which the viewer loads when it starts.
+
+```
+noise.h, noise.cpp, llvlcomposition.cpp, llsurfacepatch.cpp: Copyright (C) 2010, Linden Research, Inc.
+llviewerregion.cpp: Copyright (C) 2010-2013, Linden Research, Inc.
+terrainF.glsl: Copyright (C) 2007, Linden Research, Inc.
+Licensed under the GNU Lesser General Public License, version 2.1.
+```
+
+The originals are at https://github.com/secondlife/viewer, commit 6ecec6386d172cf074d7b5ee7cf7ce41a4f3f7d7; the head of
+`engine/sl_ground_mix.h` names each file and what we changed. To use your own version, edit it, build the engine
+(`build_engine.sh`) and replace `sl-engine-dll.dll`; for the shader, compile `terrain_gbuffer.frag` with
+`glslangValidator -V` and replace `shaders/terrain_gbuffer.frag.spv`.
+
+The full text of the GNU Lesser General Public License version 2.1 is in `licenses/LGPL-2.1.txt`.
+
+---
+
 ## Second Life avatar data (Linden Research, Inc.)
 
 `opengirl.exe` contains data from two data files of the Second Life viewer:
 
 - `avatar_lad.xml`: the avatar visual parameter table in `src/Viewer/VisualParamData.hs`, which our script
-  `tools/extract_visual_params.py` generates from that file, and the attachment point names, joints,
-  positions and rotations in `src/Viewer/Skeleton.hs`.
+  `tools/extract_visual_params.py` generates from that file, the shape slider tables in
+  `src/Viewer/Avatar/ShapeTable.hs`, which `tools/extract_shape_table.py` generates from it, and the
+  attachment point names, joints, positions and rotations in `src/Viewer/Skeleton.hs`; the corners of the
+  HUD attachment points in `src/Viewer/HudHit.hs`.
 - `avatar_skeleton.xml`: the joint names, parents and positions, and the collision volume scales and
   rotations, in `src/Viewer/Skeleton.hs`.
+
+The rules that turn the slider bytes into these numbers (`src/Viewer/VisualParams.hs`) are ported from the viewer's source, commit
+6ecec6386d172cf074d7b5ee7cf7ce41a4f3f7d7: `llquantize.h`, `llpolymorph.cpp`, `llpolyskeletaldistortion.cpp`, `llvoavatar.cpp`.
+Copyright (C) 2010, Linden Research, Inc., GNU Lesser General Public License, version 2.1 only.
 
 ```
 avatar_lad.xml, avatar_skeleton.xml: Copyright Linden Research, Inc.
@@ -92,6 +141,167 @@ The full text of the GNU Lesser General Public License version 2.1 is in `licens
 
 ---
 
+## Second Life viewer code (Linden Research, Inc.)
+
+These modules of `opengirl.exe` are ported to Haskell from the source code of the Second Life viewer
+(https://github.com/secondlife/viewer, commit 7cf7086aa95a87aa6eee6c4cfcef1bf9979b835d):
+
+- `src/Viewer/Avatar/Wearable.hs`, the text a shape is stored as: from `indra/llappearance/llwearable.cpp`.
+- `src/Viewer/Avatar/AssetUpload.hs`, sending that text to the server: from `indra/llmessage/llxfer.cpp`,
+  `indra/llmessage/llxfermanager.cpp` and `indra/newview/llviewerassetstorage.cpp`.
+- `src/Viewer/Avatar/ShapeTable.hs`, the functions that convert a slider's number: from
+  `indra/newview/llscrollingpanelparam.cpp`, `indra/llui/llslider.cpp`, `indra/llcommon/llquantize.h` and
+  `indra/llappearance/lldriverparam.cpp`.
+- `src/Viewer/Avatar/SaveShape.hs`, the order of the steps of a save: from `indra/newview/llagentwearables.cpp`
+  and `indra/newview/llpaneleditwearable.cpp`.
+
+```
+Copyright (C) 2010, Linden Research, Inc.
+Licensed under the GNU Lesser General Public License, version 2.1.
+```
+
+Comments in the modules say where they differ from the original. The full licence text is in
+`licenses/LGPL-2.1.txt`.
+
+---
+
+## Second Life viewer: how high an avatar stands (Linden Research, Inc.)
+
+`src/Viewer/Avatar/RootLift.hs` (with its part in `src/Viewer/PrimGeom.hs` and `engine/scene_resolve.cpp`) is
+ported from two files of the Second Life viewer (https://github.com/secondlife/viewer, commit
+7cf7086aa95a87aa6eee6c4cfcef1bf9979b835d): the body size computation in
+`indra/llappearance/llavatarappearance.cpp` (`computeBodySize`) and the root height rule in
+`indra/newview/llvoavatar.cpp` (`updateRootPositionAndRotation`, and the ground-sit part of `updateCharacter`).
+
+```
+Second Life Viewer Source Code
+Copyright (C) 2010, Linden Research, Inc.
+Licensed under the GNU Lesser General Public License, version 2.1 only.
+```
+
+The full text of the GNU Lesser General Public License version 2.1 is in `licenses/LGPL-2.1.txt`.
+
+---
+
+## Second Life viewer: when a jump or landing animation is over (Linden Research, Inc.)
+
+`autoFinishStep` in `src/Viewer/AnimationState.hs` tells the server that our pre-jump or landing animation is
+over, `ownAnimsStep` the same for every other animation of our avatar. The rule (which animations, when, and when
+not) is the one of `requestStopMotion` and `onAnimStop` in `indra/newview/llagent.cpp` and of
+`llmotioncontroller.cpp` and `llkeyframemotion.cpp` in `indra/llcharacter` of the Second Life viewer
+(https://github.com/secondlife/viewer, commit 6ecec6386d172cf074d7b5ee7cf7ce41a4f3f7d7), written anew in Haskell.
+
+```
+llagent.cpp, llmotioncontroller.cpp, llkeyframemotion.cpp: Copyright (C) 2010, Linden Research, Inc.
+Licensed under the GNU Lesser General Public License, version 2.1.
+```
+
+The full text of that license is in `licenses/LGPL-2.1.txt`.
+
+---
+
+## Second Life viewer: particle limit, Set Home Here (Linden Research, Inc.)
+
+These parts follow rules of the Second Life viewer (https://github.com/secondlife/viewer), written anew:
+
+- `engine/particle_system.h`, `engine/particle_wire_methods.inc` (in `sl-engine-dll.dll`), how many particles are drawn at once and
+  what happens above that number: `indra/newview/llviewerpartsim.cpp`.
+- `src/Viewer/SetHome.hs` (in `opengirl.exe`), what "Set Home Here" asks the region for: `indra/newview/llagent.cpp`,
+  release 6.6.13.
+
+```
+llviewerpartsim.cpp, llagent.cpp: Copyright (C) 2010, Linden Research, Inc.
+Licensed under the GNU Lesser General Public License, version 2.1.
+```
+
+The full text of that license is in `licenses/LGPL-2.1.txt`.
+
+---
+
+## Second Life viewer: smaller rules, and the names in our base libraries (Linden Research, Inc.)
+
+These modules are our own code. Each follows a rule, a limit, a data layout or a formula of the Second Life viewer
+(https://github.com/secondlife/viewer), and says so in a comment at the place; a few were read in the Firestorm viewer's copy of the
+same file (https://github.com/FirestormViewer/phoenix-firestorm). In `opengirl.exe`, if nothing else is said:
+
+| Our file | What it follows | Files of the Second Life viewer |
+|----------|-----------------|---------------------------------|
+| `src/Viewer/Maturity.hs` | the General / Moderate / Adult setting: how it is read, asked for and changed | `llstartup.cpp`, `llagentaccess.cpp`, `llagent.cpp`, `llviewerregion.cpp`, `indra_constants.h` |
+| `src/Viewer/CofWriter.hs` | links in the Current Outfit folder: clothing order, folder links, what an outfit replaces, an item that is gone | `llappearancemgr.cpp`, `llviewerinventory.cpp`, `llaisapi.cpp` |
+| `src/Viewer/OutfitStore.hs`, `src/Viewer/Inventory.hs` | order numbers in an outfit; when a folder is complete | `llappearancemgr.cpp`, `llinventorymodel.cpp` |
+| `src/Viewer/Login.hs` | cleaning of the typed name and password; no second login attempt by itself | `lllineeditor.cpp`, `llpanellogin.cpp`, `llstartup.cpp`, `lllogininstance.cpp` |
+| `src/Viewer/SeedRetry.hs` | when to stop asking a region for its addresses | `llviewerregion.cpp` |
+| `src/Viewer/EventQueue.hs`, `src/Viewer/GUI/EventHandlers.hs`, `src/Viewer/GUI/MessageWiring.hs`, `src/Viewer/GUI/PanelState.hs` | chat and message details: blanks, typing, conferences, the busy answer, friends' rights | `llimview.cpp`, `llimprocessing.cpp`, `llfloaterimsession.cpp`, `llfloaterimnearbychat.cpp`, `llcallingcard.cpp`, `llagent.cpp` |
+| `src/Audio/SoundFetchRetry.hs` | how a sound is asked for | `llviewerassetstorage.cpp` |
+| `src/Viewer/MeshDecode.hs`, `src/Viewer/MeshCache.hs`, `src/Viewer/Mesh/HullSerialize.hs`, `src/Viewer/SceneFFI.hs`, `engine/mesh_decode.cpp` (in `sl-engine-dll.dll`) | mesh data: scale, normals, skin, level of detail, hulls | `llvolume.cpp`, `llface.cpp`, `llvoavatar.cpp`, `llvovolume.cpp`, `llmodel.cpp` |
+| `src/Viewer/Skinning/PaletteEngine.hs` | which joint positions of a mesh count | `lljoint.cpp`, `llvoavatar.cpp` |
+| `src/Viewer/Terrain.hs`, `src/Viewer/TextureEntry.hs` | layout of ground patches; packing of texture rotation | `llsurface.cpp`, `llsurfacepatch.cpp`, `llvlcomposition.cpp`, `llprimitive.cpp` |
+| `engine/shaders/lighting.frag` | light on materials of the older kind | `softenLightF.glsl` |
+| `src/Viewer/UdpCircuit.hs` | the number that says what a payment is: 5008 to an object, 5001 to a person | `lltransactiontypes.h` |
+
+The modules in `src/LLAppearance`, `src/LLCharacter`, `src/LLCommon`, `src/LLCoreHttp`, `src/LLFilesystem`, `src/LLImage`,
+`src/LLMessage`, `src/LLPrimitive`, `src/LLWindow` and `src/LLXml` are written anew in Haskell to stand in for the viewer's libraries of
+the same names. They keep names, constants, flags and data layouts of its header files; most of them name the header in their first lines.
+
+```
+Second Life Viewer Source Code
+All files named in the table, but for the ones below, and the same files in Firestorm's copy: Copyright (C) 2010, Linden Research, Inc.
+softenLightF.glsl: Copyright (C) 2007, Linden Research, Inc.
+llviewerregion.cpp: Copyright (C) 2010-2013, Linden Research, Inc.
+llaisapi.cpp: Copyright (C) 2013, Linden Research, Inc.
+llinventorymodel.cpp: Copyright (C) 2014, Linden Research, Inc.
+llviewerinventory.cpp: Copyright (C) 2026, Linden Research, Inc.
+llimprocessing.cpp: Copyright (C) 2018, Linden Research, Inc.
+The header files behind the base libraries: Copyright (C) Linden Research, Inc., the year at the head of each one
+Licensed under the GNU Lesser General Public License, version 2.1.
+```
+
+The full text of that license is in `licenses/LGPL-2.1.txt`.
+
+---
+
+## Second Life viewer: prim and sculpt shapes, spin, moving textures (Linden Research, Inc.)
+
+These parts of `opengirl.exe` follow rules of the Second Life viewer (https://github.com/secondlife/viewer, commit
+6ecec6386d172cf074d7b5ee7cf7ce41a4f3f7d7), written anew in Haskell:
+
+- `src/Viewer/Volume.hs`, the shapes of prims (outlines, paths, cuts, holes, twists, tapers, texture places):
+  `indra/llmath/llvolume.cpp` and `llvolume.h`; how many sides round prims have: also `indra/llmath/llvolumemgr.cpp`;
+  the order of the turns in rings and balls: also `indra/llmath/llquaternion.cpp`.
+- `src/Viewer/SculptCache.hs`, how a sculpt marked inside-out or mirrored is turned (`sculptTurn`):
+  `indra/llmath/llvolume.cpp`.
+- `src/Viewer/UdpCircuit.hs`, a sculpt of type 0 with a picture is drawn: `indra/llmath/llvolume.cpp`; which spins
+  count (`omegaGate`): `indra/llmath/llquantize.h` and `indra/newview/llviewerobject.cpp`; a compressed update without
+  a texture animation ends a running one: `indra/newview/llvovolume.cpp`; a grid of frames has at least one column and
+  one row (`animSizeAtLeastOne`): `indra/llprimitive/lltextureanim.cpp`.
+
+```
+llvolume.cpp, llvolume.h, llvolumemgr.cpp, llquaternion.cpp, llquantize.h, lltextureanim.cpp, llviewerobject.cpp,
+llvovolume.cpp:
+Copyright (C) 2010, Linden Research, Inc.
+Licensed under the GNU Lesser General Public License, version 2.1 only.
+```
+
+The full text of the GNU Lesser General Public License version 2.1 is in `licenses/LGPL-2.1.txt`.
+
+---
+
+## Second Life viewer: how strongly the sun lights things (Linden Research, Inc.)
+
+`limitSunLight` in `src/Viewer/EEPParser.hs` holds the light of a sky's sun at the strength of a sun of 1: when the
+largest of its three colour parts is above 1, all three are divided by it. The rule is the one of
+`LLPipeline::setupHWLights` in `indra/newview/pipeline.cpp` of the Second Life viewer
+(https://github.com/secondlife/viewer, commit ebae8725371ebb6a3a4f6ee213b7b038debb13fd), written anew in Haskell.
+
+```
+pipeline.cpp: Copyright (C) 2010, Linden Research, Inc.
+Licensed under the GNU Lesser General Public License, version 2.1.
+```
+
+The full text of that license is in `licenses/LGPL-2.1.txt`.
+
+---
+
 ## GHC runtime system and Haskell libraries
 
 `opengirl.exe` and `dj-broadcast-worker.exe` are written in Haskell and built with GHC 9.12.2, in its
@@ -103,6 +313,10 @@ followed by each package's full licence text. It is generated from the build's o
 kit is made, so it always matches the programs in the kit. A source checkout does not contain that file:
 there, the packages are the ones cabal resolves from `opengirlH.cabal` and `cabal.project`, and each
 package's licence is in its own source package on Hackage (https://hackage.haskell.org/).
+
+The GHC runtime system in `opengirl.exe` is **modified**: four of its files, `NonMovingMark.c`,
+`Storage.c`, `NonMoving.c` and `Apply.cmm`, carry small fixes. The four patches and how to rebuild it are in
+`integration/rts/` of the source repository; GHC's licence is in `licenses/GHC-LICENSE.txt`.
 
 GHC: https://www.haskell.org/ghc/
 
@@ -387,8 +601,10 @@ Dear ImGui: https://github.com/ocornut/imgui
 
 This product uses these single-file libraries by Sean Barrett (https://github.com/nothings/stb):
 
-- **stb_vorbis** v1.22 (`cbits/stb_vorbis.c`), to decode Ogg Vorbis sound assets in `opengirl.exe`;
-- **stb_image** v2.30, to decode images in the engine library;
+- **stb_vorbis** v1.25 of 2026-12-08, with small local changes (`cbits/stb_vorbis.c`), to decode Ogg Vorbis sound assets in `opengirl.exe`;
+- **stb_image** v2.30, to decode images in the engine library, and World Map tiles in `opengirl.exe`
+  (`cbits/map_tile_jpeg.c`), with two lines changed for the engine library (they are marked "OpenGirl" in
+  `engine/vendor/stb/stb_image.h`);
 - **stb_truetype** v1.26, **stb_rect_pack** v1.01 and **stb_textedit** v1.14, in the slightly modified
   copies that Dear ImGui ships (`imstb_truetype.h`, `imstb_rectpack.h`, `imstb_textedit.h`), for fonts
   and text entry in the engine library.
@@ -840,6 +1056,24 @@ public domain (CC0) or under the MIT licence; no notice is required, and we cred
 
 ---
 
+## Second Life viewer: layers of the wave picture (Linden Research, Inc.)
+
+`engine/shaders/water_own_waves.glsl` draws the wave picture a region brings with it. The sizes, speeds and
+weights of its three layers, and the bend that keeps the repeats from lining up, are taken from the Second
+Life viewer's water shaders (`class1/environment/waterV.glsl` and `class3/environment/waterF.glsl`,
+https://github.com/secondlife/viewer, commit ebae8725371e), so the picture looks the way its creator saw it.
+The function `mirrorLL` in `engine/shaders/water_high.glsl` takes from the same `waterF.glsl` what the region's two
+Fresnel settings do to the mirror.
+
+```
+Copyright (C) 2005-2023, Linden Research, Inc.
+Licensed under the GNU Lesser General Public License, version 2.1.
+```
+
+`water_own_waves.glsl` and that function are under the same licence; the full text is in `licenses/LGPL-2.1.txt`.
+
+---
+
 ## minimp3 (in the source tree only)
 
 `cbits/minimp3.h` is **minimp3** by lieff (https://github.com/lieff/minimp3), dedicated to the public
@@ -865,6 +1099,34 @@ implementations' code:
 
 ---
 
+## References: rules looked up in the Second Life Viewer (Linden Research, Inc.)
+
+The mesh uploader (`src/Viewer/Upload/`) writes files that Linden Lab's viewer and servers have to accept, and it tells
+creators what others will see. Where no public documentation says how, we read the source of the Second Life Viewer:
+https://github.com/secondlife/viewer, version 26.5.2, commit 22c7d0383adaff64920bd10ee351b6afb287ffa0. Our code was
+written anew in Haskell, and no text was copied, but it follows the same rules, so that it comes to the same answers.
+A comment in our code that names one of these files means the lines of that commit:
+
+| File of the Second Life Viewer | What we looked up |
+|--------------------------------|-------------------|
+| `indra/llprimitive/llmodel.cpp` | how a mesh asset, its physics shape and its skin are written and read; when a triangle is too flat |
+| `indra/llmath/llvolume.cpp`, `llvolume.h` | what a reader of mesh assets refuses or repairs; 8 faces for one asset |
+| `indra/llcommon/llsdserialize.h` | that a mesh asset has no line in front that names its format |
+| `indra/llcharacter/lljoint.h` | the number of bones a mesh may use |
+| `indra/newview/llmeshrepository.cpp`, `llviewerobject.h` | the estimate of the download weight; which level is shown when one is missing; the names of the physics shapes |
+| `indra/newview/llmodelpreview.cpp`, `gltf/llgltfloader.cpp` | the endings of names (`_LOD0`, `_PHYS`); names of materials; when a physics shape is refused |
+| `indra/newview/llvovolume.cpp`, `llvoavatar.cpp`, `llviewercontrol.cpp`, `app_settings/settings.xml`, `indra/llmath/llvolumemgr.cpp` | how far away each level of detail is seen |
+| `indra/newview/skins/default/xui/en/strings.xml` | which blocks the server insists on |
+
+```
+Second Life Viewer Source Code: Copyright (C) 2010-2014, 2020, 2022, Linden Research, Inc.
+Licensed under the GNU Lesser General Public License, version 2.1 only.
+```
+
+The full text of the licence is in `licenses/LGPL-2.1.txt`.
+
+---
+
 ## Acknowledgements
 
 **Second Life protocol.** OpenGirl's network code follows the Second Life message protocol. Where the
@@ -875,6 +1137,12 @@ update and collision plane layouts (`src/Viewer/UdpCircuit.hs`). We thank both p
 
 - libopenmetaverse: https://github.com/openmetaversefoundation/libopenmetaverse
 - libremetaverse: https://github.com/cinderblocks/libremetaverse
+
+**Second Life Viewer (Linden Research, Inc., LGPL 2.1).** We read its source for behaviour the message template does not
+describe, and wrote our own code: the account block list's exchange and file format (`src/Viewer/AccountBlockList.hs`,
+after `newview/llmutelist.cpp` and `llmessage/llxfermanager.cpp`, commit 6ecec638), and when messages sent while
+the account was offline are asked for and which of them still count (`src/Viewer/OfflineMessages.hs`, after
+`newview/llimprocessing.cpp`). https://github.com/secondlife/viewer
 
 **Artwork.**
 
@@ -900,12 +1168,12 @@ update and collision plane layouts (`src/Viewer/UdpCircuit.hs`). We thank both p
 
 ---
 
-## Test data: the Second Life message template (Linden Research, Inc.; not shipped)
+## Test data: the Second Life message template (Linden Research, Inc.; shipped in this source tree as test data)
 
 `tools/recfilter_gate/data/message_template.msg` is Linden Lab's public UDP message template, copied
 unchanged from https://github.com/secondlife/viewer (`scripts/messages/message_template.msg`, commit
-6ecec6386d172cf074d7b5ee7cf7ce41a4f3f7d7); `tools/recfilter_gate/data/NOTICE.md` is its source note. It is
-used only by the recorder-filter selftest (`app/RecfilterGateSelftest.hs`) and is in no OpenGirl program.
+6ecec6386d172cf074d7b5ee7cf7ce41a4f3f7d7). It is
+used only by tests (`test/Gate/Main.hs`, `test/LeanSlwire/Main.hs`) and is in no OpenGirl program.
 
 ```
 message_template.msg: Copyright Linden Research, Inc.

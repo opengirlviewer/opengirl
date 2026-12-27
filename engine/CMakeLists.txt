@@ -68,6 +68,7 @@ add_library(sl-engine-lib STATIC
     renderer_api.cpp
     overlay_system.cpp
     ui_frost.cpp
+    ui_upload_widgets.cpp   # slider in metres, drag area, the viewer's own pictures (called by renderer_c_api.cpp)
     imgui_login.cpp
     ibl_system.cpp
     shadow_system.cpp
@@ -79,6 +80,7 @@ add_library(sl-engine-lib STATIC
     mesh_lod_staging.cpp
     mesh_decimate.cpp  # R7.1 v1 grid-weld generated-LOD decimator
     mesh_simplify.cpp  # R7.2 area+topology-preserving generated-LOD decimator (R7.2)
+    mesh_simplify_seams.cpp  # lane-UPLOAD: SimplifyParams::seamsTogether (off by default): both sides of a seam go together
     mesh_ladder.cpp    # R1 residency: collapse-ordered prefix ladder builder (FREE)
     mesh_ladder_cert.cpp  # R1b: per-level image certification on the gate's raster (fidelity_raster.h; FREE)
     ladder_pool.cpp    # R2 residency: ladder cache (default-ON) + background ladder builder
@@ -125,6 +127,7 @@ add_library(sl-engine-lib STATIC
     rt_reflections.cpp
     ssao_system.cpp
     volumetric_system.cpp   # [VOLUMETRIC V1] volumetric light beams (default-ON)
+    water_high.cpp          # the High water (Settings > Water quality)
     scene_graph.cpp
     palette_manager.cpp
     teleport_handler.cpp
@@ -253,6 +256,11 @@ target_sources(sl-engine-dll PRIVATE logq.cpp)
 target_sources(sl-engine-dll PRIVATE frame_core_vis.cpp)
 # STAMP (CPU arc lane B rung 2, 2026-09-23): the engine stamps touched / visible meshes (eviction visSet by epoch).
 target_sources(sl-engine-dll PRIVATE frame_core_stamp.cpp)
+# Mesh upload (lane-UPLOAD 2026-12-22): draws the model of the upload window into plain memory on the CPU. It knows neither
+# Vulkan nor the renderer. Viewer.Upload.Preview calls it; upload-preview-selftest (cabal) compiles the same file alone.
+target_sources(sl-engine-dll PRIVATE upload_preview.cpp)
+# The same window: lower levels of detail for a model that brings none (Viewer.Upload.Levels over mesh_simplify_seams.cpp).
+target_sources(sl-engine-dll PRIVATE upload_levels.cpp)
 # [PRIMTAN-CPP] (lane-MAT 2026-10-17): prim volume tangents, a BIT-EXACT port of Volume.hs withSweepTangents
 # (computeTangents + the cap/side handedness rule). -ffp-contract=off keeps clang's separate mul+add equal to GHC's,
 # so [PRIMTAN-CPP-ORACLE] can hold maxAbsXYZ at 0. Do NOT add -ffast-math to this TU.
@@ -306,7 +314,7 @@ set_source_files_properties(anim_solve.cpp PROPERTIES COMPILE_FLAGS "-ffp-contra
 # measured, not argued (BoxName, 10-11): ladders + packs byte-identical on 1606 static + 300 rigged meshes, operator CPU
 # time within noise (sum ratio 0.990 vs a 0.977-0.988 same-exe spread). Memo lanes/lane-M_BUILDDEP_LADDERS_2026-10-11.md.
 # Do NOT add -ffast-math to these TUs. A change to their output needs a kOpVersion bump (mesh_ladder.h).
-set_source_files_properties(mesh_simplify.cpp mesh_ladder.cpp mesh_ladder_cert.cpp ladder_gpu.cpp ladder_pool.cpp
+set_source_files_properties(mesh_simplify.cpp mesh_simplify_seams.cpp mesh_ladder.cpp mesh_ladder_cert.cpp ladder_gpu.cpp ladder_pool.cpp
     mesh_decimate.cpp qd_operator.cpp ladder_hyb.cpp ladder_pixgpu.cpp ladder_pixcpu.cpp
     ladder_geocert.cpp PROPERTIES COMPILE_FLAGS "-ffp-contract=off")
 # Unify DLL naming across MSVC and MinGW/Clang: no "lib" prefix. Matches the
@@ -430,6 +438,14 @@ if(MSVC)
     target_compile_options(ui-ini-writer-selftest PRIVATE /EHsc)
 endif()
 
+# [UITEX] lane-HUNTC 2026-12-21: a full descriptor pool gives picture id 0 and writes nothing (World Map tiles). ImGui's
+# Vulkan backend runs on stub functions: no GPU, no window. Run anywhere: ui-texture-pool-selftest.exe, exit 0 = PASS.
+add_executable(ui-texture-pool-selftest EXCLUDE_FROM_ALL tests/ui_texture_pool_selftest.cpp
+    vendor/imgui/imgui.cpp vendor/imgui/imgui_draw.cpp vendor/imgui/imgui_widgets.cpp vendor/imgui/imgui_tables.cpp
+    vendor/imgui/imgui_impl_vulkan.cpp)
+target_include_directories(ui-texture-pool-selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/vendor/imgui ${Vulkan_INCLUDE_DIRS})
+target_compile_definitions(ui-texture-pool-selftest PRIVATE NOMINMAX IMGUI_IMPL_VULKAN_NO_PROTOTYPES)
+
 # [TEXANIM] lane D 2026-10-01: texture-animation evaluator (pure) and runtime (stub materials) selftests.
 add_executable(texanim-selftest tests/texanim_selftest.cpp)
 target_include_directories(texanim-selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -452,6 +468,69 @@ add_executable(heldtex-race-selftest
 target_link_libraries(heldtex-race-selftest PRIVATE sl-engine-lib user32 gdi32 gdiplus)
 target_compile_definitions(heldtex-race-selftest PRIVATE RENDERER_DLL_EXPORT WIN32_LEAN_AND_MEAN)
 
+# The real renderer_submit_ui loop with real ImGui and no GPU: tree nodes. Same companion sources as above, because
+# renderer_c_api.cpp needs draw_builder.cpp, which is only in the DLL target.
+add_executable(ui-command-loop-selftest EXCLUDE_FROM_ALL
+    tests/ui_command_loop_selftest.cpp avatar_wait.cpp
+    renderer_c_api.cpp dll_stubs.cpp scene_object_manager.cpp scene_resolve.cpp
+    scene_draw_oracle.cpp draw_builder.cpp occlusion.cpp job_system.cpp
+    anim_solve.cpp s2g_shadow.cpp s2g_prod.cpp feed_build_plan.cpp ${SL_DB_DLL_ONLY_SRCS})
+target_link_libraries(ui-command-loop-selftest PRIVATE sl-engine-lib user32 gdi32 gdiplus)
+target_compile_definitions(ui-command-loop-selftest PRIVATE RENDERER_DLL_EXPORT WIN32_LEAN_AND_MEAN
+    OG_PANELS_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../src/Viewer/GUI/Panels.hs")
+
+# The viewer in a Windows user folder with accents or another script: start, panel layout. No window, no GPU.
+# overlay_system.cpp needs the companion sources, which are only in the DLL target.
+add_executable(user-folder-selftest EXCLUDE_FROM_ALL
+    tests/user_folder_selftest.cpp avatar_wait.cpp
+    renderer_c_api.cpp dll_stubs.cpp scene_object_manager.cpp scene_resolve.cpp
+    scene_draw_oracle.cpp draw_builder.cpp occlusion.cpp job_system.cpp
+    anim_solve.cpp s2g_shadow.cpp s2g_prod.cpp feed_build_plan.cpp ${SL_DB_DLL_ONLY_SRCS})
+target_link_libraries(user-folder-selftest PRIVATE sl-engine-lib user32 gdi32 gdiplus)
+target_compile_definitions(user-folder-selftest PRIVATE RENDERER_DLL_EXPORT WIN32_LEAN_AND_MEAN)
+
+# [POOLFULL] 2026-12-22: the card's pool of materials runs full in the real engine; refusals, log lines, and parts that come
+# back. The test includes draw_builder.cpp itself (its tables are static), so that file is not in the list. Run it in the
+# folder of a built viewer (it needs a Vulkan device and "shaders"), best on AMD: its driver counts the pool exactly.
+add_executable(material-pool-full-selftest
+    tests/material_pool_full_selftest.cpp avatar_wait.cpp
+    renderer_c_api.cpp dll_stubs.cpp scene_object_manager.cpp scene_resolve.cpp
+    scene_draw_oracle.cpp occlusion.cpp job_system.cpp
+    anim_solve.cpp s2g_shadow.cpp s2g_prod.cpp feed_build_plan.cpp ${SL_DB_DLL_ONLY_SRCS})
+target_link_libraries(material-pool-full-selftest PRIVATE sl-engine-lib user32 gdi32 gdiplus)
+target_compile_definitions(material-pool-full-selftest PRIVATE RENDERER_DLL_EXPORT WIN32_LEAN_AND_MEAN)
+
+# [MATSWEEP] 2026-12-22: 240,000 colours on one part through the real engine, a still part beside it, and every holder of a
+# material number. The test includes draw_builder.cpp itself (its tables are static), so that file is not in the list.
+# Run it in the folder of a built viewer (it needs a Vulkan device and "shaders").
+add_executable(material-sweep-selftest
+    tests/material_sweep_selftest.cpp avatar_wait.cpp
+    renderer_c_api.cpp dll_stubs.cpp scene_object_manager.cpp scene_resolve.cpp
+    scene_draw_oracle.cpp occlusion.cpp job_system.cpp
+    anim_solve.cpp s2g_shadow.cpp s2g_prod.cpp feed_build_plan.cpp ${SL_DB_DLL_ONLY_SRCS})
+target_link_libraries(material-sweep-selftest PRIVATE sl-engine-lib user32 gdi32 gdiplus)
+target_compile_definitions(material-sweep-selftest PRIVATE RENDERER_DLL_EXPORT WIN32_LEAN_AND_MEAN)
+
+# [START-WORDS] A PC whose graphics can't start (no driver, too old, no memory): words, not a window that vanishes. The
+# test answers the first Vulkan calls itself, so it needs no GPU. Same companion sources as above.
+add_executable(start-words-selftest EXCLUDE_FROM_ALL
+    tests/start_words_selftest.cpp avatar_wait.cpp
+    renderer_c_api.cpp dll_stubs.cpp scene_object_manager.cpp scene_resolve.cpp
+    scene_draw_oracle.cpp draw_builder.cpp occlusion.cpp job_system.cpp
+    anim_solve.cpp s2g_shadow.cpp s2g_prod.cpp feed_build_plan.cpp ${SL_DB_DLL_ONLY_SRCS})
+target_link_libraries(start-words-selftest PRIVATE sl-engine-lib user32 gdi32 gdiplus)
+target_compile_definitions(start-words-selftest PRIVATE RENDERER_DLL_EXPORT WIN32_LEAN_AND_MEAN)
+
+# [UITEX] 2026-12-22: the UI's pool of pictures (World Map tiles) runs full in the real engine, on the real driver. Run it in
+# the folder of a built viewer (it needs a Vulkan device and "shaders"), on AMD: its driver counts the pool exactly.
+add_executable(ui-pictures-full-selftest EXCLUDE_FROM_ALL
+    tests/ui_pictures_full_selftest.cpp avatar_wait.cpp
+    renderer_c_api.cpp dll_stubs.cpp scene_object_manager.cpp scene_resolve.cpp
+    scene_draw_oracle.cpp draw_builder.cpp occlusion.cpp job_system.cpp
+    anim_solve.cpp s2g_shadow.cpp s2g_prod.cpp feed_build_plan.cpp ${SL_DB_DLL_ONLY_SRCS})
+target_link_libraries(ui-pictures-full-selftest PRIVATE sl-engine-lib user32 gdi32 gdiplus)
+target_compile_definitions(ui-pictures-full-selftest PRIVATE RENDERER_DLL_EXPORT WIN32_LEAN_AND_MEAN)
+
 add_executable(cloud-drawn-selftest tests/cloud_drawn_test.cpp tests/bridge_stubs.cpp)
 target_link_libraries(cloud-drawn-selftest PRIVATE sl-engine-lib)
 
@@ -464,7 +543,14 @@ add_executable(legacy-face-sign-selftest tests/legacy_face_sign_selftest.cpp tes
 target_link_libraries(legacy-face-sign-selftest PRIVATE sl-engine-lib)
 
 add_executable(skin-combined-plan-selftest tests/skin_combined_plan_test.cpp)
+# When the pool of worn meshes is emptied, and that it never turns into a loop. CPU only.
+add_executable(invbind-refill-selftest tests/invbind_refill_selftest.cpp)
+target_include_directories(invbind-refill-selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_executable(skin-pos16-selftest tests/skin_pos16_test.cpp)
+# [WINDOW-SIZE] a window that has no area any more when its new size is applied (minimized, dragged up to the title bar): the real
+# swapchain.cpp over stand-ins for its Vulkan calls (no card, no window). Fails before the fix: views from the destroyed images.
+add_executable(window-size-selftest EXCLUDE_FROM_ALL tests/window_size_selftest.cpp swapchain.cpp)
+target_include_directories(window-size-selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${Vulkan_INCLUDE_DIRS})
 # [ATLAS-P2 lane M 10-03] release-on-pressure rules QC (burst floor live + Hmin, K cap, idle floors, NEGCTL no-floor burst).
 add_executable(atlas-release-policy-selftest tests/atlas_release_policy_test.cpp)
 target_include_directories(atlas-release-policy-selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -477,10 +563,34 @@ target_include_directories(atlas-va-policy-selftest PRIVATE ${CMAKE_CURRENT_SOUR
 # the dial case, the sparseAddressSpaceSize fallback test and a 200k sweep (never below master, never above the cap).
 add_executable(geo-budget-policy-selftest tests/geo_budget_policy_test.cpp)
 target_include_directories(geo-budget-policy-selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+# [L1 item 149 12-20] the change-driven skinned add-to-graph (l1_skin_patch.h): FULL vs L1 pipelines over random edit
+# streams, byte-equal list / graph / guard / notes every frame; NEG (dropped G2 mark, dropped generation bump) and six
+# broken-mechanism mocks must be CAUGHT. Standalone: no viewer, no GPU. Run: l1-skinbuild-patch-selftest [seeds] [frames]
+# [L1 head-guard 12-21] + the per-avatar head-guard rung: both engines run the head-guard plan over live transforms /
+# palette readiness / attachment / mint / shelter; scenarios S1-S4 (hidden pair, system bake, live transform, live palette
+# readiness) with NEG (crowd-wide rule, records-only PATCH) and mocks (no demote, no beard / notes replay, no action cache).
+add_executable(l1-skinbuild-patch-selftest tests/l1_skinbuild_patch_selftest.cpp)
+target_include_directories(l1-skinbuild-patch-selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+# [L1 head-guard 12-21] is the head-guard plan (head_guard_plan.h) avatar-local? For every avatar of constructed crowds
+# (random, clones, shared objectLIDs, 600-record crowds, duplicate objectLIDs inside one avatar): the crowd plan restricted
+# to the avatar == the avatar's plan alone, and the same for random unions of avatars. Two broken-environment mocks
+# (a describe / a shelter read that sees other records) must FAIL. Run: head-guard-locality-selftest [crowdsPerKind]
+add_executable(head-guard-locality-selftest tests/head_guard_locality_selftest.cpp)
+target_include_directories(head-guard-locality-selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+# [SKKEPT item 167 12-22] the skinned body build's output as an ordered index over the per-avatar store (skin_kept_list.h):
+# after every build of seeded edit streams (change, enter, leave, freed, LID reuse, ties, teleport, abandoned / inline build,
+# snapshot rewrites) the list == an independent reference (append all, stable sort, digest, touch sets). Every planted break
+# must be CAUGHT in its build, mock1 / mock2 (broken comparers) must FAIL. No viewer, no GPU. Run: skin-kept-list-selftest
+add_executable(skin-kept-list-selftest tests/skin_kept_list_selftest.cpp)
+target_include_directories(skin-kept-list-selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 # [UMA-DEVTYPE lane-ALPHA 10-29] host-atlas UMA iff integrated AND the 2 GB size test: BoxName / ReBAR / BoxName 680M /
 # big-iGPU / virtual-CPU-other cases, a 200k randomized sweep (narrowing-only, integrated == master), NEGCTL mutants.
 add_executable(host-atlas-uma-policy-selftest tests/host_atlas_uma_policy_test.cpp)
 target_include_directories(host-atlas-uma-policy-selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+# A card that refuses the memory of the host atlas: the viewer goes on without it. Vulkan is answered by the test itself.
+add_executable(host-atlas-refused-selftest EXCLUDE_FROM_ALL tests/host_atlas_refused_test.cpp host_atlas.cpp)
+target_include_directories(host-atlas-refused-selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${Vulkan_INCLUDE_DIRS})
+target_compile_definitions(host-atlas-refused-selftest PRIVATE NOMINMAX)
 # [ATLAS-P1 lane M 10-03] stride-aligned sparse chunk granule QC (owner-box arithmetic, every edge aligned, NEGCTL old 32 MiB).
 add_executable(atlas-granule-selftest tests/atlas_granule_test.cpp)
 target_include_directories(atlas-granule-selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -931,6 +1041,10 @@ target_link_libraries(qdop-cancel-unit PRIVATE sl-engine-lib)
 #   hyb-decode-eq <items.tsv key TAB asset.mesh> <CLM bindir> <out.tsv>
 add_executable(hyb-decode-eq tests/hyb_decode_eq.cpp tests/bridge_stubs.cpp)
 target_link_libraries(hyb-decode-eq PRIVATE sl-engine-lib)
+# [WORNNRM lane-LOOK 2026-12-22] a worn mesh's normals + tangents agree with the geometry the loader itself draws (files in
+#   test/fixtures/worn_normals). worn-normals-selftest <that dir> [dump.bin] | neg <that dir> | time <dir of *.mesh> [rounds]
+add_executable(worn-normals-selftest tests/worn_normals_test.cpp tests/bridge_stubs.cpp)
+target_link_libraries(worn-normals-selftest PRIVATE sl-engine-lib)
 # [HYB3 item 5 lane-OP 10-17, Envy ruling 6bed943e] the reference CLM bins from the ENGINE decoder (the product's operator
 # input), gated bit for bit against the shipped DLL's exported decode, a read-back and the operator's levels; --neg plants 1 bit.
 #   hyb-engine-bins <items.tsv key TAB asset.mesh> <outdir> [--dll <sl-engine-dll.dll>] [--neg]
@@ -977,6 +1091,15 @@ set(SHADER_SOURCES
     ${SHADER_SRC_DIR}/terrain_gbuffer.frag
     ${SHADER_SRC_DIR}/water.vert
     ${SHADER_SRC_DIR}/water.frag
+    ${SHADER_SRC_DIR}/water_high.vert
+    ${SHADER_SRC_DIR}/water_high.frag
+    ${SHADER_SRC_DIR}/water_high_under.vert
+    ${SHADER_SRC_DIR}/water_high_under.frag
+    ${SHADER_SRC_DIR}/water_high_waves.comp
+    ${SHADER_SRC_DIR}/water_high_light.comp
+    ${SHADER_SRC_DIR}/water_high_foam.comp
+    ${SHADER_SRC_DIR}/water_high_stand.comp
+    ${SHADER_SRC_DIR}/water_high_copy.comp
     ${SHADER_SRC_DIR}/hiz_downsample.comp
     ${SHADER_SRC_DIR}/grid_weld.comp  # R7.1 GPU grid-weld decimation (pass1)
     ${SHADER_SRC_DIR}/ui.vert
@@ -1056,6 +1179,16 @@ foreach(SHADER ${SHADER_SOURCES})
     if(SHADER_NAME MATCHES "^volumetric(_upsample)?\\.frag$")
         list(APPEND SHADER_DEPENDS ${SHADER_SRC_DIR}/volumetric_common.glsl ${SHADER_SRC_DIR}/local_light.glsl)
     endif()
+    # the water mirrors the sky it is drawn under: both run the same atmosphere code
+    if(SHADER_NAME MATCHES "^(sky[.]frag|water[.]vert)$")
+        list(APPEND SHADER_DEPENDS ${SHADER_SRC_DIR}/sky_atmosphere.glsl)
+    endif()
+    if(SHADER_NAME STREQUAL "water.frag")
+        list(APPEND SHADER_DEPENDS ${SHADER_SRC_DIR}/water_own_waves.glsl)
+    endif()
+    if(SHADER_NAME MATCHES "^water_high")
+        list(APPEND SHADER_DEPENDS ${SHADER_SRC_DIR}/water_high.glsl ${SHADER_SRC_DIR}/water_air.glsl ${SHADER_SRC_DIR}/water_own_waves.glsl)
+    endif()
     if(SHADER_NAME MATCHES "^(gbuffer|gbuffer_xmat_dyn|gbuffer_xmat_nu|forward|lighting)[.]frag$")
         list(APPEND SHADER_DEPENDS ${SHADER_SRC_DIR}/legacy_specular.glsl)
     endif()
@@ -1119,6 +1252,7 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/genlod_fidelity_probe.cpp)
   add_executable(genlod-fidelity-probe
     tests/genlod_fidelity_probe.cpp
     mesh_simplify.cpp
+    mesh_simplify_seams.cpp
     mesh_decimate.cpp)
   target_include_directories(genlod-fidelity-probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 endif()
@@ -1286,6 +1420,21 @@ add_executable(ui-pick-material-selftest tests/ui_pick_selftest.cpp
     vendor/imgui/imgui_tables.cpp vendor/imgui/imgui_widgets.cpp)
 target_include_directories(ui-pick-material-selftest PRIVATE vendor/imgui)
 
+add_executable(ui-greyed-button-selftest tests/ui_greyed_button_selftest.cpp
+    vendor/imgui/imgui.cpp vendor/imgui/imgui_draw.cpp
+    vendor/imgui/imgui_tables.cpp vendor/imgui/imgui_widgets.cpp)
+target_include_directories(ui-greyed-button-selftest PRIVATE vendor/imgui)
+
+add_executable(ui-theme-look-selftest tests/ui_theme_look_selftest.cpp
+    vendor/imgui/imgui.cpp vendor/imgui/imgui_draw.cpp
+    vendor/imgui/imgui_tables.cpp vendor/imgui/imgui_widgets.cpp)
+target_include_directories(ui-theme-look-selftest PRIVATE vendor/imgui)
+
+add_executable(ui-title-marks-selftest tests/ui_title_marks_selftest.cpp
+    vendor/imgui/imgui.cpp vendor/imgui/imgui_draw.cpp
+    vendor/imgui/imgui_tables.cpp vendor/imgui/imgui_widgets.cpp)
+target_include_directories(ui-title-marks-selftest PRIVATE vendor/imgui)
+
 add_executable(ui-components-selftest tests/ui_components_selftest.cpp
     vendor/imgui/imgui.cpp vendor/imgui/imgui_draw.cpp
     vendor/imgui/imgui_tables.cpp vendor/imgui/imgui_widgets.cpp)
@@ -1396,6 +1545,31 @@ add_executable(dj-ui-components-selftest EXCLUDE_FROM_ALL tests/dj_ui_components
     vendor/imgui/imgui_tables.cpp vendor/imgui/imgui_widgets.cpp)
 target_include_directories(dj-ui-components-selftest PRIVATE vendor/imgui)
 
+# Offers and script prompts that open while you type (ui_unasked_window.h). CPU only. NEG: --old.
+add_executable(unasked-window-selftest EXCLUDE_FROM_ALL tests/unasked_window_selftest.cpp
+    vendor/imgui/imgui.cpp vendor/imgui/imgui_draw.cpp
+    vendor/imgui/imgui_tables.cpp vendor/imgui/imgui_widgets.cpp)
+target_include_directories(unasked-window-selftest PRIVATE . vendor/imgui)
+target_compile_definitions(unasked-window-selftest PRIVATE
+    OG_RENDERER_SRC="${CMAKE_CURRENT_SOURCE_DIR}/renderer_c_api.cpp"
+    OG_PANELSPEC_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../src/Viewer/GUI/PanelSpec.hs")
+
+# One group's chat in two windows at once (Messages + Group Chat) is one text box. CPU only. NEG: --two-texts.
+add_executable(shared-box-selftest EXCLUDE_FROM_ALL tests/shared_box_selftest.cpp
+    vendor/imgui/imgui.cpp vendor/imgui/imgui_draw.cpp
+    vendor/imgui/imgui_tables.cpp vendor/imgui/imgui_widgets.cpp)
+target_include_directories(shared-box-selftest PRIVATE . vendor/imgui)
+target_compile_definitions(shared-box-selftest PRIVATE
+    OG_RENDERER_SRC="${CMAKE_CURRENT_SOURCE_DIR}/renderer_c_api.cpp")
+
+# No toast button lands under a click meant for another one (ui_toast_guard.h). CPU only. NEG: --old.
+add_executable(toast-guard-selftest EXCLUDE_FROM_ALL tests/toast_guard_selftest.cpp
+    vendor/imgui/imgui.cpp vendor/imgui/imgui_draw.cpp
+    vendor/imgui/imgui_tables.cpp vendor/imgui/imgui_widgets.cpp)
+target_include_directories(toast-guard-selftest PRIVATE . vendor/imgui)
+target_compile_definitions(toast-guard-selftest PRIVATE
+    OG_RENDERER_SRC="${CMAKE_CURRENT_SOURCE_DIR}/renderer_c_api.cpp")
+
 # uiTextFull 127-B fix (2026-12-04): UI_TEXT_CONT gather (ui_text_gather.h). CPU only:
 # no ImGui, no Vulkan. POS join == original, NEG master, orphan rule, 64 KiB cap.
 # Named -cpp-: the Haskell half is the cabal target ui-text-cont-selftest, and remote_build puts BOTH
@@ -1409,7 +1583,27 @@ target_include_directories(ui-text-cont-cpp-selftest PRIVATE .)
 add_executable(ui-bottom-floor-cpp-selftest EXCLUDE_FROM_ALL tests/ui_bottom_floor_selftest.cpp)
 target_include_directories(ui-bottom-floor-cpp-selftest PRIVATE .)
 
+# [SL-GROUND] sl_ground_mix.h: a region's four ground pictures lie where Second Life shows them (48 places, the border
+# between two regions, corner order, broken ranges). CPU only: no engine library, no Vulkan. NEG: --old, --neg.
+add_executable(ground-mix-cpp-selftest EXCLUDE_FROM_ALL tests/ground_mix_selftest.cpp)
+target_include_directories(ground-mix-cpp-selftest PRIVATE .)
+
 # CJK UI fonts (CJK card, 2026-12-04): cjk_font_pick.h pick order, opt-out, glyph filter (exclude == complement of
 # the CJK blocks), font header check. CPU only: no ImGui, no Vulkan. `--sysfonts` also checks the real system files.
 add_executable(ui-cjk-font-cpp-selftest EXCLUDE_FROM_ALL tests/ui_cjk_font_selftest.cpp)
 target_include_directories(ui-cjk-font-cpp-selftest PRIVATE .)
+
+# Slider in metres, drag area, the viewer's own pictures (lane-UPLOAD 2026-12-22): ui_upload_widgets.* through real ImGui
+# frames and a stand-in for the GPU. CPU only: no Vulkan, no window. Run anywhere: "UI_UPLOAD_WIDGETS_SELFTEST PASS ...",
+# exit code 0; with --neg it must end with FAIL and exit code 1.
+add_executable(ui-upload-widgets-selftest EXCLUDE_FROM_ALL tests/ui_upload_widgets_selftest.cpp ui_upload_widgets.cpp
+    vendor/imgui/imgui.cpp vendor/imgui/imgui_draw.cpp vendor/imgui/imgui_tables.cpp vendor/imgui/imgui_widgets.cpp)
+target_include_directories(ui-upload-widgets-selftest PRIVATE . vendor/imgui)
+target_compile_definitions(ui-upload-widgets-selftest PRIVATE NOMINMAX)
+
+# The lower levels of detail that the uploader makes (mesh_simplify_seams.cpp): a closed mesh stays closed, on random meshes and on
+# broken ones (with the word "hostile"). CPU only, run anywhere: "SEAM_TEST PASS ...", exit code 0.
+add_executable(mesh-simplify-seams-selftest EXCLUDE_FROM_ALL tests/upload_levels/seam_test.cpp tests/upload_levels/judge.cpp
+    mesh_simplify_seams.cpp mesh_simplify.cpp)
+target_include_directories(mesh-simplify-seams-selftest PRIVATE .)
+target_compile_definitions(mesh-simplify-seams-selftest PRIVATE NOMINMAX)

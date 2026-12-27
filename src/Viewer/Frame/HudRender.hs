@@ -81,13 +81,14 @@ module Viewer.Frame.HudRender
   ) where
 
 import Viewer.HudVisibility (hudsHiddenRef)
+import Viewer.UiHidden (uiIsHidden)
 import qualified Data.Text as T
 import qualified Viewer.SmallFileWriter as SFW
 import Foreign.Ptr (Ptr, castPtr)
 import Foreign.Storable (peek, poke, peekElemOff, pokeElemOff, sizeOf)
 import Foreign.Marshal.Alloc (malloc, free)
 import Foreign.Marshal.Array (withArray, allocaArray)
-import Data.Bits ((.&.), xor)
+import Data.Bits (xor)
 import Data.Int (Int64)
 import Data.IORef
 import Data.Word (Word8, Word16, Word32, Word64)
@@ -110,7 +111,7 @@ import Renderer.Types
   ( DrawCommand(..), RenderLayer(..)
   , defaultDrawCommand
   , BufferHandle, MaterialHandle, TextureHandle, PBRVertex
-  , pattern INVALID_TEXTURE
+  , pattern INVALID_TEXTURE, pattern INVALID_MATERIAL
   )
 import Renderer.FFI
   ( rendererLookupTexture
@@ -126,12 +127,13 @@ import TransformModel (Scale(..))
 import Viewer.SceneTypes (SceneObject(..), VolumeParams(..))
 import Viewer.PrimGeom (llPcodeAvatar, soScale)
 import Viewer.PrimMesh (FaceRange)
-import Viewer.Volume (generateVolume, VolumeMesh(..))
+import Viewer.Volume (generatePrim, VolumeMesh(..))
 import Viewer.Materials
   ( defaultTE
   , createTexturedMaterialWithColorUV
   , linearizeTint       -- [TINT-LINEAR]
   , createPrimBuffers   -- [PRIMTAN-CPP]
+  , queueMaterialsDestroy, rememberMaterial
   )
 import Viewer.MeshCache
   ( MeshCache, MeshBuffersH, lookupMeshWithSnapshot, touchMesh
@@ -143,9 +145,11 @@ import Viewer.Skeleton (attachmentIDFromState)
 import Viewer.SceneFFI
   ( CSceneObject, cToSceneObject, sceneGetCount, sceneGetObject, sceneFindByUUID )
 import Viewer.UdpCircuit (UdpConfig, ucRegionName, ucAgentId)
+import Viewer.Frame.HudDraws (HudDraws, hudDrawsPtr, putHudDraw)
 import Viewer.HudPredict (hudPredictOverlay)
-import Viewer.HudMove (HudMaterialKey, hudMaterialKey, translateHudMatrix)
-import Viewer.HudHit (hudLayoutIO, hudRootDeltas, hudFindRootAP, hudPrimRect, showHudRect)
+import Viewer.HudMove (HudMaterialKey, hudMatSweep, hudMaterialKey, translateHudMatrix)
+import Viewer.HudHit (hudLayoutIO, hudRootDeltas, hudWayOf, hudFindRootAP, hudPrimRect, showHudRect)
+import Viewer.HudPlaces (hudPlacesNow, hudPlacesSettle)
 import Viewer.TextureAnimPublication (textureAnimSerial, textureAnimHudMaterial, textureAnimHudBuild)
 
 -- | [HUD-DIAG] opt-in diagnostic (OPENGIRL_HUD_DIAG=1): dump the FINAL HUD draw
@@ -172,6 +176,27 @@ hudDiagLastCountRef = unsafePerformIO (newIORef (-1))
 hudDiagLastLidsRef :: IORef (Set.Set Word32)
 hudDiagLastLidsRef = unsafePerformIO (newIORef Set.empty)
 
+-- | [HUDMATS] After a rebuild was handed to the engine: materials the HUD no longer shows go back to the card's pool
+-- ('hudMatSweep' says when). Only this list, the array just submitted and the moving-picture copies ('textureAnimHudBuild'
+-- has dropped the old ones) name them. The card may still draw the frame before, so the engine frees them two frames later.
+-- That is enough: the engine counted this frame in 'rendererPrepareFrame', on this thread, before the HUD was built.
+sweepHudMaterials :: IORef (Map k MaterialHandle) -> [MaterialHandle] -> IO ()
+sweepHudMaterials ref used = do
+  list <- readIORef ref
+  forM_ (hudMatSweep used list) $ \(keep, loose) -> do
+    writeIORef ref keep
+    queueMaterialsDestroy loose
+    -- A HUD that changes its colours all the time is cleaned up thousands of times an hour: not a line for each.
+    modifyIORef' hudSweepsRef (+ 1)
+    n <- readIORef hudSweepsRef
+    when (n == 1 || n `rem` 100 == 0) $
+      putStrLn ("[HUDMATS] clean-up " ++ show n ++ " of the list of HUD materials: kept " ++ show (Map.size keep)
+                ++ ", freed " ++ show (length loose))
+
+{-# NOINLINE hudSweepsRef #-}
+hudSweepsRef :: IORef Int
+hudSweepsRef = unsafePerformIO (newIORef 0)
+
 -- | Count of HUD faces/prims skipped at the last rebuild because their asset
 -- wasn't resident yet (texture handle 0, mesh not loaded, volume gen throttled).
 -- While non-zero the cache-hit gate is held open so the HUD re-renders as the
@@ -182,6 +207,19 @@ hudDiagLastLidsRef = unsafePerformIO (newIORef Set.empty)
 {-# NOINLINE hudPendingRef #-}
 hudPendingRef :: IORef Int
 hudPendingRef = unsafePerformIO (newIORef 0)
+
+-- | [POOLFULL] Said once per session, so that slower frames can be explained: while the card has no room for a part of
+-- the HUD, the HUD is built again in every frame.
+sayHudWaitsForRoom :: IO ()
+sayHudWaitsForRoom = do
+  said <- readIORef hudRoomSaidRef
+  unless said $ do
+    writeIORef hudRoomSaidRef True
+    putStrLn "[HUD] no room for the material of a HUD part: the HUD is built again in every frame until there is room"
+
+{-# NOINLINE hudRoomSaidRef #-}
+hudRoomSaidRef :: IORef Bool
+hudRoomSaidRef = unsafePerformIO (newIORef False)
 
 -- | Content fingerprint at the last full HUD draw-command rebuild. Position,
 -- rotation, and scale are intentionally excluded: those are pose-only and can
@@ -254,9 +292,8 @@ data HudRenderCtx = HudRenderCtx
     -- == GUI logging closure (defined in main as @guiLogInfo guiState@).
   , hrLogConsoleInfo      :: !(String -> IO ())
 
-    -- == Stable per-frame draw buffer + capacity.
-  , hrHudDcArray          :: !(Ptr DrawCommand)
-  , hrMaxHudDraws         :: !Int
+    -- == The HUD's draw commands (they stay from frame to frame).
+  , hrHudDraws            :: !HudDraws
 
     -- == Per-frame snapshots + scene maps.
   , hrMeshSnapshot        :: !(Map LLUUID MeshBuffersH)
@@ -322,8 +359,7 @@ runHudRender HudRenderCtx{..} = do
       animCache           = hrAnimCache
       udpCfg              = hrUdpCfg
       logConsoleInfo      = hrLogConsoleInfo
-      hudDcArray          = hrHudDcArray
-      maxHudDraws         = hrMaxHudDraws
+      hudDraws            = hrHudDraws
       meshSnapshot        = hrMeshSnapshot
       objectsRaw          = hrObjectsRaw
       hudResolved         = hrHudResolved
@@ -349,23 +385,29 @@ runHudRender HudRenderCtx{..} = do
           then modifyIORef' hudTexCacheRef (Map.insert texUUID h)
           else modifyIORef' hudTexCacheRef (Map.delete texUUID)
         pure h
+  hudMatsUsedRef <- newIORef ([] :: [MaterialHandle])   -- [HUDMATS] the numbers this rebuild draws with
   let getHudMat texH te = do
         -- [TINT-LINEAR] the HUD pass writes the sRGB swapchain and samples _SRGB
         -- texels, so the sRGB-authored tint is decoded too (alpha untouched).
         let faceColor = linearizeTint (teColorR te, teColorG te, teColorB te, teColorA te)
             key = hudMaterialKey texH te
         cache <- readIORef hudMatCacheRef
-        case Map.lookup key cache of
+        num <- case Map.lookup key cache of
           Just mh -> pure mh
           Nothing -> do
             mh <- createTexturedMaterialWithColorUV texH faceColor te
-            modifyIORef' hudMatCacheRef (Map.insert key mh)
+            -- [POOLFULL] none (the card's pool of materials is full): the HUD is not finished, like one that waits for
+            -- a texture, so it is built again in the next frame until there is room.
+            when (mh == INVALID_MATERIAL) $ modifyIORef' hudPendingRef (+ 1)
+            when (mh == INVALID_MATERIAL) sayHudWaitsForRoom
+            rememberMaterial hudMatCacheRef key mh
             pure mh
+        modifyIORef' hudMatsUsedRef (num :)
+        pure num
 
   pokePhase 44  -- before HUD rendering
   -- === HUD ATTACHMENT RENDERING (cached) ===
-  -- Apply HUD position offsets (from user drag)
-  hudOffsets <- readIORef hudPosOffsetsRef
+  -- Every HUD at the corner of its attachment point, plus the user's drags
   -- 2026-09-13 (ultra-review PR#1 finding): the snap boundaries used to hardcode
   -- the 1.5x geometry while the StatsBar/Toolbar strips scale with the UI scale
   -- (#10), so at scale >1x HUDs snapped INTO the taller bars. Read the engine's
@@ -387,12 +429,14 @@ runHudRender HudRenderCtx{..} = do
   -- is a LINKSET-level decision, NOT per-prim (2026-07-10 yeuph: a HUD's child
   -- prims — sub-menus — were each snapping to the screen edge on their OWN
   -- position, detaching from the parent and landing in the corner behind it): the
-  -- total screen delta is computed ONCE per root prim, keyed by attach point, and
+  -- total screen delta is computed ONCE per root prim, keyed by its local id, and
   -- every prim of the linkset rides that same delta.
   hudLay <- hudLayoutIO (fromIntegral winW) (fromIntegral winH)
+  unless (null hudResolved) $ hudPlacesSettle hudLay objectsRaw hudResolved hudPosOffsetsRef
+  hudOffsets <- hudPlacesNow hudLay objectsRaw hudResolved hudPosOffsetsRef
   let rootDeltaMap = hudRootDeltas hudLay hudOffsets objectsRaw hudResolved
       hudResolved0 = map (\(so, mm, (wcx, wcy, wcz), wr) ->
-          let (ddx, ddy) = Map.findWithDefault (0, 0) (hudFindRootAP objectsRaw so) rootDeltaMap
+          let (ddx, ddy) = hudWayOf rootDeltaMap objectsRaw so
               mm' = translateHudMatrix (ddx, ddy) mm
           in (so, mm', (wcx + ddx, wcy + ddy, wcz), wr)
         ) hudResolved
@@ -402,7 +446,7 @@ runHudRender HudRenderCtx{..} = do
   -- the SAME frame the tap happened.  The fold and the draw loop must see the
   -- IDENTICAL patched objects — patch once, here.  Empty overlay = zero cost.
   predictOverlay <- hudPredictOverlay
-  hudsHidden <- readIORef hudsHiddenRef
+  hudsHidden <- (||) <$> readIORef hudsHiddenRef <*> uiIsHidden   -- [UIHIDDEN] the HUDs go with the rest
   let hudResolved'
         | hudsHidden = []                       -- hide-all-HUDs toggle (F9 / status bar)
         | Map.null predictOverlay = hudResolved0
@@ -479,7 +523,7 @@ runHudRender HudRenderCtx{..} = do
   -- Cache HUD draw commands: skip rebuild when HUD content and
   -- GPU texture uploads unchanged. Uses object-count fingerprint
   -- (HUD objects change via ObjectUpdate which changes hudResolved).
-  -- hudDcArray retains previous frame's draw commands in-place.
+  -- hudDraws retains the previous frame's draw commands in place.
   --
   -- 2026-07-10 (yeuph verdict): a HUD button's texture/alpha swap (llSetTexture
   -- red->green, llSetAlpha to show a sub-panel) arrives as an ObjectUpdate that
@@ -600,6 +644,7 @@ runHudRender HudRenderCtx{..} = do
     -- Pose-only changes patch only pose fields. Geometry, face ranges,
     -- materials, texture slots, UV transforms, and render layers stay exactly
     -- as they were in the last content rebuild.
+    hudDcArray <- hudDrawsPtr hudDraws
     when posePatchReady $ do
       forM_ (zip [0 :: Int ..] cachedOwners) $ \(i, lid) ->
         case Map.lookup lid poseByLid of
@@ -695,20 +740,19 @@ runHudRender HudRenderCtx{..} = do
                 when (texH /= 0) $ do
                   mat <- getHudMat texH te >>= textureAnimHudMaterial (soLocalID so) (soFullID so) fi
                   hidx <- peek hudDcIdxPtr
-                  when (hidx < maxHudDraws) $ do
-                    pokeElemOff hudDcArray hidx $ defaultDrawCommand
-                      { dcVertexBuffer = vb
-                      , dcIndexBuffer  = ib
-                      , dcFirstIndex   = fromIntegral startIdx
-                      , dcIndexCount   = fromIntegral idxCount
-                      , dcMaterial     = mat
-                      , dcModelMatrix  = mm
-                      , dcWorldCenter  = (wcx, wcy, wcz)
-                      , dcWorldRadius  = wr
-                      , dcRenderLayer  = if faceAlpha < 0.99 then RenderTransparent else RenderOpaque
-                      }
-                    modifyIORef' hudOwnersRevRef (soLocalID so :)
-                    poke hudDcIdxPtr (hidx + 1)
+                  putHudDraw hudDraws hidx $ defaultDrawCommand
+                    { dcVertexBuffer = vb
+                    , dcIndexBuffer  = ib
+                    , dcFirstIndex   = fromIntegral startIdx
+                    , dcIndexCount   = fromIntegral idxCount
+                    , dcMaterial     = mat
+                    , dcModelMatrix  = mm
+                    , dcWorldCenter  = (wcx, wcy, wcz)
+                    , dcWorldRadius  = wr
+                    , dcRenderLayer  = if faceAlpha < 0.99 then RenderTransparent else RenderOpaque
+                    }
+                  modifyIORef' hudOwnersRevRef (soLocalID so :)
+                  poke hudDcIdxPtr (hidx + 1)
           -- [OVOID-FIX 2026-05-24] HUD mirror — see scene draw loop above.
           -- Mesh-asset HUD object whose mesh hasn't loaded: skip placeholder,
           -- but hold the cache gate open so the prim appears the frame its mesh
@@ -746,20 +790,19 @@ runHudRender HudRenderCtx{..} = do
                     when (texH /= 0) $ do
                       mat <- getHudMat texH te >>= textureAnimHudMaterial (soLocalID so) (soFullID so) fi
                       hidx <- peek hudDcIdxPtr
-                      when (hidx < maxHudDraws) $ do
-                        pokeElemOff hudDcArray hidx $ defaultDrawCommand
-                          { dcVertexBuffer = volVB
-                          , dcIndexBuffer  = volIB
-                          , dcFirstIndex   = fromIntegral startIdx
-                          , dcIndexCount   = fromIntegral idxCount
-                          , dcMaterial     = mat
-                          , dcModelMatrix  = mm
-                          , dcWorldCenter  = (wcx, wcy, wcz)
-                          , dcWorldRadius  = wr
-                          , dcRenderLayer  = if faceAlpha < 0.99 then RenderTransparent else RenderOpaque
-                          }
-                        modifyIORef' hudOwnersRevRef (soLocalID so :)
-                        poke hudDcIdxPtr (hidx + 1)
+                      putHudDraw hudDraws hidx $ defaultDrawCommand
+                        { dcVertexBuffer = volVB
+                        , dcIndexBuffer  = volIB
+                        , dcFirstIndex   = fromIntegral startIdx
+                        , dcIndexCount   = fromIntegral idxCount
+                        , dcMaterial     = mat
+                        , dcModelMatrix  = mm
+                        , dcWorldCenter  = (wcx, wcy, wcz)
+                        , dcWorldRadius  = wr
+                        , dcRenderLayer  = if faceAlpha < 0.99 then RenderTransparent else RenderOpaque
+                        }
+                      modifyIORef' hudOwnersRevRef (soLocalID so :)
+                      poke hudDcIdxPtr (hidx + 1)
               Nothing -> do
                 -- Generate volume mesh for this HUD prim (throttled)
                 let vp = volParams
@@ -769,9 +812,7 @@ runHudRender HudRenderCtx{..} = do
                 when (volGens' < 2) $ do
                  modifyIORef' volGenCountRef (+1)
                  result <- try $ do
-                  let pathT = vpPathCurve vp .&. 0x7F
-                      detail = if pathT == 0x20 || pathT == 0x30 then 3 else 1
-                      mesh = generateVolume vp detail
+                  let mesh = generatePrim vp
                       vs = vmVertices mesh
                       is = vmIndices mesh
                       fr = vmFaceRanges mesh
@@ -811,20 +852,19 @@ runHudRender HudRenderCtx{..} = do
                           when (texH /= 0) $ do
                             mat <- getHudMat texH te >>= textureAnimHudMaterial (soLocalID so) (soFullID so) fi
                             hidx <- peek hudDcIdxPtr
-                            when (hidx < maxHudDraws) $ do
-                              pokeElemOff hudDcArray hidx $ defaultDrawCommand
-                                { dcVertexBuffer = vb'
-                                , dcIndexBuffer  = ib'
-                                , dcFirstIndex   = fromIntegral startIdx
-                                , dcIndexCount   = fromIntegral idxCount
-                                , dcMaterial     = mat
-                                , dcModelMatrix  = mm
-                                , dcWorldCenter  = (wcx, wcy, wcz)
-                                , dcWorldRadius  = wr
-                                , dcRenderLayer  = if faceAlpha < 0.99 then RenderTransparent else RenderOpaque
-                                }
-                              modifyIORef' hudOwnersRevRef (soLocalID so :)
-                              poke hudDcIdxPtr (hidx + 1)
+                            putHudDraw hudDraws hidx $ defaultDrawCommand
+                              { dcVertexBuffer = vb'
+                              , dcIndexBuffer  = ib'
+                              , dcFirstIndex   = fromIntegral startIdx
+                              , dcIndexCount   = fromIntegral idxCount
+                              , dcMaterial     = mat
+                              , dcModelMatrix  = mm
+                              , dcWorldCenter  = (wcx, wcy, wcz)
+                              , dcWorldRadius  = wr
+                              , dcRenderLayer  = if faceAlpha < 0.99 then RenderTransparent else RenderOpaque
+                              }
+                            modifyIORef' hudOwnersRevRef (soLocalID so :)
+                            poke hudDcIdxPtr (hidx + 1)
 
     hudDrawCount <- peek hudDcIdxPtr
     free hudDcIdxPtr
@@ -838,7 +878,9 @@ runHudRender HudRenderCtx{..} = do
     writeIORef hudCacheCountRef hudDrawCount
     when (hudDrawCount > 0) $ do
       -- Submit HUD draw commands
+      hudDcArray <- hudDrawsPtr hudDraws
       rendererSubmitHudDraws hudDcArray (fromIntegral hudDrawCount)
+      sweepHudMaterials hudMatCacheRef =<< readIORef hudMatsUsedRef
 
       -- Compute HUD orthographic camera
       -- HUD objects are in SL attachment space: X=depth, Y=left/right, Z=up/down

@@ -32,6 +32,15 @@ module Viewer.RefitDemoteQueue
   , growthHeld
   , gateGrowth
   , popRefitJob
+  , SelfSide(..)
+  , selfSide
+  , selfCut
+  , selfAnyCardCap
+  , selfFailHold
+  , SelfAnswer(..)
+  , selfAnswer
+  , selfFails
+  , selfWait
   , demoteFinish
   , demoteClearQueued
   , demoteTakeStale
@@ -45,7 +54,7 @@ import Control.Concurrent.STM
 import qualified Data.IntMap.Strict as IM
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
-import Data.Word (Word64)
+import Data.Word (Word8, Word64)
 
 -- | One queued demote: the job, its key (the uuid), and when it was enqueued (monotonic ns + render frame).
 data DemoteEntry k j = DemoteEntry
@@ -105,6 +114,85 @@ gateGrowth :: Int -> [a] -> [b] -> ([a], [b], Bool)
 gateGrowth inFlight sharpen selfBake
   | growthHeld inFlight = ([], [], True)
   | otherwise           = (sharpen, selfBake, False)
+
+-- | [SELFTEX-ANYCARD] (lane-LOOK 2026-12-23, Envy YES) What the OWN-AVATAR side of the re-fit pass may ask for. The
+-- sharper second load ran on NVIDIA cards only, so on every other card the own avatar kept the level of its first
+-- decode for the whole session (BoxName, five live logins 12-22 + 12-23: 28 to 41 of its 41 to 54 textures coarse, with
+-- the card 37 to 43 % full).
+--
+--   * NVIDIA: the old rule, unchanged. Bakes always, the worn textures while there is room, no limit per pass.
+--   * Another card: bakes and worn textures ONLY while there is room (the same headroom gate). Nothing is demoted on
+--     these cards, so over the line nothing is asked, and at most 'selfAnyCardCap' requests are under way: a pass can
+--     step over the line by that many textures at most.
+--   * Another card with OPENGIRL_SELFTEX_ANYCARD=0: the old rule (nothing succeeds there).
+--
+-- The "sharp material maps" switch filters the world's list only: on every card the own avatar's bump and shine maps
+-- count as its worn textures.
+data SelfSide = SelfSide
+  { ssWorn :: !Bool   -- ^ bakes + worn textures; False = bakes only
+  , ssAsk  :: !Bool   -- ^ the side may ask at all
+  , ssMax  :: !Int    -- ^ at most this many new requests in this pass
+  } deriving (Eq, Show)
+
+-- | Own-avatar requests under way at the same time on a card that isn't NVIDIA.
+selfAnyCardCap :: Int
+selfAnyCardCap = 8
+
+{-# INLINE selfSide #-}
+selfSide
+  :: Bool      -- ^ both sharpen switches on
+  -> Bool      -- ^ OPENGIRL_SELFTEX_RECOVER (default on)
+  -> Bool      -- ^ OPENGIRL_SELFTEX_ANYCARD (default on)
+  -> Bool      -- ^ OPENGIRL_TEX_SENSOR_TRUTH (default on)
+  -> Bool      -- ^ the card is NVIDIA
+  -> Bool      -- ^ there is room (the sharpen gate is open)
+  -> Int       -- ^ requests under way
+  -> SelfSide
+selfSide sw recover anyCard truth nvidia room underWay
+  | anyCard && not nvidia = SelfSide (sw && recover && room) (sw && room) (max 0 (selfAnyCardCap - underWay))
+  | otherwise             = SelfSide (sw && recover && room && nvidia) (sw && (nvidia || not truth)) maxBound
+
+-- | The part of the selected batch that goes out in this pass.
+{-# INLINE selfCut #-}
+selfCut :: SelfSide -> [a] -> [a]
+selfCut s xs
+  | ssMax s == maxBound = xs
+  | otherwise           = take (ssMax s) xs
+
+-- | Frames a failed own-avatar request waits on such a card: the usual fail cooldown, doubled for every failure in a
+-- row, at most 128 times (240 frames -> 30,720, about eight minutes at 60 fps). A texture that can't be sharpened is
+-- tried ever more rarely: no loop, and not given up for good either.
+{-# INLINE selfFailHold #-}
+selfFailHold :: Int -> Int -> Int
+selfFailHold base fails = base * 2 ^ max 0 (min 7 (fails - 1))
+
+-- | What the engine answered to an own-avatar request on such a card.
+data SelfAnswer
+  = SelfSharp    -- ^ the sharper picture is on its way to the card
+  | SelfNotNow   -- ^ the upload queue is full, or the engine's 900-frame wait after it made this texture smaller isn't over
+  | SelfFailed   -- ^ file missing, decode failed, or the card already holds the texture this sharp
+  deriving (Eq, Show)
+
+-- | From the engine's code (RENDERER_TEXUP_* in engine/renderer_c_api.h).
+{-# INLINE selfAnswer #-}
+selfAnswer :: Word8 -> SelfAnswer
+selfAnswer 1 = SelfSharp
+selfAnswer 2 = SelfNotNow
+selfAnswer _ = SelfFailed
+
+-- | Failures in a row after an answer. "Not now" passes by itself, so it is no failure.
+{-# INLINE selfFails #-}
+selfFails :: SelfAnswer -> Int -> Int
+selfFails SelfSharp  _ = 0
+selfFails SelfNotNow n = n
+selfFails SelfFailed n = n + 1
+
+-- | Frames until the texture may be asked for again; @base@ = the usual fail cooldown, @n@ = failures in a row after the
+-- answer. "Not now" waits 4 times the usual (960 frames, just over the engine's 900) and never longer.
+{-# INLINE selfWait #-}
+selfWait :: Int -> SelfAnswer -> Int -> Int
+selfWait base SelfNotNow _ = 4 * base
+selfWait base _          n = selfFailHold base n
 
 -- | G1 pop. Left = a demote (now counted as started), Right = a shared job. With @pendHigh@ only a demote can be
 -- taken and an empty demote lane returns Nothing (the caller sleeps, as the old throttle did); otherwise an empty

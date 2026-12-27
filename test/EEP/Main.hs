@@ -16,17 +16,26 @@ import LLCommon.LLSDSerialize (deserialize)
 import LLCommon.UUID (LLUUID, uuidFromString)
 import Renderer.Types (SkyParams(..))
 import Viewer.EEPParser
-  ( DayCycle(..), interpSkyAt, interpSkyAtAltitude
+  ( DayCycle(..), fullSunLight, interpSkyAt, interpSkyAtAltitude, limitSunLight, sunLimitFactor
   , interpSkyAtPos, interpSkyAtPosAltitude, parseDayCycleSky
   , parseExtEnvironment, parseSkySettings
+  , dayPosition, newFixedSky, keepFixedSky, forgetFixedSky, coverFixedSky, uncoverFixedSky
   )
 import Viewer.Camera (engineToSLPos)
 import Viewer.EnvironmentSettings
+import WaterCases (waterCases)
+import Renderer.Types (WaterParams(..))
+import Viewer.EEPParser
+  ( SkyKeyframe(..), WaterKeyframe(..), defaultSkyParams, defaultWaterParams, interpWaterAt, waterInForce )
+import WaterCases (evenWaterDay)
 
 main :: IO ()
 main = do
   OpenGirl.Env.adoptLegacyEnv  -- [NAME-SCRUB] pre-rename setting names still read (OpenGirl.Env)
+  sunLimitCases
   sunFrameOracle
+  dayClockTests
+  waterCases
   assertEqual "SkyParams ABI size" 180 (sizeOf (undefined :: SkyParams))
   modern <- decodeFile ExtEnvironmentCapability
     "test/fixtures/eep/modern_region.xml"
@@ -119,14 +128,17 @@ main = do
       assertEqual "moon scale" 2.25 (spMoonScale sky)
       assertEqual "moon brightness" 1.75 (spMoonBrightness sky)
   requestedRef <- newIORef ([] :: [LLUUID])
+  wavesRef <- newIORef [sunId]
   appliedRef <- newIORef (Nothing :: Maybe EnvironmentSettings)
   activated <- activateEffectiveEnvironment
-    (writeIORef requestedRef) (writeIORef appliedRef . Just)
+    (\waves assets -> writeIORef wavesRef waves >> writeIORef requestedRef assets)
+    (writeIORef appliedRef . Just)
     (Just modern) (Just parcel)
   assertEqual "activated parcel" (Just parcel) activated
   assertEqual "applied parcel" (Just parcel) =<< readIORef appliedRef
   assertEqual "requested custom assets" expectedAssets . Set.fromList
     =<< readIORef requestedRef
+  assertEqual "no wave picture among them" [] =<< readIORef wavesRef
 
   -- NEGCTL: the M48 region-only fixture remains byte-for-byte unchanged and
   -- still selects/applies its original two-frame day cycle with no custom ids.
@@ -168,7 +180,43 @@ main = do
   assertContains "default sky summary" "sky=\"<default>\"" noDataLine
   assertContains "no-data reason" "reason=\"http-404\"" noDataLine
 
+  dayPositionTests
+  fixedSkyTests
   putStrLn "EEP fixture tests: PASS"
+
+-- [SUN-LIMIT] The sun's light on things, held at fullSunLight. The skies are real
+-- ones: saved from regions, and Second Life's own Midday. MUST FAIL for the light
+-- as it was (the sky's colour times 3, whatever it is) and for a limit that cuts
+-- each part by itself (that would turn a blue sun gray).
+sunLimitCases :: IO ()
+sunLimitCases = do
+  let lightOf (r, g, b) = (r * 3, g * 3, b * 3) :: (Float, Float, Float)
+      largest (r, g, b) = max r (max g b)
+      cutEach (r, g, b) = (min 3 r, min 3 g, min 3 b) :: (Float, Float, Float)
+      near a b = abs (a - b) <= 1.0e-6 * max 1 (abs b) :: Bool
+      keepsColour (r, g, b) (r', g', b') =
+        near (r' * largest (r, g, b)) (r * 3) && near (g' * largest (r, g, b)) (g * 3)
+          && near (b' * largest (r, g, b)) (b * 3)
+      dim = [ ("night", (0.3488, 0.3557, 0.66)), ("day", (0.7342, 0.7816, 0.9))
+            , ("our own noon", (1.0, 0.95, 0.85)), ("no sun", (0, 0, 0)) ]
+      bright = [ ("Second Life's Midday", (1.741, 1.741, 1.741)), ("blue", (0.6024, 0.6145, 1.14))
+               , ("1.44", (1.44, 1.44, 1.44)), ("morning", (2.37, 2.37, 2.37))
+               , ("horizon", (2.58, 2.58, 2.58)), ("evening", (2.8386, 2.8386, 2.8386)) ]
+  assertEqual "a sky's sun of 1 is the full light" 3 fullSunLight
+  forM_ dim $ \(label, sky) -> do
+    assertEqual (label ++ ": the light as before, bit for bit") (lightOf sky) (limitSunLight (lightOf sky))
+    assertEqual (label ++ ": not turned down") 1 (sunLimitFactor (lightOf sky))
+  forM_ bright $ \(label, sky) -> do
+    let before = lightOf sky
+        after = limitSunLight before
+    assertEqual (label ++ ": the largest part stands at the limit") fullSunLight (largest after)
+    assertTrue (label ++ ": the sun keeps its colour, got " ++ show after) (keepsColour before after)
+    assertTrue (label ++ ": the light as it was is told apart") (before /= after)
+    assertTrue (label ++ ": factor " ++ show (sunLimitFactor before))
+      (near (sunLimitFactor before * largest before) fullSunLight)
+  assertTrue "a limit for each part by itself is told apart"
+    (cutEach (lightOf (0.6024, 0.6145, 1.14)) /= limitSunLight (lightOf (0.6024, 0.6145, 1.14)))
+  putStrLn "SUN-LIMIT cases: PASS"
 
 -- [SUNFRAME lane-HPSCENE 2026-12-14] The EEP sun/moon must land in the SAME
 -- engine frame as the scene and the camera. Each case is an EEP sky with a
@@ -224,6 +272,60 @@ sunFrameOracle = do
         Just w  -> assertTrue (label ++ ": azimuth " ++ show az ++ ", want " ++ show w)
           (let d = abs (az - w) in min d (360 - d) < 1.0)
 
+-- | The region's day runs evenly and stands where Linden's viewer has it, for the sky and for the water. The region's
+-- clock counts seconds from 1970, and a Float holds such a number only in steps of 128 seconds: with the clock cut to a
+-- Float the sun stood still for two minutes and then jumped by 1/128 or 2/128 of the day. The sky below goes in its
+-- gamma, and the water in its fresnel offset, from 0 at the start of the day to 1 at its end, so the number that comes
+-- out IS the place in the day. The clock goes through the four functions the viewer calls, by realToFrac: so this test
+-- also builds on the code from before the repair, and fails there.
+dayClockTests :: IO ()
+dayClockTests = do
+  wrong <- mapM check
+    [ ("interpSkyAt", const True
+      , \len offset clock -> spGamma (interpSkyAt (day len offset) (realToFrac clock)))
+    , ("interpSkyAtAltitude", const True
+      , \len offset clock -> spGamma (interpSkyAtAltitude (day len offset) 20 (realToFrac clock)))
+    , ("interpWaterAt", const True
+      , \len offset clock -> wpFresnelOffset (interpWaterAt (day len offset) (realToFrac clock)))
+    , ("waterInForce", (> 0)  -- this one starts from a reply, and a reply's offset of 0 or less is read as 57600
+      , \len offset clock ->
+          wpFresnelOffset (snd (waterInForce (evenWaterDay len offset) Nothing (realToFrac clock))))
+    ]
+  assertEqual "day clock, wrong rows" 0 (sum wrong)
+  putStrLn "DAYCLOCK: PASS"
+  where
+    check :: (String, Float -> Bool, Float -> Float -> Double -> Float) -> IO Int
+    check (name, carries, place) = do
+      let path  = [place 14400 57600 (1766434800 + s) | s <- [0 .. 128]]
+          steps = zipWith (-) (drop 1 path) path
+          rows  = [ ("length " ++ show len ++ " offset " ++ show offset ++ " clock " ++ show clock
+                    , want, place len offset clock, 1.0e-7)
+                  | (len, offset, clock, want) <- linden, carries offset ]
+               ++ [ ("smallest of 128 steps of 1 s", 1 / 14400, minimum steps, 1.0e-6)
+                  , ("largest of 128 steps of 1 s", 1 / 14400, maximum steps, 1.0e-6) ]
+          bad (_, want, got, bar) = not (abs (want - got) < bar)
+      forM_ rows $ \row@(label, want, got, _) -> putStrLn $
+        "DAYCLOCK " ++ name ++ ", " ++ label ++ ": want " ++ show want ++ ", got " ++ show got
+          ++ (if bad row then "  WRONG" else "")
+      pure (length (filter bad rows))
+    day len offset = DayCycle
+      { dcFrames = track, dcSkyTracks = [track], dcTrackAltitudes = [], dcWaterFrames = waters
+      , dcDayLength = len, dcDayOffset = offset }
+    track  = [SkyKeyframe t (defaultSkyParams { spGamma = t }) | t <- [0, 1]]
+    waters = [WaterKeyframe t (defaultWaterParams { wpFresnelOffset = t }) | t <- [0, 1]]
+    -- day length, day offset, clock (all in seconds), and the place in the day that Linden's own code gives for them
+    linden :: [(Float, Float, Double, Float)]
+    linden =
+      [ (14400, 57600, 1766434800.25, 0.0833506957)
+      , (86400, 57600, 1766434800, 0.513888896)
+      , (604800, 86400, 1766434800.5, 0.835318267)
+      , (10800, 57600, 1766434801.125, 0.111215279)
+      , (14400, -3600, 1766434800, 0.833333313)
+      , (14400, 0, 14399.5, 0.99996525)
+      , (14400, 0, 14400, 0)
+      , (100, 30, 1070, 0)
+      ]
+
 decodeFile :: EnvironmentCapability -> FilePath -> IO EnvironmentSettings
 decodeFile capability path = do
   bytes <- BS.readFile path
@@ -256,3 +358,38 @@ fixtureUUID :: String -> LLUUID
 fixtureUUID value = case uuidFromString value of
   Just uuid -> uuid
   Nothing   -> error ("invalid fixture UUID: " ++ value)
+
+-- | The place in the day against Linden's own numbers for the same clock (lane-SPEC's cases K001, K002, K009), and the
+-- day really moves in ten seconds. Every row fails when the clock goes through a Float.
+dayPositionTests :: IO ()
+dayPositionTests = do
+  let near label want got = assertTrue ("day position: " ++ label ++ ": want " ++ show want ++ ", got " ++ show got)
+        (abs (want - got) < (1.0e-6 :: Float))
+  near "4 h day" 0.0833506957 (dayPosition 14400 57600 1766434800.25)
+  near "24 h day" 0.513888896 (dayPosition 86400 57600 1766434800)
+  near "3 h day" 0.111215279 (dayPosition 10800 57600 1766434801.125)
+  near "ten seconds later" (10 / 14400) (dayPosition 14400 57600 1766434810 - dayPosition 14400 57600 1766434800)
+  putStrLn "day position from the region's clock: PASS"
+
+-- | A region with one fixed sky, a time button, then Auto. The first row fails on the old loop, where Auto wrote
+-- nothing and the button's sky stayed.
+fixedSkyTests :: IO ()
+fixedSkyTests = do
+  shown <- newIORef "start"
+  fs <- newFixedSky
+  let arrive s  = writeIORef shown s >> keepFixedSky fs s          -- applyParsedSky
+      cycleOn s = arrive s >> forgetFixedSky fs                    -- a region with a day cycle
+      button s  = coverFixedSky fs >> writeIORef shown s           -- the loop, a time button on
+      auto      = uncoverFixedSky fs (writeIORef shown)            -- the loop, Auto on a fixed sky
+      is label want = readIORef shown >>= assertEqual ("fixed sky: " ++ label) (want :: String)
+  arrive "region" >> auto >> is "no button, the region's sky stays" "region"
+  button "midday" >> button "midday" >> is "a button is on show" "midday"
+  auto >> is "Auto after a button" "region"
+  writeIORef shown "later" >> auto >> is "put back once, not every frame" "later"
+  button "sunset" >> arrive "region 2" >> button "sunset" >> auto >> is "settings that came under a button" "region 2"
+  button "sunset" >> cycleOn "cycle" >> writeIORef shown "cycle now" >> auto
+  is "a day cycle's first sky is never put back" "cycle now"
+  arrive "region 3" >> auto >> is "from a day cycle to a fixed sky" "region 3"
+  button "sunset" >> uncoverFixedSky fs (\s -> arrive "parcel" >> writeIORef shown s) >> auto
+  is "settings that came while the loop put the old sky back" "parcel"
+  putStrLn "fixed sky under the time buttons: PASS"

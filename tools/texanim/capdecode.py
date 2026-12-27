@@ -45,13 +45,17 @@ def zerodecode(b):
 def message(pkt):
     """-> (freq, num, body) of an LLUDP datagram, or None."""
     if len(pkt) < 7: return None
-    flags = pkt[0]; extra = pkt[5]; body = pkt[6 + extra:]
+    # Byte 5 (plain) counts extra-header bytes AFTER the message number, inside the
+    # zero-coded part: decode first, read the number, then skip them.
+    flags = pkt[0]; extra = pkt[5]; body = pkt[6:]
     if flags & 0x80: body = zerodecode(body)
     if not body: return None
-    if body[0] != 0xFF: return 'High', body[0], body[1:]
-    if len(body) > 1 and body[1] != 0xFF: return 'Medium', body[1], body[2:]
-    if len(body) > 3: return 'Low', struct.unpack('>H', body[2:4])[0], body[4:]
-    return None
+    if body[0] != 0xFF: w, freq, num = 1, 'High', body[0]
+    elif len(body) > 1 and body[1] != 0xFF: w, freq, num = 2, 'Medium', body[1]
+    elif len(body) > 3: w, freq, num = 4, 'Low', struct.unpack('>H', body[2:4])[0]
+    else: return None
+    if len(body) < w + extra: return None
+    return freq, num, body[w + extra:]
 
 
 def bits7(b, i):

@@ -106,6 +106,7 @@ library
                   , LLMessage.TransferManager
                   , LLMessage.XferManager
                   , LLMessage.ZeroCoding
+                  , LLMessage.PacketHeader
                   , LLMessage.MessageSystem
                   , LLMessage.AssetStorage
                   , LLMessage.AvatarNameCache
@@ -209,6 +210,7 @@ library
                   , LLImage.ImageFilter
                   , LLImage.MapImageType
                   , LLImage.OpenJPEG
+                  , LLImage.J2CHeaderGuard
                   , LLImage.TGA
                   , LLImage.Properties
                   , LLCharacter.Joint
@@ -300,6 +302,7 @@ library
                   , Viewer.RefitScanFFI
                   , Viewer.RefitDemoteQueue
                   , Viewer.MapSharp
+                  , Viewer.MapTile
                   , Viewer.FeedBuildFFI
                   , Viewer.DrawLoopFFI
                   , Viewer.SightedAssets
@@ -318,7 +321,10 @@ library
                   , Viewer.TextureEntry
                   , Viewer.Capabilities
                   , Viewer.SeedRetry
+                  , Viewer.AccountBlockList
+                  , Viewer.OfflineMessages
                   , Viewer.Maturity
+                  , Viewer.SetHome
                   , Viewer.EventQueue
                   , Viewer.EventQueueManager
                   , Viewer.DevRoot
@@ -335,6 +341,7 @@ library
                   , Viewer.StrictPublish
                   , Viewer.HUDInteraction
                   , Viewer.HudMove
+                  , Viewer.HudPlaces
                   , Viewer.HUDRaycast
                   , Viewer.HudHit
                   , Viewer.HudCache
@@ -350,6 +357,7 @@ library
                   , Viewer.ReplayCounts
                   , Viewer.ReplayEgressPolicy
                   , Viewer.ReplayHttpClient
+                  , Viewer.HttpErrorText
                   , Viewer.ReplaySocket
                   , Viewer.ReplaySocketByteString
                   , Viewer.ReplayProcess
@@ -385,6 +393,7 @@ library
                   , Viewer.Frame.AvatarAdmitJournal
                   , Viewer.Frame.AvatarAdmitSelect
                   , Viewer.Frame.AvatarClosure
+                  , Viewer.Frame.TerseSettle
                   , Viewer.Frame.VramFill
                   , Viewer.Frame.LampProbe
                   , Viewer.Frame.TelPhase
@@ -399,6 +408,7 @@ library
                   , Viewer.Frame.AvatarBudget
                   , Viewer.Frame.DrawLoopBody
                   , Viewer.Frame.DrawCacheBuilt
+                  , Viewer.Frame.SkinPair
                   , Viewer.Frame.DrawLoopParity
                   , Viewer.Frame.DrawRecOracle
                   , Viewer.Frame.RetainedDraw
@@ -416,8 +426,11 @@ library
                   , Viewer.Frame.SeMax
                   , Viewer.Frame.HealthReport
                   , Viewer.Frame.PanelSubmit
+                  , Viewer.Frame.UploadWork
+                  , Viewer.Frame.UploadShots
                   , Viewer.Frame.UIEventDispatch
                   , Viewer.Frame.UIEventTail
+                  , Viewer.Frame.HudDraws
                   , Viewer.Frame.HudRender
                   , Viewer.Frame.AutoTP
                   , Viewer.Frame.SelfCheck
@@ -433,6 +446,8 @@ library
                   , Viewer.Ellie.CliOAuth
                   , Viewer.Ellie.Providers
                   , Viewer.Ellie.OpenAI
+                  , Viewer.Ellie.Notice
+                  , Viewer.Ellie.Outbound
                   , Viewer.Ellie.Types
                   , Viewer.Ellie.Worker
                   , Viewer.Ellie
@@ -450,7 +465,9 @@ library
                   , Viewer.GUI.AreaSearch
                   , Viewer.GUI.MessageWiring
                   , Viewer.GUI.EventHandlers
-                  , Viewer.GUI.MeshUpload
+                  , Viewer.GUI.MapTeleport
+                  , Viewer.GUI.UploadPanel
+                  , Viewer.GUI.UploadWindow
                   , Viewer.GUI.EventSearch
                   , Viewer.GUI.GroupSearch
                   , Viewer.GUI.GroupTitle
@@ -480,6 +497,9 @@ library
                   , Viewer.Suite.Render
                   , Viewer.Suite.Run
                   , Viewer.BetaVerify
+                  -- [BETAGATE] the update worker's sequence with its transport / files / signature check handed in
+                  -- (beta-update-selftest runs it against a mock server).
+                  , Viewer.BetaDownload
                   , Viewer.BetaUpdate
                   , Viewer.GUI.BetaPref
                   -- [RELEASE] TPV-FIX item 7 (2026-12-07): the one release constant + this build's label.
@@ -494,6 +514,7 @@ library
                   , Viewer.GUI.ChatPanel
                   , Viewer.GUI.WorldMap
                   , Viewer.GUI.AvatarEditor
+                  , Viewer.GUI.AvatarWindow
                   , Viewer.GUI.BuildTools
                   , Viewer.GUI.ScriptEditor
                   , Viewer.Inventory
@@ -501,6 +522,7 @@ library
                   , Viewer.OutfitStore
                   , Viewer.ParcelMusic
                   , Viewer.ParcelMusicCore
+                  , Viewer.MusicSwitch
                   , Viewer.LandmarkAsset
                   , Viewer.NameLookup
                   , Viewer.ParcelMusicTap
@@ -520,6 +542,17 @@ library
                   , Viewer.Properties
                   , Viewer.VisualParamData
                   , Viewer.VisualParams
+                  -- [AVATAR] 2026-12-22 (lane-AVATAR): the pure parts of the avatar window.
+                  , Viewer.Avatar.ShapeTable
+                  , Viewer.Avatar.UnsavedShape
+                  , Viewer.Avatar.RootLift
+                  , Viewer.Avatar.ShapeEdit
+                  , Viewer.Avatar.Wearable
+                  , Viewer.Avatar.AssetUpload
+                  , Viewer.Avatar.SaveShape
+                  , Viewer.Avatar.Live
+                  , Viewer.Avatar.CameraLook
+                  , Viewer.Avatar.SaveWiring
                   , Viewer.AnimDecode
                   , Viewer.AnimationCache
                   , Viewer.AnimationState
@@ -552,14 +585,18 @@ library
                   , Viewer.PrimGeom
                   , Viewer.WndProc
                   , Viewer.HudVisibility
+                  , Viewer.UiHidden
                   , Viewer.AutoRun
                   , Viewer.ParcelPoll
                   , Viewer.InventoryHandler
                   , Viewer.Terrain
                   , Viewer.TerrainCache
                   , Viewer.QueueMerge
+                  , Viewer.MeshPumpBudget
                   , Viewer.QueueForce
                   , Viewer.HudKill
+                  , Viewer.WornOff
+                  , Viewer.WornOffRule
                   , Viewer.WaterPlane
                   , Viewer.CallbackWiring
                   , Viewer.Scout
@@ -584,6 +621,7 @@ library
                   , Audio.Icy
                   , Audio.SoundCache
                   , Audio.SoundFetchRetry
+                  , Audio.SoundFile
                   , Audio.AttachedSoundQueue
                   , Audio.LoopSoundIndex
                   , Audio.Stream
@@ -603,6 +641,7 @@ library
                   , Viewer.Mesh.Convexity
                   , Viewer.Mesh.Components
                   , Viewer.Mesh.OBJLoader
+                  , Viewer.Mesh.SiblingFile
                   , Viewer.Mesh.GLTFLoader
                   , Viewer.Mesh.ColladaLoader
                   , Viewer.Mesh.Decomposition
@@ -610,6 +649,30 @@ library
                   , Viewer.Mesh.Upload
                   , Viewer.Mesh.CoACD
                   , Viewer.Mesh.FBXLoader
+                  , Viewer.Upload.Accessor
+                  , Viewer.Upload.Asset
+                  , Viewer.Upload.Bones
+                  , Viewer.Upload.Check
+                  , Viewer.Upload.Corners
+                  , Viewer.Upload.Cost
+                  , Viewer.Upload.Encode
+                  , Viewer.Upload.Glb
+                  , Viewer.Upload.Leaves
+                  , Viewer.Upload.Levels
+                  , Viewer.Upload.Look
+                  , Viewer.Upload.Model
+                  , Viewer.Upload.Pack
+                  , Viewer.Upload.Picture
+                  , Viewer.Upload.Plan
+                  , Viewer.Upload.Preview
+                  , Viewer.Upload.Prove
+                  , Viewer.Upload.Rig
+                  , Viewer.Upload.SafeJson
+                  , Viewer.Upload.Shape
+                  , Viewer.Upload.Shown
+                  , Viewer.Upload.Solid
+                  , Viewer.Upload.Words
+                  , Viewer.Upload.Wrap
                   , Viewer.VoiceFFI
                   , Viewer.VoiceWebRTC
                   , Viewer.Voice
@@ -632,6 +695,8 @@ library
                     cbits/bg_sha256.c
                     cbits/bg_authenticode.c
                     cbits/bg_installer.c
+                    -- World Map tiles: the JPEG half of engine/vendor/stb/stb_image.h, and only that.
+                    cbits/map_tile_jpeg.c
   include-dirs:     cbits
   if os(windows)
     -- Viewer.Splash: launch splash screen. Win32/GDI only (its own window +
@@ -757,6 +822,27 @@ executable mesh-hit-selftest
   default-language: Haskell2010
   ghc-options:      -Wall -threaded
 
+-- [WORNNRM] (lane-LOOK 2026-12-22): the Haskell mesh loader's worn normals + tangents agree with the geometry it draws;
+-- twin of engine/tests/worn_normals_test.cpp, same files (test/fixtures/worn_normals). Exit 0 = PASS.
+--   worn-normals-hs-selftest test/fixtures/worn_normals [dump.bin of worn-normals-selftest] | neg test/fixtures/worn_normals
+executable worn-normals-hs-selftest
+  import: mpg123-link
+  main-is:          WornNormalsSelftest.hs
+  other-modules:    WornNormalsFixtures
+  hs-source-dirs:   app
+  -- The library behind it imports engine functions: link-only stubs, never called, no engine DLL.
+  if os(windows)
+    c-sources:       test/Gate/ffi_stubs.c
+    extra-libraries: user32 kernel32 comdlg32 gdi32
+  build-depends:
+    base >= 4.14 && < 5,
+    base64-bytestring >= 1.0,
+    bytestring,
+    vector,
+    opengirlH
+  default-language: Haskell2010
+  ghc-options:      -Wall -threaded
+
 -- VISCORE (CPU arc lane B rung 1, 2026-09-23): QuickCheck of the C++ visible-set kernel
 -- (engine/frame_core_vis.cpp, compiled standalone into this exe) against the legacy Haskell semantics
 -- (Viewer.Frame.VisCore.hystStepRef / visFPRef / set differences), with a negative control.
@@ -770,6 +856,17 @@ executable viscore-selftest
     base >= 4.14 && < 5,
     containers,
     QuickCheck >= 2.14
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1
+
+-- TPFIX (2026-12-23): the one-more-miss rule (Viewer.Frame.SkinPair) on a model of the engine's skinned pipeline.
+executable skinpair-selftest
+  main-is:          SkinPairSelftest.hs
+  hs-source-dirs:   app, src
+  other-modules:    Viewer.Frame.SkinPair
+  build-depends:
+    base >= 4.14 && < 5,
+    containers
   default-language: Haskell2010
   ghc-options:      -Wall -O1
 
@@ -801,6 +898,21 @@ executable replay-counts-selftest
     base >= 4.14 && < 5,
     vector,
     QuickCheck >= 2.14
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1
+
+-- 2026-12-21: zero-coded long runs (LLMessage.ZeroCoding): `00 00 N` = 256 + N zeros, as the reference decoder
+-- reads it; planted vectors + a seeded 3-way sweep (fast / list spec / restated reference loop) + the strict framing
+-- walk; the encoder (what we send) unchanged and never emits `00 00`. NEG (old rule) and MOCK (255 per extra 00) are
+-- planted inside every run and must fail; --neg-old-decode / --mock-255 must print the FAIL line, rc 1. No engine.
+executable zerorun-selftest
+  main-is:          ZeroRunSelftest.hs
+  hs-source-dirs:   app, src
+  other-modules:    LLMessage.ZeroCoding LLMessage.Circuit LLMessage.Host
+  build-depends:
+    base >= 4.14 && < 5,
+    bytestring,
+    containers
   default-language: Haskell2010
   ghc-options:      -Wall -O1
 
@@ -965,6 +1077,18 @@ executable particle-wire-selftest
   default-extensions: PatternSynonyms
   ghc-options:      -Wall -O1
 
+-- 2026-12-25 (lane-AVATAR): what comes off an avatar stops being drawn (Viewer.WornOffRule), played against a small
+-- model of the engine's list of worn parts; the old rule is the red twin.
+executable wornoff-selftest
+  main-is:          WornOffSelftest.hs
+  hs-source-dirs:   app, src
+  other-modules:    Viewer.WornOffRule
+  build-depends:
+    base >= 4.14 && < 5,
+    containers
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1
+
 -- 2026-10-01 (lane B): HUD-KILL TOMBSTONE rule (Viewer.HudKill) QuickChecked against a kill / re-deliver / tick
 -- timeline model, with a naive kill-means-detach rule as the negative control (must fail).
 executable hudkill-selftest
@@ -1111,6 +1235,34 @@ executable strict-publish-selftest
   default-language: Haskell2010
   ghc-options:      -Wall -O1 -threaded -rtsopts
 
+-- 2026-12-20 (item 151, r2 of item 88 [READY-PIPE-CLOSURE]): Viewer.Frame.AvatarClosure readinessPopulation +
+-- readyPreUsable. POS under the avatar closure the SDB worker's readiness groups == the render thread's groups over
+-- the bundle's objRaw and the pre-groups are used (witness off-camera parts grouped > 0 AND no render refold); NEG
+-- the old visible-only worker population + veto mismatch and refold; MOCK a population missing one attached object
+-- is caught; QC x2000 both ways. `--mock` must exit 1.
+executable readyclosure-selftest
+  main-is:          ReadyClosureSelftest.hs
+  hs-source-dirs:   app, src
+  other-modules:    Viewer.Frame.AvatarClosure
+  build-depends:
+    base >= 4.14 && < 5,
+    containers,
+    QuickCheck >= 2.14
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1
+
+-- 2026-12-22 (lane-LIGHT, [TERSE-SETTLE]): when a moved object is poked, and when it counts as moved. `--mock` must exit 1.
+executable terse-settle-selftest
+  main-is:          TerseSettleSelftest.hs
+  hs-source-dirs:   app, src
+  other-modules:    Viewer.Frame.TerseSettle Viewer.StrictPublish
+  build-depends:
+    base >= 4.14 && < 5,
+    containers,
+    QuickCheck >= 2.14
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1
+
 executable payprice-selftest
   import: mpg123-link
   main-is:          PayPriceSelftest.hs
@@ -1123,6 +1275,232 @@ executable payprice-selftest
     opengirlH
   default-language: Haskell2010
   ghc-options:      -Wall
+
+-- 2026-12-21 (lane-UPLOAD): the old mesh loaders and the old upload are switched off (Viewer.Mesh.Upload.meshUploadEnabled): a
+-- good file is refused, and the upload refuses before any connection. (Their window is gone since 2026-12-22.) NEG = the same
+-- two checks with the switch on.
+executable mesh-upload-off-selftest
+  import: mpg123-link
+  main-is:          MeshUploadOffSelftest.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    bytestring,
+    directory,
+    filepath,
+    text,
+    opengirlH
+  -- The library behind it imports engine functions: link-only stubs (as relogin-logout-selftest does), no engine DLL.
+  if os(windows)
+    c-sources:       test/Gate/ffi_stubs.c
+    extra-libraries: user32 kernel32 comdlg32 gdi32
+  default-language: Haskell2010
+  ghc-options:      -Wall
+
+-- 2026-12-22 (lane-LIGHT): how object updates and prim shapes are read, one group of rows per rule; --mock runs the
+-- old rules and must FAIL.
+executable object-reader-selftest
+  import: mpg123-link
+  main-is:          ObjectReaderSelftest.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    opengirlH,
+    bytestring,
+    containers
+  if os(windows)
+    c-sources:        cbits/imgui_stubs.c
+    extra-libraries:  sl-engine-dll openjp2 user32 kernel32 comdlg32 gdi32
+    extra-lib-dirs:   engine/build-oa1-channel
+                      engine/build_baseline/Release
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1 -threaded
+
+-- 2026-12-22 (lane-UPLOAD): the window "Upload a model" (Viewer.GUI.UploadWindow), pure: every state of file, model and price
+-- in eight sizes of the viewer, laid out as ImGui does it (nothing outside, nothing on top of something else, no text longer than
+-- its place), the words before the button that costs money, the buttons for lighter levels (nothing moves while they are made),
+-- 20,000 random stories about the button that costs money, and that this version, which cannot upload, asks for nothing but a
+-- file. NEG: a rights box that stays ticked for the next model (--neg-tick-stays); a good run tries four other mistakes itself.
+executable upload-window-selftest
+  import: mpg123-link
+  main-is:          UploadWindowSelftest.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    bytestring,
+    text,
+    opengirlH
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1
+
+-- 2026-12-21 (lane-UPLOAD): the reader of .glb / .gltf models (Viewer.Upload.Glb): random scenes written by the test
+-- come back with the same triangles in the same place, hostile and damaged files become findings and never exceptions,
+-- and with --set <folder> files exported by Blender agree with the numbers Blender measured itself. NEG: a result with
+-- the axes not turned (--neg-yup), and four more bent results that every PASS run tries itself.
+executable upload-read-selftest
+  import: mpg123-link
+  main-is:          UploadReadSelftest.hs
+  other-modules:    UploadGlbWriter
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    aeson,
+    base64-bytestring,
+    bytestring,
+    containers,
+    deepseq,
+    directory,
+    filepath,
+    scientific,
+    text,
+    vector,
+    QuickCheck >= 2.14,
+    opengirlH
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1 -rtsopts "-with-rtsopts=-T -M1500m"
+
+-- 2026-12-21 (lane-UPLOAD): the writer of mesh assets (Viewer.Upload.Encode) with its proof, the rig, the plan and the
+-- cost: random models come back from our own decoder within the rounding of 16 bits, small cases have the exact bytes
+-- that the format notes ask for, random skeletons and scenes land where the file shows them, and with --set <folder>
+-- files exported by Blender do too (--out <folder> writes their assets for a checker of its own). NEG: positions with
+-- the wrong byte order (--neg-endian), and eight more bent assets that every PASS run tries itself.
+executable upload-encode-selftest
+  import: mpg123-link
+  main-is:          UploadEncodeSelftest.hs
+  hs-source-dirs:   app
+  other-modules:    UploadScenes
+  build-depends:
+    base >= 4.14 && < 5,
+    bytestring,
+    containers,
+    directory,
+    filepath,
+    linear,
+    text,
+    vector,
+    zlib,
+    QuickCheck >= 2.14,
+    opengirlH
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1 -rtsopts "-with-rtsopts=-T -M3000m"
+
+-- 2026-12-22 (lane-UPLOAD): the choice of a physics shape and the numbers and words of the upload window
+-- (Viewer.Upload.Solid): in 1,000 random scenes every shape is proven, holds the object and leaves the levels alone, and
+-- small models have the distances, triangles and land impact that were worked out by hand. NEG: a level of another object
+-- (--neg-stale-levels), a loose part without a piece (--neg-missing-part), the sum of the weights for the largest of them
+-- (--neg-sum); every PASS run tries all three.
+executable upload-solid-selftest
+  import: mpg123-link
+  main-is:          UploadSolidSelftest.hs
+  hs-source-dirs:   app
+  other-modules:    UploadScenes
+  build-depends:
+    base >= 4.14 && < 5,
+    bytestring,
+    containers,
+    text,
+    vector,
+    zlib,
+    QuickCheck >= 2.14,
+    opengirlH
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1 -rtsopts "-with-rtsopts=-T -M3000m"
+
+-- 2026-12-22 (lane-UPLOAD): the pictures of the upload window (Viewer.Upload.Preview over engine/upload_preview.cpp, which
+-- this program compiles for itself, with the reader of PNG and JPEG): the structs against the C++ compiler, small pictures
+-- with a known answer, the model as it was read against the model as it will be sent, PNGs of every kind, and hostile
+-- input. With --set <folder> and --out <folder> one picture of every model. NEG: a texture upside down (--neg-flipv);
+-- --neg-shift, --neg-mirror and --neg-rows bend three other things.
+executable upload-preview-selftest
+  import: mpg123-link
+  main-is:          UploadPreviewSelftest.hs
+  hs-source-dirs:   app
+  cxx-sources:      engine/upload_preview.cpp
+                    engine/stb_image_impl.cpp
+                    app/upload_preview_echo.cpp
+  cxx-options:      -std=c++17 -O2
+  if os(windows)
+    extra-libraries: c++
+  else
+    extra-libraries: stdc++
+  build-depends:
+    base >= 4.14 && < 5,
+    bytestring,
+    containers,
+    deepseq,
+    directory,
+    filepath,
+    JuicyPixels,
+    text,
+    vector,
+    opengirlH
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1 -threaded -rtsopts
+
+-- 2026-12-22 (lane-UPLOAD): the work behind the upload window (Viewer.Upload.Look) with a window that is not there and small
+-- files on the disk: good and broken files, a file that is followed while somebody writes on it, 200 files in a row, closed
+-- in the middle of reading and drawing (the runtime itself is asked which threads are left), errors of our own, clicks on the
+-- buttons for lighter levels at good and bad moments, and how long a call of tick takes. NEG: an answer about an older file counts (--neg-no-counter); --neg-lazy hands over unfinished values.
+executable upload-look-selftest
+  import: mpg123-link
+  main-is:          UploadLookSelftest.hs
+  other-modules:    UploadGlbWriter
+  hs-source-dirs:   app
+  cxx-sources:      engine/upload_preview.cpp
+                    engine/stb_image_impl.cpp
+                    engine/upload_levels.cpp
+                    engine/mesh_simplify_seams.cpp
+                    engine/mesh_simplify.cpp
+  cxx-options:      -std=c++17 -O2
+  if os(windows)
+    extra-libraries: c++
+  else
+    extra-libraries: stdc++
+  build-depends:
+    base >= 4.14 && < 5,
+    aeson,
+    bytestring,
+    containers,
+    deepseq,
+    directory,
+    filepath,
+    JuicyPixels,
+    text,
+    vector,
+    opengirlH
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1 -threaded -rtsopts "-with-rtsopts=-N4"
+
+-- 2026-12-22 (lane-UPLOAD): the lower levels of detail that the viewer makes for a model that brings none
+-- (Viewer.Upload.Levels over engine/upload_levels.cpp and the decimator of mesh_simplify_seams.cpp, which this program
+-- compiles for itself): a ball with a seam and two materials stays closed and round, 300 random models are proven as
+-- bytes, what the file brings and what people wear is untouched, it can be stopped, and 204,800 triangles have a time
+-- limit. The buttons for lighter levels: on 200 random models never more triangles, and of a tree of loose leaves whole ones go
+-- while the others grow until they have the old surface (Viewer.Upload.Leaves), 100,000 of them in under a second.
+-- NEG: a missing triangle (--neg-hole), a point outside (--neg-outside), a level of the file replaced (--neg-own), an open
+-- seam (--neg-seam), too many triangles (--neg-larger); every PASS run tries all five.
+executable upload-levels-selftest
+  import: mpg123-link
+  main-is:          UploadLevelsSelftest.hs
+  other-modules:    UploadScenes
+  hs-source-dirs:   app
+  cxx-sources:      engine/upload_levels.cpp
+                    engine/mesh_simplify_seams.cpp
+                    engine/mesh_simplify.cpp
+  cxx-options:      -std=c++17 -O2
+  if os(windows)
+    extra-libraries: c++
+  else
+    extra-libraries: stdc++
+  build-depends:
+    base >= 4.14 && < 5,
+    containers,
+    QuickCheck >= 2.14,
+    text,
+    vector,
+    opengirlH
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1 -threaded -rtsopts
 
 -- 2026-12-13 (lane-VIDEO): WORLD CLICK, the pure parts (Viewer.WorldClick) QuickChecked: an ACTIONABLE invisible box in
 -- front of the drawn pixel is the click target (PEAK Lounge's alpha-0 venue-teleport sit box, census fixture), one behind
@@ -1139,6 +1517,17 @@ executable clickaction-selftest
     opengirlH
   default-language: Haskell2010
   ghc-options:      -Wall
+
+-- 2026-12-22 (lane-AVATAR): the bytes of a shape to bones and volumes (Viewer.VisualParams) against what Linden's viewer computes
+-- for 10 avatars (tables by lane-SPEC) and 4 of our own: the numbers of the other sex count for nothing, a number closer to 0 than
+-- one byte step is 0. No grid, no GPU, no engine.
+executable shape-bones-selftest
+  import: mpg123-link
+  main-is:          ShapeBonesSelftest.hs
+  hs-source-dirs:   app
+  build-depends:    base >= 4.14 && < 5, containers, linear, vector, opengirlH
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1
 
 -- 2026-12-13 (lane-VIDEO): llMapDestination landing proof. A ScriptTeleportRequest (Low 195) is INJECTED as a whole
 -- UDP packet through the real handlePacket; the production wiring fills a real GUIState; clicks go through the
@@ -1158,6 +1547,71 @@ executable scripttp-selftest
     network,
     QuickCheck >= 2.14,
     text
+  if os(windows)
+    c-sources:        cbits/imgui_stubs.c
+    extra-libraries:  sl-engine-dll openjp2 user32 kernel32 comdlg32 gdi32
+    extra-lib-dirs:   engine/build-oa1-channel
+                      engine/build_baseline/Release
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1 -threaded
+
+-- 2026-12-24 (lane-NET): a teleport to a region known only by name (/tp, place link, history, favorite, /back) asks
+-- the map once more after 4 s, ends after 10 s with a notice, and never starts from a later map answer.
+executable map-teleport-selftest
+  import: mpg123-link
+  main-is:          MapTeleportSelftest.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    opengirlH,
+    containers,
+    directory,
+    filepath,
+    text
+  if os(windows)
+    c-sources:        cbits/imgui_stubs.c
+    extra-libraries:  sl-engine-dll openjp2 user32 kernel32 comdlg32 gdi32
+    extra-lib-dirs:   engine/build-oa1-channel
+                      engine/build_baseline/Release
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1 -threaded
+
+-- 2026-12-13 (Duet 81, owner bug: a tip jar click opened the menu), guards 2026-12-25 (lane-NET): the world click's chain
+-- with the real pieces on a REAL GUIState (clickDispatch -> payTargetIsPrim -> openPayForClickedObject), the Pay window's
+-- renderer and the real click handler. A click opens the window and pays nothing; no click pays before the button was 0.7 s
+-- on screen in THIS window; a second jar, the same jar, a late price or name change nothing they must not.
+executable tipjar-pay-selftest
+  import: mpg123-link
+  main-is:          TipJarPaySelftest.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    opengirlH,
+    containers
+  if os(windows)
+    c-sources:        cbits/imgui_stubs.c
+    extra-libraries:  sl-engine-dll openjp2 user32 kernel32 comdlg32 gdi32
+    extra-lib-dirs:   engine/build-oa1-channel
+                      engine/build_baseline/Release
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1 -threaded
+
+-- 2026-12-21 (lane-HUNTH, DSK-1): the chat exports (a conversation's Save button, /savechat, /saveims, /exportnearby)
+-- hold every letter that was said, and "Saved" is said only when the file is there. Real handlers on a real GUIState,
+-- under the CP437 console code page and under UTF-8; the old Save button through the same checks must FAIL.
+executable text-save-selftest
+  import: mpg123-link
+  main-is:          TextSaveSelftest.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    opengirlH,
+    bytestring,
+    containers,
+    directory,
+    filepath,
+    text,
+    time
   if os(windows)
     c-sources:        cbits/imgui_stubs.c
     extra-libraries:  sl-engine-dll openjp2 user32 kernel32 comdlg32 gdi32
@@ -1187,6 +1641,184 @@ executable library-selftest
   default-language: Haskell2010
   ghc-options:      -Wall
 
+-- 2026-12-22 (lane-AVATAR): every avatar stands at its own height (Viewer.Avatar.RootLift). Shapes as slider bytes
+-- against sizes from an independent decode; the foot joint through the real bones and the real body matrix; a shape
+-- that comes late; tilted and turned seats, body = name tag = attachments (Haskell and engine resolver) = numbers
+-- worked out by hand; the engine's joint copy; AvatarAppearance after the slider bytes, also as a whole packet
+-- through handlePacket. NEG: the old rule, the wrong sign, joints without the lift, a plain slider decode, a reader
+-- one byte off. --old-picture = the same program with OPENGIRL_ROOT_LIFT=0: old numbers exact, exit 1 expected.
+-- Links like rlv-b2-selftest (it reaches Viewer.UdpCircuit and the palette engine); run it with sl-engine-dll.dll
+-- (and its DLLs) of the SAME build beside the exe or on PATH.
+executable root-lift-selftest
+  import: mpg123-link
+  main-is:          RootLiftSelftest.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    bytestring,
+    containers,
+    linear,
+    network,
+    process,
+    vector,
+    opengirlH
+  if os(windows)
+    c-sources:        cbits/imgui_stubs.c
+    extra-libraries:  sl-engine-dll openjp2 user32 kernel32 comdlg32 gdi32
+    extra-lib-dirs:   engine/build-oa1-channel
+                      engine/build_baseline/Release
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1 -threaded
+
+-- 2026-12-22 (lane-AVATAR): Viewer.Avatar.ShapeTable, the shape sliders that tools/extract_shape_table.py makes from
+-- Linden's avatar_lad.xml: ranges as in Viewer.VisualParamData, each slider in one group, the number people see, the
+-- byte that is sent, the real decoder. Pure: nothing it imports calls the engine, so no engine import libs (the same
+-- goes for the next two). The NEGs of all five avatar selftests run inside every run.
+executable shape-table-selftest
+  import: mpg123-link
+  main-is:          ShapeTableSelftest.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    containers,
+    opengirlH
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1
+
+-- 2026-12-22 (lane-AVATAR): Viewer.Avatar.ShapeEdit, the numbers behind the sliders while a person changes them: undo,
+-- redo, reset, one drag = one step, a slider nobody touched keeps its exact weight, the preview bytes, a save.
+-- 2026-12-22 (lane-AVATAR): the file that keeps the unsaved changes of "My avatar".
+executable unsaved-shape-selftest
+  import: mpg123-link
+  main-is:          UnsavedShapeSelftest.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    bytestring,
+    containers,
+    directory,
+    filepath,
+    process,
+    QuickCheck >= 2.14,
+    opengirlH
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1
+
+executable shape-edit-selftest
+  import: mpg123-link
+  main-is:          ShapeEditSelftest.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    containers,
+    QuickCheck >= 2.14,
+    opengirlH
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1
+
+-- 2026-12-22 (lane-AVATAR): Viewer.Avatar.Wearable, the text a shape is stored as: an unedited text comes out byte for
+-- byte, an edit changes only its own lines, broken and hostile texts give a reason.
+executable wearable-text-selftest
+  import: mpg123-link
+  main-is:          WearableTextSelftest.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    bytestring,
+    containers,
+    QuickCheck >= 2.14,
+    opengirlH
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1
+
+-- 2026-12-22 (lane-AVATAR): Viewer.Avatar.AssetUpload, storing a shape's text over UDP: packets and parsers against
+-- bytes built by hand from the public message template, whole uploads against a fake server that loses, delays and
+-- repeats, runUpload, and the hook through the real handlePacket on 127.0.0.1. It reaches Viewer.UdpCircuit, so it is
+-- linked like udp-guard-selftest. Run it with sl-engine-dll.dll beside the exe (no engine call is made).
+executable asset-upload-selftest
+  import: mpg123-link
+  main-is:          AssetUploadSelftest.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    bytestring,
+    QuickCheck >= 2.14,
+    opengirlH
+  if os(windows)
+    c-sources:        cbits/imgui_stubs.c
+    extra-libraries:  sl-engine-dll openjp2 user32 kernel32 comdlg32 gdi32
+    extra-lib-dirs:   engine/build-oa1-channel
+                      engine/build_baseline/Release
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1 -threaded
+
+-- 2026-12-22 (lane-AVATAR): Viewer.Avatar.SaveShape, saving the sliders in a shape without losing one: both jobs against
+-- a server in memory whose every answer fails, comes late, lies or never comes; after each run the whole inventory and
+-- every sentence the person reads are compared with what the server really has. The NEGs run inside every run.
+executable save-shape-selftest
+  import: mpg123-link
+  main-is:          SaveShapeSelftest.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    bytestring,
+    containers,
+    QuickCheck >= 2.14,
+    opengirlH
+  -- Links the library like outfit-store-selftest does, so the same engine import libs.
+  if os(windows)
+    extra-libraries:  sl-engine-dll openjp2 user32 kernel32 comdlg32 gdi32
+    extra-lib-dirs:   engine/build-oa1-channel
+                      engine/build_baseline/Release
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1 -threaded
+
+-- 2026-12-22 (lane-AVATAR): the same save through the code of a login (Viewer.Avatar.SaveWiring, CofWriter, the wear in
+-- InventoryHandler, the packets of UdpCircuit) against a small web and UDP server on 127.0.0.1: both jobs, a teleport in
+-- the middle, an RLV lock, the end of the session. The NEGs run inside every run. No grid, no GPU.
+executable save-wiring-selftest
+  import: mpg123-link
+  main-is:          SaveWiringSelftest.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    bytestring,
+    containers,
+    directory,
+    filepath,
+    network,
+    opengirlH,
+    text
+  -- InventoryHandler reaches the text boxes of the engine, so this links like gui-click-selftest.
+  if os(windows)
+    c-sources:        cbits/imgui_stubs.c
+    extra-libraries:  sl-engine-dll openjp2 user32 kernel32 comdlg32 gdi32
+    extra-lib-dirs:   engine/build-oa1-channel
+                      engine/build_baseline/Release
+  default-language: Haskell2010
+  ghc-options:      -Wall -threaded
+
+-- 2026-12-22 (lane-AVATAR): the window "My avatar" (Viewer.GUI.AvatarWindow) played through without a screen: drag, undo,
+-- reset, typed numbers, show before, the question at the X, a teleport, another shape, each end of a save, a locked shape,
+-- every slider drawn once. Each case has a planted fault that it must reject. No grid, no GPU, no engine.
+executable avatar-window-selftest
+  import: mpg123-link
+  main-is:          AvatarWindowSelftest.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    bytestring,
+    containers,
+    text,
+    opengirlH
+  -- Links the library like outfit-store-selftest does, so the same engine import libs.
+  if os(windows)
+    extra-libraries:  sl-engine-dll openjp2 user32 kernel32 comdlg32 gdi32
+    extra-lib-dirs:   engine/build-oa1-channel
+                      engine/build_baseline/Release
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1 -threaded
+
 -- 2026-11-04 (lane-OUTFIT): server outfits + inventory W4, the pure parts (Viewer.OutfitStore) QuickChecked: a Save
 -- writes exactly the COF's item-link targets, the Save target rule, the import never plans an unresolved id, the move
 -- guard (own entries only, nothing worn, nothing in the COF, no system folder, no folder into itself). Master's local
@@ -1207,6 +1839,29 @@ executable outfit-store-selftest
                       engine/build_baseline/Release
   default-language: Haskell2010
   ghc-options:      -Wall
+
+-- 2026-12-22 (lane-AVATAR): Wear and Add on an outfit through the code of a login (InventoryHandler, OutfitStore,
+-- CofWriter, the RLV locks, the packets) against a small web and UDP server on 127.0.0.1: a gesture or a dead link in the
+-- outfit, a reply that is not whole, a server that fails. The NEGs run inside every run. No grid, no GPU.
+executable outfit-wear-selftest
+  import: mpg123-link
+  main-is:          OutfitWearSelftest.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    bytestring,
+    containers,
+    network,
+    opengirlH,
+    text
+  -- InventoryHandler reaches the text boxes of the engine, so this links like gui-click-selftest.
+  if os(windows)
+    c-sources:        cbits/imgui_stubs.c
+    extra-libraries:  sl-engine-dll openjp2 user32 kernel32 comdlg32 gdi32
+    extra-lib-dirs:   engine/build-oa1-channel
+                      engine/build_baseline/Release
+  default-language: Haskell2010
+  ghc-options:      -Wall -threaded
 
 -- 2026-11-18 (lane-DEVTOOLS): the inventory-offer fix, the pure parts: the Received tab's "still loading" count
 -- (Viewer.InventoryModel.receivedView: never read or being read, 6 cases + 2 negative controls) and the UDP
@@ -1282,6 +1937,20 @@ executable tp-mintime-selftest
   default-language: Haskell2010
   ghc-options:      -Wall
 
+-- 2026-12-22 (lane-NET): the account's block list from the grid (Viewer.AccountBlockList), with a NEG run.
+executable blocklist-selftest
+  import: mpg123-link
+  main-is:          BlockListSelftest.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    bytestring,
+    containers,
+    text,
+    opengirlH
+  default-language: Haskell2010
+  ghc-options:      -Wall
+
 -- Task #29: injected-only firing controls for every circuit-health field.
 executable circuit-health-selftest
   import: mpg123-link
@@ -1310,6 +1979,43 @@ executable eventqueue-selftest
   default-language: Haskell2010
   ghc-options:      -Wall -O1 -threaded
 
+-- 2026-12-21 (lane-NET, audit S1-1): the teleport's seed-cap fetch against a local stub that stalls the headers
+-- or the body: the caller must be back at its deadline. Only a WINDOWS run counts (the header says why). ~45 s.
+executable tpcaps-stall-selftest
+  import: mpg123-link
+  main-is:          TpCapsStallSelftest.hs
+  hs-source-dirs:   app
+  -- ReplayAssets' one engine import (engine_capture_miss_note), stubbed: never called.
+  c-sources:        app/replay_seal_selftest_stubs.c
+  build-depends:
+    base >= 4.14 && < 5,
+    opengirlH,
+    bytestring,
+    containers,
+    http-client,
+    network
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1 -threaded
+
+-- 2026-12-22 (lane-NET, audit S1-2): asset downloads against a local stub that stalls the headers or the body: the
+-- shared download slots must come back. Only a WINDOWS run counts (the header says why). ~80 s.
+executable httpslot-stall-selftest
+  import: mpg123-link
+  main-is:          HttpSlotStallSelftest.hs
+  hs-source-dirs:   app
+  -- ReplayAssets' one engine import (engine_capture_miss_note), stubbed: never called.
+  c-sources:        app/replay_seal_selftest_stubs.c
+  build-depends:
+    base >= 4.14 && < 5,
+    opengirlH,
+    bytestring,
+    http-client,
+    http-types,
+    network,
+    process
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1 -threaded
+
 -- 2026-12-17 (lane-OPEN, Duet 138 audit S2-10): the session abandoned at a caps-empty re-login is logged
 -- out; a stub UDP sim on 127.0.0.1 hears UseCircuitCode + LogoutRequest. No grid, no GPU.
 executable relogin-logout-selftest
@@ -1320,12 +2026,25 @@ executable relogin-logout-selftest
     base >= 4.14 && < 5,
     opengirlH,
     bytestring,
+    containers,
     network
   if os(windows)
     c-sources:       test/Gate/ffi_stubs.c
     extra-libraries: user32 kernel32 comdlg32 gdi32
   default-language: Haskell2010
   ghc-options:      -Wall -O1 -threaded
+
+-- 2026-12-21 (lane-NET): a failed HTTP call never prints a capability's path (a session secret). Pure, instant.
+executable capurl-log-selftest
+  import: mpg123-link
+  main-is:          CapUrlLogSelftest.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    opengirlH,
+    bytestring
+  default-language: Haskell2010
+  ghc-options:      -Wall
 
 -- 2026-11-18 (lane-DEVTOOLS, the UDP receive-thread guard): every truncated prefix of a well-formed
 -- packet through the real handlePacket (the oracle for a handler that throws), then the guard cases.
@@ -1339,6 +2058,27 @@ executable udp-guard-selftest
     bytestring,
     network,
     stm
+  if os(windows)
+    c-sources:        cbits/imgui_stubs.c
+    extra-libraries:  sl-engine-dll openjp2 user32 kernel32 comdlg32 gdi32
+    extra-lib-dirs:   engine/build-oa1-channel
+                      engine/build_baseline/Release
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1 -threaded
+
+-- The extra header (byte 5 of a datagram: extra-header bytes AFTER the message number, inside the zero-coded part)
+-- through the REAL receive path: handlePacket on a real UdpConfig over loopback, the IM / chat callbacks, the
+-- [UDP-XHDR] counters (witness). MOCK --mock-sender-no-offset (byte 5 = 0 on every datagram) must FAIL. No grid, no
+-- recordings. Run it with sl-engine-dll.dll beside the exe (no engine call is made).
+executable extra-header-live-selftest
+  import: mpg123-link
+  main-is:          ExtraHeaderLiveSelftest.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    opengirlH,
+    bytestring,
+    network
   if os(windows)
     c-sources:        cbits/imgui_stubs.c
     extra-libraries:  sl-engine-dll openjp2 user32 kernel32 comdlg32 gdi32
@@ -1521,7 +2261,7 @@ executable opengirl
   --      (memory/_CTRLI_FREEZE_INVESTIGATION_2026-09-24.md).
   -- The 08-01 busy-wait is now closed at its ROOT instead of armored against:
   -- integration/rts/lib/libHSrts-1.0.2_thr.a is a COPY of the stock 9.12.2 threaded RTS
-  -- archive with exactly TWO members replaced (the second, Storage.thr_o, is described below).
+  -- archive with exactly FOUR members replaced (Storage.thr_o, NonMoving.thr_o and Apply.thr_o are described below).
   -- The first is NonMovingMark.thr_o = NonMovingMark_hoistfix.obj,
   -- GHC 9.12.2's NonMovingMark.c with the upstream flags-reload fix (upstream bedd38b01d6b /
   -- 9.12 backport 75e629bf; patch from 53b4a8e9). The -L below is GHC's own library path,
@@ -1540,6 +2280,11 @@ executable opengirl
   -- Regenerate + verify: integration/rts/build_rts_nurseryfix.sh. tools/remote_build.ps1 gates the
   -- linked exe's resizeNurseriesEach / resizeNurseriesFixed against the object. A GHC bump must
   -- re-port BOTH members: this code is unchanged in 9.12.3, 9.14.1 and GHC master.
+  -- THIRD + FOURTH member (lane-HUNTC 2026-12-22): Apply.thr_o and NonMoving.thr_o, and one new function in the first member.
+  -- stg_AP_STACK moves a saved stack out of the heap without telling the concurrent marker: objects in use are freed, access
+  -- violation (6 of 6 runs of a small program, 0 of 9 with the fix). The collector thread could miss the call to stop (a
+  -- program that ends waits for ever) and walk the free list one step too far (GHC issue 26186).
+  -- Regenerate + verify: integration/rts/build_rts_markfix.sh; tools/remote_build.ps1 gates both members in the linked exe.
   -- Routes tried and why they fail:
   --   * ld-options <obj>: cabal's configure step link-tests C libraries with ld-options, and the
   --     object's RTS references fail that bare test ("Missing (or bad) C libraries ...").
@@ -1686,9 +2431,9 @@ executable beta-gate-selftest
 -- [OUTBOUND] owner ruling 2026-12-13: a build made from the public source never contacts a server we run. Built
 -- with DEFAULT flags: (a) every Viewer.Release.Endpoints value is empty and releaseBuild is False; (b) the update
 -- plan (Viewer.BetaGate.updatePlan) is NoFetch for every armed x answer combination; (c) the crash upload target is
--- KeepLocal; P1-P5 positive controls (planted URLs DO plan a fetch / an upload). --negative-control plants the
--- endpoints: exactly the six endpoint checks must fail (rc 1, NEG=FIRED). With -f official (cpp BG_OFFICIAL) it
--- runs the official checks O1/O2/OB/OC instead of (a)-(c); P1-P5 + NEG unchanged.
+-- KeepLocal; (A5) no installer signer is pinned; P1-P5 positive controls (planted URLs DO plan a fetch / an upload).
+-- --negative-control plants the endpoints: exactly the seven endpoint checks must fail (rc 1, NEG=FIRED). With -f
+-- official (cpp BG_OFFICIAL) it runs the official checks O1/O2/O3/OB/OC instead of (a)-(c); P1-P5 + NEG unchanged.
 -- No network, no engine. Runs < 1 s. Exit 0 = PASS.
 executable outbound-gate-selftest
   main-is:          OutboundGateSelftest.hs
@@ -1714,6 +2459,50 @@ executable outbound-gate-selftest
     cpp-options:    -DBG_OFFICIAL
   else
     hs-source-dirs: src/release-stub
+
+-- [BETAGATE] beta-update-selftest: the beta updater end to end without the viewer. The REAL worker sequence
+-- (Viewer.BetaDownload: manifest, signer-pin guard, download, size / sha256 / signature / pin checks, deletion, the
+-- one log line, the staged state) against a MOCK manifest server + MOCK installers on a loopback socket (test-only
+-- HTTP client). The signature scheme is Ed25519 with keys the run makes itself (crypton + ram, already in
+-- tools/remote_build_freeze.txt); the Authenticode path (WinVerifyTrust) is NOT run here. Nothing recorded: every
+-- manifest, installer, key and signature is made in the run. POS P1-P2, refusals R1-R8, the no-pin guard G1-G6
+-- (zero installer requests), the 'required' flag Q1-Q9, WITNESS verified > 0 AND refused > 0. --negative-control
+-- runs four broken mechanisms (a verifier that accepts everything, the arming rule without the pin guard, a manifest that follows
+-- redirects, the gate without the required flag); each must fail exactly its own checks (NEG=FIRED, rc 1).
+-- Always the TRACKED endpoint stub (src/release-stub, no -f official branch): G6 checks a source build's
+-- endpoints, so an official pin runs the same checks. -threaded: the mock server serves while the worker asks.
+-- No engine. Runs < 1 s. Exit 0 = PASS.
+executable beta-update-selftest
+  main-is:          BetaUpdateSelftest.hs
+  hs-source-dirs:   app src src/release-stub
+  other-modules:    Viewer.BetaDownload
+                    Viewer.BetaGate
+                    Viewer.BetaManifest
+                    Viewer.BetaVerify
+                    Viewer.Config
+                    Viewer.Release
+                    Viewer.Release.Endpoints
+                    Viewer.UITypes
+  c-sources:        cbits/bg_sha256.c
+                    cbits/bg_authenticode.c
+  include-dirs:     cbits
+  if os(windows)
+    extra-libraries: wintrust crypt32
+  build-depends:
+    base >= 4.14 && < 5,
+    aeson,
+    bytestring,
+    containers,
+    crypton,
+    deepseq,
+    directory,
+    filepath,
+    network >= 3.1,
+    ram,
+    text,
+    time
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1 -threaded
 
 executable safe-file-selftest
   main-is:          SafeFileSelftest.hs
@@ -2179,11 +2968,13 @@ test-suite eep-fixtures
   type:             exitcode-stdio-1.0
   main-is:          Main.hs
   hs-source-dirs:   test/EEP
+  other-modules:    WaterCases
   build-depends:
     base >= 4.14 && < 5,
     opengirlH,
     bytestring >= 0.10,
-    containers >= 0.6
+    containers >= 0.6,
+    vector >= 0.12
   default-language: Haskell2010
   ghc-options:      -Wall -rtsopts
 
@@ -2257,6 +3048,7 @@ test-suite m31-gate-phase01
   import: mpg123-link
   type:             exitcode-stdio-1.0
   main-is:          Main.hs
+  other-modules:    RtsPin, NoUpload
   hs-source-dirs:   test/Gate
   build-depends:
     base >= 4.14 && < 5,
@@ -2267,10 +3059,13 @@ test-suite m31-gate-phase01
     containers >= 0.6,
     directory >= 1.3,
     filepath >= 1.4,
+    JuicyPixels >= 3.3,
+    linear,
     network >= 3.1,
     process >= 1.6,
     text >= 1.2,
-    time >= 1.9
+    time >= 1.9,
+    vector >= 0.12
   if os(windows)
     c-sources:       test/Gate/ffi_stubs.c
     extra-libraries: user32 kernel32 comdlg32 gdi32
@@ -2289,6 +3084,7 @@ test-suite sound-fetch-retry
   hs-source-dirs:   test/SoundFetchRetry
   build-depends:
     base >= 4.14 && < 5,
+    bytestring,
     opengirlH,
     QuickCheck >= 2.14
   if os(windows)
@@ -2296,6 +3092,26 @@ test-suite sound-fetch-retry
     extra-libraries: user32 kernel32 comdlg32 gdi32
   default-language: Haskell2010
   ghc-options:      -Wall -rtsopts
+
+-- Music off = no connection to the land's music server (2026-12-22): the real audio worker against a small music
+-- server on this PC that counts connections (MUS, Mute, Stop, parcel change, teleport, next start). ~50 s.
+test-suite music-switch
+  import: mpg123-link
+  type:             exitcode-stdio-1.0
+  main-is:          Main.hs
+  hs-source-dirs:   test/MusicSwitch
+  build-depends:
+    base >= 4.14 && < 5,
+    bytestring,
+    directory,
+    network >= 3.1,
+    opengirlH,
+    text >= 1.2
+  if os(windows)
+    c-sources:       test/Gate/ffi_stubs.c
+    extra-libraries: user32 kernel32 comdlg32 gdi32
+  default-language: Haskell2010
+  ghc-options:      -Wall -threaded -rtsopts
 
 test-suite seed-retry
   import: mpg123-link
@@ -2410,6 +3226,27 @@ test-suite ellie-conversation-gate
   default-language: Haskell2010
   ghc-options:      -Wall -threaded -rtsopts
 
+-- [ELLIE-NAMES] (lane-ELLIE 2026-12-21, Envy's order). The login screen and Ellie's window say "ChatGPT", "Claude" and
+-- "Google", never "OAuth", "Codex" or "Anthropic", and a choice saved before the rename still loads. Exit 0 = PASS.
+executable ellie-names-selftest
+  import: mpg123-link
+  main-is:          EllieNamesSelftest.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    opengirlH,
+    aeson >= 2.0,
+    bytestring >= 0.10,
+    containers >= 0.6,
+    directory,
+    filepath,
+    text >= 1.2
+  if os(windows)
+    c-sources:       test/Gate/ffi_stubs.c
+    extra-libraries: user32 kernel32 comdlg32 gdi32
+  default-language: Haskell2010
+  ghc-options:      -Wall -threaded -rtsopts
+
 -- [TPV-2e] (lane-DEVFIX 2026-12-09, Envy, ALPHA 6 TPV application). SL TPV policy 2.e: Ellie sends no SL
 -- username and no avatar UUID to any AI provider. The exact provider payloads (codex prompt, claude / gemini
 -- prompt, OpenAI body) of a real turn over a nearby set incl. the owner: POS no name / UUID hit, NEG (scrub
@@ -2423,6 +3260,9 @@ executable ellie-privacy-selftest
     opengirlH,
     aeson >= 2.0,
     bytestring >= 0.10,
+    containers,
+    deepseq,
+    directory,
     text >= 1.2,
     QuickCheck >= 2.14
   if os(windows)
@@ -2474,6 +3314,34 @@ executable people-p2-selftest
   main-is: PeopleP2Selftest.hs
   hs-source-dirs: app
   build-depends: base >= 4.14 && < 5, opengirlH, bytestring, containers, text, time, directory, filepath
+  default-language: Haskell2010
+  ghc-options: -Wall
+  if os(windows)
+    c-sources: cbits/imgui_stubs.c
+    extra-libraries: sl-engine-dll openjp2 user32 kernel32 comdlg32 gdi32
+    extra-lib-dirs: engine/build-oa1-channel
+                    engine/build_baseline/Release
+
+-- 2026-12-22 (lane-NET): messages written while the account was offline, as real packets through the reader + GUI wiring.
+executable offline-messages-selftest
+  import: mpg123-link
+  main-is: OfflineMessagesSelftest.hs
+  hs-source-dirs: app
+  build-depends: base >= 4.14 && < 5, opengirlH, bytestring, containers, text, time, directory, filepath, network
+  default-language: Haskell2010
+  ghc-options: -Wall
+  if os(windows)
+    c-sources: cbits/imgui_stubs.c
+    extra-libraries: sl-engine-dll openjp2 user32 kernel32 comdlg32 gdi32
+    extra-lib-dirs: engine/build-oa1-channel
+                    engine/build_baseline/Release
+
+-- 2026-12-21 (lane-GUI): a click does what the button under it says, and no two widgets of a frame share an id.
+executable gui-click-selftest
+  import: mpg123-link
+  main-is: GuiClickSelftest.hs
+  hs-source-dirs: app
+  build-depends: base >= 4.14 && < 5, opengirlH, bytestring, containers, text, time, directory, filepath, network
   default-language: Haskell2010
   ghc-options: -Wall
   if os(windows)
@@ -2660,6 +3528,21 @@ executable sdbw-hud-selftest
     -- failure was the stale build_baseline import lib); build_baseline stays as the fallback dir.
     extra-lib-dirs: engine/build-oa1-channel engine/build_baseline/Release
 
+-- 2026-12-23 (lane-AVATAR): every HUD at the corner of its attachment point (Viewer.HudHit.hudCorner), against
+-- Linden's numbers at three window shapes; draw and click agree; old saved drags are changed once and stay in place
+-- (Viewer.HudPlaces, through real files). Eleven planted faults must each go red. One PASS/FAIL line; exit 0 = PASS.
+-- Links the engine's import lib like sdbw-hud-selftest: run with sl-engine-dll.dll beside the exe or on PATH.
+executable hud-corner-selftest
+  import: mpg123-link
+  main-is: HudCornerSelftest.hs
+  hs-source-dirs: app
+  build-depends: base >= 4.14 && < 5, opengirlH, containers, linear, bytestring, directory
+  default-language: Haskell2010
+  ghc-options: -Wall
+  if os(windows)
+    extra-libraries: sl-engine-dll user32 kernel32
+    extra-lib-dirs: engine/build-oa1-channel engine/build_baseline/Release
+
 -- 2026-12-13 (Duet item 69, [NETCAP-PRIVACY]): the record-time privacy filter in the capture writer.
 -- Random synthetic sessions are written through the REAL Viewer.NetworkCapture twice (filter on, and
 -- OPENGIRL_NETCAP_PRIVACY=0): (a) no name / chat / IM / agent-id bytes in the filtered file, (b) the
@@ -2682,6 +3565,7 @@ executable netcap-privacy-selftest
                     LLCommon.LLSDSerialize
                     LLCommon.UUID
                     LLMessage.ZeroCoding
+                    LLMessage.PacketHeader
                     LLMessage.Circuit
                     LLMessage.Host
                     Viewer.AssetUrlClass
@@ -2738,6 +3622,7 @@ executable capture-release-selftest
                     LLCommon.LLSDSerialize
                     LLCommon.UUID
                     LLMessage.ZeroCoding
+                    LLMessage.PacketHeader
                     LLMessage.Circuit
                     LLMessage.Host
                     Viewer.AssetUrlClass
@@ -2787,6 +3672,7 @@ executable recfilter-gate-selftest
                     LLCommon.LLSDSerialize
                     LLCommon.UUID
                     LLMessage.ZeroCoding
+                    LLMessage.PacketHeader
                     LLMessage.Circuit
                     LLMessage.Host
                     LLMessage.MessageTemplate
@@ -2807,3 +3693,84 @@ executable recfilter-gate-selftest
   default-language: Haskell2010
   default-extensions: PatternSynonyms
   ghc-options:      -Wall -O1
+
+-- The receive split of the packet header (LLMessage.PacketHeader: ACKs off, zero-decode, the 6-byte header, then the
+-- extra header that byte 5 counts AFTER the message number) and the recorder filter that uses it. Crafted datagrams
+-- (zero runs across number / extra header / body, 255 zero bytes of extra header, ACKs, clean rejects, a 20000-datagram
+-- totality sweep, offset 0 = the old 6-byte drop) + the filter in both flavours. NEG --neg-old (the 6-byte drop) and
+-- mocks --mock-ignore-offset / --mock-raw-bounds / --mock-check-input must FAIL. No network, no engine.
+-- All arms + the filter NEG (mutated filter) + the vector check: sh tools/packet_header_selftest.sh.
+executable packet-header-selftest
+  main-is:          PacketHeaderSelftest.hs
+  hs-source-dirs:   app, src
+  other-modules:    Viewer.NetCapPrivacy
+                    LLCommon.LLSD
+                    LLCommon.LLSDSerialize
+                    LLCommon.UUID
+                    LLMessage.ZeroCoding
+                    LLMessage.PacketHeader
+                    LLMessage.Circuit
+                    LLMessage.Host
+  build-depends:
+    base >= 4.14 && < 5,
+    base64-bytestring >= 1.0,
+    binary >= 0.8,
+    bytestring >= 0.10,
+    containers >= 0.6,
+    deepseq >= 1.4,
+    pureMD5 >= 2.1,
+    text >= 1.2,
+    time >= 1.9,
+    uuid >= 1.3,
+    vector >= 0.12
+  default-language: Haskell2010
+  default-extensions: PatternSynonyms
+  ghc-options:      -Wall -O1
+
+-- Every test vector the Lean model of the UDP wire format emitted (test/LeanSlwire/vectors: 2,420 main + 484 with an
+-- extra header; regenerate with test/LeanSlwire/regen_vectors.sh) decoded by OUR receive split
+-- (LLMessage.PacketHeader.decodeReceived), template parser and DataPacker, field for field. Run from the repo root:
+-- `cabal test lean-slwire-vectors` (main vectors), or the exe with test/LeanSlwire/vectors/vectors_extra.json.
+-- NEG --decoder=old (the 6-byte drop) and the --decoder=mock-* splits must FAIL on the extra-header vectors.
+test-suite lean-slwire-vectors
+  type:             exitcode-stdio-1.0
+  main-is:          Main.hs
+  hs-source-dirs:   test/LeanSlwire, src
+  other-modules:    LLCommon.UUID
+                    LLMessage.Circuit
+                    LLMessage.DataPacker
+                    LLMessage.Host
+                    LLMessage.MessageTemplate
+                    LLMessage.MessageTemplateParser
+                    LLMessage.PacketHeader
+                    LLMessage.ZeroCoding
+  build-depends:
+    base >= 4.14 && < 5,
+    aeson >= 2.0,
+    binary >= 0.8,
+    bytestring >= 0.10,
+    containers >= 0.6,
+    deepseq >= 1.4,
+    pureMD5 >= 2.1,
+    text >= 1.2,
+    uuid >= 1.3,
+    vector >= 0.12
+  default-language: Haskell2010
+  default-extensions: PatternSynonyms
+  ghc-options:      -Wall -O1 -rtsopts
+
+executable prim-side-selftest
+  import: mpg123-link
+  main-is:          PrimSideSelftest.hs
+  hs-source-dirs:   app
+  build-depends:
+    base >= 4.14 && < 5,
+    opengirlH,
+    vector
+  if os(windows)
+    c-sources:        cbits/imgui_stubs.c
+    extra-libraries:  sl-engine-dll openjp2 user32 kernel32 comdlg32 gdi32
+    extra-lib-dirs:   engine/build-oa1-channel
+                      engine/build_baseline/Release
+  default-language: Haskell2010
+  ghc-options:      -Wall -O1 -threaded

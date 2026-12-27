@@ -1,0 +1,39 @@
+--- a/rts/Apply.cmm
++++ b/rts/Apply.cmm
+@@ -697,6 +697,14 @@
+   %release StgInd_indirectee(ap) = CurrentTSO;
+   SET_INFO_RELEASE(ap, __stg_EAGER_BLACKHOLE_info);
+ 
++  // [OPENGIRL] The saved stack was reachable through this closure and no longer is: it moves to the running thread's stack,
++  // which the non-moving collector has marked already in this cycle. Tell it, as compiled code does when it blackholes a
++  // thunk eagerly (emitUpdRemSetPushThunk); without this the collector frees objects that are in use. After the release,
++  // so that nobody waits for the closure meanwhile: fun, size and payload are still as they were.
++  IF_NONMOVING_WRITE_BARRIER_ENABLED {
++    ccall updateRemembSetPushApStack_(BaseReg "ptr", ap "ptr");
++  }
++
+   /* ensure there is at least AP_STACK_SPLIM words of headroom available
+    * after unpacking the AP_STACK. See bug #1466 */
+   PUSH_UPD_FRAME(Sp - SIZEOF_StgUpdateFrame, R1);
+--- a/rts/sm/NonMovingMark.c
++++ b/rts/sm/NonMovingMark.c
+@@ -1252,6 +1252,19 @@
+ 
+     trace_stack_(queue, stack->sp, stack->stack + stack->stack_size);
+ }
++
++// [OPENGIRL] stg_AP_STACK (Apply.cmm) moves the saved stack of an interrupted evaluation from the heap to a running thread's
++// stack. What only this closure knew must be marked in this cycle: the thread's stack isn't looked at again.
++void updateRemembSetPushApStack_(StgRegTable *reg, StgAP_STACK *ap);
++void updateRemembSetPushApStack_(StgRegTable *reg, StgAP_STACK *ap)
++{
++    MarkQueue *queue = &regTableToCapability(reg)->upd_rem_set.queue;
++    if (check_in_nonmoving_heap(ap->fun)) {
++        push_closure(queue, ap->fun, NULL);
++    }
++    trace_stack_(queue, (StgPtr) ap->payload, (StgPtr) ap->payload + ap->size);
++}
++#line 1255
+ 
+ /* See Note [Static objects under the nonmoving collector].
+  *

@@ -16,7 +16,7 @@ anyone else can use it.
 ## What counts
 
 For example: a way for a server, a web page, an object in Second Life or a crafted file (an asset or a recording) to run code, crash the viewer on purpose, read files or credentials, or send data somewhere the person did not
-choose. A recording that could be opened by someone other than the person who made it counts too.
+choose. An encrypted asset file in a recording that could be opened on someone else's PC counts too.
 
 ## What happens next
 

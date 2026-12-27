@@ -7,6 +7,7 @@
  */
 #include "opengirl_env.h"  /* [NAME-SCRUB] og_getenv: OPENGIRL_* settings, pre-rename names still read */
 #include "mesh_simplify.h"
+#include "mesh_simplify_seams.h"   /* [SEAMS TOGETHER] params.seamsTogether */
 
 #include <algorithm>
 #include <array>
@@ -497,6 +498,13 @@ uint32_t simplify_qem_to_tri_target(
     const SimplifyParams&                params)
 {
     outVerts.clear(); outIdx.clear(); outRangeStarts.clear(); outRangeCounts.clear();
+    if (params.seamsTogether) {   /* [SEAMS TOGETHER] off by default: another operator, and nothing below runs */
+        t_statsStore = SimplifyStats();
+        t_stats = &t_statsStore;
+        if (params.phases || params.recordSteps || params.survivorVerbatim) return 0;
+        return simplify_seams_to_tri_target(inVerts, inIdx, rangeStarts, rangeCounts, rangeCount, targetTris,
+                                            outVerts, outIdx, outRangeStarts, outRangeCounts, params, t_statsStore);
+    }
     /* [QEM SEQUENCE] a MUTABLE copy: a phased run relaxes the guards between phases (SimplifyParams::phases). */
     SimplifyParams P = params;
     SimplifyStats& stats = t_statsStore;   /* [F7] this thread's store, reset for this run */

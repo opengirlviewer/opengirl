@@ -17,10 +17,12 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Time.Clock (getCurrentTime, addUTCTime)
 import Data.Word (Word16, Word32, Word64)
+import GHC.IO.Encoding (setLocaleEncoding)
 import System.Directory
 import System.Environment (getArgs)
 import System.Exit (exitWith, ExitCode(..))
 import System.FilePath ((</>), takeFileName)
+import System.IO (hSetEncoding, mkTextEncoding, stdout, utf8)
 import Viewer.CrashBundle
 import Viewer.UITypes (UIEvent(..))
 
@@ -105,7 +107,10 @@ logText = unlines
   , "[TERMDUMP] wrote C:\\Users\\ZQUSERX\\AppData\\opengirl_1_crash.dmp"
   , "[HANGWD] note pwd=ZQPW2X"
   , "[LOGQ] cap https://sim.example:12043/cap/1b2c3d4e-0000-4abc-8def-0123456789ab"
-  , "[VRAM-GOV] agent 1b2c3d4e-1111-4abc-8def-0123456789ab budget=512" ]
+  , "[VRAM-GOV] agent 1b2c3d4e-1111-4abc-8def-0123456789ab budget=512"
+    -- the engine's REAL lines (hang_watchdog.cpp:768 at every start, :477 with every dump): UTF-8 with an em dash
+  , "[HANGWD] armed \8212 threshold=30s, arming after 300 frames, dump=on"
+  , "[TERMDUMP] writing small dump -> C:\\Users\\ZQUSERX\\logs\\opengirl_1_terminate.dmp (flags=0x21804, ws=3.1GB) \8212 seconds, not minutes" ]
 
 stateText :: String
 stateText = "phase=7 frame=1234 last=C:\\ZQSTATEDIRX\\x.bin"
@@ -129,6 +134,9 @@ listFilesRec d = do
 main :: IO ()
 main = do
   OpenGirl.Env.adoptLegacyEnv  -- [NAME-SCRUB] pre-rename setting names still read (OpenGirl.Env)
+  -- A user's console is an OEM page (437 / 850 / 852 / 866); a build box's may be UTF-8 or none. Pin one.
+  mkTextEncoding "CP437" >>= setLocaleEncoding
+  hSetEncoding stdout utf8   -- as the viewer does (OpenGirl.hs:3466): the bundler's error line prints a path
   failsRef <- newIORef (0 :: Int)
   let check name ok detail = do
         putStrLn ((if ok then "PASS " else "FAIL ") ++ name ++ (if ok then "" else "  " ++ detail))
@@ -151,6 +159,23 @@ main = do
               { beBundleRoot = out }
   runCrashBundler env
 
+  -- NON-ASCII USER FOLDER: launch 1 records its log's path (run_log.txt), launch 2 must find that log again. One
+  -- name the console page can hold (e acute), one it cannot (Cyrillic).
+  forM_ [("e-acute", "Jos\233"), ("cyrillic", "\1048\1074\1072\1085")] $ \(tag, folder) -> do
+    let uRoot = root </> "uni" </> folder
+        uLogs = uRoot </> "logs"
+        uEnv n = env { beDumpDir = uLogs, beBundleRoot = uRoot </> "crash_bundles"
+                     , beCurLog = Just (uLogs </> ("opengirl_run" ++ show (n :: Int) ++ ".log")) }
+        uMan = uRoot </> "crash_bundles" </> "selftest-build_opengirl_300_hang" </> "manifest.txt"
+    createDirectoryIfMissing True uLogs
+    BS.writeFile (uLogs </> "opengirl_run1.log") (BS8.pack "[HANGWD] an ascii line\n")
+    runCrashBundler (uEnv 1)
+    BS.writeFile (uLogs </> "opengirl_300_hang.dmp") stacksDump
+    runCrashBundler (uEnv 2)
+    uEx <- doesFileExist uMan
+    um <- if uEx then BS.readFile uMan else pure (BS8.pack "(no manifest.txt)")
+    check ("user folder " ++ tag ++ ": the next launch finds this launch's log") (BS8.pack "log=tail lines=1" `BS.isInfixOf` um) (show um)
+
   -- PASS: zero canary bytes anywhere in the bundles
   files <- listFilesRec out
   allBytes <- mapM BS.readFile files
@@ -161,6 +186,9 @@ main = do
   -- positive controls
   let sDir = out </> "selftest-build_opengirl_100_crash"
       fDir = out </> "selftest-build_opengirl_101_hang"
+  forM_ [sDir, fDir] $ \d -> do
+    whole <- and <$> mapM (doesFileExist . (d </>)) ["manifest.txt", "build_id.txt", "log_tail.txt", ".pending"]
+    check ("bundle complete " ++ takeFileName d) whole "manifest.txt / build_id.txt / log_tail.txt / .pending: not all there"
   sd <- BS.readFile (sDir </> "dump.dmp")
   check "stacks dump same length" (BS.length sd == BS.length stacksDump) (show (BS.length sd))
   check "signature kept" (BS.take 4 sd == BS8.pack "MDMP") ""
@@ -193,7 +221,10 @@ main = do
   check "allow-listed line kept" (any ("[HANGWD] watchdog armed tick=5" `isPrefixOf`) ltl) lt
   check "path cut to basename" (any ("<path>opengirl_1_crash.dmp" `isInfixOf`) ltl) lt
   check "uuid replaced" (any ("<uuid>" `isInfixOf`) ltl) lt
-  check "only 4 lines survive" (length ltl == 4) (show (length ltl))
+  check "only 6 lines survive" (length ltl == 6) (show (length ltl))
+  ltB <- BS.readFile (sDir </> "log_tail.txt")
+  check "em dash lines keep the log's own UTF-8 bytes"
+        (u8 "[HANGWD] armed \8212 threshold=30s" `BS.isInfixOf` ltB && u8 "ws=3.1GB) \8212 seconds, not minutes" `BS.isInfixOf` ltB) (show ltB)
   st <- readFile (sDir </> "crash_state.txt")
   check "state kept, path cut" ("phase=7 frame=1234" `isInfixOf` st && "<path>x.bin" `isInfixOf` st) st
   pend <- doesFileExist (sDir </> ".pending")

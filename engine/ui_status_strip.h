@@ -10,6 +10,7 @@ inline float fontPixels(ImFont*,float);
 struct StatusStrip {
  float scale=1;
  bool singleRow=false, forced=false; ImRect forcedBox;
+ bool pieces=false;                       // the row is white pieces (UiLook::HasPieces): on = the raised button
  bool rightClicked=false;
  bool first=true,keeping=false,groupFirst=false,flexApplied=false;
  float groupGap=3,alignedX=-1;
@@ -21,8 +22,11 @@ struct StatusStrip {
   return face->CalcTextSizeA(fontPixels(face,css*scale),FLT_MAX,0,text.c_str());
  }
  ImU32 ink(bool primary=false)const{
+  if(!primary&&fresh())return ImGui::GetColorU32(UiLook::StripInk(ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled),UiLook::StripGround(pieces)));
   return ImGui::GetColorU32(primary?ImGuiCol_Text:ImGuiCol_TextDisabled);
  }
+ // Words and icons on a filled plate: read on that fill, not on the bar.
+ ImU32 plateInk()const{return ImGui::ColorConvertFloat4ToU32(UiPick::Ink(ImGui::GetStyleColorVec4(ImGuiCol_Button)));}
  ImU32 accent()const{return ImGui::ColorConvertFloat4ToU32(UiPick::Hex(UiPick::P().accent));}
  ImVec4 activeDot()const{
   const auto a=UiPick::Hex(UiPick::P().accent);
@@ -107,7 +111,7 @@ struct StatusStrip {
   if(role==1)return (8+7+6)*scale+size(bold,13,value).x;
   if(role==2)return 23*scale+size(bold,13,value).x;
   if(role==3)return (singleRow?digitSlot(metricDigits(right)):size(bold,12.5f,left).x)+3*scale+size(body,11.5f,right).x;
-  if(role==4)return size(body,12.5f,left).x+3*scale+(singleRow?digitSlot(11):size(bold,12.5f,right).x);
+  if(role==4)return size(body,12.5f,left).x+3*scale+(singleRow?digitSlot(UiPick::lookOn?ImClamp(int(right.size()),5,11):11):size(bold,12.5f,right).x);   // a new look: the room goes to the region's name
   if(singleRow&&role==6)return digitSlot(16);
   if(singleRow&&role==7)return size(body,12.5f,"Session ").x+digitSlot(4)+size(body,12.5f,"h 99m").x;
   if(role==5)return size(bold,10.5f,value).x+12*scale;
@@ -123,8 +127,11 @@ struct StatusStrip {
  }
  // Baby status plates expose the already-drawn paper, with the old opaque
  // plate token retained at the boundary. Cottage/Goth keep their exact old path.
+ // The plates of a new look: flat, and what is on is the raised button. Also in a bar across the screen that has its own colour.
+ bool fresh()const{return pieces||(UiPick::lookOn&&UiPick::L().bar);}
  void plate(ImVec2 lo,ImVec2 hi,ImU32 fill,float radius,bool wood=false)const{
   auto* d=ImGui::GetWindowDrawList();
+  if(fresh()){d->AddRectFilled(lo,hi,fill,radius);return;}
   if(UiPick::theme==0){
    ImVec4 tint=ImGui::ColorConvertU32ToFloat4(fill);tint.w*=.70f;
    d->AddRectFilled(lo,hi,ImGui::ColorConvertFloat4ToU32(tint),radius);
@@ -191,7 +198,8 @@ struct StatusStrip {
    d->AddCircleFilled(ImVec2(x+4*scale,b.GetCenter().y),4*scale,accent());
    textAt(b,x+15*scale,bold,13,ink(true),value);
   }else if(role==2){
-   icon(9,ImVec2(x,b.GetCenter().y-7.5f*scale),ink());
+   if(pieces&&UiPick::L().motif==UiPick::MotifHeart)UiLook::Heart(d,ImVec2(x+8*scale,b.GetCenter().y),14*scale,UiLook::Col(UiPick::L().motifCol));
+   else icon(9,ImVec2(x,b.GetCenter().y-7.5f*scale),ink());
    // A region box narrower than the name (a real overflow) ends in an ellipsis, never a cut glyph.
    lastRegionShown=legacy?value:regionText(value,b.Max.x-(x+23*scale));
    textAt(b,x+23*scale,bold,13,ink(true),lastRegionShown);
@@ -223,8 +231,8 @@ struct StatusStrip {
    textAt(b,x+size(body,12.5f,left).x+3*scale,bold,12.5f,ink(true),shown);
   }else if(role==5){
    const ImVec2 lo(x,b.GetCenter().y-8*scale),hi(b.Max.x,b.GetCenter().y+8*scale);
-   plate(lo,hi,ImGui::GetColorU32(ImGuiCol_Button),5*scale);
-   textAt(b,x+6*scale,bold,10.5f,ink(),value);
+   plate(lo,hi,fresh()?UiLook::Col(UiPick::L().rowPick):ImGui::GetColorU32(ImGuiCol_Button),5*scale);
+   textAt(b,x+6*scale,bold,10.5f,UiPick::lookOn?plateInk():ink(),value);
   }else textAt(b,x,body,12.5f,ink(),value);
   if(ImGui::IsItemHovered()&&(role==3||role==4||role==6||role==7))ImGui::SetTooltip("%s",raw);
  }
@@ -233,18 +241,29 @@ struct StatusStrip {
   const bool stepper=iconKind==7||iconKind==8;
   const float badgeW=unread>0?ImMax(16*scale,size(bold,10.5f,badge).x+8*scale):0;
   const float width=buttonWidth(label,on,iconKind,unread);
-  const ImRect b=slot(width);
+  ImRect b=slot(width);
   ImGui::PushID(int(id));const bool clicked=ImGui::InvisibleButton("##status-control",b.GetSize(),ImGuiButtonFlags_EnableNav);
   rightClicked=ImGui::IsItemClicked(ImGuiMouseButton_Right);ImGui::PopID();
   auto* d=ImGui::GetWindowDrawList();
-  if(on||stepper){
+  const bool raised=fresh()&&on&&UiPick::L().onTop;
+  if(raised){
+   const bool down=ImGui::IsItemActive();const auto fill=UiLook::Col(UiPick::P().selected);const float h=b.GetHeight()-2*scale;
+   const ImRect face(ImVec2(b.Min.x,b.Min.y+scale),ImVec2(b.Max.x,b.Max.y-scale));
+   UiLook::Raised(d,face.Min,face.Max,fill,6*scale,UiLook::LipHeight(h),ImGui::IsItemHovered(),down);
+   b.TranslateY(UiLook::LabelShift(h,down));
+  }else if(fresh()&&stepper){
+   d->AddRectFilled(b.Min,b.Max,ImGui::GetColorU32(ImGui::IsItemHovered()?ImGuiCol_ButtonHovered:ImGuiCol_Button),6*scale);
+   d->AddRect(b.Min,b.Max,UiLook::Col(UiPick::L().line),6*scale,0,ImMax(1.f,scale));
+  }else if(on||stepper){
    const auto fill=ImGui::GetColorU32(ImGuiCol_Button);
    plate(b.Min,b.Max,fill,(stepper?6:7)*scale,true);
-  }
-  const ImU32 color=ink(on||ImGui::IsItemHovered());
+  }else if(fresh()&&ImGui::IsItemHovered())   // its words are nearly as dark as the ones under the mouse: a plate tells them apart
+   d->AddRectFilled(ImVec2(b.Min.x,b.Min.y+scale),ImVec2(b.Max.x,b.Max.y-scale),ImGui::ColorConvertFloat4ToU32(UiPick::RowHover()),6*scale);
+  const ImU32 color=raised?ImGui::ColorConvertFloat4ToU32(UiLook::StripInk(UiPick::Ink(UiPick::Hex(UiPick::P().selected)),UiPick::Hex(UiPick::P().selected))):UiPick::lookOn&&(on||stepper)?plateInk():ink(on||ImGui::IsItemHovered());
   float x=b.Min.x+10*scale;
   if(stepper)x=b.GetCenter().x-7.5f*scale;
-  if(on){d->AddCircleFilled(ImVec2(x+2.5f*scale,b.GetCenter().y),2.5f*scale,ImGui::ColorConvertFloat4ToU32(activeDot()));x+=11*scale;}
+  if(raised){if(!iconKind)x=b.GetCenter().x-size(body,12.5f,text).x*.5f;}
+  else if(on){d->AddCircleFilled(ImVec2(x+2.5f*scale,b.GetCenter().y),2.5f*scale,ImGui::ColorConvertFloat4ToU32(activeDot()));x+=11*scale;}
   if(iconKind){icon(iconKind,ImVec2(x,b.GetCenter().y-7.5f*scale),color);x+=(15+(text.empty()?0:6))*scale;}
   if(!text.empty()){textAt(b,x,body,12.5f,color,text);x+=size(body,12.5f,text).x;}
   if(unread>0){

@@ -6,7 +6,10 @@ module Viewer.Inventory
   , InventoryNode(..)
   , fetchInventoryFolder
   , fetchInventoryFolderR
+  , fetchWholeFolderR
+  , fetchSettledFolderR
   , fetchReplyFor
+  , wholeReplyFor
   , onFolderRead
   , fetchInventoryFolders
   , moveInventoryItems
@@ -16,6 +19,7 @@ module Viewer.Inventory
   , updateInventoryItem
   , updateInventoryFolder
   , postCapability
+  , parseItem
   , stripXmlDecl
   ) where
 
@@ -25,13 +29,17 @@ import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as LBS
 import qualified Data.Vector as V
 import qualified Viewer.ReplayHttpClient as HC
+import Viewer.HttpErrorText (showHttpError)
 import qualified Network.HTTP.Client.TLS as TLS
 import qualified Network.HTTP.Types.Status as HT
+import Control.Concurrent (threadDelay)
 import Control.Exception (SomeException, try)
+import Data.Bits (xor)
 import Data.Int (Int32)
+import Data.List (sort)
 import Data.Word (Word32)
 
-import LLCommon.UUID (LLUUID, uuidToString, uuidFromString, nullUUID)
+import LLCommon.UUID (LLUUID(..), uuidToString, uuidFromString, nullUUID)
 import LLCommon.LLSD
 import LLCommon.LLSDSerialize (serializeXML, deserialize)
 import System.IO (hFlush, stdout)
@@ -98,6 +106,43 @@ fetchInventoryFolderR capUrl ownerId folderId _agentId fetchItems = do
     Left why -> return (Left why)
     Right fi -> Right <$> logGot folderId fi
 
+-- | 'fetchInventoryFolderR' for a caller that takes something off because this folder lacks it: a reply that holds less
+-- than the folder has is a failed read here ('wholeReplyFor').
+fetchWholeFolderR :: String -> LLUUID -> LLUUID -> IO (Either String ([InventoryFolder], [InventoryItem]))
+fetchWholeFolderR capUrl ownerId folderId = do
+  r <- fetchFolderRaw capUrl ownerId folderId True
+  case r >>= wholeReplyFor folderId of
+    Left why -> return (Left why)
+    Right fi -> Right <$> logGot folderId fi
+
+-- | 'fetchInventoryFolderR' for a caller that replaces something by what this folder holds. When the reply holds less than
+-- the folder's own number of children ('wholeReplyFor'), it asks once more, a second later: the whole folder, or the same
+-- children again, is the answer; other children are a failed read. The same again has to do, because nobody has seen yet
+-- if that number counts links the server does not send.
+fetchSettledFolderR :: String -> LLUUID -> LLUUID -> IO (Either String ([InventoryFolder], [InventoryItem]))
+fetchSettledFolderR capUrl ownerId folderId = ask >>= either (pure . Left) settle
+  where
+    -- What is missing, if we know of something, and what came.
+    ask = do
+      r <- fetchFolderRaw capUrl ownerId folderId True
+      case r >>= fetchReplyFor folderId of
+        Left why   -> pure (Left why)
+        Right came -> do
+          got <- logGot folderId came
+          pure (Right (either Just (const Nothing) (r >>= wholeReplyFor folderId), got))
+    settle (Nothing, got) = pure (Right got)
+    settle (Just short, got) = do
+      putStrLn ("[Inventory] " ++ short ++ ": asking once more") >> hFlush stdout
+      threadDelay 1000000
+      again <- ask
+      pure $ case again of
+        Left why -> Left why
+        Right (Nothing, got2) -> Right got2
+        Right (Just _, got2)
+          | children got2 == children got -> Right got2
+          | otherwise -> Left (short ++ ", and the second one holds others")
+    children (folders, items) = sort (map ifFolderId folders ++ map iiItemId items)
+
 logGot :: LLUUID -> ([InventoryFolder], [InventoryItem]) -> IO ([InventoryFolder], [InventoryItem])
 logGot folderId (folders, items) = do
   putStrLn $ "[Inventory] Got " ++ show (length folders) ++ " folders, "
@@ -135,7 +180,7 @@ fetchFolderRaw capUrl ownerId folderId fetchItems = do
     HC.httpLbs req mgr
   case result :: Either SomeException (HC.Response LBS.ByteString) of
     Left e -> do
-      putStrLn $ "[Inventory] HTTP error: " ++ show e
+      putStrLn $ "[Inventory] HTTP error: " ++ showHttpError e
       return (Left "transport error")
     Right resp -> do
       let status = HT.statusCode (HC.responseStatus resp)
@@ -157,17 +202,37 @@ fetchFolderRaw capUrl ownerId folderId fetchItems = do
 -- empty folder. A single entry that names no folder_id at all is taken as the
 -- answer (a reply format without the key must not read as a failure).
 fetchReplyFor :: LLUUID -> LLSD -> Either String ([InventoryFolder], [InventoryItem])
-fetchReplyFor folderId (LLSDMap m) = case Map.lookup "folders" m of
+fetchReplyFor folderId reply = parseFolderEntry <$> replyEntry folderId reply
+
+-- | 'fetchReplyFor' that also says Left when the entry holds fewer children than its own "descendents" number. That
+-- number counts the folder's own items and folders; the items its links point at come on top of them in the reply (the
+-- same in all 7 replies of our recordings, 12-22). Nobody has seen yet if the folder that a folder link points at comes
+-- along, too, so a folder counts by its parent as well. Linden's viewer calls a folder incomplete by this comparison
+-- (LGPL source, commit 7cf7086a, llinventorymodel.cpp:2838, isCategoryComplete).
+wholeReplyFor :: LLUUID -> LLSD -> Either String ([InventoryFolder], [InventoryItem])
+wholeReplyFor folderId reply = do
+  entry <- replyEntry folderId reply
+  let got@(_, items) = parseFolderEntry entry
+      folders = case Map.lookup "categories" entry of
+        Just (LLSDArray cats) -> [ getUUID "parent_id" c | LLSDMap c <- V.toList cats ]
+        _ -> []
+      own = length (filter (`elem` [folderId, nullUUID]) (map iiParentId items ++ folders))
+      said = getInt "descendents" entry
+  if own < said then Left ("the reply holds " ++ show own ++ " of the folder's " ++ show said ++ " children") else Right got
+
+-- | The reply's entry for this folder, by the rules of 'fetchReplyFor'.
+replyEntry :: LLUUID -> LLSD -> Either String (Map.Map String LLSD)
+replyEntry folderId (LLSDMap m) = case Map.lookup "folders" m of
   Just (LLSDArray arr) ->
     let entries = V.toList arr
     in case [ f | LLSDMap f <- entries, getUUID "folder_id" f == folderId ] of
-         (f : _) -> Right (parseFolderEntry f)
-         [] | [LLSDMap f] <- entries, getUUID "folder_id" f == nullUUID -> Right (parseFolderEntry f)
+         (f : _) -> Right f
+         [] | [LLSDMap f] <- entries, getUUID "folder_id" f == nullUUID -> Right f
             | otherwise -> Left ("no entry for folder " ++ take 8 (uuidToString folderId) ++ " in the reply ("
                                  ++ show (length entries) ++ " entries"
                                  ++ (if Map.member "bad_folders" m then ", bad_folders present)" else ")"))
   _ -> Left "the reply has no folders array"
-fetchReplyFor _ _ = Left "the reply is not a map"
+replyEntry _ _ = Left "the reply is not a map"
 
 {-# INLINE onFolderRead #-}
 -- | One folder read for the Inventory panel: a good read (an empty folder too)
@@ -210,7 +275,7 @@ fetchInventoryFolders mgr capUrl ownerId folderIds = do
               }
     HC.httpLbs req mgr
   pure $ case result :: Either SomeException (HC.Response LBS.ByteString) of
-    Left e -> Left ("HTTP error: " ++ take 160 (show e))
+    Left e -> Left ("HTTP error: " ++ take 160 (showHttpError e))
     Right resp ->
       let status = HT.statusCode (HC.responseStatus resp)
           bodyBytes = LBS.toStrict (HC.responseBody resp)
@@ -263,7 +328,7 @@ postCapability capUrl body = do
     HC.httpLbs req mgr
   case result :: Either SomeException (HC.Response LBS.ByteString) of
     Left e -> do
-      putStrLn $ "[Inventory] Cap POST error: " ++ show e
+      putStrLn $ "[Inventory] Cap POST error: " ++ showHttpError e
       return False
     Right resp -> do
       let status = HT.statusCode (HC.responseStatus resp)
@@ -319,7 +384,7 @@ createInventoryCategory capUrl agentId parentId name folderType = do
     HC.httpLbs req mgr
   case result :: Either SomeException (HC.Response LBS.ByteString) of
     Left e -> do
-      putStrLn $ "[Inventory] CreateCategory error: " ++ show e
+      putStrLn $ "[Inventory] CreateCategory error: " ++ showHttpError e
       return Nothing
     Right resp -> do
       let status = HT.statusCode (HC.responseStatus resp)
@@ -439,7 +504,9 @@ parseItem (LLSDMap m) =
   -- sim sends it (same rule AttachmentRez.hs already uses on the live COF fetch).
   , iiAssetId   = case getUUID "linked_id" m of
                     u | u /= nullUUID -> u
-                    _ -> getUUID "asset_id" m
+                    _ -> case getUUID "asset_id" m of
+                      u | u /= nullUUID -> u
+                      _ -> unhidden (getUUID "shadow_id" m)
   , iiParentId  = getUUID "parent_id" m
   , iiType      = getInt "type" m
   , iiInvType   = getInt "inv_type" m
@@ -460,6 +527,14 @@ parseItem (LLSDMap m) =
   , iiLastOwnerId = getUUID "last_owner_id" perms
   }
 parseItem _ = InventoryItem "" nullUUID nullUUID nullUUID 0 0 0 "" nullUUID nullUUID nullUUID 0 0 0 0 0 0 0 0 nullUUID
+
+-- | The asset id of an item without full rights (llinventory.cpp, LLInventoryItem::fromLLSD, commit 7cf7086a,
+-- Copyright (C) 2010, Linden Research, Inc., LGPL 2.1).
+unhidden :: LLUUID -> LLUUID
+unhidden u
+  | u == nullUUID = u
+  | otherwise     = LLUUID (BS.pack (BS.zipWith xor (uuidBytes u) magic))
+  where magic = BS.pack [0x3c, 0x11, 0x5e, 0x51, 0x04, 0xf4, 0x52, 0x3c, 0x9f, 0xa6, 0x98, 0xaf, 0xf1, 0x03, 0x47, 0x30]
 
 -- Helpers
 getStr :: String -> Map.Map String LLSD -> String

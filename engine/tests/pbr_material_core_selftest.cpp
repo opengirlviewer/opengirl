@@ -48,7 +48,134 @@ static void fillUuid(uint8_t uuid[16], uint8_t first) {
     for (int i = 0; i < 16; ++i) uuid[i] = static_cast<uint8_t>(first + i);
 }
 
+// [PBR-FACE-SIDE] (lane-LOOK 2026-12-24) The shading normal of a PBR face must look to the side of the face the eye is
+// on. The cases are what really reaches the shader: n = the stored normal against the outside (+1 out, -1 in), ccw =
+// seen from OUTSIDE the triangle runs counter-clockwise, frontCw = the pipeline's front face. The prim cells were
+// measured on two recordings (lane-MAT 2026-11-05, the winding column of the face sign table). oldRight = did
+// `!gl_FrontFacing` turn the normal rightly: it must fail exactly on the unrigged mesh (black on 2026-12-24) and the
+// caps of cut prims, otherwise this model of the rasterizer is wrong.
+struct V3 { double x, y, z; };
+static V3 sub3(V3 a, V3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+static V3 cross3(V3 a, V3 b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
+static double dot3(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+static V3 unit3(V3 a) { const double l = std::sqrt(dot3(a, a)); return {a.x / l, a.y / l, a.z / l}; }
+static bool pbrBackSeen(V3 N, V3 faceNg, V3 toEye, V3 P) {
+    double grain = 4.8e-7 * std::fmax(std::fabs(P.x), std::fmax(std::fabs(P.y), std::fabs(P.z)));
+    grain *= grain;
+    const double nf = dot3(N, faceNg), g2 = dot3(faceNg, faceNg);
+    if (g2 < grain * grain || nf * nf < 0.01 * g2) return dot3(N, toEye) < 0.0;
+    return nf * dot3(toEye, faceNg) < 0.0;
+}
+
+struct FaceSideCase { const char* name; double n; bool ccw, frontCw, oldRight; };
+
+static void checkPbrFaceSide() {
+    static const FaceSideCase cases[] = {
+        {"mesh, not worn", 1, true, true, false},        {"mesh, worn", 1, true, false, true},
+        {"C1 C4 C5 round side", -1, true, true, true},   {"C2 C3 round caps", 1, false, true, true},
+        {"C6 C7 round caps, cut", 1, true, true, false}, {"B1 B5 B9 box sides", -1, true, true, true},
+        {"B2 B3 box caps", 1, false, true, true},        {"B7 B8 box caps, cut", 1, true, true, false}};
+    const V3 eyes[] = {{.3, .2, 2}, {.3, .2, -2}, {3, -2, .7}, {-2, 3, -.7}};   // the face lies in z = 0, outside = +z
+    for (const FaceSideCase& c : cases) {
+        const V3 tri[3] = {{0, 0, 0}, c.ccw ? V3{1, 0, 0} : V3{0, 1, 0}, c.ccw ? V3{0, 1, 0} : V3{1, 0, 0}};
+        bool newRight = true, oldAlways = true, oldNever = true;
+        for (const V3& eye : eyes) {
+            // an upright picture: right x up points at the eye; window y runs down
+            const V3 fwd = unit3(sub3(V3{.3, .3, 0}, eye)), right = unit3(cross3(fwd, V3{.1, 1, .05})), up = cross3(right, fwd);
+            double wx[3], wy[3], area = 0;
+            for (int i = 0; i < 3; ++i) {
+                const V3 d = sub3(tri[i], eye);
+                wx[i] = dot3(d, right) / dot3(d, fwd);
+                wy[i] = -dot3(d, up) / dot3(d, fwd);
+            }
+            for (int i = 0; i < 3; ++i) area -= .5 * (wx[i] * wy[(i + 1) % 3] - wx[(i + 1) % 3] * wy[i]);
+            const bool frontFacing = c.frontCw ? area < 0 : area > 0;   // Vulkan: positive area = counter-clockwise
+            // the shader's derivatives: the face's points under this pixel, the one to the right and the one below
+            auto hit = [&](double px, double py) {
+                const V3 r{fwd.x + px * right.x - py * up.x, fwd.y + px * right.y - py * up.y, fwd.z + px * right.z - py * up.z};
+                const double t = -eye.z / r.z;
+                return V3{eye.x + t * r.x, eye.y + t * r.y, 0};
+            };
+            const V3 P = hit(0, 0), faceNg = cross3(sub3(hit(.001, 0), P), sub3(hit(0, .001), P)), toEye = unit3(sub3(eye, P));
+            for (double tx : {-.5, 0., .5}) {   // smooth shading tilts the stored normal
+                const V3 N = unit3(V3{c.n * tx, c.n * .3, c.n});
+                newRight &= (pbrBackSeen(N, faceNg, toEye, P) ? -N.z : N.z) * eye.z > 0;
+                const bool old = (!frontFacing ? -N.z : N.z) * eye.z > 0;
+                oldAlways &= old;
+                oldNever &= !old;
+            }
+        }
+        check(newRight, c.name);
+        check(c.oldRight ? oldAlways : oldNever, "the winding rule is right / wrong where it was measured so");
+    }
+}
+
+static V3 asFloats(V3 a) { return V3{(double)(float)a.x, (double)(float)a.y, (double)(float)a.z}; }
+
+// A picture of a wall dist away (60 degrees, 1080 rows, every 8th pixel, so 135 to a row), out = its outside, the eye
+// looks down by that much: f(P, faceNg, toEye) as the shader has them, P in 32-bit floats.
+template <class F> static void eachPixel(V3 eye, V3 out, double dist, double down, F f) {
+    const V3 fwd = unit3(V3{-out.x + .1, -out.y + .3, -out.z - down}), right = unit3(cross3(fwd, V3{0, 0, 1})), up = cross3(right, fwd);
+    const double step = 2 * .57735 / 1080;
+    auto hit = [&](int c, int r) {
+        const double px = c * step, py = r * step;   // the window's y runs down
+        const V3 d{fwd.x + px * right.x - py * up.x, fwd.y + px * right.y - py * up.y, fwd.z + px * right.z - py * up.z};
+        const double t = -dist / dot3(d, out);
+        return asFloats({eye.x + t * d.x, eye.y + t * d.y, eye.z + t * d.z});
+    };
+    for (int r = -540; r < 540; r += 8) for (int c = -540; c < 540; c += 8) {
+        const V3 P = hit(c, r);
+        f(P, cross3(sub3(hit(c + 1, r), P), sub3(hit(c, r + 1), P)), unit3(sub3(eye, P)));
+    }
+}
+
+// A skybox wall 3000 m up. From .2 m the next pixel often has the same height and faceNg is 0 or noise; at 1.4 m part of
+// the picture asks the face, part the normal. A mesh (normal out) and a prim's side (normal in) must turn rightly in
+// every pixel. The counts of the plain product, and of a fallback only at exactly 0, must be large: on the leaning wall
+// the noise is not 0.
+static void checkPbrFaceSideHighUp() {
+    int wrong = 0, wrongProduct = 0, wrongAtZeroOnly = 0;
+    for (double dist : {.2, 1.4}) for (const V3& out : {V3{1, 0, 0}, unit3(V3{.6, -.5, .4})})
+        eachPixel(asFloats({128.3, 77.7, 3000.6}), out, dist, 0, [&](V3 P, V3 faceNg, V3 toEye) {
+            for (double n : {1., -1.}) {
+                const V3 N{n * out.x, n * out.y, n * out.z};
+                const double product = dot3(N, faceNg) * dot3(toEye, faceNg);
+                const bool back = n < 0;
+                wrong += pbrBackSeen(N, faceNg, toEye, P) != back;
+                wrongProduct += (product < 0) != back;
+                wrongAtZeroOnly += (product == 0 ? dot3(N, toEye) < 0 : product < 0) != back;
+            }
+        });
+    check(wrong == 0, "a PBR wall 3000 m up, seen close, turns its normal rightly in every pixel");
+    check(wrongProduct > 100 && wrongAtZeroOnly > 100, "without the fallback for tiny pixel steps that wall is wrong");
+}
+
+// A grass card: it stands upright and every normal points straight up, as creators light foliage. N lies IN the face's
+// plane, dot(N, faceNg) is 0 plus rounding: by the plane alone every second pixel turns (lane-HUNTC's find). Wanted is
+// one answer: N up where the eye is higher, down where it is lower, and no two neighbours in a row that disagree. The
+// eye must look down a little: a level one gives exactly 0, no noise. The second normal = the first out of 16 bits.
+static void checkPbrFaceSideGrassCard() {
+    int pixels = 0, wrong = 0, turns = 0, turnsByPlane = 0;
+    bool last = false, lastByPlane = false;
+    for (double z : {26.5, 1500.3}) for (double dist : {1., 4., 20.}) for (const V3& N : {V3{0, 0, 1}, V3{1.5e-5, -1.5e-5, 1}})
+        eachPixel(asFloats({128.3, 77.7, z}), V3{.8, .6, 0}, dist, .2, [&](V3 P, V3 faceNg, V3 toEye) {
+            const bool back = pbrBackSeen(N, faceNg, toEye, P), backByPlane = dot3(N, faceNg) * dot3(toEye, faceNg) < 0;
+            wrong += std::fabs(toEye.z) > 1e-3 && back != (toEye.z < 0);
+            if (pixels++ % 135) {
+                turns += back != last;
+                turnsByPlane += backByPlane != lastByPlane;
+            }
+            last = back;
+            lastByPlane = backByPlane;
+        });
+    check(wrong == 0 && turns == 0, "an upright PBR card with its normals straight up has no salt and pepper");
+    check(turnsByPlane * 4 > pixels, "by the plane alone that card has it");
+}
+
 int main() {
+    checkPbrFaceSide();
+    checkPbrFaceSideHighUp();
+    checkPbrFaceSideGrassCard();
     check(sizeof(MaterialParams) == sizeof(MaterialParams_C)
           && sizeof(MaterialParams) == 392,
           "MaterialParams C/Haskell ABI size is 392 after clearcoat/transmission append");
@@ -410,6 +537,7 @@ int main() {
     const std::string resourceManager = readFile(
         PBR_SHADER_SOURCE_DIR "/../resource_manager.cpp");
     const std::string deferred = readFile(PBR_SHADER_SOURCE_DIR "/../deferred_renderer.cpp");
+    const std::string vkEngineHeader = readFile(PBR_SHADER_SOURCE_DIR "/../vk_engine.h");
     check(!gbuffer.empty() && !xmatDyn.empty() && !xmatNu.empty()
           && !forward.empty()
           && !lighting.empty() && !drawBuilder.empty()
@@ -419,7 +547,7 @@ int main() {
           && !haskellMaterialCache.empty()
           && !haskellRendererFfi.empty()
           && !resourceManager.empty()
-          && !vkEngine.empty() && !deferred.empty(),
+          && !vkEngine.empty() && !deferred.empty() && !vkEngineHeader.empty(),
           "shader and resolver sources readable");
     check(contains(meshDecode, "pbrTriangleTangents(")
           && contains(meshDecode, "pbrFinalizeGeneratedTangent("),
@@ -451,9 +579,17 @@ int main() {
           && contains(drawBuilder,
                       "params.samplerCodes[slot] = pbrCoreShaderSamplerCode"),
           "ten sampler codes retain exact FFI and material-binding order");
-    check(contains(vkEngine, "XmatTexKey key{h, samplerCode}")
+    // One slot = one picture + one sampler + one way of reading it (as color or as data, since 0f6dd7e17): a part that
+    // the comparison or the binding forgets gives the second face the first one's edges or colors.
+    check(contains(vkEngine, "const XmatTexKey key{h, samplerCode,linearData};")
+          && contains(vkEngineHeader,
+                      "return handle == other.handle && samplerCode == other.samplerCode "
+                      "&& linearData==other.linearData;")
+          && contains(vkEngine,
+                      "key.linearData ? _resources.resolveDataTextureView(key.handle,VK_NULL_HANDLE) "
+                      ": _resources.resolveTextureView(key.handle, VK_NULL_HANDLE)")
           && contains(vkEngine, "pbrSampler(key.samplerCode)"),
-          "cross-material descriptors key texture and sampler together");
+          "cross-material descriptors key texture, sampler and color/data together");
     check(contains(gbuffer, "material.params.x * mrLinear.b")
           && contains(gbuffer, "material.params.y * mrLinear.g"),
           "gbuffer MR channel contract");
@@ -487,17 +623,22 @@ int main() {
           && contains(xmatNu, "pbrOrthonormalizeFrame(N, T, B);")
           && contains(forward, "pbrOrthonormalizeFrame(N, T, B);"),
           "all deferred and forward PBR lanes share tangent-frame consumption");
-    check(contains(gbuffer,
-                   "if (pbrMaterial && material.pbrScalars.z > 0.5) {")
-          && contains(xmatDyn,
-                      "if (pbrMaterial && matTable.recs[vsMatIdx].pbrScalars.z > 0.5) {")
-          && contains(xmatNu,
-                      "if (pbrMaterial && matTable.recs[vsMatIdx].pbrScalars.z > 0.5) {")
-          && contains(forward,
-                      "if (fwdPbrFaceRule && material.pbrScalars.z > 0.5) {")
-          && contains(gbuffer, "T = normalize(T);")
-          && contains(forward, "B = normalize(B);"),
-          "tangent-frame helper is PBR-gated while legacy normalization remains");
+    // The helper's gate: PBR with a normal map, and since 7c0616693 also an old-style face with its creator's normal map
+    // AND gloss (S1b, z > 2.5). Every other old-style face keeps the two plain normalizations, so its look can't move.
+    const auto frameGate = [](const char* pbr, const char* record) {
+        const std::string z = std::string(record) + ".pbrScalars.z";
+        return "    if ((" + std::string(pbr) + " && " + z + " > 0.5) || (legacyS1b && " + z + " > 2.5)) {\n"
+               "        pbrOrthonormalizeFrame(N, T, B);\n"
+               "    } else {\n"
+               "        T = normalize(T);\n"
+               "        B = normalize(B);\n"
+               "    }\n";
+    };
+    check(contains(gbuffer, frameGate("pbrMaterial", "material").c_str())
+          && contains(xmatDyn, frameGate("pbrMaterial", "matTable.recs[vsMatIdx]").c_str())
+          && contains(xmatNu, frameGate("pbrMaterial", "matTable.recs[vsMatIdx]").c_str())
+          && contains(forward, frameGate("fwdPbrFaceRule", "material").c_str()),
+          "tangent-frame helper is gated to PBR and authored old-style gloss, plain normalization remains");
     check(contains(tangentFrame, "T -= N * dot(N, T)")
           && contains(tangentFrame, "dot(crossNT, B) < 0.0")
           && contains(tangentFrame, "B = crossNT * handedness")
@@ -553,10 +694,28 @@ int main() {
           && contains(drawBuilder, "params.alphaCutoff = pbr->core.alphaCutoff")
           && contains(drawBuilder, "params.doubleSided = pbr->core.doubleSided"),
           "PBR alpha and cull record binds atomically to MaterialParams");
-    check(contains(forward,
-                   "fwdPbrFaceRule ? !gl_FrontFacing : dot(N, Vw) < 0.0")
+    const std::string faceRule = readFile(PBR_SHADER_SOURCE_DIR "/pbr_tangent_frame.glsl");
+    check(contains(forward, "!fwdPbrFaceRule ? dot(N, Vw) < 0.0 : RIGGED ? !gl_FrontFacing : pbrBackSeen(N, faceNg, Vw, fragWorldPos);")
+          && contains(gbuffer, "!pbrMaterial ? dot(N, Vw) < 0.0 : RIGGED ? !gl_FrontFacing : pbrBackSeen(N, faceNg, Vw, fragWorldPos);")
+          && contains(forward, "vec3 faceNg = cross(dFdx(fragWorldPos), dFdy(fragWorldPos));")
+          && contains(gbuffer, "vec3 faceNg = cross(dFdx(fragWorldPos), dFdy(fragWorldPos));")
+          && contains(faceRule, "float grain = 4.8e-7 * max(a.x, max(a.y, a.z));")
+          && contains(faceRule, "if (g2 < grain * grain || nf * nf < 0.01 * g2) return dot(N, toEye) < 0.0;")
+          && contains(faceRule, "return nf * dot(toEye, faceNg) < 0.0;")
           && contains(forward, "float fwdIsPBR = fwdPbrFaceRule ? 1.0 : 0.0"),
-          "forward PBR uses face orientation while legacy keeps view-vector rule");
+          "PBR asks the face itself for its back, legacy keeps the view-vector rule");
+    // The rigged pipelines are the ones with Second Life's winding (row "mesh, worn" above): both must say so.
+    const size_t riggedSolid = deferred.find("void DeferredRenderer::initSkinnedGBufferPipeline() {");
+    const size_t riggedConstant = deferred.find("riggedEntry = {35, 0, sizeof(riggedSpec)};");
+    const size_t riggedUse = deferred.find("stages[1].pSpecializationInfo = &riggedSpecInfo;");
+    const size_t riggedGlass = deferred.find(
+        "void DeferredRenderer::initSkinnedForwardPipeline() {\n    LitFragSpecialization litSpec(true);");
+    check(contains(gbuffer, "layout(constant_id = 35) const bool RIGGED = false;")
+          && contains(forward, "layout(constant_id = 35) const bool RIGGED = false;")
+          && contains(deferred, "entries[4] = {35, 4 * sizeof(uint32_t), sizeof(uint32_t)};")
+          && riggedGlass != std::string::npos && riggedSolid < riggedConstant
+          && riggedConstant < riggedUse && riggedUse < riggedGlass,
+          "both rigged pipelines keep the winding rule for PBR");
     check(contains(vkEngine, "OPENGIRL_PBR_CULL")
           && contains(vkEngine,
                       "materialUsesPbrBackfaceCull(\n                bm->params")
@@ -572,8 +731,10 @@ int main() {
     check(contains(vkEngine, "transparentOrderLess(")
           && contains(vkEngine,
                       "transparentOrderLess(distA, a, distB, b, _trnOrderMode)")
-          && contains(vkEngine, "sortAndBatchDrawList(_transparentDrawList")
-          && contains(vkEngine, "false, nullptr, false, &_transparentDrawHashes)")
+          // The fourth argument is allowInstancing; the fifth is nullptr or the dev picture rig's slot list.
+          && contains(vkEngine,
+                      "sortAndBatchDrawList(_transparentDrawList, _transparentBatches, _transformCount, false, ")
+          && contains(vkEngine, ", false, &_transparentDrawHashes);")
           && contains(vkEngine, "if (allowInstancing) {")
           && contains(vkEngine, "if (allowInstancing && !outBatches.empty())"),
           "production transparent sort shares comparator and preserves non-instanced batching");

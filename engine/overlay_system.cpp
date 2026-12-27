@@ -16,6 +16,7 @@
 #include "ui_dockspace_policy.h"  // the main dockspace's flags (bug 2 W1: nothing docks over the world)
 #include "ui_window_chrome.h"     // bug 2 W2: evictCentralNode after DockSpace
 #include "ui_ini_writer.h"        // [UI-INI] I1: the panel-layout file written off the ImGui thread
+#include "ui_upload_widgets.h"    // [UI-picture]: which textures are the viewer's own pictures
 
 #include <imgui.h>
 #include <imgui_internal.h>
@@ -35,6 +36,7 @@
 #include <fstream>
 #include <memory>    // [UI-INI] the layout writer
 #include "log_mask.h"
+#include "user_paths.h"
 
 struct OverlayDrawData::Impl {
     ImDrawData drawData;
@@ -150,11 +152,20 @@ static void uiAtlasWitness(const ImVector<ImTextureData*>& all, const ImTextureD
     const bool created = before == ImTextureStatus_WantCreate && t->Status == ImTextureStatus_OK;
     const bool destroyed = before == ImTextureStatus_WantDestroy && t->Status == ImTextureStatus_Destroyed;
     if (!created && !destroyed) return;
+    const bool picture = UiUpload::isPicture(t);   // counted and printed apart, so [UI-atlas] stays what it was
     double live = 0.0;
     int liveN = 0;
     for (const ImTextureData* x : all)
-        if (x->Status == ImTextureStatus_OK || x->Status == ImTextureStatus_WantUpdates ||
-            x->Status == ImTextureStatus_WantDestroy) { live += uiTexMiB(x); ++liveN; }
+        if (UiUpload::isPicture(x) == picture &&
+            (x->Status == ImTextureStatus_OK || x->Status == ImTextureStatus_WantUpdates ||
+             x->Status == ImTextureStatus_WantDestroy)) { live += uiTexMiB(x); ++liveN; }
+    if (picture) {   // [UI-picture]: a new size or a cleared slot, never a picture that only got new pixels
+        static int lines = 0;   // a window that somebody pulls larger makes new sizes all the time: 100 lines, then every 100th
+        if (++lines > 100 && lines % 100 != 0) return;
+        fprintf(stdout, "[UI-picture] %s slot=%d %dx%d live=%d tex %.2f MiB\n", created ? "create" : "destroy",
+                UiUpload::pictureSlot(t), t->Width, t->Height, liveN, live);
+        return;
+    }
     if (created) ++g_uiAtlasCreates; else ++g_uiAtlasDestroys;
     g_uiAtlasLiveMiB = live;
     if (live > g_uiAtlasPeakMiB) g_uiAtlasPeakMiB = live;
@@ -614,6 +625,9 @@ static void cleanupViewerCursor() {
 extern "C" void OverlaySystem_ApplyTheme(int themeId) {
     g_uiTheme = (themeId >= 0 && themeId <= 2) ? themeId : 0;
     UiPick::Apply(g_uiTheme);
+    // Corners and box edges belong to the theme. 1.5 = the baseline of ScaleAllSizes; before the reference style is
+    // captured the style is unscaled.
+    UiLook::Metrics(ImGui::GetStyle(), g_referenceStyleCaptured ? 1.5f * g_uiScale : 1.0f);
 }
 
 // ===========================================================================
@@ -657,7 +671,7 @@ extern "C" void OverlaySystem_ApplyTheme(int themeId) {
 // ---------------------------------------------------------------------------
 
 static bool panelIniFileExists(const std::string& p) {
-    DWORD a = GetFileAttributesA(p.c_str());
+    DWORD a = GetFileAttributesW(bgWidePath(p).c_str());
     return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
 }
 
@@ -665,28 +679,28 @@ static bool panelIniFileExists(const std::string& p) {
 // (same rule as Viewer.DevRoot.userFolderIn, so the layout stays beside the user's other files).
 static std::string userDirIn(const std::string& parent, const std::string& leaf, const std::string& oldLeaf) {
     const std::string n = parent + "\\" + leaf, o = parent + "\\" + oldLeaf;
-    const DWORD an = GetFileAttributesA(n.c_str());
+    const DWORD an = GetFileAttributesW(bgWidePath(n).c_str());
     if (an != INVALID_FILE_ATTRIBUTES && (an & FILE_ATTRIBUTE_DIRECTORY)) return n;
-    const DWORD ao = GetFileAttributesA(o.c_str());
+    const DWORD ao = GetFileAttributesW(bgWidePath(o).c_str());
     if (ao != INVALID_FILE_ATTRIBUTES && (ao & FILE_ATTRIBUTE_DIRECTORY)) return o;
     return n;
 }
 
-// The one stable absolute path. Creates the containing directory if needed.
-static std::string panelIniStablePath() {
+// The one stable absolute path. Creates the containing directory if needed. Not static: user_folder_selftest.cpp.
+std::string panelIniStablePath() {
     std::string dir;
-    if (const char* la = og_getenv("LOCALAPPDATA"); la && *la)
+    if (const std::string la = bgEnvFolder(L"LOCALAPPDATA"); !la.empty())
         dir = userDirIn(la, "opengirl", OPENGIRL_LEGACY_USER_DIR);
-    else if (const char* up = og_getenv("USERPROFILE"); up && *up)
+    else if (const std::string up = bgEnvFolder(L"USERPROFILE"); !up.empty())
         dir = userDirIn(up, ".opengirl", std::string(".") + OPENGIRL_LEGACY_USER_DIR);
     else
         dir = getExeDir();          // last resort: at least it is absolute
-    CreateDirectoryA(dir.c_str(), nullptr);   // no-op if it already exists
+    CreateDirectoryW(bgWidePath(dir).c_str(), nullptr);   // no-op if it already exists
     return dir + "\\imgui_panels.ini";
 }
 
 // First-use seed. Loud, one line, says exactly what it did.
-static void panelIniSeed(const std::string& dst) {
+void panelIniSeed(const std::string& dst) {
     if (panelIniFileExists(dst)) return;
     const std::string exeDir = getExeDir();
     const std::string cands[] = {
@@ -698,7 +712,7 @@ static void panelIniSeed(const std::string& dst) {
     };
     for (const std::string& src : cands) {
         if (!panelIniFileExists(src)) continue;
-        if (CopyFileA(src.c_str(), dst.c_str(), TRUE)) {
+        if (CopyFileW(bgWidePath(src).c_str(), bgWidePath(dst).c_str(), TRUE)) {
             fprintf(stdout, "[PANELINI] seeded %s from %s\n", dst.c_str(), src.c_str());
             return;
         }
@@ -798,12 +812,12 @@ void OverlaySystem::init(VulkanContext* ctx, VkFormat swapchainFormat,
 
     // 1. Separate descriptor pool for ImGui
     VkDescriptorPoolSize poolSizes[] = {
-        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1024 },  // was 16; each World Map tile burns one descriptor set (via AddTexture, never freed) — 16 exhausted within ~15 tiles -> VK_ERROR_OUT_OF_POOL_MEMORY -> garbage VkDescriptorSet -> AMD driver AV (reading 0x18)
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4096 },  // one per World Map tile / picture, freed with its texture (ui_pictures.h). A 4K map shows ~775 tiles and keeps 300 more. Was 16, then 1024: full = AMD driver AV (reading 0x18)
     };
     VkDescriptorPoolCreateInfo poolInfo = {};
     poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     poolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-    poolInfo.maxSets = 1024;  // was 16 — see poolSizes comment above (map-tile descriptor exhaustion)
+    poolInfo.maxSets = 4096;  // was 16, 1024 — see poolSizes comment above (map-tile descriptor exhaustion)
     poolInfo.poolSizeCount = 1;
     poolInfo.pPoolSizes = poolSizes;
     VK_CHECK(vkCreateDescriptorPool(_ctx->device, &poolInfo, nullptr, &_descriptorPool));
@@ -909,6 +923,8 @@ void OverlaySystem::init(VulkanContext* ctx, VkFormat swapchainFormat,
     // renderer_apply_theme(int) with no re-init.
     {
         const char* themeEnv = og_getenv("OPENGIRL_UI_THEME");
+        const char* lookEnv = og_getenv("OPENGIRL_THEME_LOOK");   // 0 = the look before 12-27
+        UiPick::lookWanted = UiPick::LookWanted(lookEnv, GetCommandLineA());
         OverlaySystem_ApplyTheme(themeEnv ? atoi(themeEnv) : 2);
     }
 
@@ -944,8 +960,7 @@ void OverlaySystem::init(VulkanContext* ctx, VkFormat swapchainFormat,
         const auto uiFontT0 = std::chrono::steady_clock::now();   // [UI-font] init timing, printed after the sources line
         auto findFont = [](const std::string& dir, const char* name) -> std::string {
             std::string p = dir + name;
-            if (FILE* f = fopen(p.c_str(), "rb")) { fclose(f); return p; }
-            return std::string();
+            return panelIniFileExists(p) ? p : std::string();
         };
         std::string exeFonts = getExeDir() + "/fonts/";
         std::string cwdFonts = "fonts/";
@@ -1275,7 +1290,7 @@ void OverlaySystem::beginFrame() {
     // (Frame/PanelSubmit.hs) and would therefore burn a STALE frame number into 4 of every
     // 5 captured images. PIN_RENDER.
     //
-    // Gated on _enabled so F1/F6/F7 (which all call renderer_toggle_imgui) hide the banner
+    // Gated on _enabled so Shift+F1 and the picture keys (F6, F7, F10: Viewer.UiHidden) hide the banner
     // along with the rest of the UI -- a face-pic must not come out with a diagnostic
     // caption across it. The RING KEEPS RECORDING regardless; only the burned-in number
     // goes away, and the filename carries it anyway.
@@ -1308,7 +1323,10 @@ void OverlaySystem::beginFrame() {
     // (yeuph 2026-06-20: the status bar is toggleable; docked panels must follow.)
     {
         const ImGuiViewport* viewport = ImGui::GetMainViewport();
-        g_workAreaTopY = viewport->WorkPos.y;  // published to Haskell for status-bar placement
+        // A theme with floating pieces at the top: Haskell adds the status row's height to this, so it is moved by
+        // what that row really takes (UiLook::TopShift; 0 in every other theme).
+        const float topShift = UiLook::TopShift(g_dockTopReserve);
+        g_workAreaTopY = viewport->WorkPos.y + topShift;  // published to Haskell for status-bar placement
 
         ImVec2 hostPos  = viewport->WorkPos;
         ImVec2 hostSize = viewport->WorkSize;
@@ -1320,6 +1338,7 @@ void OverlaySystem::beginFrame() {
         if (g_dockTopReserve > 0.0f) {
             ImGuiWindow* sb = ImGui::FindWindowByName("##statsbar");
             reserve = (sb && sb->WasActive && sb->Size.y > 0.0f) ? sb->Size.y : g_dockTopReserve;
+            if (UiLook::HasPieces()) reserve = g_dockTopReserve + topShift;
         }
         if (reserve > 0.0f) { hostPos.y += reserve; hostSize.y -= reserve; }
 
@@ -1589,7 +1608,7 @@ void OverlaySystem::emitContent() {
     }
 
     ImGui::Separator();
-    ImGui::TextDisabled("F1 to toggle");
+    ImGui::TextDisabled("Shift+F1 to toggle");
     ImGui::End();
 }
 

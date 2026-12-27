@@ -50,6 +50,7 @@ import Data.Word (Word32, Word64)
 import Viewer.GUI.PanelSpec (panelWindowCommand)
 import Viewer.LaunchDisposition
   ( LaunchDisposition(..), LaunchError, LoginConsent(..) )
+import Viewer.Login (passwordRefusedAdvice)
 import Viewer.LoginProfiles
   ( CredentialError(..)
   , LastUsed(..)
@@ -420,9 +421,6 @@ brandingCommands layout model
          , PushFont (52 * scale) True
          , ColorText "OPENGIRL" 0.78 0.12 0.48
          , PopFont
-         , PushFont (17 * scale) True
-         , ColorText "PRIVATE VIEWER" 0.40 0.18 0.34
-         , PopFont
          , Spacer (18 * scale)
          , ColorText "Your world. Your look. Your account." 0.35 0.22 0.32
          , EndChild
@@ -471,17 +469,20 @@ renderLoginFailureBanner layout message = case T.stripPrefix "Session ended: " m
     , ColorText "LOGIN FAILED" 1.00 0.22 0.30
     , PopFont
     , ColorText message 1.00 0.62 0.68
+      -- What to do next is part of the message (Viewer.Login.renderLoginFailure): it differs
+      -- between a wrong password, no network and a region that is down.
+    , Spacer (14 * llScale layout)
     ]
-    -- [LOGIN-STORE] An unreadable saved password was never refused by the
-    -- grid: its own note already says what to do ("Type it again.").
-    ++ [ ColorText "Check the password and try again." 0.88 0.72 0.80
-       | not (isUnreadableNote message) ]
-    ++ [ Spacer (14 * llScale layout) ]
 
 -- | The viewer's note for a saved password this Windows user cannot open
 -- ('CredentialSecretUnreadable'), exactly as it reaches the chooser.
 unreadableNote :: Text
 unreadableNote = T.pack (renderCredentialError (CredentialSecretUnreadable ""))
+
+-- | Did the grid refuse the user name or the password (and not: no network, region down,
+-- already logged in)?  Only then was the saved password "the one that was refused".
+isPasswordRefusal :: Text -> Bool
+isPasswordRefusal = T.isInfixOf (T.pack passwordRefusedAdvice)
 
 isUnreadableNote :: Text -> Bool
 isUnreadableNote message = T.unwords (T.words message) == unreadableNote
@@ -776,9 +777,11 @@ renderManagedProfile layout (index, profile) =
   , ColorText (profileAccountName profile) 0.95 0.78 0.89
   , PopFont
   , Spacer (5 * scale)
-  , ButtonSized (editProfileBase + fromIntegral index) "Edit" half (40 * scale)
+  -- [TWIN-NAMES] The number behind "##" (never shown) keeps the accounts apart: the window takes two buttons with one
+  -- name for one button, and only the first of them answers a click.
+  , ButtonSized (editProfileBase + fromIntegral index) ("Edit##" <> T.pack (show index)) half (40 * scale)
   , SameLine
-  , ButtonSized (removeProfileBase + fromIntegral index) "Remove" half (40 * scale)
+  , ButtonSized (removeProfileBase + fromIntegral index) ("Remove##" <> T.pack (show index)) half (40 * scale)
   , Spacer (14 * scale)
   , Separator
   , Spacer (8 * scale)
@@ -804,7 +807,8 @@ isRetry :: LoginMenuModel -> EditorRetry
 isRetry model = case lmLoginFailure model of
   Just message
     | isUnreadableNote message -> RetryUnreadable
-    | otherwise -> RetryRefused
+    | isPasswordRefusal message -> RetryRefused
+    | otherwise -> NotRetrying   -- no network, region down, already logged in: the password was not refused
   Nothing -> NotRetrying
 
 renderEditor :: LoginLayout -> EditorRetry -> EditorIntent -> [UICmd]

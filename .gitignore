@@ -87,6 +87,8 @@ landmarks.txt
 ellie-provider.local.json
 # [ELLIE-USER] 2026-11-19: the friend's provider choice, written by the viewer beside ellie-providers.json
 ellie-user.json
+# written by the viewer beside it: which companies' notice the user pressed OK on
+ellie-notice.json
 
 # Python bytecode
 __pycache__/
@@ -153,6 +155,7 @@ chat_history.txt
 im_history.txt
 chat_*.log
 im_*.log
+offline_messages_raw/
 
 # [OUTBOUND] owner ruling 2026-12-13: the release build's generated endpoints (tools/release_endpoints_gen.ps1,
 # from a file outside every repo; -f official only). Never committed; deleted after the release build.
@@ -167,6 +170,9 @@ tools/suite_config.local.env
 /engine/build_clang/
 /engine/build-oa1-channel/
 /shaders/*.spv
+# The fixed GHC runtime (tools/fetch_rts.ps1, or your own build of it): a binary, never in git.
+/integration/rts/lib/
+/integration/rts/*.obj
 
 # Shipped on purpose (the build links them): shown past the *.o / *.def rules above.
 !/assets/icon/opengirl_icon.o

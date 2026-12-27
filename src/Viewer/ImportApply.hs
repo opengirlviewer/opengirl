@@ -10,7 +10,7 @@
 --
 --   * chat / IM logs: copied AS THEY ARE into @imported_logs\/\<viewer\>\/\<account\>\/@ (no merge);
 --   * teleport history: the newest places, in front of ours, in @tp_history.txt@ (our 50-row cap);
---   * favorites bar: appended to @favorites.txt@ in bar order;
+--   * favorites bar: appended to @favorites.txt@ in bar order, in UTF-8 as our own saves are;
 --   * matching settings: upserted into @preferences.txt@;
 --   * login NAME: written to 'importPrefillPath' so the login screen's "add account" starts with it.
 --     Never a password.
@@ -253,9 +253,9 @@ safeName = map (\c -> if c `elem` ("/\\:*?\"<>|" :: String) then '_' else c) . T
 tshow :: Show a => a -> Text
 tshow = T.pack . show
 
--- De-duplication keys are compared as the BYTES that are in our files (the system code page), never
--- as decoded text: a name with a non-ASCII letter must match its own line on a second run whatever
--- the code page is. Only ASCII letters are case-folded.
+-- The history's de-duplication keys are compared as the BYTES that are in our file (the system code
+-- page), never as decoded text: a name with a non-ASCII letter must match its own line on a second run
+-- whatever the code page is. Only ASCII letters are case-folded.
 lowerB :: BS.ByteString -> BS.ByteString
 lowerB = BS8.map toLower
 
@@ -366,21 +366,20 @@ applyImport env scan ticks = do
         path = dir </> "favorites.txt"
     unless (null sel) $ do
       (eol, existing) <- readLineFile path
-      keyed <- forM rows $ \r -> do
-        n <- encodeLocale (cleanField (frName r))
-        reg <- encodeLocale (cleanField (frRegion r))
-        pure ((lowerB n, lowerB reg), r)
-      let ourKey l = case BS8.split '\t' l of
-            (n : reg : _) -> Just (lowerB n, lowerB reg)
+      ours <- mapM SFW.swOwnLine existing   -- as the viewer reads them; the lines themselves stay as they are
+      let key n reg = (T.toLower n, T.toLower reg)
+          ourKey l = case T.splitOn "\t" l of
+            (n : reg : _) -> Just (key n reg)
             _ -> Nothing
+          clean = T.pack . cleanField
+          keyed = [ (key (clean (frName r)) (clean (frRegion r)), r) | r <- rows ]
           pick (acc, seen) (k, r) =
             if Set.member k seen then (acc, seen) else (r : acc, Set.insert k seen)
-          (keptRev, _) = foldl' pick ([], Set.fromList (mapMaybe ourKey existing)) keyed
+          (keptRev, _) = foldl' pick ([], Set.fromList (mapMaybe ourKey ours)) keyed
           chosen = reverse keptRev
           line r = cleanField (frName r) ++ "\t" ++ cleanField (frRegion r) ++ "\t" ++ showF (frX r)
                    ++ "\t" ++ showF (frY r) ++ "\t" ++ showF (frZ r)
-      newLines <- mapM (encodeLocale . line) chosen
-      unless (null chosen) (writeLineFile path eol (existing ++ newLines))
+      unless (null chosen) (writeLineFile path eol (existing ++ map (TE.encodeUtf8 . T.pack . line) chosen))
       forM_ chosen $ \r -> say ("  favorite " <> frName r <> " (" <> frRegion r <> ")")
       tell ("Favorites: " <> tshow (length chosen) <> " of " <> tshow (length rows) <> " added, bar order kept.")
 

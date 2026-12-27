@@ -231,9 +231,16 @@ SCENE_API uint32_t scene_resolve_attachment_probe_rows(
 // publishes that were pushed off their preferred slot BY THE WORKER'S CLAIM --
 // the ring's whole reason to exist, and 0 at a quiet venue where the worker
 // releases before the next publish).
+//
+// ROOT LIFT (contract 3): rootDz[i] is how much higher avatar i's skeleton stands than
+// the default body's rule puts it (Haskell twin: Viewer.Avatar.RootLift). It is added to
+// the z translation of that avatar's copied joints, so the resolve below, which composes
+// an attachment as root + rot * joint, places it at the avatar's own height. A copied
+// joint is therefore NOT bit-equal to its wmBuf row unless rootDz[i] == 0.
 SCENE_API uint32_t scene_joint_snapshot_publish(
     const uint32_t*     avatarLids,   // n avatar localIds
     const float* const* wmBufs,       // n wmBuf pointers (NULL entry => avatar omitted)
+    const float*        rootDz,       // n root lifts in metres (NULL => 0 for all)
     uint32_t            n,            // candidate count (0 is legal)
     uint32_t*           slotReuseNOut);
 
@@ -305,11 +312,11 @@ SCENE_API uint32_t scene_joint_snapshot_should_publish(uint32_t  eager,
 // Called immediately after acquire(). Idempotent; a plain release-store.
 SCENE_API void scene_joint_snapshot_intent(void);
 
-// FROZEN 2 -- the DLL-skew gate, checked in verifySceneSizes (SceneFFI.hs). A DLL
+// FROZEN 3 -- the DLL-skew gate, checked in verifySceneSizes (SceneFFI.hs). A DLL
 // built before these exports exist fails at LOAD (0xC0000139); a DLL whose
 // contract moved reports a different integer HERE, loud at boot rather than
 // silently mid-frame with a wrong snapshot. Never re-purpose a retired integer:
-// 1 was the pre-pacing contract, 2 is this one.
+// 1 was the pre-pacing contract, 2 the one without root lifts, 3 is this one.
 SCENE_API uint32_t scene_joint_snapshot_abi(void);
 
 // SLICE-2 transform resolve (attachments included). Reads the EXACT snapshot

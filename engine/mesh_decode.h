@@ -97,15 +97,15 @@ constexpr int LOD_ALLOW_RUNS = 0x100;
 constexpr uint32_t kMeshMaxRuns = 8;   // more runs than this = the old overflow fallback
 
 // The merged CPU decode result. Exactly one of rigVerts / staticVerts is
-// populated (per isRigged); idx is the merged, vertex-offset-adjusted,
-// winding-reversed (iff det3x3(BSM)<0) index buffer; ranges is one
+// populated (per isRigged); idx is the merged, vertex-offset-adjusted index
+// buffer in the file's own winding (a mirrored BSM turns nothing round); ranges is one
 // (firstIndex,indexCount) per submesh. For rigged meshes the skin marshalling
 // data (RAW, un-remapped joint names + wire-flat inverse-bind matrices) is
 // carried for the production wrapper; the occlusion worker ignores it (it needs
 // only rigVerts' pos[0..2] + normal[0..2]).
 struct CpuMesh {
     bool                             isRigged = false;
-    std::vector<SkinnedPBRVertex>    rigVerts;     // rigged (84B; BSM baked into pos)
+    std::vector<SkinnedPBRVertex>    rigVerts;     // rigged (84B; BSM baked into pos, normal, tangent)
     // VQUANT: rigVerts already packed into the skinned GPU record (skin_vertex_gpu.h), when
     // a producer did it off the render thread (the async LOD decode); empty otherwise.
     std::vector<uint8_t>             rigGpu;
@@ -311,6 +311,9 @@ uint32_t mesh_decode_operator_version();
 // [PRIMTAN] the tangent handedness convention of every decoded vertex, its own ladder/band cache-key field (never folded
 // into an operator integer): "GRNU" green-up (default), "GRND" the old sign (OPENGIRL_TANGENT_GREEN_UP=0).
 uint32_t mesh_decode_tangent_convention();
+// [WORNNRM] what a worn vertex's normal and tangent stand for: "WNB1" the bind shape is on them as on the position (default),
+// "WNB0" copied raw from the file (OPENGIRL_WORN_NORMALS=0). A ladder key field for the day worn meshes join that cache.
+uint32_t mesh_decode_worn_normal_convention();
 // [residency review 9.1 -> R3] numbering identity: the occlusion filter may be drawn against a main slot only when
 // both were built in the same vertex numbering (the asset's own, or the ladder's level 0).
 uint64_t mesh_numbering_hash(const uint16_t* idx, size_t n, size_t nv);  // FNV over nv + n + indices; never 0

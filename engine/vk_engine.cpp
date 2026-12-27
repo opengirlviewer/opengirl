@@ -1,6 +1,7 @@
 #include "opengirl_env.h"  /* [NAME-SCRUB] og_getenv: OPENGIRL_* settings, pre-rename names still read */
 #include "legacy_specular_contract.h"
 #include "log_mask.h"
+#include "user_paths.h"
 #include "reflection_lifetime_trace.h"
 #include "reflection_demand_store.h"
 #include "tests/material_oracle/joint_objects.h"
@@ -30,6 +31,7 @@
 #include "vram_ledger.h"   // [VRAM-LEDGER] device-memory attribution (see header)
 #include "tel_phase.h"     // [TELPHASE R5b] periodic-gate de-clustering (ids 60-89)
 #include "vk_engine.h"
+#include "render_extent.h"   // the drawn size for a chosen render resolution
 #include "engthr_wait.h"   // [ENGTHR-WAIT] long-wait line (2026-12-13)
 #include "ladder_pool.h"   /* [SELECTOR] set_present */
 #include "skin_resolved_identity_memo.h"
@@ -221,7 +223,7 @@ struct CopysetHasher {
         floats(v.normalScale, 3); scalar(v.fresnelScale); scalar(v.fresnelOffset);
         scalar(v.phaseTime); scalar(v.blurMultiplier); floats(v.waveDir1, 2);
         floats(v.waveDir2, 2); scalar(v.scaleAbove); scalar(v.scaleBelow);
-        scalar(v.underwaterFogMod); scalar(v._pad);
+        scalar(v.underwaterFogMod); scalar(v._pad); bytes(v.waveTextureId.data, 16);
     }
     void light(const LightData& v) {
         const uint32_t type = static_cast<uint32_t>(v.type);
@@ -454,6 +456,7 @@ static void initLog(const char* msg) {
 }
 
 void VulkanEngine::init(const RendererConfig& config) {
+    const startfail::Starting starting;   // [START-WORDS] a failure from here to the end of init says so in words
     initLog("[VkInit 1/20] Creating VkInstance...");
     initInstance();
 
@@ -1131,13 +1134,12 @@ VkExtent2D VulkanEngine::desiredRenderExtent(uint32_t presentWidth,
     if (_renderResolutionHeight == 0 || presentHeight == 0) {
         return {presentWidth, presentHeight};
     }
-    // Preserve the achieved display aspect using integer round-to-nearest. This
-    // yields 2560x1440 / 1920x1080 on 16:9 and remains correct on ultrawide panels.
-    const uint64_t scaledWidth =
-        (static_cast<uint64_t>(presentWidth) * _renderResolutionHeight +
-         presentHeight / 2u) / presentHeight;
-    return {static_cast<uint32_t>(scaledWidth > 0 ? scaledWidth : 1u),
-            _renderResolutionHeight};
+    // The display aspect at the chosen height, never wider than the card can make or than 8:1 (render_extent.h).
+    VkPhysicalDeviceProperties props = {};
+    vkGetPhysicalDeviceProperties(_ctx.physicalDevice, &props);
+    const RenderExtent e = renderExtentFor(presentWidth, presentHeight, _renderResolutionHeight,
+        std::min(props.limits.maxImageDimension2D, props.limits.maxFramebufferWidth));
+    return {e.width, e.height};
 }
 
 bool VulkanEngine::mapPresentPointToRender(int& x, int& y) const {
@@ -1261,6 +1263,7 @@ void VulkanEngine::noteDeviceLost(const char* site) {
 // [UAF-WIT] the frame just submitted on this slot carries the current record stamp;
 // the next frame records under the next one.
 void VulkanEngine::uafNoteSubmitted() {
+    _invBindUnsent = false;   // [INVBIND-REFILL] the places handed out in this frame are on their way
     _uafSlotStamp[_currentFrame].store(g_gpuRecordStamp.fetch_add(1, std::memory_order_acq_rel),
                                        std::memory_order_release);
 }
@@ -1331,6 +1334,11 @@ void VulkanEngine::checkDeviceLostPolicy() {
     dumpDeviceFaultInfo();  // VK_EXT_device_fault: name the killer if the driver knows it
     fflush(stdout);
     fflush(stderr);
+    // The log runs through a pipe with its own writer (logq.cpp, in the DLL only). What is still in it would go with
+    // the process, and these are the lines a report needs: wait for them, 2 s at most.
+    if (HMODULE dll = GetModuleHandleW(L"sl-engine-dll.dll")) {
+        if (FARPROC flush = GetProcAddress(dll, "Logq_EmergencyFlush")) reinterpret_cast<void (*)()>(flush)();
+    }
     // TerminateProcess (not exit/abort): atexit/DLL-detach paths touch the dead
     // device and can hang — the freeze this fix exists to remove.
     TerminateProcess(GetCurrentProcess(), 0xDE);
@@ -1503,6 +1511,7 @@ void VulkanEngine::recreateSwapchain() {
 
     // S44: Hi-Z occlusion culling resize
     _hiZ.recreateOnResize(_swapchain.renderExtent().width, _swapchain.renderExtent().height);
+    resizeWaterHigh();
 
     _ssao.recreateOnResize(_swapchain.renderExtent().width, _swapchain.renderExtent().height);
     _deferred.setSSAOView(_ssao.aoOutputView());
@@ -1623,13 +1632,63 @@ void VulkanEngine::setShadowQuality(uint32_t requestedSize) {
             prevSize, sz, n);
 }
 
+// The window has another size. High can fail there (a window without height, a full card) and Standard is drawn; the setting still says High,
+// so the next size tries it again. The callers have an idle GPU and record every pass anew.
+void VulkanEngine::resizeWaterHigh() {
+    const VkExtent2D e = _swapchain.renderExtent();
+    if (_waterHigh.on()) _waterHigh.resize(_hiZ.mip0View(), _postProcess.hdrView(), e.width, e.height);
+    else if (_waterHighChosen) _waterHigh.start(&_ctx, _resources.sceneDescSetLayout(), _deferred.forwardRenderPass(), _hiZ.mip0View(), _postProcess.hdrView(), e.width, e.height);
+}
+
+// WATER QUALITY: 1 = Standard (water.vert, water.frag), 2 = High (water_high.cpp). Live, like the shadow size above: High's pictures and
+// shaders are made when it is chosen and go when it isn't, so Standard pays nothing for it. If the card can't give what High needs,
+// Standard stays.
+void VulkanEngine::setWaterQuality(uint32_t quality) {
+    if (_ctx.device == VK_NULL_HANDLE) return;
+    const bool high = quality == 2;
+    if (!high) _waterHighChosen = false;
+    if (high == _waterHigh.on()) return;
+    const VkResult idle = ladder_gpu::device_wait_idle(_ctx.device);
+    _shadowTickets.idle(idle == VK_SUCCESS);
+    if (idle != VK_SUCCESS) { noteDeviceLost("water quality idle"); return; }
+    if (high) {
+        _waterHighChosen = _waterHigh.start(&_ctx, _resources.sceneDescSetLayout(), _deferred.forwardRenderPass(), _hiZ.mip0View(), _postProcess.hdrView(),
+                                            _swapchain.renderExtent().width, _swapchain.renderExtent().height);
+    } else {
+        _waterHigh.stop();
+    }
+    _renderGraph.invalidateSecondaries();   // the recorded forward pass holds the other water
+}
+
+#ifdef BG_DEV_TOOLS
+void VulkanEngine::devResizeWindow(uint32_t w, uint32_t h) {
+#ifdef _WIN32
+    HWND hwnd = static_cast<HWND>(_windowHandle);
+    static RECT had = {};
+    RECT now = {};
+    if (!hwnd || !GetWindowRect(hwnd, &now)) return;
+    if (had.right == had.left) had = now;
+    if (w == 0 || h == 0) { w = static_cast<uint32_t>(had.right - had.left); h = static_cast<uint32_t>(had.bottom - had.top); }
+    // async: the window's own thread does it, so nobody waits for anybody
+    SetWindowPos(hwnd, nullptr, 0, 0, static_cast<int>(w), static_cast<int>(h), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+#else
+    (void)w; (void)h;
+#endif
+}
+#endif
+
 bool VulkanEngine::tryRecreateSwapchain() {
     // KVM-safe version: returns false on failure instead of calling abort().
+    if (_pendingWidth == 0 || _pendingHeight == 0) {   // never resized: rebuild at the size it was shown at
+        _pendingWidth = _swapchain.presentExtent().width;
+        _pendingHeight = _swapchain.presentExtent().height;
+    }
     if (_pendingWidth == 0 || _pendingHeight == 0) return false;
 
     VkResult waitResult = ladder_gpu::device_wait_idle(_ctx.device);
     if (waitResult != VK_SUCCESS) {
         fprintf(stderr, "KVM recovery: vkDeviceWaitIdle failed in tryRecreateSwapchain: %d\n", (int)waitResult);
+        if (waitResult == VK_ERROR_DEVICE_LOST) noteDeviceLost("tryRecreateSwapchain/vkDeviceWaitIdle");   // no frame runs that would say so
         return false;
     }
 
@@ -1661,6 +1720,7 @@ bool VulkanEngine::tryRecreateSwapchain() {
 
     // S44: Hi-Z occlusion culling resize
     _hiZ.recreateOnResize(_swapchain.renderExtent().width, _swapchain.renderExtent().height);
+    resizeWaterHigh();
 
     _ssao.recreateOnResize(_swapchain.renderExtent().width, _swapchain.renderExtent().height);
     _deferred.setSSAOView(_ssao.aoOutputView());
@@ -4923,6 +4983,59 @@ void VulkanEngine::jcdNoteMism(const char* what, uint64_t frame) {
     }
 }
 
+// [INVBIND-REFILL] The one place that empties the pool of inverse bind matrices (why, and every copy of an offset:
+// _invBindResident in vk_engine.h). Runs between two fills. PIN_ENGINE, takes no lock.
+void VulkanEngine::emptyInvBindPoolIfDue() {
+    const bool teleported = _invBindTeleported.load(std::memory_order_relaxed)
+                            && _invBindTeleported.exchange(false, std::memory_order_acquire);
+    if (_invBindRerecord > 0) { --_invBindRerecord; _renderGraph.setReuseScene(false); }
+    if (!_gpuSkinSplit || !(_invBindSkippedLast || teleported || _invBindUnsent || _invBindRefill.measure)) return;   // nearly every frame
+
+    const uint32_t cap = _resources.invBindCapacity(), used = _invBindPoolUsed;
+    const unsigned long long frame = _frameCount.load(std::memory_order_relaxed);
+    const bool measured = _invBindRefill.measure;
+    const InvBindRefill before = _invBindRefill;
+    const double t0 = ssboNowMs();
+    const InvBindRefill::Why why = _invBindRefill.decide(t0 / 1000.0, used, cap, _invBindSkippedLast, teleported, _invBindUnsent);
+    if (measured) {
+        fprintf(stdout, "[INVBIND-REFILL] f=%llu what is in view needs %u of %u%s\n", frame, used, cap,
+                _invBindSkippedLast ? " and does not fit: some worn meshes stay without a picture, the next try is in a minute"
+                : _invBindRefill.tight ? ": little is left for new meshes, the next one waits a minute" : "");
+        fflush(stdout);
+    }
+    if (why == InvBindRefill::Why::No) return;
+
+    // The frames in flight read the same buffer (and their copies the same staging memory): let them finish. The
+    // fence of a frame that was never submitted stays signalled (see the reset right before the submit).
+    for (VkFence f : _inFlightFences) {
+        if (f == VK_NULL_HANDLE) continue;
+        const VkResult r = vkWaitForFences(_ctx.device, 1, &f, VK_TRUE, UINT64_MAX);
+        if (r != VK_SUCCESS) {   // device lost: prepareFrame deals with it
+            fprintf(stderr, "[INVBIND-REFILL] f=%llu the wait for the frames in flight returned %d, not emptied\n",
+                    frame, (int)r);
+            _invBindRefill = before;   // nothing happened: ask again in the next frame
+            if (teleported) _invBindTeleported.store(true, std::memory_order_relaxed);
+            return;
+        }
+    }
+    const double t1 = ssboNowMs();
+    const size_t meshes = _invBindResident.size();
+    _invBindResident.clear();
+    _invBindPoolUsed = 0;
+    for (auto& rows : _ssbIbRows) std::fill(rows.begin(), rows.end(), SsbIbRow{});
+    _ssbIbMapSize = 0;
+    _invBindAppendsThisFrame.clear();
+    _invBindUnsent = false;
+    _invBindRerecord = MAX_FRAMES_IN_FLIGHT - 1;
+    _renderGraph.setReuseScene(false);
+    fprintf(stdout, "[INVBIND-REFILL] f=%llu n=%u emptied %s: %zu meshes, %u of %u; waited %.2f ms, cleared in %.2f ms\n",
+            frame, _invBindRefill.count,
+            why == InvBindRefill::Why::Teleport ? "at a teleport"
+            : why == InvBindRefill::Why::Full   ? "because it was full" : "because the last frame never reached the card",
+            meshes, used, cap, t1 - t0, ssboNowMs() - t1);
+    fflush(stdout);
+}
+
 void VulkanEngine::updateJointSSBO() {
     _skinCombined.beginPlan();
     std::lock_guard<std::recursive_mutex> paletteLock(_paletteStateMx);
@@ -4987,6 +5100,7 @@ void VulkanEngine::updateJointSSBO() {
     // accessor returns it under split), and only NEW entries are written+appended
     // (steady state: zero writes, zero uploads; was a full re-fill + full
     // re-upload every rebuild frame + a full carry-memcpy every cache-hit frame).
+    // When it is full it is emptied before a frame's fill: emptyInvBindPoolIfDue.
     // Gated on _gpuSkinSplit; OFF ⇒ nullptr ptrs, resident map untouched,
     // binding 10/11 stay zero-init ⇒ the fill is byte-identical to the legacy path.
     static constexpr uint32_t kInvBindSentinel = 0xFFFFFFFFu;
@@ -5151,6 +5265,7 @@ void VulkanEngine::updateJointSSBO() {
      * ------------------------------------------------------------------------ */
     uint32_t ibDraws = 0, ibSentBig = 0, ibSentOne = 0, ibResident = 0,
              ibAppend = 0, ibOvf = 0, ibSplitOff = 0;
+    bool ibNoRoom = false;   // [INVBIND-REFILL] a mesh found the pool full in this frame
     uint32_t ibOffenderMesh[6] = {0, 0, 0, 0, 0, 0};
     uint32_t ibOffenderN = 0;
     auto ibNoteOffender = [&](uint32_t meshHash) {
@@ -5704,9 +5819,10 @@ void VulkanEngine::updateJointSSBO() {
                     if (skLastKeyOracle) { auto o = _invBindResident.find(invBindKey); const bool ok = o != _invBindResident.end();
                         if (!ok || o->second.first != invBindOffset + (skLastKeyNegCtl ? 1u : 0u)) skLkMism++; }
                 } else if (ssbRowHit) {   // [SSB-MEMO] same key at this position: the offset is final
-                    // INVARIANT: this hit is exact only because _invBindResident is emplace-only (the one
-                    // writer is the emplace below). An erase / clear / reassign anywhere breaks it; the
-                    // shrink guard before processList catches a shrink, NOT a reassign in place.
+                    // INVARIANT: this hit is exact only because _invBindResident is emplace-only between two
+                    // emptyings (the one writer is the emplace below) and emptyInvBindPoolIfDue drops the rows
+                    // with the map. An erase / clear / reassign anywhere else breaks it; the shrink guard before
+                    // processList catches a shrink, NOT a reassign in place.
                     ibResident++; ssbHit++;
                     invBindOffset = ssbRow->offset;
                     ibReserved = ssbRow->count;
@@ -5718,16 +5834,20 @@ void VulkanEngine::updateJointSSBO() {
                     skLkIb = invBindKey; skLkIbOff = invBindOffset; skLkIbCnt = ibReserved; skLkIbValid = true;
                 } else if (_invBindPoolUsed + dc.jointCount <= _resources.invBindCapacity()) {
                     ibAppend++;
-                    /* First sight of this mesh's invBind THIS SESSION: write the
+                    /* First sight of this mesh's invBind since the pool was last emptied: write the
                      * staging mirror at the pool offset + record the append (the
                      * frame upload copies exactly this range staging→pool). */
                     invBindOffset = _invBindPoolUsed;
                     memcpy(&invBindData[_invBindPoolUsed * 16], dc.invBindMatrices,
                            dc.jointCount * 16 * sizeof(float));
-                    _invBindAppendsThisFrame.emplace_back(_invBindPoolUsed, dc.jointCount);
-                    // INVARIANT [SSB-MEMO]: this emplace is _invBindResident's ONLY writer; once a key is
-                    // resident its offset never changes. The row memo's hit branch above relies on that.
-                    // Do not add an erase / clear / reassign without dropping every _ssbIbRows row.
+                    // Places are handed out in a row, so a frame's new ones are ONE range (one copy command, also
+                    // when a whole club gets its places again after an emptying).
+                    if (_invBindAppendsThisFrame.empty()) _invBindAppendsThisFrame.emplace_back(_invBindPoolUsed, dc.jointCount);
+                    else _invBindAppendsThisFrame.back().second += dc.jointCount;
+                    // INVARIANT [SSB-MEMO]: this emplace is _invBindResident's ONLY writer; a resident key's offset
+                    // changes only when emptyInvBindPoolIfDue empties map and rows together. The row memo's hit
+                    // branch above relies on that. Do not add another erase / clear / reassign without dropping
+                    // every _ssbIbRows row.
                     _invBindResident.emplace(invBindKey,
                                              std::make_pair(_invBindPoolUsed, dc.jointCount));
                     /* [INVBIND-IMMUT] first-sight fingerprint of the SOURCE buffer.
@@ -5737,7 +5857,7 @@ void VulkanEngine::updateJointSSBO() {
                      * snapshot clear — re-hashing it 240 frames later would itself be the
                      * use-after-free this witness exists to catch. invBindKey is the
                      * stable Haskell-owned pointer in both arms. */
-                    if (_invBindImmutOn)
+                    if (_invBindImmutOn && _invBindImmutSeen.insert(invBindKey).second)   // not again after an emptying
                         _invBindImmut.push_back({invBindKey, dc.jointCount,
                                                  fnv1a64Floats(invBindKey,
                                                                static_cast<size_t>(dc.jointCount) * 16)});
@@ -5754,10 +5874,12 @@ void VulkanEngine::updateJointSSBO() {
                      * draw instead (invisible + counted beats exploded), mirroring
                      * the joint-pool overflow semantics. Pool default also raised +
                      * env-tunable (OPENGIRL_INVBIND_POOL_MB) AND is now
-                     * SESSION-CUMULATIVE (persistent pool) — overflow means 13k+
-                     * unique skinned meshes seen this session, not per-frame. */
+                     * CUMULATIVE (persistent pool) — overflow means 13k+ unique
+                     * skinned meshes seen since it was last emptied, not per-frame.
+                     * The next frame empties it ([INVBIND-REFILL]). */
                     invBindPoolSkips++;
                     ibOvf++;
+                    ibNoRoom = true;
                     continue;
                 }
                 if (dc.jointCount > ibReserved) {
@@ -6161,10 +6283,12 @@ void VulkanEngine::updateJointSSBO() {
         _palHeapWrittenThisFrame.clear();
     }
 
-    // Persistent pool: high-water joint count (session-cumulative). Gates the
+    // Persistent pool: high-water joint count (since it was last emptied). Gates the
     // cache-hit-frame OFFSET-array carry; the invBind DATA carry is gone (one
     // shared pool = one layout for every frame by construction).
     _invBindCountLast = _invBindPoolUsed;
+    _invBindSkippedLast = ibNoRoom;   // [INVBIND-REFILL] asked before the next frame's fill
+    if (!_invBindAppendsThisFrame.empty()) _invBindUnsent = true;   // until uafNoteSubmitted
     /* [CHG5 lane M 10-07] perf.csv ladSsboN: the unique palettes this frame's joint-SSBO update handled */
     g_ladJointsUsedFrame.store((uint32_t)(usePersistent ? processedThisFrame.size() : seenPalettes.size()), std::memory_order_relaxed);
 
@@ -6418,8 +6542,7 @@ void VulkanEngine::updateJointSSBO() {
                 if (!s_ib90 && pct >= 90.0) {
                     s_ib90 = true;
                     fprintf(stdout, "[INVBIND-WARN] invBindUsed %u/%u = %.1f%% — CROSSED 90%%. "
-                            "Overflow renders sim-scale masses (TestVenue class), it does not crash. "
-                            "Raise invBind capacity before the next dense arm.\n",
+                            "When it is full it is emptied ([INVBIND-REFILL]).\n",
                             _invBindPoolUsed, ibCap, pct);
                     fflush(stdout);
                 } else if (!s_ib80 && pct >= 80.0) {
@@ -9291,20 +9414,37 @@ bool VulkanEngine::recoverFrameBoundary() {
                 ms, s_restoreInFlight, ladder_pool::slack_in_flight());
         fflush(stdout);
     }
+    // A lost surface and a failed frame only ask for a rebuild. The rebuild itself has one place, the branch for an
+    // out-of-date swapchain below: it asks the window for its size now and waits while it has none, so a queued resize
+    // is not lost and a minimized window does not make a new surface every frame.
+    if (_surfaceLost) {
+        // At once the first time, then four times a second: each round waits for the card and makes a surface.
+        static std::chrono::steady_clock::time_point s_nextSurface{};
+        const auto now = std::chrono::steady_clock::now();
+        if (now < s_nextSurface) return false;
+        s_nextSurface = now + std::chrono::milliseconds(250);
+        recreateSurface();   // also ends the process when the device stays lost
+        if (_surfaceLost) return false;
+        _swapchainRecoveryPending = true;
+    }
     if (_swapchainRecoveryPending) {
-        if (!tryRecreateSwapchain() || _swapchain.swapchain() == VK_NULL_HANDLE) return false;
         _swapchainRecoveryPending = false;
+        _swapchainOutOfDate = true;
         _framePrepared = false;
     }
-    if (_surfaceLost) {
-        recreateSurface();
-        if (_surfaceLost) return false;
-        if (!tryRecreateSwapchain()) {
-            _surfaceLost = true;
+    if (_framebufferResized && !_swapchainOutOfDate) {
+        // The queued size is older than this frame. A window without an area now (minimized, or its bottom edge
+        // dragged up to the title bar) can't have a swapchain, and recreateSwapchain destroys the old one first:
+        // the branch below keeps the old one, waits for an area and rebuilds at the size the window has then.
+        VkSurfaceCapabilitiesKHR caps{};
+        if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(_ctx.physicalDevice, _ctx.surface, &caps) != VK_SUCCESS) {
+            _surfaceLost = true;   // gone: a new surface at the next boundary, then a rebuild at the window's size
             return false;
         }
-        if (_swapchain.swapchain() == VK_NULL_HANDLE) return false;
-        _framePrepared = false;
+        if (caps.currentExtent.width == 0 || caps.currentExtent.height == 0) {
+            noteSwapchainOutOfDate("a queued resize, the window has no area");
+            _swapchainOutOfDate = true;   // also with OPENGIRL_OOD_REBUILD=0: there is nothing to present to
+        }
     }
     if (_swapchainOutOfDate) {
         // Rebuild at the surface's CURRENT extent. A 0x0 surface (minimized) has nothing to
@@ -9312,8 +9452,12 @@ bool VulkanEngine::recoverFrameBoundary() {
         // is left untouched until then. The skip ticks the hang watchdog's idle beat so a long
         // minimize is not reported as a stall.
         VkSurfaceCapabilitiesKHR caps{};
-        if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(_ctx.physicalDevice, _ctx.surface, &caps) != VK_SUCCESS)
+        if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(_ctx.physicalDevice, _ctx.surface, &caps) != VK_SUCCESS) {
+            // A surface that can't answer is gone. No frame runs while a rebuild is pending, so no acquire or present
+            // would ever say so: ask for a new surface here, at the next boundary.
+            _surfaceLost = true;
             return false;
+        }
         uint32_t w = caps.currentExtent.width, h = caps.currentExtent.height;
         if (w == 0xFFFFFFFFu || h == 0xFFFFFFFFu) { w = _pendingWidth; h = _pendingHeight; }
         if (w == 0 || h == 0) {
@@ -9330,7 +9474,10 @@ bool VulkanEngine::recoverFrameBoundary() {
             s_restoreInFlight = ladder_pool::slack_in_flight();
             s_restorePending = true;
         }
-        if (!tryRecreateSwapchain() || _swapchain.swapchain() == VK_NULL_HANDLE) return false;
+        if (!tryRecreateSwapchain() || _swapchain.swapchain() == VK_NULL_HANDLE) {
+            _surfaceLost = true;   // the window has a size and still there is no swapchain: try with a new surface
+            return false;
+        }
         _swapchainOutOfDate = false;
         _framebufferResized = false;   // just rebuilt at the current extent
         _framePrepared = false;
@@ -9361,7 +9508,12 @@ bool VulkanEngine::recoverFrameBoundary() {
                 _framebufferResized = true;
             }
         }
-        if (_swapchain.swapchain() == VK_NULL_HANDLE) return false;
+    }
+    if (_swapchain.swapchain() == VK_NULL_HANDLE) {
+        // None was made: the window lost its area after the look above. Never acquire from it; wait as above.
+        noteSwapchainOutOfDate("the frame boundary, no swapchain");
+        _swapchainOutOfDate = true;
+        return false;
     }
     return true;
 }
@@ -9742,7 +9894,7 @@ void VulkanEngine::endFrameBody() {
     // Redundant call removed — prepareFrame() is idempotent and already sets it.
 
     // PIN_ENGINE: prepareFrame retired this slot before the descriptor bridge.
-    SSBO_SPLIT(7, updateCelestialTexturesForFrame());
+    SSBO_SPLIT(7, (updateCelestialTexturesForFrame(), updateWaterWavesForFrame()));
     SSBO_SPLIT(6, updateSceneUBO());
     SSBO_SPLIT(5, updateLightSSBO());
     beginReflectionFrame();
@@ -10199,7 +10351,7 @@ void VulkanEngine::endFrameBody() {
         }
     }
 
-    SSBO_SPLIT(4, updateJointSSBO());
+    SSBO_SPLIT(4, emptyInvBindPoolIfDue(); updateJointSSBO());
     appendShadowFeedStaticBatches();
     QueryPerformanceCounter(&_cpuAfterSSBOSaved);
     if (++g_ssboSplitN % 120u == 0u) {
@@ -10797,7 +10949,7 @@ void VulkanEngine::endFrameBody() {
               VK_ACCESS_SHADER_READ_BIT,
               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT)
         .setExecute([this](VkCommandBuffer cmd) {
-            _hiZ.recordBuildAndCopy(cmd, _swapchain.depthImage(), _currentFrame);
+            _hiZ.recordBuildAndCopy(cmd, _swapchain.depthImage(), _currentFrame, _waterHigh.on());
         });
 
     // --- Pass 2.5: SSAO (if enabled) ---
@@ -10936,6 +11088,54 @@ void VulkanEngine::endFrameBody() {
     // Transparent draws are already sorted back-to-front in updateTransformSSBO()
     // and skinned transparent draws in updateJointSSBO(), so batches are in correct order.
     {
+        // The High water reads the finished picture behind it, sky included. So the pass is cut in two while it is on: the sky,
+        // then the water's own pictures (water_high.cpp), then the water and everything see-through as before.
+        const bool waterHigh = _waterHigh.on() && !_waterBatches.empty();
+        if (waterHigh != _waterHighDrawn) {
+            _renderGraph.invalidateSecondaries();
+            _waterHighDrawn = waterHigh;
+        }
+        const auto drawSky = [this](VkCommandBuffer cmd) {
+            const bool parcelCelestial = !_frameSky.sunTextureId.isNull()
+                || !_frameSky.moonTextureId.isNull()
+                || std::abs(_frameSky.moonScale - 1.0f) > 1e-4f;
+            _sky.record(cmd, _sceneDescSet[_currentFrame],
+                        _swapchain.renderExtent(), parcelCelestial);
+        };
+        if (waterHigh) {
+            _renderGraph.addPass("forward_sky")
+                .read(hdrHandle,
+                      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                      VK_ACCESS_COLOR_ATTACHMENT_READ_BIT,
+                      VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT)
+                .read(depthHandle,
+                      VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                      VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT,
+                      VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT)
+                .write(hdrHandle,
+                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                       VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                       VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT)
+                .setRenderPass(_deferred.forwardRenderPass())
+                .setFramebuffer(_postProcess.hdrForwardFramebuffer())
+                .setExtent(_swapchain.renderExtent().width, _swapchain.renderExtent().height)
+                .setExecute([this, drawSky](VkCommandBuffer cmd) {
+                    if (_ctx.timestampsSupported) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, _timestampPools[_currentFrame], 6);
+                    drawSky(cmd);
+                });
+            // Written down as a write too, so that the forward pass below waits for it.
+            SceneUBOData scene;
+            std::memcpy(&scene, _resources.sceneUBOMapped(), sizeof scene);
+            _renderGraph.addPass("water_high")
+                .read(hdrHandle, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                      VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT)
+                .write(hdrHandle, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                       VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT)
+                .setExecute([this, scene](VkCommandBuffer cmd) {
+                    _waterHigh.prepare(cmd, scene, _currentFrame, _celestialPics[_currentFrame]);
+                });
+        }
+
         _renderGraph.addPass("forward")
             .read(hdrHandle,
                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
@@ -10952,23 +11152,19 @@ void VulkanEngine::endFrameBody() {
             .setRenderPass(_deferred.forwardRenderPass())
             .setFramebuffer(_postProcess.hdrForwardFramebuffer())
             .setExtent(_swapchain.renderExtent().width, _swapchain.renderExtent().height)
-            .setExecute([this](VkCommandBuffer cmd) {
+            .setExecute([this, waterHigh, drawSky](VkCommandBuffer cmd) {
 #ifdef JOINT_NATIVE_RECORDER
                 JR_HOOK(jr::context.pass=3);
 #endif
 
-                if (_ctx.timestampsSupported) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, _timestampPools[_currentFrame], 6);
+                if (!waterHigh && _ctx.timestampsSupported) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, _timestampPools[_currentFrame], 6);
 
                 // Sky dome first: depth 0.0 (reversed-Z far plane) with GREATER_OR_EQUAL
                 // only fills pixels where depth buffer is still 0.0 (no geometry).
                 // PIN_ENGINE: POD-only pipeline selection during command
                 // recording.  Ordinary skies retain the specialized default
                 // shader; parcel celestial work exists only when requested.
-                const bool parcelCelestial = !_frameSky.sunTextureId.isNull()
-                    || !_frameSky.moonTextureId.isNull()
-                    || std::abs(_frameSky.moonScale - 1.0f) > 1e-4f;
-                _sky.record(cmd, _sceneDescSet[_currentFrame],
-                            _swapchain.renderExtent(), parcelCelestial);
+                if (!waterHigh) drawSky(cmd);
 
                 VkViewport viewport = {};
                 viewport.width = static_cast<float>(_swapchain.renderExtent().width);
@@ -10986,7 +11182,9 @@ void VulkanEngine::endFrameBody() {
                 // against the surface: canopies in front of the waterline composite
                 // over it instead of being stomped by the horizon stripe; anything
                 // beyond the surface clips at the waterline like stock viewers.
-                if (!_waterBatches.empty()) {
+                if (waterHigh) {
+                    _waterHigh.draw(cmd, _sceneDescSet[_currentFrame]);
+                } else if (!_waterBatches.empty()) {
                     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, _deferred.waterPipeline());
                     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                             _deferred.pipelineLayout(), 0, 1, &_sceneDescSet[_currentFrame], 0, nullptr);
@@ -11507,7 +11705,7 @@ void VulkanEngine::endFrameBody() {
             gqMark(_commandBuffers[_currentFrame], _currentFrame, gpufx::kGqParticles, false, "particles");
             _particles.recordCompute(_commandBuffers[_currentFrame], dt, totalT, _currentFrame);
             gqMark(_commandBuffers[_currentFrame], _currentFrame, gpufx::kGqParticles, true, "particles");
-        }
+        } else _particles.stepWireShare(dt);   // no source left (a teleport): the next place starts with everything
     }
 
     // P8a-1: Reset timestamp query pool and write frame-start timestamp
@@ -14391,6 +14589,7 @@ void VulkanEngine::cleanup() {
     _ssao.cleanup();
 
     // [VOLUMETRIC V1] (no-op when it was never initialised)
+    _waterHigh.stop();
     _volumetric.cleanup();
 
     // Ray tracing
@@ -14452,6 +14651,16 @@ void VulkanEngine::cleanup() {
 // Instance, Debug, Surface, Device, Swapchain, ImageViews, Depth
 // ======================================================================
 
+// [START-WORDS] The PC's state, no fault of ours: the words, the log line, then code 223. No abort(), so no dump.
+[[noreturn]] static void endStart(startfail::Why why, VkResult vk) {
+    startfail::tell(why, vk);
+    fflush(stdout);
+    fflush(stderr);
+    if (auto flush = startfail::g_flushLog.load()) flush();
+    TerminateProcess(GetCurrentProcess(), startfail::kExitCode);
+    abort();   // not reached
+}
+
 void VulkanEngine::initInstance() {
     VkApplicationInfo appInfo = {};
     appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
@@ -14512,7 +14721,10 @@ void VulkanEngine::initInstance() {
         ci.pNext = &debugCI;
     }
 
-    VK_CHECK(vkCreateInstance(&ci, nullptr, &_ctx.instance));
+    const VkResult made = vkCreateInstance(&ci, nullptr, &_ctx.instance);
+    if (startfail::whyFor(made, startfail::Step::Instance) == startfail::Why::NoDriver)
+        endStart(startfail::Why::NoDriver, made);
+    VK_CHECK(made);
 }
 
 void VulkanEngine::initDebugMessenger() {
@@ -14548,8 +14760,8 @@ void VulkanEngine::initSurface(void* windowHandle) {
 
 void VulkanEngine::initPhysicalDevice() {
     uint32_t count = 0;
-    vkEnumeratePhysicalDevices(_ctx.instance, &count, nullptr);
-    if (count == 0) { fprintf(stderr, "No Vulkan GPU.\n"); abort(); }
+    const VkResult listed = vkEnumeratePhysicalDevices(_ctx.instance, &count, nullptr);
+    if (count == 0) { fprintf(stderr, "No Vulkan GPU.\n"); endStart(startfail::Why::NoDriver, listed); }
 
     std::vector<VkPhysicalDevice> devices(count);
     vkEnumeratePhysicalDevices(_ctx.instance, &count, devices.data());
@@ -14582,12 +14794,15 @@ void VulkanEngine::initPhysicalDevice() {
                 if (strcmp(e.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0) { hasSC = true; break; }
             if (!hasSC) continue;
 
-            int score = (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) ? 1000 : 100;
+            // [START-WORDS] A driver with Vulkan 1.2 comes first: with two cards, one old driver must not stop the start.
+            // Not a software renderer (type CPU), which would win over a real card.
+            const bool current = props.apiVersion >= startfail::kVulkan12 && props.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU;
+            const int score = (current ? 10000 : 0) + (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 1000 : 100);
             if (score > bestScore) { bestScore = score; best = dev; bestFam = i; }
             break;
         }
     }
-    if (best == VK_NULL_HANDLE) { fprintf(stderr, "No suitable GPU.\n"); abort(); }
+    if (best == VK_NULL_HANDLE) { fprintf(stderr, "No suitable GPU.\n"); endStart(startfail::Why::NoDriver, VK_SUCCESS); }
 
     _ctx.physicalDevice = best;
     _ctx.graphicsQueueFamily = bestFam;
@@ -14595,6 +14810,10 @@ void VulkanEngine::initPhysicalDevice() {
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(_ctx.physicalDevice, &props);
     fprintf(stdout, "Selected GPU: %s\n", props.deviceName);
+    startfail::g_card = {props.deviceName, props.apiVersion};
+    if (props.apiVersion < startfail::kVulkan12)
+        fprintf(stdout, "[START-WORDS] its driver has only Vulkan %s, OpenGirl is made for 1.2\n",
+                startfail::version(props.apiVersion).c_str());
 
     // P8a-1: Query timestamp support
     _ctx.timestampPeriod = props.limits.timestampPeriod;
@@ -14958,7 +15177,11 @@ void VulkanEngine::initLogicalDevice() {
     ci.pEnabledFeatures = nullptr;   // features ride the pNext chain
     ci.pNext = &features2;
 
-    VK_CHECK(vkCreateDevice(_ctx.physicalDevice, &ci, nullptr, &_ctx.device));
+    const VkResult made = vkCreateDevice(_ctx.physicalDevice, &ci, nullptr, &_ctx.device);
+    if (made != VK_SUCCESS &&
+        startfail::whyFor(made, startfail::Step::Later, startfail::g_card.api) == startfail::Why::OldDriver)
+        endStart(startfail::Why::OldDriver, made);
+    VK_CHECK(made);
     vkGetDeviceQueue(_ctx.device, _ctx.graphicsQueueFamily, 0, &_ctx.graphicsQueue);
     if (_ctx.builderQueueFamily != UINT32_MAX)
         vkGetDeviceQueue(_ctx.device, _ctx.builderQueueFamily, builderQueueIndex, &_ctx.builderQueue);
@@ -15385,7 +15608,10 @@ void VulkanEngine::initMoonTexture() {
     std::string path = candidates[0];
     stbi_uc* pixels = nullptr;
     for (const std::string& c : candidates) {
-        pixels = stbi_load(c.c_str(), &w, &h, &ch, 4);
+        FILE* f = _wfopen(bgWidePath(c).c_str(), L"rb");
+        if (!f) continue;
+        pixels = stbi_load_from_file(f, &w, &h, &ch, 4);
+        fclose(f);
         if (pixels) { path = c; break; }
     }
     const uint8_t fallback[4] = {0, 0, 0, 0};
@@ -15434,7 +15660,7 @@ void VulkanEngine::initMoonTexture() {
     VK_CHECK(vkCreateSampler(_ctx.device, &sampCI, nullptr, &_moonSampler));
 
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
-        VkDescriptorImageInfo info[2] = {};
+        VkDescriptorImageInfo info[3] = {};   // place 2 waits for a region's own wave picture, see updateWaterWavesForFrame
         for (auto& celestial : info) {
             celestial.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             celestial.imageView = _moonView;
@@ -15445,9 +15671,10 @@ void VulkanEngine::initMoonTexture() {
         write.dstSet = _sceneDescSet[i];
         write.dstBinding = 12;
         write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        write.descriptorCount = 2;
+        write.descriptorCount = 3;
         write.pImageInfo = info;
         vkUpdateDescriptorSets(_ctx.device, 1, &write, 0, nullptr);
+        std::copy(info, info + 2, _celestialPics[i]);
     }
 }
 
@@ -15479,6 +15706,10 @@ void VulkanEngine::updateCelestialTexturesForFrame() {
     VkImageView moonView = _resources.resolveTextureView(moonHandle, VK_NULL_HANDLE);
     const bool sunReady = !requestedSun.isNull() && sunView != VK_NULL_HANDLE;
     const bool moonReady = !requestedMoon.isNull() && moonView != VK_NULL_HANDLE;
+    if (uafStampsEnabled()) {   // this frame samples them: a replaced picture is freed only when the GPU is through with its last stamped frame
+        if (sunReady) _resources.uafStampTexture(sunHandle);
+        if (moonReady) _resources.uafStampTexture(moonHandle);
+    }
 
     _celestialSunReady[slot] = sunReady;
     _celestialMoonReady[slot] = moonReady;
@@ -15511,11 +15742,50 @@ void VulkanEngine::updateCelestialTexturesForFrame() {
     write.descriptorCount = 2;
     write.pImageInfo = info;
     vkUpdateDescriptorSets(_ctx.device, 1, &write, 0, nullptr);
+    std::copy(info, info + 2, _celestialPics[slot]);
 
     _celestialSunId[slot] = requestedSun;
     _celestialMoonId[slot] = requestedMoon;
     _celestialSunHandle[slot] = sunHandle;
     _celestialMoonHandle[slot] = moonHandle;
+}
+
+// The region's own wave picture (a creator's normal map), binding 12 place 2. None asked for, or not here yet: our own waves.
+// It comes and goes over 1.5 s, and one picture follows another only while neither is seen, so the sea never jumps.
+// PIN_ENGINE: runs after this slot's fence, like the sun and moon above.
+void VulkanEngine::updateWaterWavesForFrame() {
+    const TexUUID& want = _frameWater.waveTextureId;
+    const uint32_t slot = _currentFrame;
+    const float step = std::min(std::max(_frameWater.phaseTime - _wavesClock, 0.0f), 0.1f) / 1.5f;
+    _wavesClock = _frameWater.phaseTime;
+    if (_wavesShare <= 0.0f) _wavesShown = want;
+    if (_wavesShown.isNull()) return;
+    const TextureHandle handle = Renderer_LookupNumericTexture(_wavesShown.data);   // its plain numbers, not its colours; asks for them if need be
+    const VkImageView view = _resources.resolveDataTextureView(handle, VK_NULL_HANDLE);
+    if (view == VK_NULL_HANDLE) { _wavesShare = 0.0f; return; }
+    if (uafStampsEnabled()) _resources.uafStampTexture(handle);   // this frame samples it, as with the sun and the moon
+    _wavesShare = std::min(std::max(_wavesShare + (want == _wavesShown ? step : -step), 0.0f), 1.0f);
+    if (_wavesHandle[slot] == handle && _wavesView[slot] == view) return;
+    // No material draws it, so nothing else keeps it alive. The last four stay: a region's day can go back and forth between pictures, and
+    // nothing fetches one of them a second time. The one before them may go, or a tour through many regions would fill the card.
+    Renderer_PinWaterTexture(_wavesShown.data, true);
+    TexUUID* at = std::find(std::begin(_wavesKept), std::end(_wavesKept), _wavesShown);
+    if (at == std::end(_wavesKept)) Renderer_PinWaterTexture((--at)->data, false);
+    std::rotate(std::begin(_wavesKept), at, at + 1);
+    _wavesKept[0] = _wavesShown;
+    const VkDescriptorImageInfo info = {_resources.defaultSampler(), view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet write = {};
+    write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    write.dstSet = _sceneDescSet[slot];
+    write.dstBinding = 12;
+    write.dstArrayElement = 2;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    write.descriptorCount = 1;
+    write.pImageInfo = &info;
+    vkUpdateDescriptorSets(_ctx.device, 1, &write, 0, nullptr);
+    _wavesHandle[slot] = handle;
+    _wavesView[slot] = view;
+    _renderGraph.invalidateSecondaries();   // the recorded passes hold the slot as it was
 }
 
 // ── FIX 2 (2026-08-10): shadow-VP cache refresh, evaluated on the CURRENT frame ─────
@@ -15822,7 +16092,7 @@ void VulkanEngine::updateSceneUBO() {
     ubo.lightDir[0] = lightDir.x;
     ubo.lightDir[1] = lightDir.y;
     ubo.lightDir[2] = lightDir.z;
-    ubo.lightDir[3] = 0.0f;
+    ubo.lightDir[3] = _wavesShare * _wavesShare * (3.0f - 2.0f * _wavesShare);   // share of the waves the region's own picture makes (water_own_waves.glsl)
     ubo.lightColor[0] = _frameEnv.sunColor[0];
     ubo.lightColor[1] = _frameEnv.sunColor[1];
     ubo.lightColor[2] = _frameEnv.sunColor[2];
@@ -16875,6 +17145,24 @@ void VulkanEngine::prepareReflectionCapture() {
         return;
     }
     _reflectionCallerPending = std::move(prepared);
+}
+
+void VulkanEngine::forEachDrawnMaterial(void (*fn)(void* ctx, MaterialHandle m), void* ctx) const {
+    _sceneGraph.forEachMaterial([&](MaterialHandle m) { fn(ctx, m); });
+    // The engine's own lists, and the caller's: with an engine thread, what this frame has submitted so far waits there.
+    const EngineFrameJob& in = _callerFrameInputs;
+    for (const auto* list : { &_opaqueDrawList, &_transparentDrawList, &_terrainDrawList, &_waterDrawList, &_hudDrawList,
+                              &in.opaqueDrawList, &in.transparentDrawList, &in.terrainDrawList, &in.waterDrawList, &in.hudDrawList })
+        for (const DrawCommand& d : *list) fn(ctx, d.material);
+    for (const auto* list : { &_skinnedOpaqueDrawList, &_skinnedTransparentDrawList,
+                              &in.skinnedOpaqueDrawList, &in.skinnedTransparentDrawList })
+        for (const SkinnedDrawCommand& d : *list) fn(ctx, d.material);
+    // Prepared on this thread, recorded by the body one frame later.
+    if (_reflectionCallerPending) {
+        for (const auto& face : _reflectionCallerPending->draws.faces)
+            for (const DrawCommand_C& d : face) fn(ctx, d.material);
+        for (const rp977::AtlasDraw& a : _reflectionCallerPending->draws.atlas) fn(ctx, a.base);
+    }
 }
 
 void VulkanEngine::beginReflectionFrame() {

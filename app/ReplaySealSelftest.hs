@@ -36,7 +36,7 @@
 module Main (main) where
 
 import Control.Concurrent (threadDelay)
-import Control.Exception (SomeException, try)
+import Control.Exception (IOException, SomeException, try)
 import Control.Monad (forM, forM_, void, when)
 import Data.Bits (xor)
 import Data.Char (toUpper)
@@ -48,10 +48,11 @@ import Data.IORef
 import Data.List (isInfixOf, isPrefixOf, sort)
 import Data.Maybe (isNothing)
 import Data.Word (Word8, Word16, Word32)
-import System.Directory (createDirectoryIfMissing, createDirectoryLink, doesDirectoryExist, doesFileExist, getTemporaryDirectory,
+import System.Directory (createDirectory, createDirectoryIfMissing, createDirectoryLink, doesDirectoryExist, doesFileExist, getTemporaryDirectory,
                          removeDirectoryRecursive, removeFile)
 import System.Environment (getArgs, lookupEnv, setEnv)
 import System.Exit (ExitCode(..), exitWith)
+import System.IO.Error (isAlreadyExistsError)
 import System.FilePath ((</>))
 import System.IO (hFlush, stdout)
 import System.Process (createProcess, getPid, proc, readCreateProcessWithExitCode, shell, waitForProcess)
@@ -559,8 +560,7 @@ main :: IO ()
 main = do
   args <- getArgs
   let neg = "--neg-wrong-result" `elem` args
-  tmp <- (</> "replay_seal_selftest") <$> getTemporaryDirectory
-  wipe tmp
+  tmp <- newRunDir
   forM_ ["lad", "bundle"] $ \d -> createDirectoryIfMissing True (tmp </> d)
   -- before anything reads Viewer.DevRoot.userBaseDir (the key path) or resolves the bundle dir
   setEnv "LOCALAPPDATA" (tmp </> "lad")
@@ -655,3 +655,19 @@ main = do
                 ++ ": " ++ show (reverse bad))
       hFlush stdout
       exitWith (ExitFailure 1)
+
+-- | A new folder under the temp folder, for this run only. Two builds on one box run this program at the same time with
+-- one shared temp folder; with a fixed name one run deleted the other's files (12-23, BoxName). createDirectory fails when
+-- the folder exists, so two runs never get the same one. The run removes it at its end.
+newRunDir :: IO FilePath
+newRunDir = do
+  base <- getTemporaryDirectory
+  let go :: Int -> IO FilePath
+      go n = do
+        let dir = base </> ("replay-seal-selftest-" ++ show n)
+        made <- try (createDirectory dir) :: IO (Either IOException ())
+        case made of
+          Right () -> pure dir
+          Left e | isAlreadyExistsError e && n < 1000 -> go (n + 1)
+                 | otherwise -> ioError e
+  go 1

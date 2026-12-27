@@ -1,0 +1,60 @@
+--- a/rts/sm/NonMoving.c
++++ b/rts/sm/NonMoving.c
+@@ -623,20 +623,26 @@
+   trace(TRACE_nonmoving_gc, "Pruning free segment list.");
+   // Atomically grab the entire free list.
+   struct NonmovingSegment *free;
+-  size_t length;
++  size_t length = 0;
+   while (true) {
+     free = ACQUIRE_LOAD(&nonmovingHeap.free);
+-    length = ACQUIRE_LOAD(&nonmovingHeap.n_free);
+     if (cas((StgVolatilePtr) &nonmovingHeap.free,
+             (StgWord) free,
+             (StgWord) NULL) == (StgWord) free) {
+-        atomic_dec((StgVolatilePtr) &nonmovingHeap.n_free, length);
+         break;
+     }
+     // Save the current free list so the sanity checker can see these segments.
+     nonmovingHeap.saved_free = free;
+   }
+ 
++  // [OPENGIRL] GHC issue 26186: n_free changes after the list does, in a step of its own, so it can be one too high here,
++  // and the loop below then walked past the end of the list (a read through NULL). The list is ours now: count it.
++  for (struct NonmovingSegment *s = free; s != NULL; s = s->link) {
++    length++;
++  }
++  __sync_sub_and_fetch(&nonmovingHeap.n_free, (unsigned int) length);
++
++#line 640
+   // Sort the free list by address.
+   struct NonmovingSegment **sorted = stgMallocBytes(sizeof(struct NonmovingSegment*) * length, "sorted free segment list");
+   for(size_t i = 0; i<length; i++) {
+@@ -1022,8 +1028,12 @@
+ 
+     ACQUIRE_LOCK(&concurrent_coll_lock);
+     while (true) {
+-        concurrent_worker_state = CONCURRENT_WORKER_IDLE;
+-        waitCondition(&start_concurrent_mark_cond, &concurrent_coll_lock);
++        // [OPENGIRL] Look first, then sleep: a condition variable has no memory. The request to stop (a program that ends
++        // at once) or the first mark can come before this thread gets here for the first time. That wake-up was lost, and
++        // the exit then waited for this thread for ever.
++        while (!stop_concurrent_worker && concurrent_worker_state != CONCURRENT_WORKER_RUNNING) {
++            waitCondition(&start_concurrent_mark_cond, &concurrent_coll_lock);
++        }
+         if (stop_concurrent_worker) {
+             concurrent_worker_state = CONCURRENT_WORKER_STOPPED;
+             concurrent_worker_thread = 0;
+@@ -1042,10 +1052,12 @@
+         nonmovingMark_(mark_queue, &dead_weaks, &resurrected_threads, true);
+ 
+         ACQUIRE_LOCK(&concurrent_coll_lock);
++        concurrent_worker_state = CONCURRENT_WORKER_IDLE;
+         broadcastCondition(&concurrent_coll_finished_cond);
+     }
+ }
+ 
++#line 1049
+ static void nonmovingInitConcurrentWorker(void)
+ {
+     debugTrace(DEBUG_nonmoving_gc, "Starting concurrent mark thread");

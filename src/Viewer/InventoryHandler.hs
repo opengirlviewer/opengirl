@@ -7,15 +7,19 @@ module Viewer.InventoryHandler
   , InvActions(..)
   , hashStr'
   , saveNamedOutfit
+  , wearEntryAs, WearAs(..), pushedOff
   , wearServerOutfit
   , cofWornSync   -- login-time Current-Outfit-Folder worn-state sync
+  , cofResync     -- the same read after a write (Viewer.Avatar.SaveWiring and outfit-wear-selftest call it)
   , outfitsSync   -- login-time "My Outfits" pull + witness line
   , importLocalOutfits  -- once-per-account outfits.txt -> My Outfits (after [INVPRE])
     -- the outfit and W4 bodies on the calling thread (the [OFTEST] driver calls
     -- these product functions; the GUI runs them forked)
-  , saveServerOutfit, renameServerOutfit, deleteServerOutfit, wearServerOutfitNow, wearOutfitIds
+  , saveServerOutfit, renameServerOutfit, deleteServerOutfit, wearServerOutfitNow
+  , isOutfitFolder   -- Viewer.LiveScript saves outfits with it, too
   , MoveTo(..), moveInvEntriesNow, renameInvEntryNow, askEmptyTrashNow, emptyTrashNow
   , fetchFolderReplace, takeOffWornId, takeOffWornIdAs
+  , preloadPauseS
   , startInventoryPreload  -- [INVPRE] background whole-inventory load after login
   , outfitsWitness
     -- RLV force attach/detach (v2) — scoped to the shared "#RLV" folder.
@@ -33,6 +37,7 @@ module Viewer.InventoryHandler
   , publishNodes, invEntryChars
   , insertNodesStrict, invKeyChars       -- RLV B2 sole-forcer: strict invNodes writes
   , casIORefExactInv                     -- exported for rlv-b2-selftest's concurrent case
+  , bodyPartWearLocked, cofRebake   -- a save in "My avatar" writes the outfit with them (Viewer.Avatar.SaveWiring)
   ) where
 
 import qualified Viewer.NetworkReplay as NetReplay
@@ -41,11 +46,11 @@ import Data.Word (Word8, Word32)
 import Data.Bits (shiftR, (.|.), (.&.))
 import Data.Char (toLower)
 import Data.List (foldl', sortBy, nub, intercalate, find, isInfixOf)
-import Data.Maybe (listToMaybe, isJust)
+import Data.Maybe (fromMaybe, listToMaybe, isJust, isNothing)
 import Data.Either (isLeft)
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Ord (comparing)
-import Control.Monad (when, unless, void, forM_, forM, foldM)
+import Control.Monad (when, unless, void, forM_, forM, foldM, filterM)
 import System.IO (hFlush, stdout)
 import Control.Concurrent (forkIO, threadDelay, newEmptyMVar, tryPutMVar, takeMVar, myThreadId, isCurrentThreadBound)
 import Control.Concurrent.QSem (newQSem, waitQSem, signalQSem)
@@ -55,9 +60,11 @@ import GHC.Clock (getMonotonicTime)
 import Viewer.StrictPublish (casIORefExact)
 import Numeric (showFFloat)
 import qualified Network.HTTP.Client.TLS as TLS
-import Viewer.InventoryDirty (installInventoryHooks, notifyInventoryDirty)
+import Viewer.HttpErrorText (showHttpError)
+import Viewer.InventoryDirty (installInventoryHooks, notifyInventoryDirty, noteNoCopyOffer)
 import qualified Viewer.Library as Lib
 import System.Environment (lookupEnv)
+import System.IO.Unsafe (unsafePerformIO)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import qualified Data.Text as T
@@ -69,7 +76,7 @@ import LLCommon.UUID (LLUUID, uuidToString, uuidFromString, uuidBytes, nullUUID,
 import LLMessage.ZeroCoding (zeroCodeEncode, setZeroCodingFlag)
 import LLMessage.Circuit (pattern LL_RELIABLE_FLAG)
 import Viewer.UdpCircuit (UdpConfig(..), sendInstantMessageBucket, nextSeq, sendUpdateInventoryFolder, sendRemoveInventoryItem, sendMoveInventoryItem, expireDetachedAttachment, udpSendSafe, lookupAttachItemByObject)
-import Viewer.UdpCircuit (sendCreateInventoryItem, landmarkCreateBegin, landmarkCreateExpired, sendCopyInventoryItem)
+import Viewer.UdpCircuit (wornObjectHere, sendCreateInventoryItem, landmarkCreateBegin, landmarkCreateExpired, sendCopyInventoryItem)
 import Viewer.UITypes (UIEvent(..))
 import Viewer.UIFFI (getLastInputText, getInputBuf, setInputBuf)
 import Viewer.GUI.FilterBox (readFilterBox)
@@ -86,11 +93,14 @@ import Viewer.InventoryModel
 -- (Viewer.OutfitStore).
 import Viewer.Inventory (fetchInventoryFolder, fetchInventoryFolderR, onFolderRead, createInventoryCategory)
 import qualified Viewer.Inventory as Inv
-import Viewer.RLVLocks (RLVGate, RLVOrigin(..), RLVLayer(..), RLVBatchStep(..), rlvGateDetach, rlvGateAttach, rlvGateAttachAt, rlvGateOutfit, rlvGateBatch, rlvItemLayer, rlvItemPoint)
-import Viewer.CofWriter (withCofWrite, aisAddLink, aisRemoveCofLink, CofDel(..), AddPlan(..), cofAddPlan, cofVersionViaFetch, requestRebake, cofwLog, planBodyPartWear, bodyPartOldLinks, slotName, cofOutfitMissing, CofRec(..), TargetKind(..), cofRecords, BatchMode(..), BatchKind(..), BatchTarget(..), BatchPlan(..), TreeRec(..), resolveBatchIds, planOutfitBatch, aisAddLinks, aisRemoveCofLinksOnRead)
+import Viewer.RLVState (RLVWornAtt(..))
+import Viewer.RLVLocks (RLVGate(rgWorn), rlvUuidText, RLVOrigin(..), RLVLayer(..), RLVBatchStep(..), rlvGateDetach, rlvGateAttach, rlvGateAttachAt, rlvGateOutfit, rlvGateBatch, rlvItemLayer, rlvItemPoint)
+import Viewer.CofWriter (withCofWrite, aisAddLink, aisRemoveCofLink, CofDel(..), AddPlan(..), cofAddPlan, cofVersionViaFetch, requestRebake, cofwLog, planBodyPartWear, bodyPartOldLinks, slotName, cofOutfitMissing, CofRec(..), TargetKind(..), cofRecords, BatchMode(..), BatchKind(..), BatchTarget(..), BatchPlan(..), TreeRec(..), resolveBatchIds, planOutfitBatch, aisAddLinks, aisRemoveCofLinksOnRead, ItemAnswer(..), aisAskItem)
+import Viewer.CofWriter (batchLink, bodyPartSlot, aisNameOutfit, aisUnnameOthers, refusedWrite)
 import Viewer.OutfitStore (SaveTo(..), SaveResult(..), pickSaveTarget, saveResultFolder, saveOutfitToServer,
                            aisCreateCategory, aisRenameCategory, aisRenameItem, aisPurgeChildren,
                            importCandidates, ofLog, invwLog, protectedFolderType,
+                           OutfitLink(..), outfitLinks, OutfitWear(..), outfitWear, leftOutLine,
                            MoveCtx(..), moveRefusal, underRoot, parentMap, subtreeFolders)
 
 -- ================================================================
@@ -115,7 +125,7 @@ outfitWorker :: GUIState -> String -> IO () -> IO ()
 outfitWorker gs what act = void $ forkIO $ do
   r <- try act
   case r :: Either SomeException () of
-    Left e -> guiLogWarn gs ("[Outfit] " ++ what ++ ": " ++ take 200 (show e))
+    Left e -> guiLogWarn gs ("[Outfit] " ++ what ++ ": " ++ take 200 (showHttpError e))
     Right () -> pure ()
 
 -- | What every outfit write needs: the AISv3 cap, the fetch cap, My Outfits.
@@ -155,6 +165,14 @@ isOutfitRow nodes fid = case findMyOutfitsFolder nodes of
   Nothing -> False
   Just myo -> or [ f == fid | InvEntryFolder _ f 47 <- Map.findWithDefault [] myo nodes ]
 
+-- | Is this folder an outfit (type 47), wherever it lies in our tree? The Current Outfit can link one that is in the
+-- Trash by now ('aisNameOutfit'). A folder that our tree does not know counts as one: it can be an outfit made in this
+-- session, when My Outfits could not be read after the Save. Otherwise it is most likely gone, and its link is dead.
+isOutfitFolder :: InventoryIndex -> LLUUID -> Bool
+isOutfitFolder ix f = case Map.lookup (uuidToString f) (iiFolders ix) of
+  Just (InvEntryFolder _ _ kind) -> kind == 47
+  _ -> True
+
 -- | O2 Save: what is worn now, as a server outfit. No outfit has exactly this
 -- name: a new one; exactly one: that one is updated; two or more: refused.
 -- The work is forked; the "[Outfit]" line at its end says what the server
@@ -184,8 +202,9 @@ clearOutfitNameBox gs = setInputBuf 32002 "" >> writeIORef (gsOutfitNameInput gs
 
 -- | O2 Save (Left name) or Update (Right folder id, from a row button): one
 -- fresh read of My Outfits picks the folder ('pickSaveTarget'),
--- 'saveOutfitToServer' writes it from a fresh COF read, and a re-read of My
--- Outfits and of the outfit folder puts the server's state in the tree.
+-- 'saveOutfitToServer' writes it from a fresh COF read and makes the COF name
+-- it, and a re-read of My Outfits and of the outfit folder puts the server's
+-- state in the tree. @label@ = the outfit's name.
 saveServerOutfit :: GUIState -> LLUUID -> InventoryState -> Either String String -> String -> IO ()
 saveServerOutfit gs agentId inv target label = do
   let say = guiLog gs . ("[Outfit] " ++)
@@ -200,7 +219,8 @@ saveServerOutfit gs agentId inv target label = do
       case rows >>= pickSaveTarget target . map (\o -> (srvFolderId o, T.unpack (srvName o))) of
         Left why -> notSaved why
         Right to -> do
-          res <- saveOutfitToServer (ocFetch oc) (ocAis oc) agentId cof (snd (ocMyOutfits oc)) to
+          ix <- readIORef (invNodes inv) >>= inventoryIndexOf inv
+          res <- saveOutfitToServer (ocFetch oc) (ocAis oc) agentId cof (snd (ocMyOutfits oc)) (isOutfitFolder ix) label to
           _ <- freshOutfitRows inv agentId oc
           forM_ (saveResultFolder res) $ \fid ->
             void (fetchFolderReplace inv (ocFetch oc) agentId (uuidToString fid) fid)
@@ -269,9 +289,17 @@ deleteServerOutfit gs udpCfg agentId inv row = do
             _ -> "[Outfit] Delete sent: " ++ name ++ "; My Outfits still lists it"
 
 -- | O3 Wear (REPLACE) or Add (ADD) a server outfit: one fresh checked read of
--- its folder, then its item links' targets go to the W3 batch. A failed read
--- changes nothing. Folder links (25) are skipped and logged; they do not turn a
--- Wear into an Add. The result line comes from the batch, at its end.
+-- its folder, then the items its links point at go to the W3 batch. Wear takes
+-- off what the outfit lacks, so it has to know what every link stands for:
+--   * a gesture is part of the outfit; the COF gets its link ('planOutfitBatch').
+--   * a link whose item came with no reply is asked for ('askForItems'). When the
+--     server says the item is gone, the link is left out by name and the rest is
+--     worn as if it had never been there.
+--   * a read that fails or holds only a part of the folder, an item the server
+--     says nothing about, an outfit with nothing to put on: nothing is changed.
+-- After a Wear the Current Outfit names this outfit ('outfitBatch', step 5).
+-- Until 12-22 one gesture or one dead link turned Wear into Add: the old clothes
+-- stayed on. The result line comes from the batch, at its end.
 {-# INLINE wearServerOutfit #-}
 wearServerOutfit :: GUIState -> UdpConfig -> LLUUID -> InventoryState -> BatchMode -> ServerOutfit -> IO ()
 wearServerOutfit gs udpCfg agentId inv mode row =
@@ -282,7 +310,7 @@ wearServerOutfit gs udpCfg agentId inv mode row =
 -- result line (from the batch's own thread when a batch runs).
 wearServerOutfitNow :: GUIState -> UdpConfig -> LLUUID -> InventoryState -> BatchMode -> ServerOutfit
                     -> (String -> IO ()) -> IO ()
-wearServerOutfitNow gs udpCfg agentId inv mode row finish = do
+wearServerOutfitNow _gs udpCfg agentId inv mode row finish = do
   cap <- readIORef (invFetchCapUrl inv)
   nodes <- readIORef (invNodes inv)
   case uuidFromString (srvFolderId row) of
@@ -291,84 +319,94 @@ wearServerOutfitNow gs udpCfg agentId inv mode row finish = do
     Just fidU
       | not (isOutfitRow nodes (srvFolderId row)) -> notLoaded "it is no longer in My Outfits"
       | otherwise -> do
-          r <- fetchFolderReplace inv cap agentId (srvFolderId row) fidU
+          -- 'fetchFolderReplace' with the whole reply: the items of the links, too.
+          r <- Inv.fetchWholeFolderR cap agentId fidU >>=
+                 onFolderRead (folderReadFailed (srvFolderId row))
+                   (\(folders, items) -> items <$ mergeFetchResultWith True True inv (srvFolderId row) folders items)
           case r of
-            Left _ -> notLoaded "couldn't read the outfit from the server"
-            Right entries -> do
-              let links = [ ieAssetId e | e@InvEntryItem{} <- entries, ieAssetType e == 24 ]
-                  folderLinks = length [ () | e@InvEntryItem{} <- entries, ieAssetType e == 25 ]
-              when (folderLinks > 0) $
-                cofwLog ("outfit " ++ name ++ ": skip " ++ show folderLinks ++ " folder link(s)")
-              void (wearOutfitIds gs udpCfg agentId inv finish name mode links)
+            Left _ -> stop "couldn't read the whole outfit from the server. Nothing changed; try again."
+            Right items -> do
+              let links = outfitLinks fidU items
+                  -- What came with this reply exists: an item if it brought one, else a link.
+                  known = fromMaybe fidU (listToMaybe ([ Inv.iiItemId it | it <- items, Inv.iiType it `notElem` [24, 25] ]
+                                                       ++ map Inv.iiItemId items))
+              answers <- askForItems inv known [ i | LinkUnknown i _ _ <- links ]
+              case outfitWear links answers of
+                Left why -> stop why
+                Right wear -> do
+                  unless (null (owGone wear) && null (owOther wear)) $
+                    cofwLog ("outfit " ++ name ++ ": " ++ show (length (owTargets wear)) ++ " of " ++ show (length links)
+                             ++ " entries go on, gone " ++ show (owGone wear) ++ ", not wearable " ++ show (owOther wear))
+                  wearOutfitItems udpCfg agentId inv finish fidU name mode wear
   where
     name = T.unpack (srvName row)
-    notLoaded why = finish ("[Outfit] Not loaded: " ++ name ++ ": " ++ why ++ "; nothing changed")
+    notLoaded why = stop (why ++ "; nothing changed")
+    stop end = finish ("[Outfit] Not loaded: " ++ name ++ ": " ++ end)
+
+-- | What became of the items that came with no reply, in order, up to the first
+-- the server says nothing about ('outfitWear' stops at that one anyway). @known@
+-- is an item that exists: 'aisAskItem' tests a 404 with it. Without the
+-- InventoryAPIv3 cap (replay, another grid) nobody can be asked and nothing
+-- gets taken off ('wearOutfitItems'): our tree has the item or it counts as gone.
+askForItems :: InventoryState -> LLUUID -> [LLUUID] -> IO [(LLUUID, ItemAnswer)]
+askForItems inv known ids = do
+  ais <- readIORef (invAisCapUrl inv)
+  nodes <- readIORef (invNodes inv)
+  let inTree i = pure (maybe ItemGone ItemThere (treeRecs nodes (uuidToString i)))
+      go [] = pure []
+      go (i : rest) = (if null ais then inTree i else aisAskItem ais known i) >>= \a -> case a of
+        ItemNoAnswer _ -> pure [(i, a)]
+        _              -> ((i, a) :) <$> go rest
+  go ids
 
 -- | W3: wear an outfit's items as ONE batch through the COF writer
 -- ('outfitBatch'). REPLACE: what the outfit lacks comes off (a body-part slot
--- the outfit does not fill keeps its part). Ids resolve to BASE items first
--- ('resolveBatchIds'); one we cannot resolve (a broken link: its item is gone)
--- is skipped and counted, and then a REPLACE becomes an ADD (nothing is taken
--- off). The "[Outfit]" line comes at the END of the batch and says what
--- happened. Without the InventoryAPIv3 cap (replay, another grid): the attach
--- message, as before. The result is the number of items queued.
-wearOutfitIds :: GUIState -> UdpConfig -> LLUUID -> InventoryState -> (String -> IO ()) -> String -> BatchMode
-              -> [String] -> IO Int
-wearOutfitIds _gs udpCfg agentId inv finish name want ids = do
-  nodes <- readIORef (invNodes inv)
-  let (targets, unres) = resolveBatchIds (treeRecs nodes) (nub ids)
-      n = length targets + length unres
-      forced = want == BatchReplace && not (null unres)
-      mode = if forced then BatchAdd else want
-      done = if want == BatchAdd then "Added" else "Loaded"
+-- the outfit does not fill keeps its part). The "[Outfit]" line comes at the END
+-- of the batch, says what happened and names what was left out. Without the
+-- InventoryAPIv3 cap (replay, another grid): the attach message, as before.
+wearOutfitItems :: UdpConfig -> LLUUID -> InventoryState -> (String -> IO ()) -> LLUUID -> String -> BatchMode -> OutfitWear -> IO ()
+wearOutfitItems udpCfg agentId inv finish folder name mode wear = do
+  let targets = owTargets wear
+      n = length targets
+      done = if mode == BatchAdd then "Added" else "Loaded"
+      leftOut = leftOutLine (owGone wear)
       report o = finish $ case o of
         BatchRefused _ -> "[Outfit] Not loaded: " ++ name
                           ++ ": the server didn't answer when we checked what you're wearing. Nothing changed; try again."
         BatchRan k skipped stopped
-          | k == n && not stopped -> "[Outfit] " ++ done ++ ": " ++ name
-          | otherwise ->
-              let j = length unres + skipped
-              in "[Outfit] Partly loaded: " ++ name ++ ": wore " ++ show k ++ " of " ++ show n ++ " items"
-                 ++ (if j > 0 then "; " ++ show j ++ " could not be found in your inventory" else "")
-                 ++ (if forced then "; nothing else was taken off" else "")
-                 ++ (if stopped then "; the server stopped answering partway, try again" else "")
-  forM_ unres $ \(i, why) -> cofwLog ("outfit " ++ name ++ ": skip " ++ take 8 i ++ ": " ++ why)
-  when forced $
-    cofwLog ("outfit " ++ name ++ ": " ++ show (length unres) ++ " of " ++ show n
-             ++ " not found: loading as ADD (nothing taken off)")
-  case () of
-    _ | n == 0 -> do
-          finish ("[Outfit] Not loaded: " ++ name ++ ": the outfit has no items")
-          pure 0
-      | null targets -> do
-          finish ("[Outfit] Not loaded: " ++ name ++ ": none of its " ++ show n
-                  ++ " items could be found in your inventory")
-          pure 0
-      | otherwise -> do
-          ran <- outfitBatch (if want == BatchAdd then "C2/C3-add" else "C1/C3/C7-replace") udpCfg agentId inv mode targets report
-          unless ran $ do
-            -- No caps (C4): one attach message per target, each behind the RLV
-            -- B1 lock check (a refused target is not sent and not marked worn).
-            gate <- readIORef (invRlvGate inv)
-            ix <- readIORef (invNodes inv) >>= inventoryIndexOf inv   -- [INV46] shared index
-            forM_ targets $ \t -> do
-              -- B2: the target item's flags name its point / layer
-              let fl = invEntryFlags (lookupInventoryItem ix (uuidToString (btId t)))
-                  withPt0 = fmap (\r -> (r, 0))
-              how <- case btKind t of
-                BkObject   -> rlvGateAttachAt gate RLVUser "C4" (rlvItemPoint fl) True
-                BkClothing -> withPt0 . okAs <$> rlvGateOutfit gate RLVUser "C4" True (rlvItemLayer 5 fl)
-                BkBodyPart -> do
-                  a <- rlvGateOutfit gate RLVUser "C4" True (rlvItemLayer 13 fl)
-                  b <- if a then rlvGateOutfit gate RLVUser "C4" False (rlvItemLayer 13 fl) else pure False
-                  pure (withPt0 (okAs b))
-              case how of
-                Nothing  -> pure ()
-                Just (rep, pt) -> do
-                  silentWearPt udpCfg agentId (btId t) (fromIntegral pt .|. (if rep then 0 else 0x80))
-                  guiMarkWorn inv (uuidToString (btId t))
-            finish $ "[Outfit] " ++ done ++ ": " ++ name ++ " (" ++ show (length targets) ++ " items)"
-          pure (length targets)
+          | k == n && not stopped -> "[Outfit] " ++ done ++ ": " ++ name ++ leftOut
+          -- Nothing comes off before all the new things are in ('outfitBatch').
+          | k == 0 && stopped -> "[Outfit] Not loaded: " ++ name
+                                 ++ ": the server didn't confirm the new things. You keep what you have on; try again."
+          | otherwise -> "[Outfit] Partly loaded: " ++ name ++ ": wore " ++ show k ++ " of " ++ show n ++ " items"
+                         ++ (if skipped > 0 then "; " ++ show skipped ++ " left out (not in your inventory, or a second one of what you can wear only once)" else "")
+                         ++ (if stopped then "; the server stopped answering partway, try again" else "")
+                         ++ leftOut
+  ran <- outfitBatch (if mode == BatchAdd then "C2/C3-add" else "C1/C3/C7-replace") udpCfg agentId inv mode targets
+                     (if mode == BatchAdd then Nothing else Just (folder, name)) report
+  unless ran $ do
+    -- No caps (C4): one attach message per target, each behind the RLV
+    -- B1 lock check (a refused target is not sent and not marked worn).
+    gate <- readIORef (invRlvGate inv)
+    ix <- readIORef (invNodes inv) >>= inventoryIndexOf inv   -- [INV46] shared index
+    forM_ targets $ \t -> do
+      -- B2: the target item's flags name its point / layer
+      let fl = invEntryFlags (lookupInventoryItem ix (uuidToString (btId t)))
+          withPt0 = fmap (\r -> (r, 0))
+      how <- case btKind t of
+        BkObject   -> rlvGateAttachAt gate RLVUser "C4" (rlvItemPoint fl) True
+        BkClothing -> withPt0 . okAs <$> rlvGateOutfit gate RLVUser "C4" True (rlvItemLayer 5 fl)
+        BkBodyPart -> do
+          a <- rlvGateOutfit gate RLVUser "C4" True (rlvItemLayer 13 fl)
+          b <- if a then rlvGateOutfit gate RLVUser "C4" False (rlvItemLayer 13 fl) else pure False
+          pure (withPt0 (okAs b))
+        BkGesture  -> pure Nothing
+      case how of
+        Nothing  -> pure ()
+        Just (rep, pt) -> do
+          silentWearPt udpCfg agentId (btId t) (fromIntegral pt .|. (if rep then 0 else 0x80))
+          guiMarkWorn inv (uuidToString (btId t))
+    finish $ "[Outfit] " ++ done ++ ": " ++ name ++ " (" ++ show n ++ " items)" ++ leftOut
 
 -- | O4: the once-per-account copy of the old local outfits.txt to My Outfits.
 -- Runs when the [INVPRE] preload first completes (the whole tree is in, so the
@@ -415,7 +453,7 @@ importLocalOutfits gs agentId inv = outfitWorker gs "Import of saved outfits sto
       mf <- aisCreateCategory (ocAis oc) myo name 47
       r <- case mf of
         Left err -> pure (Left err)
-        Right fid -> fmap (const fid) <$> aisAddLinks (ocAis oc) fid [ (btId t, btInvType t, btName t) | t <- targets ]
+        Right fid -> noteNotComing inv [uuidToString fid] >> fmap (const fid) <$> aisAddLinks (ocAis oc) fid (map batchLink targets)
       case r of
         Left err -> ofLog ("import " ++ show name ++ " FAILED " ++ err) >> copyAll oc rest k
         Right fid -> do
@@ -433,10 +471,11 @@ fetchFolderReplace :: InventoryState -> String -> LLUUID -> String -> LLUUID
                    -> IO (Either String [InvEntry])
 fetchFolderReplace inv cap agId fid fu =
   fetchInventoryFolderR cap agId fu agId True
-    >>= onFolderRead failed (\(folders, items) -> mergeFetchResultWith True True inv fid folders items)
-  where
-    failed why = putStrLn ("[Inventory] folder " ++ take 8 fid ++ " re-read failed: " ++ why
-                           ++ " (tree left as it was)") >> hFlush stdout
+    >>= onFolderRead (folderReadFailed fid) (\(folders, items) -> mergeFetchResultWith True True inv fid folders items)
+
+folderReadFailed :: String -> String -> IO ()
+folderReadFailed fid why =
+  putStrLn ("[Inventory] folder " ++ take 8 fid ++ " re-read failed: " ++ why ++ " (tree left as it was)") >> hFlush stdout
 
 -- ================================================================
 -- W4 inventory writes (lane-OUTFIT): Delete (= move to Trash), Cut / Paste
@@ -451,8 +490,14 @@ invWorker :: GUIState -> String -> IO () -> IO ()
 invWorker gs what act = void $ forkIO $ do
   r <- try act
   case r :: Either SomeException () of
-    Left e -> guiLogWarn gs ("[Inventory] " ++ what ++ ": " ++ take 200 (show e))
+    Left e -> guiLogWarn gs ("[Inventory] " ++ what ++ ": " ++ take 200 (showHttpError e))
     Right () -> pure ()
+
+-- | "Not given", with the reason: a toast (the inventory window has no message line) and the Console.
+notGiven :: GUIState -> String -> String -> IO ()
+notGiven gs name why = do
+  guiLog gs ("[Inventory] Not given: " ++ name ++ ": " ++ why)
+  void (guiAddToast gs "Not given" (T.pack (name ++ ": " ++ why ++ ".")) [] BS.empty 10)
 
 -- | Where a move goes: Trash (a Delete) or a folder (Paste here; its name for the line).
 data MoveTo = ToTrash | ToFolder String
@@ -944,6 +989,13 @@ invEntryChars e = case e of
 atomicMod :: IORef a -> (a -> a) -> IO ()
 atomicMod r f = atomicModifyIORef' r (\x -> (f x, ()))
 
+-- | Folders nobody waits for ('invNotComing'). The ids are forced whole on this thread, so the
+-- render thread only ever reads them evaluated.
+noteNotComing :: InventoryState -> [String] -> IO ()
+noteNotComing inv ids = do
+  mapM_ (mapM_ evaluate) ids
+  atomicMod (invNotComing inv) (Set.union (Set.fromList ids))
+
 -- | Fetch ONE folder's contents and merge them into the node map (non-
 -- destructive, same shape as the folder-open path). Skips folders already
 -- fetched or in flight. Used by the full-inventory background load for search
@@ -960,7 +1012,7 @@ fetchFolderInto inv fetchCapUrl agentId fid = do
         atomicMod (invLoading inv) (Set.insert fid)
         r <- try (fetchFolderMerge inv fetchCapUrl agentId fid fidUUID)
         case r :: Either SomeException (Either String [InvEntry]) of
-          Left e -> putStrLn ("[Inventory] Fetch exception (folder " ++ fid ++ "): " ++ show e) >> hFlush stdout
+          Left e -> putStrLn ("[Inventory] Fetch exception (folder " ++ fid ++ "): " ++ showHttpError e) >> hFlush stdout
           Right _ -> pure ()
         atomicMod (invLoading inv) (Set.delete fid)
 
@@ -993,13 +1045,19 @@ loadAllFolders inv fetchCapUrl agentId
           void $ forkIO (fetchFolderInto inv fetchCapUrl agentId fid `finally` signalQSem sem)
         putStrLn "[Inventory] Search full-load: dispatched" >> hFlush stdout
 
+-- | [INV-ASIDE] Seconds before the next request, after so many failures in a row: none after the first, then 30 at most.
+-- Not longer for a folder that is asked alone: after an outage all of them are, and the server is back.
+preloadPauseS :: Int -> Int
+preloadPauseS fails = if fails <= 1 then 0 else min 30 (2 ^ min 5 fails)
+
 -- | [INVPRE] Background whole-inventory preload (owner 09-27 15:41: "it should load when the game
 -- launches and stay ready for use"). ONE worker thread, never the render thread, fetches every folder
 -- the login skeleton lists, plus any subfolder a reply reveals, 'preloadBatch' folders per
 -- FetchInventoryDescendents2 request on one reused HTTP manager, ONE request in flight and
 -- 'preloadGapMs' between requests: a steady trickle, no burst on the circuit or the sim. The fetch cap
--- is re-read from invFetchCapUrl on every batch, so a TP moves it to the new region; a failed batch
--- stays queued and the worker backs off until the cap changes (TP wake) or the backoff expires. Once
+-- is re-read from invFetchCapUrl on every batch, so a TP moves it to the new region; the folders
+-- of a failed batch step aside and are asked again one by one after all others ([INV-ASIDE]); from the second
+-- failure in a row on the worker backs off until the cap changes (TP wake) or the backoff expires. Once
 -- complete it sleeps on an MVar and re-fetches, replacing their contents, the folders a
 -- BulkUpdateInventory reports as changed (Viewer.InventoryDirty). Never started under replay (no
 -- network there). Default ON; OPENGIRL_INV_PRELOAD=0 opts out. @onFirstComplete@ runs once, the first
@@ -1033,19 +1091,28 @@ startInventoryPreload inv agentId onFirstComplete = do
       bound <- isCurrentThreadBound
       putStrLn ("[INVPRE] worker " ++ show tid ++ " bound=" ++ show bound ++ " (not the render thread)")
       hFlush stdout
-      preloadLoop mgr wake pending stale tStart (PreStats 0 0 0 0 0 0 0 False)
+      preloadLoop mgr wake pending stale tStart (PreStats 0 0 0 0 0 0 0 False [])
   where
     takeUpTo n ref = atomicModifyIORef' ref $ \s ->
       let (a, b) = Set.splitAt n s in (b, Set.toList a)
     requeue ref fids = atomicModifyIORef' ref (\s -> (foldr Set.insert s fids, ()))
-    preloadLoop mgr wake pending stale tStart st = do
+    preloadLoop mgr wake pending stale tStart st0 = do
       refresh <- takeUpTo preloadBatch stale
-      (batch, isRefresh) <- if not (null refresh) then pure (refresh, True) else do
+      (batch0, isRefresh0) <- if not (null refresh) then pure (refresh, True) else do
         fetched <- readIORef (invFetched inv)
         loading <- readIORef (invLoading inv)
         b <- takeUpTo preloadBatch pending
         pure ([ f | f <- b, Set.notMember f fetched, Set.notMember f loading ], False)
       morePending <- (not . Set.null) <$> readIORef pending
+      -- [INV-ASIDE] Nothing else to ask for: the next folder of a request that failed, alone.
+      let nothingElse = null batch0 && not morePending
+      waiting <- if not nothingElse then pure (psAside st0) else do
+        got <- readIORef (invFetched inv)
+        pure [ a | a@(f, again) <- psAside st0, again || Set.notMember f got ]
+      let (alone, later) = if nothingElse then splitAt 1 waiting else ([], waiting)
+          batch = batch0 ++ map fst alone
+          isRefresh = isRefresh0 || any snd alone
+          st = st0 { psAside = later }
       if null batch && morePending
         then preloadLoop mgr wake pending stale tStart st   -- this slice was all fetched already
         else if null batch then do
@@ -1073,26 +1140,36 @@ startInventoryPreload inv agentId onFirstComplete = do
         else do
           cap <- readIORef (invFetchCapUrl inv)
           replayNow <- NetReplay.isReplayActive
-          let back = requeue (if isRefresh then stale else pending) batch
+          let back = when (null alone) (requeue (if isRefresh then stale else pending) batch)
               uuids = [ u | f <- batch, Just u <- [uuidFromString f] ]
           if replayNow then putStrLn "[INVPRE] stopped: replay became active (no network)" >> hFlush stdout
           else if null cap then back >> void (timeout 5000000 (takeMVar wake))
-                           >> preloadLoop mgr wake pending stale tStart st
+                           >> preloadLoop mgr wake pending stale tStart st0
           else do
             atomicMod (invLoading inv) (\s -> foldr Set.insert s batch)
             r <- Inv.fetchInventoryFolders mgr cap agentId uuids
             atomicMod (invLoading inv) (\s -> foldr Set.delete s batch)
             case r of
               Left err -> do
-                back
+                -- [INV-ASIDE] One folder can break every request it is in.  The queues are ordered by id, so the same
+                -- eight were asked for again and again and the rest of the inventory never came.  Now they step aside.
+                -- The next request goes out at once; only when that fails too is the server taken to be away.
                 let fails = psFailStreak st + 1
-                    waitS = min 30 (2 ^ min 5 fails) :: Int
+                    waitS = preloadPauseS fails
+                unless (null alone) $ do
+                  nodes <- readIORef (invNodes inv)
+                  atomicMod (invNoAnswer inv) $ \m -> foldr (\(f, n) -> Map.insert f n) m
+                    [ (f, n) | InvEntryFolder n f _ <- concat (Map.elems nodes), f `elem` batch ]
                 putStrLn ("[INVPRE] batch of " ++ show (length batch) ++ " failed (" ++ err ++ ") on "
-                          ++ takeWhile (/= '/') (drop 8 cap) ++ "; retry in <=" ++ show waitS ++ "s or on a new cap")
+                          ++ takeWhile (/= '/') (drop 8 cap) ++ "; asked again one by one after the others; next request in <="
+                          ++ show waitS ++ "s or on a new cap")
                 hFlush stdout
-                void (timeout (waitS * 1000000) (takeMVar wake))
-                preloadLoop mgr wake pending stale tStart st { psFailed = psFailed st + 1, psFailStreak = fails }
+                if waitS == 0 then threadDelay (preloadGapMs * 1000) else void (timeout (waitS * 1000000) (takeMVar wake))
+                preloadLoop mgr wake pending stale tStart
+                  st { psFailed = psFailed st + 1, psFailStreak = fails
+                                  , psAside = [ a | a <- psAside st, fst a `notElem` batch ] ++ [ (f, isRefresh) | f <- batch ] }
               Right (answered, bad, bytes) -> do
+                unless (null alone) $ atomicMod (invNoAnswer inv) (\m -> foldr Map.delete m batch)
                 fetchedNow <- readIORef (invFetched inv)
                 pend <- readIORef pending
                 newFolders <- fmap concat $ forM answered $ \(fidU, folders, items) -> do
@@ -1106,6 +1183,8 @@ startInventoryPreload inv agentId onFirstComplete = do
                             ++ unwords (map (take 8 . uuidToString) bad)) >> hFlush stdout
                 let seen = Set.fromList ([ uuidToString f | (f, _, _) <- answered ] ++ map uuidToString bad)
                     missing = filter (`Set.notMember` seen) batch
+                -- a reply that names no folder at all is no answer: those still count as unread
+                noteNotComing inv (map uuidToString bad ++ (if Set.null seen then [] else missing))
                 unless (null missing) $
                   putStrLn ("[INVPRE] reply omitted " ++ show (length missing) ++ " requested folder(s): "
                             ++ unwords (map (take 8) missing)) >> hFlush stdout
@@ -1134,7 +1213,8 @@ preloadGapMs = 150
 
 data PreStats = PreStats
   { psRequests :: !Int, psFolders :: !Int, psItems :: !Int, psBytes :: !Int
-  , psFailed :: !Int, psBad :: !Int, psFailStreak :: !Int, psDone :: !Bool }
+  , psFailed :: !Int, psBad :: !Int, psFailStreak :: !Int, psDone :: !Bool
+  , psAside :: ![(String, Bool)] }   -- [INV-ASIDE] the folders of failed requests, and whether each was a refresh
 
 -- | The item menu's Teleport / Play / Stop (lane-OUTFIT A1), wired in OpenGirl.hs to the
 -- same routes the rest of the viewer uses (vaTeleportLandmark, vaPlayAnimation, the sound cache).
@@ -1492,7 +1572,7 @@ handleInventoryEvents gs inv udpCfg acts caps agentId firstName lastN events = d
                               -- snapshot instead of appending record IDs forever.
                               when isCOF $ applyCofSync gs inv fid r
                             case (result :: Either SomeException ()) of
-                              Left e -> putStrLn $ "[Inventory] Fetch exception: " ++ show e
+                              Left e -> putStrLn $ "[Inventory] Fetch exception: " ++ showHttpError e
                               Right _ -> pure ()
                             -- Always clear loading flag, even on exception
                             atomicMod (invLoading inv) (Set.delete fid)
@@ -1569,13 +1649,26 @@ handleInventoryEvents gs inv udpCfg acts caps agentId firstName lastN events = d
             _ -> pure ()
           closeCtxMenu
       | eid == 13032 = do
-          -- Give: set item as pending give, close context menu
+          -- Give (INV-4 / A6): a link gives its target; what can't be given is refused here, with the
+          -- reason. The people near us (without us) are fixed by id now: see 'GivePending'.
           ctx <- readIORef (invContextMenu inv)
-          case ctx of
-            Just entry@(InvEntryItem {}) -> do
-              writeIORef (invGivePending inv) (Just entry)
-              guiLog gs $ "[Inventory] Select a nearby avatar to give: " ++ ieName entry
-            _ -> pure ()
+          nodes <- readIORef (invNodes inv)
+          index <- inventoryIndexOf inv nodes   -- [INV46] shared index
+          worn <- readIORef (invWornState inv)
+          forM_ ctx $ \entry -> case itemGive index worn entry of
+            GiveRefuse why -> notGiven gs (ieName entry) why
+            GiveUnread item -> do
+              notGiven gs (ieName item) "its permissions haven't loaded yet; try again in a few seconds"
+              forM_ (Map.lookup (ieItemId item) (parentMap nodes)) $ \home -> forM_ (uuidFromString home) $ \homeU ->
+                invWorker gs "Folder not read" (void (fetchFolderMerge inv fetchCapUrl agentId home homeU))
+            GiveAsk item noCopy -> do
+              avatars <- readIORef (gsNearby gs)
+              youIdx <- readIORef (gsNearbyYouIdx gs)
+              writeIORef (invGivePending inv) $ Just GivePending
+                { gpItem = item, gpNoCopy = noCopy, gpChosen = Nothing
+                , gpPeople = take 99 [ (T.unpack (naUUID av), T.unpack (naName av))
+                                     | (i, av) <- zip [0 ..] avatars, i /= youIdx ] }
+              guiLog gs $ "[Inventory] Select a nearby avatar to give: " ++ ieName item
           closeCtxMenu
       | eid == 13015 = do
           -- Delete = move to Trash (W4: UDP MoveInventoryItem; the move cap is never
@@ -1638,6 +1731,7 @@ handleInventoryEvents gs inv udpCfg acts caps agentId firstName lastN events = d
                 case result of
                   Just newFid -> do
                     let fidStr = uuidToString newFid
+                    noteNotComing inv [fidStr]
                     insertNodesStrict inv (uuidToString parentId)   -- B2: strict on write
                       [InvEntryFolder "New Folder" fidStr (-1)]
                     guiLog gs $ "[Inventory] Created folder: " ++ fidStr
@@ -1833,6 +1927,7 @@ handleInventoryEvents gs inv udpCfg acts caps agentId firstName lastN events = d
                         case result of
                           Just newFolderId -> do
                             let newEntry = InvEntryFolder "New Folder" (uuidToString newFolderId) (-1)
+                            noteNotComing inv [uuidToString newFolderId]
                             insertNodesStrict inv parentFolderId [newEntry]  -- B2: strict on write
                             guiLog gs "[Inventory] Created new folder"
                           Nothing -> guiLogWarn gs "[Inventory] Failed to create folder"
@@ -1843,29 +1938,46 @@ handleInventoryEvents gs inv udpCfg acts caps agentId firstName lastN events = d
           writeIORef (invFolderCtx inv) Nothing
       -- Close folder context menu
       | eid == 13030 = closeCtxMenu
-      -- Give picker: Cancel
+      -- Give window: Cancel
       | eid == 13040 = writeIORef (invGivePending inv) Nothing
-      -- Give picker: Avatar selected (13041-13139)
-      | eid >= 13041 && eid <= 13139 = do
-          pendingItem <- readIORef (invGivePending inv)
-          case pendingItem of
-            Just (InvEntryItem {ieItemId = iid, ieName = itemName, ieAssetType = at}) -> do
-              avatars <- readIORef (gsNearby gs)
-              let idx = fromIntegral (eid - 13041) :: Int
-              when (idx < length avatars) $ do
-                let av = avatars !! idx
-                case (uuidFromString (T.unpack (naUUID av)), uuidFromString iid) of
-                  (Just targetUUID, Just itemUUID) -> do
-                    -- Send inventory offer (IM dialog 4 = IM_INVENTORY_OFFERED, ID = itemUUID).
-                    -- A6 (alpha 11-10): the bucket is the asset type byte + the item's 16-byte id
-                    -- (public protocol); it carried the type byte only. It is an OFFER: the
-                    -- other person still has to accept, so the log says "Offered".
-                    sendInstantMessageBucket udpCfg targetUUID itemUUID
-                      (firstName ++ " " ++ lastN) itemName 4 (fromIntegral at : BS.unpack (uuidBytes itemUUID))
-                    guiLog gs $ "[Inventory] Offered '" ++ itemName ++ "' to " ++ T.unpack (naName av)
-                  _ -> pure ()
+      -- Give window: a person (13041-13139). Picks them for the question; nothing is sent.
+      | eid >= 13041 && eid <= 13139 =
+          modifyIORef' (invGivePending inv) (fmap (givePick (fromIntegral (eid - 13041))))
+      -- Give window: "Give", the answer to the question. The item and the person it named, both by id;
+      -- the item is looked up again first (it may have moved, been given or put on in the meantime).
+      | eid == 13039 = do
+          pending <- readIORef (invGivePending inv)
+          names <- readIORef (gsNameCache gs)
+          nodes <- readIORef (invNodes inv)
+          index <- inventoryIndexOf inv nodes   -- [INV46] shared index
+          worn <- readIORef (invWornState inv)
+          case pending of
+            Just gp | Just who <- gpChosen gp, Just person <- giveName names who -> do
               writeIORef (invGivePending inv) Nothing
-            _ -> writeIORef (invGivePending inv) Nothing
+              let asked = gpItem gp
+              case itemGive index worn <$> lookupInventoryItem index (ieItemId asked) of
+                Just (GiveAsk item noCopy)
+                  | noCopy == gpNoCopy gp
+                  , Just targetUUID <- uuidFromString (fst who)
+                  , Just itemUUID <- uuidFromString (ieItemId item) -> do
+                      -- Send inventory offer (IM dialog 4 = IM_INVENTORY_OFFERED, ID = itemUUID).
+                      -- A6 (alpha 11-10): the bucket is the asset type byte + the item's 16-byte id
+                      -- (public protocol); it carried the type byte only. It is an OFFER: the
+                      -- other person still has to accept, so the log says "Offered".
+                      sendInstantMessageBucket udpCfg targetUUID itemUUID (firstName ++ " " ++ lastN) (ieName item) 4
+                        (fromIntegral (ieAssetType item) : BS.unpack (uuidBytes itemUUID))
+                      guiLog gs $ "[Inventory] Offered '" ++ ieName item ++ "' to " ++ person
+                      -- A no-copy item leaves the list only when the server's own listing says so: its
+                      -- folder, Trash and Lost and Found (type 16) are read again now and at the answer.
+                      when noCopy $ do
+                        trashId <- readIORef (invTrashFolderId inv)
+                        noteNoCopyOffer (uuidToString targetUUID)
+                          (maybe id (:) (Map.lookup (ieItemId item) (parentMap nodes))
+                             ([ uuidToString trashId | not (isNull trashId) ]
+                              ++ [ f | es <- Map.elems nodes, InvEntryFolder _ f 16 <- es ]))
+                Just (GiveRefuse why) -> notGiven gs (ieName asked) why
+                _ -> notGiven gs (ieName asked) "it changed since you picked it, or it isn't in your inventory any more"
+            _ -> pure ()   -- nobody picked, or their name isn't known yet: the window shows no "Give" then
       -- View switcher buttons (14302-14304)
       | eid == 14302 = invEnhSetActiveTab enh 0  -- Browse
       | eid == 14303 = invEnhSetActiveTab enh 1  -- Recent
@@ -2094,16 +2206,17 @@ data WearAs = WearWearable | WearObject !Bool  -- ^ object; True = Add (keep wha
 -- B2: the item flags name the layer / the object's stored point; where they
 -- name none, a replace that could knock off a locked attachment still goes
 -- out as an ADD ('rlvGateAttachAt').
+-- What our own list says is worn decides nothing here. It can be old, for one after a
+-- read that failed, and then Wear did nothing. The read of the COF right before the
+-- write decides ('cofAddPlan', 'planBodyPartWear').
 wearEntryAs :: T.Text -> UdpConfig -> LLUUID -> InventoryState -> WearAs -> InvEntry -> IO ()
 wearEntryAs label cfg agId inv how entry@InvEntryItem{ ieItemId = iid, ieAssetType = at, ieAssetId = aid } = do
   nodes <- readIORef (invNodes inv)
-  wornState <- readIORef (invWornState inv)
   gate <- readIORef (invRlvGate inv)
   index <- inventoryIndexOf inv nodes   -- [INV46] shared index
   let isLink = at == 24 && not (null aid)
       wearId = wearTargetId entry
       target = if isLink then lookupInventoryItem index aid else Just entry
-      linked = not (Set.null (wornSourceLinks wornState (pirBaseId (projectInventoryEntry index entry))))
       name = maybe (ieName entry) ieName target
   case uuidFromString wearId of
     Nothing -> pure ()
@@ -2115,25 +2228,101 @@ wearEntryAs label cfg agId inv how entry@InvEntryItem{ ieItemId = iid, ieAssetTy
         case how' of
           Nothing -> pure ()
           Just (rep, pt) -> do
+            wish <- wishFor [u]
             silentWearPt cfg agId u (fromIntegral pt .|. (if rep then 0 else 0x80))
-            unless linked $ cofLinkAsync inv agId u (maybe 6 ieInvType target) name False
+            cofLinkAsync inv agId u (maybe 6 ieInvType target) name False
             guiMarkWorn inv iid
+            when rep $ forM_ gate $ \g -> unlinkPushedOff cfg inv agId u wish (rgWorn g)
       WearWearable -> case ieAssetType <$> target of
-        Just 5
-          | linked    -> cofwLog ("wear " ++ take 8 wearId ++ ": already linked in the COF")
-          | otherwise -> do
+        Just 5 -> do
               ok <- rlvGateOutfit gate RLVUser label True (rlvItemLayer 5 (invEntryFlags target))
               when ok $ cofLinkAsync inv agId u (maybe 18 ieInvType target) name True
-        Just 13
-          | linked    -> cofwLog ("wear " ++ take 8 wearId ++ ": already linked in the COF")
-          | otherwise -> do
-              -- a body part REPLACES its slot (the same type): a take-off and a wear
-              let layer = rlvItemLayer 13 (invEntryFlags target)
-              okAdd <- rlvGateOutfit gate RLVUser label True layer
-              ok <- if okAdd then rlvGateOutfit gate RLVUser label False layer else pure False
-              when ok $ bodyPartWear cfg agId inv u name
+        Just 13 -> do
+          -- a body part REPLACES its slot (the same type): a take-off and a wear. Also when it is linked already:
+          -- another part can still be linked beside it.
+          let layer = rlvItemLayer 13 (invEntryFlags target)
+          okAdd <- rlvGateOutfit gate RLVUser label True layer
+          ok <- if okAdd then rlvGateOutfit gate RLVUser label False layer else pure False
+          when ok $ bodyPartWear cfg agId inv u name
         _ -> cofwLog ("wear " ++ take 8 wearId ++ ": target type unknown, not linked")
 wearEntryAs _ _ _ _ _ _ = pure ()  -- folder entry: nothing to wear
+
+-- | What was seen on us in this session and what was asked for ('unlinkPushedOff'): the number of
+-- wishes, the last wish for each item, and the point each item was last seen on.
+data WearMemory = WearMemory { wmWishes :: !Int, wmWished :: !(Map.Map T.Text Int), wmSeen :: !(Map.Map T.Text Int) }
+
+{-# NOINLINE wearMemory #-}
+wearMemory :: IORef WearMemory
+wearMemory = unsafePerformIO (newIORef (WearMemory 0 Map.empty Map.empty))
+
+itemText :: LLUUID -> T.Text
+itemText = rlvUuidText . T.pack . uuidToString
+
+-- | Somebody wants these items on. The answer is the number of this wish.
+wishFor :: [LLUUID] -> IO Int
+wishFor items = atomicModifyIORef' wearMemory $ \m ->
+  let n = wmWishes m + 1
+  in (m { wmWishes = n, wmWished = foldl' (\w i -> Map.insert (itemText i) n w) (wmWished m) items }, n)
+
+-- | The new object, the points things were seen on, what is on us now: the items that were on the
+-- point of the new object and are on us no more, and whether another thing is still on that point.
+-- Nothing as long as the new object is not on us, its point is not known (0), or an object is on
+-- that point of which we do not know the item: that can be one of those that seem to be gone.
+pushedOff :: T.Text -> Map.Map T.Text Int -> [RLVWornAtt] -> Maybe ([T.Text], Bool)
+pushedOff new seen now = case [ p | RLVWornAtt{ rwaItem = i, rwaPoint = Just p } <- now, i == new, p > 0 ] of
+  p : _ | not (any (\a -> rwaPoint a == Just p && T.null (rwaItem a)) now) ->
+    Just ( [ i | (i, q) <- Map.toList seen, q == p, i /= new, i `notElem` map rwaItem now ]
+         , any (\a -> rwaPoint a == Just p && rwaItem a /= new) now )
+  _ -> Nothing
+
+-- | Wear puts an object in the place of what is on its point. The simulator takes the old object off
+-- us, but nobody took its link out of the Current Outfit, and the login puts on everything that is
+-- linked there: the old hair came back beside the new one. So look once a second until the new object
+-- is on us and two looks say the same. Then the links go of what was seen on that point before, is on
+-- us no more, and was not asked for again since this click (@wish@). When the new object is not seen
+-- within 20 seconds, or after a teleport (what is missing then may only be late), every link stays.
+unlinkPushedOff :: UdpConfig -> InventoryState -> LLUUID -> LLUUID -> Int -> IO [RLVWornAtt] -> IO ()
+unlinkPushedOff cfg inv agId new wish onUs = void $ forkIO $ do
+  region <- readIORef (invAisCapUrl inv)
+  sock <- readIORef (ucSocketRef cfg)
+  let -- Asked after every look. The objects of the next region come through its own socket. That is
+      -- put in before the first of them ('resetForTeleport'), the new addresses only seconds later.
+      moved = (\s r -> s /= sock || r /= region) <$> readIORef (ucSocketRef cfg) <*> readIORef (invAisCapUrl inv)
+      look = do
+        now <- onUs
+        seen <- atomicModifyIORef' wearMemory $ \m ->
+          let s = Map.union (Map.fromList [ (i, p) | RLVWornAtt{ rwaItem = i, rwaPoint = Just p } <- now, p > 0, not (T.null i) ]) (wmSeen m)
+          in (m { wmSeen = s }, s)
+        pure (pushedOff (itemText new) seen now)
+      wait :: Int -> Maybe [T.Text] -> IO ()
+      wait n earlier = do
+        threadDelay 1000000
+        found <- look
+        away <- moved
+        case found of
+          _ | away -> said "a teleport came between, every link stays"
+          Just (gone, more) | Just gone == earlier, not more || n >= 20 -> unless (null gone) (unlink gone)
+          _ | n >= 20 -> said "not seen on us within 20 s, every link stays"
+            | otherwise -> wait (n + 1) (fst <$> found)
+      -- One hold of the lock: a Wear of the same item that comes later finds its link gone and makes a new one.
+      -- The wait for the lock can be long, so look once more: what is on us again (a script can do that, and it leaves
+      -- no wish) keeps its link.
+      unlink gone = withCofWrite $ do
+        still <- maybe [] fst <$> look
+        away <- moved
+        fetchCap <- readIORef (invFetchCapUrl inv)
+        mCof <- readIORef (invCofFolderId inv)
+        wished <- wmWished <$> readIORef wearMemory
+        let goes i = not away && i `elem` gone && i `elem` still && maybe True (<= wish) (Map.lookup i wished)
+        forM_ (mCof >>= uuidFromString) $ \cof -> do
+          fresh <- fetchInventoryFolderR fetchCap agId cof agId True
+          let links = [ crLink c | Right (_, items) <- [fresh], c <- cofRecords cof items, goes (itemText (crTarget c)) ]
+          forM_ links $ \l -> do
+            said ("it took the place of another object, the link " ++ take 8 (uuidToString l) ++ " goes")
+            aisRemoveCofLink region fetchCap agId cof l
+          unless (null links) $ cofResync inv agId cof
+      said what = cofwLog ("wear " ++ take 8 (uuidToString new) ++ ": " ++ what)
+  unless (null region) $ look >> wait 1 Nothing
 
 -- | The id a Wear acts on: a link row (asset type 24) wears its BASE item, so
 -- the COF never holds a link to a link; anything else wears itself.
@@ -2206,40 +2395,60 @@ bodyPartWear cfg agId inv target name = do
   case mCof >>= uuidFromString of
     Just cof | not (null ais), not (null fetchCap) -> void $ forkIO $ withCofWrite $ do
       mItem <- freshItem fetchCap agId target homes
-      (_, recs) <- fetchInventoryFolder fetchCap agId cof agId True
       case mItem of
         Nothing -> cofwLog ("refuse wear " ++ take 8 tid ++ ": not found by a fresh read of its folder ("
                             ++ show (length homes) ++ " known)")
-        Just it -> case planBodyPartWear cof recs it of
-          Left why
-            | why == "already worn" -> do
-                -- the server has it and our worn state did not: catch up
-                cofwLog ("wear " ++ take 8 tid ++ ": already linked in the COF")
-                cofResync inv agId cof
-            | otherwise -> cofwLog ("refuse wear " ++ take 8 tid ++ ": " ++ why)
-          Right (slot, missing) -> do
-            forM_ missing $ \m ->
-              cofwLog ("warn missing slot " ++ slotName m ++ " (wearing " ++ slotName slot ++ " " ++ take 8 tid ++ ")")
-            r <- aisAddLink ais cof target (if Inv.iiInvType it > 0 then Inv.iiInvType it else 18) name
-            case r of
-              Left _ -> pure ()
-              Right (_, addVer) -> do
-                (_, recs2) <- fetchInventoryFolder fetchCap agId cof agId True
-                ver <- case bodyPartOldLinks cof recs2 target slot of
-                  Left why -> cofwLog (slotName slot ++ ": old link kept, " ++ why) >> pure addVer
-                  Right olds -> do
-                    cofwLog (slotName slot ++ " replace " ++ take 8 tid ++ ": " ++ show (length olds) ++ " old link(s) "
-                             ++ unwords (map (take 8 . uuidToString) olds))
-                    foldM (\v o -> do
-                             d <- aisRemoveCofLink ais fetchCap agId cof o
-                             pure (case d of { DelOk v' -> maybe v Just v'; _ -> v }))
-                          addVer olds
-                cofRebake inv agId cof ver
-                cofResync inv agId cof
+        Just it -> void $ bodyPartWearLocked inv agId ais fetchCap cof it name
     _ -> do
       silentWear cfg agId target
       guiMarkWorn inv tid
       cofwLog ("wear " ++ take 8 tid ++ ": body part, attach message only (no InventoryAPIv3 cap or COF id yet)")
+
+-- | The part of 'bodyPartWear' under the COF lock, on the calling thread, for an item whose own record was just read.
+-- A shape saved in "My avatar" is put on with it too. Left = nothing was linked, and why. A failed read of the COF
+-- writes nothing, as in 'cofLinkAsync'. "Already worn" is only true when the slot has no other link: a part that an
+-- earlier try left there comes off now. Until 12-22 one lost answer left two shapes in the outfit, and no Wear and no
+-- save got out of that again.
+bodyPartWearLocked :: InventoryState -> LLUUID -> String -> String -> LLUUID -> Inv.InventoryItem -> String -> IO (Either String ())
+bodyPartWearLocked inv agId ais fetchCap cof it name = do
+  fresh <- fetchInventoryFolderR fetchCap agId cof agId True
+  case fresh >>= \(_, recs) -> planBodyPartWear cof recs it of
+    Left why
+      | why == "already worn", Just slot <- bodyPartSlot it, let recs = either (const []) snd fresh
+      , Right (_ : _) <- bodyPartOldLinks cof recs target slot -> alone slot recs Nothing
+      | why == "already worn" -> do
+          -- the server has it and our worn state did not: catch up
+          cofwLog ("wear " ++ tid ++ ": already linked in the COF")
+          cofResync inv agId cof
+          pure (Right ())
+      | otherwise -> cofwLog ("refuse wear " ++ tid ++ ": " ++ why) >> pure (Left why)
+    Right (slot, missing) -> do
+      forM_ missing $ \m ->
+        cofwLog ("warn missing slot " ++ slotName m ++ " (wearing " ++ slotName slot ++ " " ++ tid ++ ")")
+      r <- aisAddLink ais cof target (if Inv.iiInvType it > 0 then Inv.iiInvType it else 18) name
+      -- The answer can be lost although the link is there: the COF decides.
+      (missed, recs2) <- readUntilLinked fetchCap agId cof [target] (either (const [0, 4]) (const [0, 2, 4]) r)
+                                         (either (const []) snd fresh)
+      case r of
+        Left why | isJust missed -> pure (Left why)
+        _ -> alone slot recs2 (either (const Nothing) snd r)
+  where
+    -- The slot's other links come off once this read of the COF shows the new one; then one bake.
+    alone slot recs addVer = do
+      ver <- case bodyPartOldLinks cof recs target slot of
+        Left why -> cofwLog (slotName slot ++ ": old link kept, " ++ why) >> pure addVer
+        Right olds -> do
+          cofwLog (slotName slot ++ " replace " ++ tid ++ ": " ++ show (length olds) ++ " old link(s) "
+                   ++ unwords (map (take 8 . uuidToString) olds))
+          foldM (\v o -> do
+                   d <- aisRemoveCofLink ais fetchCap agId cof o
+                   pure (case d of { DelOk v' -> maybe v Just v'; _ -> v }))
+                addVer olds
+      cofRebake inv agId cof ver
+      cofResync inv agId cof
+      pure (Right ())
+    target = Inv.iiItemId it
+    tid = take 8 (uuidToString target)
 
 -- | One item's own record, read fresh (FetchInventoryDescendents2) from the
 -- folder(s) our tree has it in. Nothing when no fresh read lists it there.
@@ -2332,16 +2541,25 @@ data BatchOutcome
 -- | W3: wear BASE items as ONE batch. Forked; ONE COF lock hold:
 --   1. one checked COF read + fresh reads of the body parts' folders (once each),
 --   2. the pure plan ('planOutfitBatch'),
---   3. ONE POST with every new link, ONE re-read, the deletes guarded on it,
+--   3. ONE POST with every new link, the COF read again until it shows them all
+--      ('readUntilLinked'), the links to other outfits off ('aisUnnameOthers', for
+--      an @outfit@, see 5), the deletes guarded on that read,
 --   4. the detach / attach messages (only now: after the reads and the writes),
---   5. ONE rebake if a wearable link changed, ONE resync.
--- A failed read sends nothing at all, no attach or detach message either. A
--- failed write stops the remaining writes and the messages; the rebake and the
--- resync still run, so the GUI shows the server's COF. Nothing is marked worn
+--   5. the link to the outfit itself ('aisNameOutfit'), when these are the things
+--      of an @outfit@ (its folder and name) that is worn in place of all others,
+--   6. ONE rebake if a wearable link changed, ONE resync.
+-- A failed first read sends nothing at all, no attach or detach message either.
+-- As long as one new link is missing nothing old comes off: what the person has
+-- on stays whole. A write that fails stops the writes after it. The messages go
+-- out for what was surely linked and unlinked, also then: a second try plans
+-- only what is still missing, so they would never come (until 12-22 hair or a
+-- mesh body stayed away until the next login). The rebake and the resync still
+-- run, so the GUI shows the server's COF. Nothing is marked worn
 -- here: the worn state comes from the resync. False = no InventoryAPIv3 cap,
 -- fetch cap or COF id: nothing was done (the caller falls back).
-outfitBatch :: T.Text -> UdpConfig -> LLUUID -> InventoryState -> BatchMode -> [BatchTarget] -> (BatchOutcome -> IO ()) -> IO Bool
-outfitBatch label cfg agId inv mode targets done = do
+outfitBatch :: T.Text -> UdpConfig -> LLUUID -> InventoryState -> BatchMode -> [BatchTarget] -> Maybe (LLUUID, String)
+            -> (BatchOutcome -> IO ()) -> IO Bool
+outfitBatch label cfg agId inv mode targets outfit done = do
   ais <- readIORef (invAisCapUrl inv)
   fetchCap <- readIORef (invFetchCapUrl inv)
   mCof <- readIORef (invCofFolderId inv)
@@ -2352,9 +2570,10 @@ outfitBatch label cfg agId inv mode targets done = do
   case mCof >>= uuidFromString of
     Just cof | not (null ais), not (null fetchCap) -> do
       tCall <- getMonotonicTime
+      void (wishFor (map btId targets))   -- an older Wear must not take the link of any of these ('unlinkPushedOff')
       void $ forkIO $ withCofWrite $ do
         tLock <- getMonotonicTime
-        r1 <- fetchInventoryFolderR fetchCap agId cof agId True
+        r1 <- Inv.fetchSettledFolderR fetchCap agId cof
         partsR <- either (pure . Left) (const (readFoldersR fetchCap agId homes)) r1
         case planOutfitBatch mode cof (snd <$> r1) partsR targets of
           Left why -> do
@@ -2367,25 +2586,34 @@ outfitBatch label cfg agId inv mode targets done = do
             gate <- readIORef (invRlvGate inv)
             ixB <- readIORef (invNodes inv) >>= inventoryIndexOf inv   -- [INV46] shared index
             let flagsOf u = invEntryFlags (lookupInventoryItem ixB (uuidToString u))
-            plan <- rlvFilterBatch gate label cof flagsOf items1 (either (const []) id partsR) plan0
-            let adds = bpAdds plan
+            plan1 <- rlvFilterBatch gate label cof flagsOf items1 (either (const []) id partsR) plan0
+            -- An object that is linked already gets its attach message, too, when no object of it was seen on us: an
+            -- earlier try can have ended between the link and the message.
+            unseen <- filterM (fmap not . wornObjectHere)
+                        [ i | i <- nub [ btId t | t <- targets, btKind t == BkObject ], i `elem` bpWanted plan0
+                            , i `notElem` map btId (bpAdds plan0) ]
+            (mayAttach, _) <- rlvGateBatch gate label (RLVStepAttach <$ unseen) []
+            let plan = plan1 { bpAttach = bpAttach plan1 ++ [ i | (i, True) <- zip unseen mayAttach ] }
+                adds = bpAdds plan
             cofwLog ("batch " ++ modeName ++ " plan: " ++ show (length targets) ++ " targets, adds "
                      ++ show (length adds) ++ ", deletes " ++ show (length (bpDeletes plan)) ++ ", attach "
                      ++ show (length (bpAttach plan)) ++ ", detach " ++ show (length (bpDetach plan))
-                     ++ ", skipped " ++ show (length (bpSkipped plan)) ++ ", kept (not clothing/object) "
+                     ++ ", skipped " ++ show (length (bpSkipped plan)) ++ ", kept (not clothing/object/gesture) "
                      ++ show (length (bpKeptOther plan)))
             forM_ (bpSkipped plan) $ \(t, why) -> cofwLog ("batch skip " ++ short t ++ ": " ++ why)
-            -- 3. adds (one POST) and the one re-read the delete guard decides on
-            (failure, postOk, items2, addVer) <-
-              if null adds then pure (Nothing, False, items1, Nothing) else do
-                ra <- aisAddLinks ais cof [ (btId t, btInvType t, btName t) | t <- adds ]
-                case ra of
-                  Left why -> pure (Just ("add failed: " ++ why), False, items1, Nothing)
-                  Right v -> do
-                    r2 <- fetchInventoryFolderR fetchCap agId cof agId True
-                    pure $ case r2 of
-                      Left why -> (Just ("re-read failed: " ++ why), True, items1, v)
-                      Right (_, it2) -> (Nothing, True, it2, v)
+            -- 3. adds (one POST) and the read the delete guard decides on. The answer to the POST proves nothing
+            -- alone: it can be lost although the links are there, and they can come into the read late.
+            (failure, postOk, wrote, items2, addVer) <-
+              if null adds then pure (Nothing, False, False, items1, Nothing) else do
+                ra <- aisAddLinks ais cof (map batchLink adds)
+                (why, it2) <- readUntilLinked fetchCap agId cof (map btId adds) (either (const [0, 4]) (const [0, 2, 4]) ra) items1
+                pure $ case ra of
+                  Left e  -> ((("add failed: " ++ e ++ ", ") ++) <$> why, False, not (refusedWrite e), it2, Nothing)
+                  Right v -> (why, True, True, it2, v)
+            items3 <- case outfit of
+              Just (folder, _) | isNothing failure, wrote || not (null (bpDeletes plan)) ->
+                aisUnnameOthers ais cof (isOutfitFolder ixB) folder items2
+              _ -> pure items2
             (deleted, delVer, delFailed) <-
               if isJust failure || null (bpDeletes plan) then pure ([], Nothing, False)
               else aisRemoveCofLinksOnRead ais cof items2 plan
@@ -2393,23 +2621,29 @@ outfitBatch label cfg agId inv mode targets done = do
                 linkedNow t = any ((== t) . crTarget) (cofRecords cof items2)
                 detaches = [ o | (l, o) <- bpDetach plan, l `elem` deleted ]
                 attaches = [ o | o <- bpAttach plan, linkedNow o ]
-            -- 4. messages, only when every write went through
-            unless stopped $ do
-              forM_ detaches $ \o -> silentDetach cfg o >> expireDetachedAttachment cfg o
-              mapM_ (silentWearAdd cfg agId) attaches
-            -- 5. ONE rebake if a wearable link changed, ONE resync
-            let wearableAdded = postOk && any ((/= BkObject) . btKind) adds
-                wearableDeleted = any (`notElem` map fst (bpDetach plan)) deleted
+            -- 4. messages: for what surely happened, also when the batch stopped partway
+            forM_ detaches $ \o -> silentDetach cfg o >> expireDetachedAttachment cfg o
+            mapM_ (silentWearAdd cfg agId) attaches
+            -- 5. the link to the outfit itself. Worn whole = what 'wearOutfitItems' calls "Loaded". Otherwise the old link
+            -- is wrong as soon as something was written, or can have been: a refused POST writes nothing, and the read
+            -- shows none of the new things then.
+            let wornNow = length (filter linkedNow (bpWanted plan))
+                whole = wornNow == length targets && not stopped
+                changed = wrote || any (linkedNow . btId) adds || not (null deleted) || delFailed
+            forM_ outfit $ \(folder, name) -> when (whole || changed) $
+              aisNameOutfit ais fetchCap agId cof (isOutfitFolder ixB) folder (if whole then Just name else Nothing) items3
+            -- 6. ONE rebake if a wearable link changed, ONE resync
+            let wearableAdded = or [ linkedNow (btId t) | t <- adds, btKind t `notElem` [BkObject, BkGesture] ]
+                wearableDeleted = any (`notElem` (map fst (bpDetach plan) ++ bpGestures plan)) deleted
                 rebake = wearableAdded || wearableDeleted
             when rebake $ cofRebake inv agId cof (maybe addVer Just delVer)
             cofResync inv agId cof
             held tCall tLock (show (length adds) ++ " adds (POST " ++ (if postOk then "ok" else if null adds then "none" else "FAILED")
                               ++ "), " ++ show (length deleted) ++ " of " ++ show (length (bpDeletes plan)) ++ " deletes, "
-                              ++ show (if stopped then 0 else length attaches) ++ " attach, "
-                              ++ show (if stopped then 0 else length detaches) ++ " detach, rebake "
+                              ++ show (length attaches) ++ " attach, " ++ show (length detaches) ++ " detach, rebake "
                               ++ (if rebake then "1" else "0")
                               ++ maybe (if delFailed then ", STOPPED: a delete failed" else "") (", STOPPED: " ++) failure)
-            done (BatchRan (length (filter linkedNow (bpWanted plan))) (length (bpSkipped plan)) stopped)
+            done (BatchRan wornNow (length (bpSkipped plan)) stopped)
       pure True
     _ -> pure False
   where
@@ -2437,8 +2671,25 @@ wearSelected cfg agId inv selItems = do
       (targets, unres) = resolveBatchIds (treeRecs nodes) (nub [ ieItemId e | e@InvEntryItem{} <- selItems ])
   forM_ unres $ \(i, why) -> cofwLog ("wear " ++ take 8 i ++ ": skip: " ++ why)
   ran <- if null targets then pure True
-         else outfitBatch "B3" cfg agId inv BatchAdd targets (const (pure ()))
+         else outfitBatch "B3" cfg agId inv BatchAdd targets Nothing (const (pure ()))
   unless ran $ mapM_ (\e -> wearEntryAs "B4" cfg agId inv (wearAs e) e) selItems
+
+-- | The COF, read again after each of these waits (seconds) until it links all
+-- the new ids. Nothing = it does; Just = why not, with the last read that came
+-- (@had@ when none did).
+readUntilLinked :: String -> LLUUID -> LLUUID -> [LLUUID] -> [Int] -> [Inv.InventoryItem] -> IO (Maybe String, [Inv.InventoryItem])
+readUntilLinked fetchCap agId cof new waits had = go waits ("not read again", had)
+  where
+    go [] (why, items) = pure (Just why, items)
+    go (secs : later) (_, items) = do
+      when (secs > 0) $ threadDelay (secs * 1000000)
+      r <- fetchInventoryFolderR fetchCap agId cof agId True
+      case r of
+        Left why -> go later ("re-read failed: " ++ why, items)
+        Right (_, now)
+          | null missing -> pure (Nothing, now)
+          | otherwise -> go later (show (length missing) ++ " of " ++ show (length new) ++ " new links are not in the COF", now)
+          where missing = filter (`notElem` map crTarget (cofRecords cof now)) new
 
 -- | Read each folder once (checked). The first failed read fails them all.
 readFoldersR :: String -> LLUUID -> [String] -> IO (Either String [Inv.InventoryItem])
@@ -2739,7 +2990,9 @@ rlvFilterBatch gate label cof flagsOf cofItems partItems plan = do
         BkObject   -> RLVStepAttach
         BkClothing -> RLVStepAddClothingAs (rlvItemLayer 5 (flagsOf (btId t)))
         BkBodyPart -> RLVStepAddBodyPart (layerIn partItems True (btId t))
+        BkGesture  -> RLVStepGesture
       delStep l = case recOf l of
+        _ | l `elem` bpGestures plan    -> RLVStepGesture
         Just r
           | Set.member l detachLinks    -> RLVStepDetach (T.toLower (T.pack (uuidToString (crTarget r))))
           | TkBodyPart slot <- crKind r -> RLVStepRemoveBodyPart (RLVLayerType (fromEnum slot))

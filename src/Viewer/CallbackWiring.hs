@@ -21,18 +21,19 @@ import Data.Word (Word8, Word16, Word32, Word64)
 import Data.Int (Int32)
 import Data.Bits (shiftR, (.&.))
 import Control.Monad (when, unless, forM, forM_, forever)
-import Control.Exception (evaluate, try, catch, finally, SomeException)
+import Control.Exception (evaluate, try, catch, finally, onException, SomeException)
 import Control.Concurrent (forkIO, threadDelay)
 import Control.Concurrent.MVar (MVar, readMVar, withMVar, modifyMVar_, newEmptyMVar, putMVar, takeMVar)
 import Control.Concurrent.STM (atomically, readTVar, writeTVar)
 import System.IO (hFlush, stdout)
 import Data.Time.Clock (getCurrentTime, diffUTCTime)
-import Data.List (find, foldl')
+import Data.List (foldl')
 import Numeric (showFFloat, showHex)
 import GHC.Float (castFloatToWord32)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
 import qualified Data.Sequence as Seq
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as LBS
@@ -41,11 +42,11 @@ import qualified Viewer.ReplayHttpClient as HC
 import qualified Viewer.LandmarkAsset as LA
 import qualified Network.HTTP.Types.Status as HT
 import qualified Viewer.NetworkReplay as NetReplay
-import qualified Viewer.GroupNoticeBody as GNB
 import qualified Viewer.ScriptPermissions as SP
 import qualified Viewer.LiveScript as LS
+import qualified Viewer.AccountBlockList as ABL
 import Viewer.HttpThrottle (httpLbsCaptured)
-import Viewer.StrictPublish (atomicModifyIORefForced)
+import Viewer.StrictPublish (atomicModifyIORefForced, atomicWriteIORefForced)
 import Linear (V3(..))
 
 import LLCommon.UUID (LLUUID, uuidToString, uuidFromString, uuidBytes, isNull, nullUUID)
@@ -54,25 +55,30 @@ import LLCommon.LLSDSerialize (serializeXML, deserialize)
 import LLMessage.RegionHandle (gridToRegionHandle, fromRegionHandle)
 import Viewer.UdpCircuit
 import Viewer.ParcelMusic (installParcelMusic)
-import Viewer.LaunchManifest (maskAvatarId, maskGroupId, redactStreamUrl)
+import Viewer.LaunchManifest (maskAvatarId, maskFreeText, maskGroupId, redactStreamUrl)
 import Viewer.ParcelMusicCore (ParcelGeneral(..))
 import Viewer.NameLookup (LookupKind(..))
 import Viewer.SceneTypes
 import Viewer.SceneFFI (sceneUpdateGLTFOverride, sceneGetObject, cToSceneObject)
 import Viewer.Skeleton (lookupJointIndex)
 import Viewer.VisualParams (AvatarDistortions(..), decodeVisualParams)
+import Viewer.Avatar.Live (ownShownRef, previewHookRef, unsavedFileRef)
+import Viewer.Avatar.SaveShape (Shown(..))
+import Viewer.Avatar.UnsavedShape (unsavedFile)
 import Viewer.Skinning.AvatarSlot (avatarSlotFeedEnabled)
 import Viewer.AnimationCache (AnimCache, requestAnimation)
 import Viewer.AnimationState (AvatarAnimState, emptyAnimState, updateSignaledAnims)
 import qualified Viewer.AnimeshAnim as AA
 import Audio.SoundCache (SoundCache, triggerSound)
-import Audio.WorkerClient (AudioWorker, workerPlayStream, workerStopStream)
+import Audio.WorkerClient (AudioWorker)
+import Viewer.MusicSwitch (applyMusic)
 import Viewer.EventQueue (EQCallback(..))
 import Viewer.TeleportFFI (teleportSetPending, teleportGetPhase, teleportReset, tpRequested)
 import Viewer.TeleportHandler
   ( TeleportRetryController, teleportStartRequest
   , teleportRequestSucceeded, teleportRequestFailed, classifyTeleportFailure )
 import Viewer.GUI.PanelState
+import Viewer.GUI.MapTeleport (MapWishAnswer(..), takeMapTeleport, dropMapTeleportMoved)
 import Viewer.InventoryHandler (publishNodes, invEntryChars)
 import Viewer.GUI.MessageWiring
 import Viewer.RLVState (RLVStateData(rlvEnabled, rlvHiddenChat))
@@ -82,11 +88,13 @@ import Viewer.AvatarAttachmentCache (AttachmentCache)
 import Viewer.TextureCache (TextureCache, requestEnvironmentTextures)
 import Renderer.Types (SkyParams(..), EnvironmentParams(..), WaterParams(..))
 import Viewer.SkyCompute (computeSkyFromSun)
-import Viewer.EEPParser (parseEnvironmentSettings, parseExtEnvironment, defaultSkyParams, defaultWaterParams
-                        , DayCycle(..), parseDayCycleSky, interpSkyAt)
+import Viewer.EEPParser (FixedSky, keepFixedSky, forgetFixedSky, parseEnvironmentSettings, parseExtEnvironment, defaultSkyParams, defaultWaterParams
+                        , DayCycle(..), parseDayCycleSky, interpSkyAt, waterInForce
+                        , workedOutSky)
 import Viewer.EnvironmentSettings
   ( EnvironmentCapability(..), EnvironmentScope(..), EnvironmentSettings(..)
-  , EnvironmentFetchState(..)
+  , EnvironmentFetchState(..), EnvironmentReply(..)
+  , replySettings, environmentPending, answerLimit, watchForAnswer
   , decodeEnvironmentSettings, defaultEnvironmentFetchState
   , summarizeEnvironmentState, activateEffectiveEnvironment
   , parcelEnvironmentUrl
@@ -122,6 +130,8 @@ data CallbackContext = CallbackContext
   , ccSkyParamsRef         :: !(IORef SkyParams)
   , ccWaterParamsRef       :: !(IORef WaterParams)
   , ccEnvParamsRef         :: !(IORef EnvironmentParams)
+  , ccFixedSky             :: !(FixedSky (SkyParams, EnvironmentParams))
+    -- ^ The region's own fixed sky: the render loop writes the time buttons' skies over the two refs above.
   , ccSunDirTargetRef      :: !(IORef (Float, Float, Float))
   , ccSunPhaseRef          :: !(IORef Float)
   , ccEEPCapUrlRef         :: !(IORef String)
@@ -136,8 +146,8 @@ data CallbackContext = CallbackContext
     --   serializes all later environment and TextureCache application.
   , ccEnvironmentSettingsRef :: !(IORef EnvironmentFetchState)
     -- ^ Renderer-independent EEP state for the future render rung.
-  , ccRegionEnvironmentRef :: !(IORef (Maybe EnvironmentSettings))
-  , ccParcelEnvironmentRef :: !(IORef (Maybe EnvironmentSettings))
+  , ccRegionEnvironmentRef :: !(IORef EnvironmentReply)
+  , ccParcelEnvironmentRef :: !(IORef EnvironmentReply)
   , ccParcelLocalIdRef     :: !(IORef (Maybe Int))
   , ccEnvironmentEpochRef  :: !(IORef Word64)
   , ccParcelEpochRef       :: !(IORef Word64)
@@ -455,8 +465,26 @@ wireCallbacks ctx = do
       dbgLog msg = putStrLn msg >> hFlush stdout
 
   -- 1. Wire AvatarAppearance callback
-  writeIORef (ucOnAppearance udpCfg) $ \senderId vpBytes -> do
-    let !distortions = decodeVisualParams vpBytes
+  ownShapeLogRef <- newIORef (0 :: Word64, 0 :: Int)   -- [OWN-SHAPE] (region entry, lines printed in it)
+  -- "My avatar" (Viewer.GUI.AvatarEditor) draws its unsaved numbers through this, on hs-render, with the same three
+  -- writes as the callback below. No shape of ours in the map = a teleport has just emptied it: the server sends it again,
+  -- and the window asks anew then.
+  writeIORef previewHookRef $ \change -> do
+    let self = ucAgentId udpCfg
+    drawn <- Map.lookup self <$> readIORef avatarDistortionsRef
+    forM_ (change <$> drawn) $ \shape -> do
+      _ <- evaluate (V.foldl' (\a (V3 x y z) -> a + x + y + z) 0 (adScales shape))
+      _ <- evaluate (V.foldl' (\a (V3 x y z) -> a + x + y + z) 0 (adOffsets shape))
+      atomicModifyIORefForced avatarDistortionsRef (\m -> (Map.insert self shape m, ()))
+      atomicModifyIORefForced paletteInvalidQueueRef (\q -> (self : q, ()))
+      when avatarSlotFeedEnabled $ atomicModifyIORefForced avatarSlotFeedQueueRef (\q -> (self : q, ()))
+  -- Its unsaved changes go into a file of this account. A replay is nobody's login and has none.
+  replaying <- NetReplay.isReplayActive
+  unless replaying $ unsavedFile (ucAgentId udpCfg) >>= writeIORef unsavedFileRef . Just
+  writeIORef (ucOnAppearance udpCfg) $ \senderId vpBytes tailA -> do
+    -- The appearance hover is no slider, so it joins the shape here. No hover block = 0, as the reference does.
+    let !distortions = (decodeVisualParams vpBytes)
+          { adAppearanceHover = case atHover tailA of { Just (V3 _ _ hz) -> hz; Nothing -> 0 } }
     -- Force vector elements to NF to prevent lazy thunks leaking into shared IORef.
     -- Without this, render thread evaluating thunks concurrently with UDP thread
     -- causes GHC optimistic blackholing race → heap corruption → AV.
@@ -474,6 +502,22 @@ wireCallbacks ctx = do
     -- was NF-forced + written just above). Default-ON opt-out.
     when avatarSlotFeedEnabled $
       atomicModifyIORefForced avatarSlotFeedQueueRef (\q -> (senderId : q, ()))
+    -- [OWN-SHAPE] when our own shape comes back after an arrival: one line per message, no ids, at most 20 per region.
+    when (senderId == ucAgentId udpCfg) $ do
+      -- A save in "My avatar" waits for this answer: the numbers, and the version of the outfit they were made from.
+      forM_ (atCofVersion tailA) $ \v -> do
+        _ <- evaluate (foldl' (\u b -> b `seq` u) () vpBytes)
+        atomicWriteIORefForced ownShownRef (Just $! Shown (fromIntegral v) vpBytes)
+      entry <- regionEntryGen
+      age   <- regionEntryAge
+      nLine <- atomicModifyIORef' ownShapeLogRef $ \(e, k) ->
+                 let !k' = if e == entry then k + 1 else 1 in ((entry, k'), k')
+      when (nLine <= 20) $ do
+        putStrLn $ "[OWN-SHAPE] params=" ++ show (length vpBytes)
+          ++ " cof=" ++ maybe "none" show (atCofVersion tailA)
+          ++ " hover=" ++ maybe "none" (\(V3 _ _ hz) -> showFFloat (Just 3) hz "") (atHover tailA)
+          ++ " t=" ++ showFFloat (Just 2) age ""
+        hFlush stdout
     -- Store our own visual param bytes for the avatar editor
     ourIdStr <- readIORef (gsOurAgentId guiState)
     when (uuidToString senderId == ourIdStr) $
@@ -653,13 +697,12 @@ wireCallbacks ctx = do
         fromAgentIdStr = uuidToString fromAgentId
     wireInstantMessage guiState logConsole logConsoleInfo
       partnerKey groupKey fromAgentIdStr fromName message dialog
-    -- Busy mode: auto-respond to P2P IMs (dialog 0)
-    when (dialog == 0) $ do
-      isBusy <- readIORef (gsBusyMode guiState)
-      when isBusy $ do
-        busyMsg <- readIORef (gsBusyMessage guiState)
-        sendInstantMessage udpCfg fromAgentId fromAgentId
-          (first ++ " " ++ lastN) (T.unpack busyMsg) 0
+    -- Busy mode: one automatic answer per person
+    answerWhenBusy guiState (sendInstantMessage udpCfg fromAgentId imSessionId (first ++ " " ++ lastN))
+      partnerKey fromAgentIdStr dialog
+
+  -- 3b. The same for a message written while we were offline: no busy answer, its own time, one toast for all
+  writeIORef (ucOnStoredIM udpCfg) $ wireStoredMessage guiState logConsole logConsoleInfo
 
   -- 4. Wire sound trigger callback (one-shot sounds from SoundTrigger + PreloadSound)
   case mSoundCache of
@@ -705,6 +748,15 @@ wireCallbacks ctx = do
     applied <- guiApplyPayPrice guiState pp
     unless applied $ putStrLn "[PAYPRICE] reply ignored: no Pay window is waiting on that object (another object, or a late / repeated reply)"
 
+  -- 6c. The account's block list (Viewer.AccountBlockList): the loaded list into the mutes, a mute made here to the grid
+  writeIORef (ucOnBlockList udpCfg) $ \es ->
+    guiAddAccountBlocks guiState
+      [ (uuidToString u, T.unpack (ABL.beName e))
+      | e <- es, Just u <- [ABL.beId e], Set.member u (ABL.blockedPeople [e]) ]
+  writeIORef (gsMuteToGrid guiState) $ \on uuid name ->
+    forM_ (uuidFromString uuid) $ \who ->
+      (if on then sendBlockPerson else sendUnblockPerson) udpCfg who name
+
   -- 7. Wire ScriptDialog callback
   writeIORef (ucOnScriptDialog udpCfg) $ \objectId objName message channel buttons ->
     wireScriptDialog guiState logConsole (uuidBytes objectId) objName message channel buttons
@@ -733,23 +785,7 @@ wireCallbacks ctx = do
       , pgArea = Just (fromIntegral area), pgFlags = Just pflags
       , pgSalePrice = Just (fromIntegral saleP), pgCategory = Just (fromIntegral cat) }
     handleParcelChange ctx localId
-    -- Send every music URL to the worker — its fade state machine handles timing.
-    -- Empty URL = stop. Non-empty = play. Worker debounces via fade-out window.
-    case mAudioWorker of
-      Nothing -> pure ()
-      Just worker -> do
-        musicMuted <- readIORef (gsParcelMusicMuted guiState)
-        if musicMuted
-          then do
-            workerStopStream worker
-            writeIORef (gsMusicPlaying guiState) False
-          else if null musicURL
-            then do
-              workerStopStream worker
-              writeIORef (gsMusicPlaying guiState) False
-            else do
-              workerPlayStream worker musicURL
-              writeIORef (gsMusicPlaying guiState) True
+    mapM_ (applyMusic guiState True) mAudioWorker   -- the land's music: play it, or not (Viewer.MusicSwitch)
 
   -- 9b. DJ panel parcel music write (Check this land / Play my stream on this land /
   -- Put the old music back): hooks for its snapshot/readback replies and alerts; the write
@@ -757,10 +793,10 @@ wireCallbacks ctx = do
   installParcelMusic udpCfg httpMgr (readMVar capsMVar)
 
   -- 10. Wire AvatarProperties callback
-  writeIORef (ucOnAvatarProps udpCfg) $ \avatarId imageId flImageId partnerId aboutText flText bornOn profileURL flags ->
+  writeIORef (ucOnAvatarProps udpCfg) $ \avatarId imageId flImageId partnerId aboutText flText bornOn profileURL flags readToEnd ->
     wireAvatarProperties guiState (uuidToString avatarId)
       (uuidToString imageId) (uuidToString flImageId) (uuidToString partnerId)
-      aboutText flText bornOn profileURL flags
+      aboutText flText bornOn profileURL flags readToEnd
       (\pStr -> case uuidFromString pStr of
          Just pid -> sendUUIDNameRequest udpCfg [pid]
          Nothing  -> pure ())
@@ -868,26 +904,26 @@ wireCallbacks ctx = do
             writeIORef (wmsFoundRegion wms) (Just (fromIntegral gx, fromIntegral gy))
             writeIORef (wmsSearchNote wms) ("Found " <> T.pack name)
             guiLogInfo guiState $ "[Map] Found: " ++ name
-          Nothing -> dbgLog $ "[MAP-DBG] reply had no match for '" ++ T.unpack needle ++ "' (search stays pending)"
+          Nothing -> dbgLog $ "[MAP-DBG] reply had no match for " ++ maskFreeText (T.unpack needle) ++ " (search stays pending)"
       Nothing -> pure ()
 
     -- Check for pending teleport and auto-TP on first match
     pendingTp <- readIORef (wmsPendingTeleport wms)
-    dbgLog $ "[MAP-DBG] pendingTp=" ++ show (fmap (\(n,_,_,_) -> T.unpack n) pendingTp)
+    dbgLog $ "[MAP-DBG] pendingTp=" ++ show (fmap (maskFreeText . T.unpack . mwRegion) pendingTp)
     case pendingTp of
-      Just (needle, tpx, tpy, tpz) -> do
+      Just _ -> do
         -- c5 (lane-BUG 2026-11-23): TP only on an EXACT region name (any case). The first block whose
         -- name CONTAINED the text used to win ("/tp Dore" -> DoReMiFaSoL); now it only suggests.
-        let pick = pickRegionByName needle (\(_, _, n) -> T.pack n)
-                     [(gx, gy, name) | (gx, gy, name, _, _, _) <- results]
-            pickTag = case pick of
-              RegionExact _ -> "exact"
-              RegionSuggest ms -> "suggest " ++ show (length ms)
-              RegionNone -> "none"
-        dbgLog $ "[MAP-DBG] needle='" ++ T.unpack needle ++ "' pick=" ++ pickTag
-        case pick of
-          RegionExact (gx, gy, name) -> do
-            writeIORef (wmsPendingTeleport wms) Nothing  -- clear only on match
+        -- The wish is taken in one step, and an answer after its end time takes nothing (MapTeleport).
+        answer <- takeMapTeleport wms (\(_, _, n) -> T.pack n)
+                    [(gx, gy, name) | (gx, gy, name, _, _, _) <- results]
+        dbgLog $ "[MAP-DBG] pick=" ++ case answer of
+          WishGo _ _ -> "exact"
+          WishSuggest _ ms -> "suggest " ++ show (length ms)
+          WishNotYet -> "none"
+        case answer of
+          WishGo wish (gx, gy, name) -> do
+            let (_, tpx, tpy, tpz) = mapWishPlace wish
             let handle = gridToRegionHandle (fromIntegral gx) (fromIntegral gy)
             dbgLog $ "[MAP-DBG] TELEPORTING! handle=" ++ show handle ++ " gx=" ++ show gx ++ " gy=" ++ show gy ++ " pos=(" ++ show tpx ++ "," ++ show tpy ++ "," ++ show tpz ++ ")"
             -- Send via USM cap with Position/LookAt as binary Vec3 (12 bytes each)
@@ -930,11 +966,10 @@ wireCallbacks ctx = do
               sendTeleportToRegion udpCfg handle tpx tpy tpz
             guiLogInfo guiState $ "[Teleport] Teleporting to " ++ name
               ++ " (" ++ show (round tpx :: Int) ++ "," ++ show (round tpy :: Int) ++ "," ++ show (round tpz :: Int) ++ ")"
-          RegionSuggest cands -> do
-            -- No exact name in this reply: end the pending TP and suggest; never teleport (Envy 10:28).
-            writeIORef (wmsPendingTeleport wms) Nothing
-            guiLogWarn guiState $ didYouMeanLine needle [T.pack n | (_, _, n) <- cands]
-          RegionNone -> pure ()  -- keep pending — this reply was for a different map area
+          WishSuggest wish cands ->
+            -- No exact name in this reply: the wish is over, suggest; never teleport (Envy 10:28).
+            guiLogWarn guiState $ didYouMeanLine (mwRegion wish) [T.pack n | (_, _, n) <- cands]
+          WishNotYet -> pure ()  -- this reply was for a different map area, or it came too late
       Nothing -> pure ()
 
   -- 15b. Live landmark populations. MapItemReply has no request handle, so the
@@ -1057,44 +1092,11 @@ wireCallbacks ctx = do
 
   -- 17. Wire GroupNoticesListReply callback
   writeIORef (ucOnGroupNoticesListReply udpCfg) $ \groupId notices -> do
-    let groupIdStr = uuidToString groupId
-    -- Look up group name from our groups list
-    myGroups <- readIORef (gsGroups guiState)
-    let groupName = case find (\gi -> giGroupId gi == groupIdStr) myGroups of
-          Just gi -> T.pack (giName gi)
-          Nothing -> T.pack groupIdStr
-    -- Store as GroupNotice entries. The reply carries no text: gnBody comes from text already
-    -- fetched this session (GroupNoticeRequest → IM 37, see MessageWiring), else stays empty.
-    bodies <- GNB.nbBodies <$> readIORef (gsNoticeBodies guiState)
-    forM_ notices $ \(noticeId, timestamp, fromName, subject, _hasAttach, _assetType) -> do
-      let ts = T.pack $ show timestamp  -- Unix timestamp
-          nid = uuidBytes noticeId
-          notice = GroupNotice
-            { gnGroupId   = nid  -- reuse for notice ID
-            , gnGroupName = groupName
-            , gnSender    = T.pack fromName
-            , gnSubject   = T.pack subject
-            , gnBody      = Map.findWithDefault T.empty nid bodies
-            , gnTime      = ts
-            , gnNoticeId  = nid
-            }
-      atomicModifyIORef' (gsGroupNotices guiState) $ \s ->  -- B2b: atomic append (callback thread)
-        let s' = s Seq.|> notice
-        in (if Seq.length s' > 200 then Seq.drop 1 s' else s', ())
-    logConsoleInfo $ "[Groups] Notices: " ++ show (length notices) ++ " for " ++ maskGroupId groupIdStr
+    n <- wireGroupNoticesList guiState groupId notices
+    logConsoleInfo $ "[Groups] Notices: " ++ show n ++ " for " ++ maskGroupId (uuidToString groupId)
 
-  -- 18. Wire GrantUserRights inbound callback — update friend rights mid-session
-  writeIORef (ucOnGrantRights udpCfg) $ \agentRelated rights -> do
-    let idStr = uuidToString agentRelated
-    -- B2b: atomic lookup+update — the prior readIORef+writeIORef could clobber a
-    -- concurrent gsFriends writer (online/name/rights updates run on callback threads).
-    mName <- atomicModifyIORef' (gsFriends guiState) $ \friends ->
-      case Map.lookup idStr friends of
-        Just fi -> (Map.insert idStr (fi { fiRightsHas = rights }) friends, Just (fiName fi))
-        Nothing -> (friends, Nothing)
-    case mName of
-      Just nm -> logConsoleInfo $ "[Friends] Rights updated from " ++ T.unpack nm ++ ": " ++ show rights
-      Nothing -> pure ()
+  -- 18. ChangeUserRights: a friend changed what we may do, or the region confirms what we changed for a friend
+  writeIORef (ucOnGrantRights udpCfg) (wireFriendRightsUpdate guiState logConsoleInfo (ucAgentId udpCfg))
 
   writeIORef (ucOnDirGroupsReply udpCfg) $ \results -> do
     guiAddGroupSearchResults guiState results
@@ -1105,14 +1107,12 @@ wireCallbacks ctx = do
   writeIORef (ucOnScriptQuestion udpCfg) $ \taskId itemId objName ownerName questions -> do
     let qw = fromIntegral questions :: Word32
         payload = SP.encodeScriptPermPayload (uuidBytes taskId) (uuidBytes itemId) qw
-    nextId <- readIORef (gsNextToastId guiState)
-    let acceptId = 11600 + nextId `mod` 100
-        declineId = 11700 + nextId `mod` 100
-    _ <- guiAddToast guiState (T.pack "Script Permission")
+                    -- For the "take L$" question. One line each: a name can't add a line or an owner of its own.
+                    <> TE.encodeUtf8 (T.pack (oneLine objName ++ "\0" ++ oneLine ownerName))
+        oneLine = map (\ch -> if ch < ' ' then ' ' else ch)
+    _ <- guiAddQuestionToast guiState (T.pack "Script Permission")
       (T.pack $ SP.scriptPermPromptBody objName ownerName qw)
-      [ ToastAction (T.pack "Grant") acceptId
-      , ToastAction (T.pack "Deny") declineId ]
-      payload 120
+      (T.pack "Grant", T.pack "Deny") payload 120
     logConsoleInfo $ "[Script] " ++ objName ++ " requests permissions 0x" ++ showHex qw ""
                   ++ ": " ++ (case SP.scriptPermLabels qw of
                                 [] -> "none"
@@ -1145,6 +1145,7 @@ wireCallbacks ctx = do
     putStrLn $ "[TP] TeleportFinish received: " ++ simIp ++ ":" ++ show simPort
     hFlush stdout
     teleportRequestSucceeded teleportRetry
+    noteHandOff (Just regionHandle)
     teleportSetPending simIp simPort regionHandle seedCap simAccess tpFlags
   writeIORef (ucOnTeleportFailed udpCfg) $ \reason alertToken -> do
     teleportRequestClear
@@ -1152,11 +1153,13 @@ wireCallbacks ctx = do
     logConsoleInfo $ "[TP] Failed: " ++ reason
     teleportRequestFailed teleportRetry (classifyTeleportFailure alertToken reason) reason
   writeIORef (ucOnTeleportLocal udpCfg) $ \px py pz _lx _ly _lz _flags -> do
+    countTpArrival
     teleportRequestSucceeded teleportRetry
     -- [TPLOCAL] A same-region TP ends here: no TeleportFinish follows. Close a C++ 'Requested' phase
     -- (only the AutoTP harness sets it, AutoTP.hs) so it does not sit 'active' until AutoTP's 60 s reset.
     tpPhLocal <- teleportGetPhase
     when (tpPhLocal == tpRequested) teleportReset
+    standFromGround udpCfg
     guiLogInfo guiState $ "Teleported to (" ++ show (round px :: Int) ++ ", "
       ++ show (round py :: Int) ++ ", " ++ show (round pz :: Int) ++ ")"
 
@@ -1179,7 +1182,7 @@ wireCallbacks ctx = do
       sunDirTargetRef = ccSunDirTargetRef ctx
       sunPhaseRef = ccSunPhaseRef ctx
       regionTimeRef = ccRegionTimeRef ctx
-  writeIORef (ucOnTimeMessage udpCfg) $ \(slX, slY, slZ) phase regionTimeSec secPerDay -> do
+  writeIORef (ucOnTimeMessage udpCfg) $ \(slX, slY, slZ) phase !regionTimeSec !secPerDay -> do
     writeIORef regionTimeRef (regionTimeSec, secPerDay)
     eepActive <- readIORef eepActiveRef
     unless eepActive $ do
@@ -1222,23 +1225,7 @@ makeEQCallback ctx =
         hFlush stdout
         wireParcelProperties guiState (requestPartyNames (ccUdpCfg ctx)) pName pDesc musicURL general
         handleParcelChange ctx localId
-        -- Debounce: only reset timer when URL actually CHANGES.
-        -- Send every music URL to worker — fade state machine handles timing.
-        case mAudioWorker of
-          Nothing -> pure ()
-          Just worker -> do
-            musicMuted <- readIORef (gsParcelMusicMuted guiState)
-            if musicMuted
-              then do
-                workerStopStream worker
-                writeIORef (gsMusicPlaying guiState) False
-              else if null musicURL
-                then do
-                  workerStopStream worker
-                  writeIORef (gsMusicPlaying guiState) False
-                else do
-                  workerPlayStream worker musicURL
-                  writeIORef (gsMusicPlaying guiState) True
+        mapM_ (applyMusic guiState True) mAudioWorker   -- the land's music: play it, or not (Viewer.MusicSwitch)
     , eqOnTeleportFinish = \simIp simPort regionHandle seedCap simAccess tpFlags -> do
         let (originX, originY) = fromRegionHandle regionHandle
         putStrLn $ "[TP-EQG] TeleportFinish: " ++ simIp ++ ":" ++ show simPort
@@ -1247,8 +1234,10 @@ makeEQCallback ctx =
         hFlush stdout
         teleportRequestClear
         teleportRequestSucceeded teleportRetry
+        noteHandOff (Just regionHandle)
         teleportSetPending simIp (fromIntegral simPort) regionHandle seedCap (fromIntegral simAccess) (fromIntegral tpFlags)
     , eqOnTeleportLocal = \px py pz lx ly _lz _flags -> do
+        countTpArrival
         teleportRequestClear
         teleportRequestSucceeded teleportRetry
         -- [TPLOCAL] same as the UDP TeleportLocal callback above.
@@ -1258,6 +1247,7 @@ makeEQCallback ctx =
         -- camera update so agent position tracks even when the local TP arrives
         -- through EventQueueGet rather than the UDP circuit.
         let udpCfg = ccUdpCfg ctx
+        standFromGround udpCfg
         atomically $ writeTVar (ucCameraSL udpCfg) (px, py, pz, lx, ly, 0)
         guiLogInfo guiState $ "Teleported to (" ++ show (round px :: Int) ++ ", "
           ++ show (round py :: Int) ++ ", " ++ show (round pz :: Int) ++ ")"
@@ -1329,13 +1319,17 @@ makeEQCallback ctx =
                        ++ " success=" ++ show success
         wireChatterBoxSessionStart guiState logConsoleInfo sessionIdStr success
 
+    , eqOnChatterBoxSessionEvent = wireChatterBoxSessionEvent guiState logConsoleInfo
+
     , eqOnChatterBoxAgentListUpdate = \sessionIdStr agents -> do
         logConsoleInfo $ "[EQG] ChatterBox agents: session=" ++ maskGroupId sessionIdStr
                        ++ " " ++ show (length agents) ++ " updates"
-        wireChatterBoxAgentListUpdate guiState logConsoleInfo sessionIdStr agents
+        wireChatterBoxAgentListUpdate guiState logConsoleInfo (sendUUIDNameRequest (ccUdpCfg ctx)) sessionIdStr agents
 
     , eqOnCrossedRegion = \simIp simPort regionHandle seedCap simAccess -> do
         logConsoleInfo $ "[EQG] CrossedRegion: " ++ simIp ++ ":" ++ show simPort
+        dropMapTeleportMoved guiState
+        noteHandOff Nothing  -- a border is no teleport: nobody stands up (Viewer.UdpCircuit.arriveByTeleport)
         teleportSetPending simIp (fromIntegral simPort) regionHandle seedCap (fromIntegral simAccess) 0
 
     , eqOnAgentGroupDataUpdate = \groups ->
@@ -1370,17 +1364,35 @@ extractBaseColor _ = Nothing
 
 -- | Clear the prior region/parcel state at the synchronous caps boundary.
 -- Epoch bumps invalidate in-flight HTTP responses before the new worker starts.
+-- The old region's sky and water stay on the screen until the new region's
+-- answer (or its failure) is in, 15 s at most; with EEP off nothing is asked for.
 -- PIN class: PIN_SEQ(region-epoch-reset -> eep-apply).
 {-# INLINE resetEEPForRegion #-}
 resetEEPForRegion :: CallbackContext -> String -> IO ()
 resetEEPForRegion ctx reason = do
-  atomicModifyIORef' (ccEnvironmentEpochRef ctx) (\epoch -> (epoch + 1, ()))
+  regionEpoch <- atomicModifyIORef' (ccEnvironmentEpochRef ctx) $ \epoch ->
+    let next = epoch + 1 in (next, next)
   atomicModifyIORef' (ccParcelEpochRef ctx) (\epoch -> (epoch + 1, ()))
-  writeIORef (ccRegionEnvironmentRef ctx) Nothing
-  writeIORef (ccParcelEnvironmentRef ctx) Nothing
+  writeIORef (ccRegionEnvironmentRef ctx) $
+    if ccEEPEnabled ctx then ReplyPending regionEpoch else ReplyNone
+  writeIORef (ccParcelEnvironmentRef ctx) ReplyNone
   writeIORef (ccParcelLocalIdRef ctx) Nothing
   regionHint <- currentRegionHint ctx
   applyEffectiveEnvironment ctx regionHint reason
+  when (ccEEPEnabled ctx) $ limitAnswer ctx "region" regionEpoch (ccRegionEnvironmentRef ctx)
+
+-- | Sky and water don't wait for an answer longer than 'answerLimit'.
+-- PIN class: FREE while it waits; showing goes through applyEffectiveEnvironment
+-- and its gate like every other apply.
+limitAnswer :: CallbackContext -> String -> Word64 -> IORef EnvironmentReply -> IO ()
+limitAnswer ctx scope epoch replyRef = do
+  _ <- forkIO $ watchForAnswer answerLimit epoch replyRef $ do
+    putStrLn $ "[EEP-NET] " ++ scope ++ ": no answer in "
+      ++ show (answerLimit `div` 1000000) ++ " s, shown without it until it comes"
+    hFlush stdout
+    regionHint <- currentRegionHint ctx
+    applyEffectiveEnvironment ctx regionHint (scope ++ "-answer-late")
+  pure ()
 
 -- | Publish renderer readiness exactly once, then flush the latest decoded
 -- region/parcel state (or defaults) through the same application gate.
@@ -1388,15 +1400,22 @@ resetEEPForRegion ctx reason = do
 {-# INLINE publishEEPApplyReady #-}
 publishEEPApplyReady :: CallbackContext -> IO ()
 publishEEPApplyReady ctx = do
-  modifyMVar_ (ccEEPApplyGate ctx) $ \_ -> pure True
   regionHint <- currentRegionHint ctx
+  modifyMVar_ (ccEEPApplyGate ctx) $ \_ -> do
+    -- Nothing is on the screen yet, so there is nothing to keep.
+    applyDefaultEnvironment ctx regionHint "renderer-ready"
+    pure True
   applyEffectiveEnvironment ctx regionHint "renderer-ready"
 
 -- | Fetch the region environment from ExtEnvironment or EnvironmentSettings.
 -- Tries the modern capability first and fails over to the legacy capability.
 -- PIN class: PIN_SOLE_FORCER(eep-response/<region-epoch>). Each reset mints a
 -- disjoint epoch; this worker alone forces that epoch's HTTP body and decoded
--- response. Responses are accepted only while the captured epoch is current.
+-- response until it writes the reply to 'ccRegionEnvironmentRef'. From then on
+-- the reply belongs to the apply node: the parcel worker and the 15 s limiter
+-- read it too, but only inside 'applyEffectiveEnvironment', one thread at a time
+-- under 'ccEEPApplyGate'. Responses are accepted only while the captured epoch
+-- is current.
 {-# INLINE fetchAndApplyEEP #-}
 fetchAndApplyEEP :: CallbackContext -> IO ()
 fetchAndApplyEEP ctx = do
@@ -1418,14 +1437,15 @@ fetchAndApplyEEP ctx = do
       available = filter (not . null . attemptUrl) attempts
       attemptUrl (_, url, _, _) = url
       stillCurrent = (== regionEpoch) <$> readIORef (ccEnvironmentEpochRef ctx)
-      tryAvailable [] failures = do
+      giveUp reason = do
         current <- stillCurrent
         when current $ do
-          let reason = case reverse failures of
-                []        -> "cap-unavailable"
-                failure:_ -> failure
-          writeIORef (ccRegionEnvironmentRef ctx) Nothing
+          writeIORef (ccRegionEnvironmentRef ctx) ReplyNone
           applyEffectiveEnvironment ctx regionHint reason
+      tryAvailable [] failures = do
+        giveUp $ case reverse failures of
+          []        -> "cap-unavailable"
+          failure:_ -> failure
       tryAvailable ((source, url, capName, dumpPaths):rest) failures = do
         putStrLn $ "[EEP-NET] requesting scope=region cap=" ++ capName
         hFlush stdout
@@ -1439,19 +1459,21 @@ fetchAndApplyEEP ctx = do
                   tryAvailable rest ("unexpected-parcel-scope" : failures)
               | otherwise -> do
                   dumpEnvironmentBody dumpPaths bodyBytes
-                  writeIORef (ccRegionEnvironmentRef ctx) (Just settings)
+                  writeIORef (ccRegionEnvironmentRef ctx) (ReplySettings settings)
                   applyEffectiveEnvironment ctx regionHint "region-loaded"
             Left failure -> do
               putStrLn $ "[EEP-NET] " ++ capName ++ " unavailable: " ++ failure
               hFlush stdout
               tryAvailable rest (failure : failures)
-  tryAvailable available []
+  tryAvailable available [] `onException` giveUp "fetch-exception"
 
 -- | Observe one authoritative parcel LocalID. Duplicate UDP/EQG notifications
--- are coalesced; a real change immediately restores region/default while the
--- parcel query runs.
+-- are coalesced; on a real change the sky and water stay as they are while the
+-- parcel query runs, then the parcel's own or the region's take over.
 -- PIN class: PIN_SOLE_FORCER(eep-response/<region-epoch>/<parcel-epoch>).
 -- The atomic parcel epoch admits at most one fetch/decode worker per domain.
+-- Once written to 'ccParcelEnvironmentRef' the reply belongs to the apply node,
+-- like the region's.
 handleParcelChange :: CallbackContext -> Int -> IO ()
 handleParcelChange ctx parcelId = when (ccEEPEnabled ctx && parcelId >= 0) $ do
   changed <- atomicModifyIORef' (ccParcelLocalIdRef ctx) $ \old ->
@@ -1460,13 +1482,18 @@ handleParcelChange ctx parcelId = when (ccEEPEnabled ctx && parcelId >= 0) $ do
     parcelEpoch <- atomicModifyIORef' (ccParcelEpochRef ctx) $ \epoch ->
       let next = epoch + 1 in (next, next)
     regionEpoch <- readIORef (ccEnvironmentEpochRef ctx)
-    writeIORef (ccParcelEnvironmentRef ctx) Nothing
+    writeIORef (ccParcelEnvironmentRef ctx) (ReplyPending parcelEpoch)
+    limitAnswer ctx "parcel" parcelEpoch (ccParcelEnvironmentRef ctx)
     regionHint <- currentRegionHint ctx
     applyEffectiveEnvironment ctx regionHint "parcel-fetch-pending"
     _ <- forkIO $ fetchParcelEnvironment ctx regionHint regionEpoch parcelEpoch parcelId
       `catch` \(e :: SomeException) -> do
         putStrLn $ "[EEP-NET] parcel fetch exception: " ++ take 100 (show e)
         hFlush stdout
+        latest <- readIORef (ccParcelEpochRef ctx)
+        when (latest == parcelEpoch) $ do
+          writeIORef (ccParcelEnvironmentRef ctx) ReplyNone
+          applyEffectiveEnvironment ctx regionHint "parcel-fetch-exception"
     pure ()
 
 fetchParcelEnvironment :: CallbackContext -> String -> Word64 -> Word64 -> Int -> IO ()
@@ -1493,13 +1520,13 @@ fetchParcelEnvironment ctx regionHint regionEpoch parcelEpoch parcelId = do
         Right (settings, bodyBytes)
           | esScope settings == ParcelEnvironment parcelId -> do
               dumpEnvironmentBody ["eep_dump_ExtEnvironment_parcel.llsd.xml"] bodyBytes
-              writeIORef (ccParcelEnvironmentRef ctx) (Just settings)
+              writeIORef (ccParcelEnvironmentRef ctx) (ReplySettings settings)
               putStrLn $ "[EEP-NET] parcel override loaded localID=" ++ show parcelId
         Right (settings, _) -> do
-          writeIORef (ccParcelEnvironmentRef ctx) Nothing
+          writeIORef (ccParcelEnvironmentRef ctx) ReplyNone
           putStrLn $ "[EEP-NET] parcel override absent: scope=" ++ show (esScope settings)
         Left failure -> do
-          writeIORef (ccParcelEnvironmentRef ctx) Nothing
+          writeIORef (ccParcelEnvironmentRef ctx) ReplyNone
           putStrLn $ "[EEP-NET] parcel override absent: " ++ failure
       hFlush stdout
       applyEffectiveEnvironment ctx regionHint "parcel-response"
@@ -1563,23 +1590,30 @@ applyEffectiveEnvironment :: CallbackContext -> String -> String -> IO ()
 applyEffectiveEnvironment ctx regionHint fallbackReason =
   withMVar (ccEEPApplyGate ctx) $ \rendererReady ->
     when rendererReady $ do
-      regionSettings <- readIORef (ccRegionEnvironmentRef ctx)
-      parcelSettings <- readIORef (ccParcelEnvironmentRef ctx)
-      selected <- activateEffectiveEnvironment requestAssets applySettings
-        regionSettings parcelSettings
-      case selected of
-        Nothing -> applyDefaultEnvironment ctx regionHint fallbackReason
-        Just _  -> pure ()
+      region <- readIORef (ccRegionEnvironmentRef ctx)
+      parcel <- readIORef (ccParcelEnvironmentRef ctx)
+      if environmentPending region parcel
+        then do
+          putStrLn $ "[EEP-RENDER] " ++ fallbackReason
+            ++ ": answer on its way, sky and water stay as they are"
+          hFlush stdout
+        else do
+          selected <- activateEffectiveEnvironment requestAssets applySettings
+            (replySettings region) (replySettings parcel)
+          case selected of
+            Nothing -> requestAssets [] [] >> applyDefaultEnvironment ctx regionHint fallbackReason
+            Just _  -> pure ()
   where
-    requestAssets assetIds = unless (null assetIds) $ do
+    -- Asked with none too: then the pictures of the environment before are not wanted any more.
+    requestAssets waveIds assetIds = do
       getTextureCap <- readIORef (ccGetTextureCapRef ctx)
       if null getTextureCap
-        then putStrLn $ "[EEP-TEX] skipped " ++ show (length assetIds)
+        then unless (null assetIds) $ putStrLn $ "[EEP-TEX] skipped " ++ show (length assetIds)
           ++ " assets: GetTexture unavailable"
         else do
-          queued <- requestEnvironmentTextures (ccTextureCache ctx) getTextureCap assetIds
-          putStrLn $ "[EEP-TEX] requested=" ++ show (length assetIds)
-            ++ " queued=" ++ show queued
+          queued <- requestEnvironmentTextures (ccTextureCache ctx) getTextureCap waveIds assetIds
+          unless (null assetIds) $ putStrLn $ "[EEP-TEX] requested=" ++ show (length assetIds)
+            ++ " queued=" ++ show queued ++ " waves=" ++ show (length waveIds)
       hFlush stdout
     applySettings settings = do
       let fetched = EnvironmentFetched regionHint settings
@@ -1614,26 +1648,41 @@ applyDefaultEnvironment ctx regionHint reason = do
 
 -- | Apply the selected region/parcel payload through the shared sky/water
 -- parser and day-cycle handoff.
+-- PIN class: PIN_SOLE_FORCER(eep-effective-environment). Part of the apply node:
+-- it runs only under 'ccEEPApplyGate', so one thread at a time opens the
+-- payloads. That is a settings worker or the 15 s limiter, and at start-up the
+-- render thread itself, before its first frame.
+-- Ordering edge, the hand-over to the render thread:
+-- PIN_SEQ(eep-apply -> frame-read). Day, sky and water are worked out to their
+-- last number before they are written ('workedOut', 'workedOutSky', the bangs in
+-- 'parseWaterSettings' and 'blendWater'), so a frame only reads them and never
+-- starts work that this node may be doing too.
 applyEnvironmentToExistingRenderer
   :: CallbackContext
   -> (LLSD -> Maybe (SkyParams, WaterParams))
   -> String
   -> LLSD
   -> IO ()
-applyEnvironmentToExistingRenderer ctx parser capName llsd =
+applyEnvironmentToExistingRenderer ctx parser capName llsd = do
+  (rtSec, _) <- readIORef (ccRegionTimeRef ctx)
+  regionReply <- fmap esPayload . replySettings <$> readIORef (ccRegionEnvironmentRef ctx)
+  let (waterFrom, water) = waterInForce llsd regionReply (realToFrac rtSec)
+  putStrLn $ "[EEP-WATER] " ++ capName ++ ": water=" ++ waterFrom
+    ++ " fogColor=" ++ show (wpFogColor water) ++ " fogDensity=" ++ show (wpFogDensity water)
+    ++ " normalScale=" ++ show (wpNormalScale water)
+    ++ " fresnel=" ++ show (wpFresnelScale water, wpFresnelOffset water)
   case parseDayCycleSky llsd of
     Just dc -> do
       writeIORef (ccDayCycleRef ctx) (Just dc)
-      case parser llsd of
-        Just (_, water) -> writeIORef (ccWaterParamsRef ctx) water
-        Nothing         -> pure ()
-      (rtSec, _) <- readIORef (ccRegionTimeRef ctx)
-      applyParsedSky ctx (interpSkyAt dc (realToFrac rtSec))
+      writeIORef (ccWaterParamsRef ctx) $! water
+      applyParsedSky ctx (interpSkyAt dc rtSec)
+      forgetFixedSky (ccFixedSky ctx)
       putStrLn $ "[EEP-RENDER] " ++ capName ++ ": day cycle with "
         ++ show (map length (dcSkyTracks dc)) ++ " sky keyframes by track"
         ++ " (altitudes=" ++ show (dcTrackAltitudes dc) ++ ", day_length="
         ++ show (round (dcDayLength dc) :: Int) ++ "s offset="
-        ++ show (round (dcDayOffset dc) :: Int) ++ "s) active"
+        ++ show (round (dcDayOffset dc) :: Int) ++ "s, water keyframes="
+        ++ show (length (dcWaterFrames dc)) ++ ") active"
       hFlush stdout
     Nothing -> do
       writeIORef (ccDayCycleRef ctx) Nothing
@@ -1641,25 +1690,33 @@ applyEnvironmentToExistingRenderer ctx parser capName llsd =
         Nothing -> do
           putStrLn $ "[EEP-RENDER] " ++ capName ++ ": no sky settings found"
           hFlush stdout
-        Just (sky, water) -> do
-          writeIORef (ccWaterParamsRef ctx) water
+          regionHint <- currentRegionHint ctx
+          applyDefaultEnvironment ctx regionHint "no-sky-in-reply"
+          writeIORef (ccWaterParamsRef ctx) $! water
+        Just (sky, _) -> do
+          writeIORef (ccWaterParamsRef ctx) $! water
           applyParsedSky ctx sky
 
 -- | Apply parsed sky params to all IORefs + log a one-line summary. Used on the
 -- initial EEP fetch/apply (login / cross-region TP). Per-frame day-cycle
 -- interpolation writes the sky IORefs directly in the draw loop (no logging).
+-- The sky is worked out before the first write: the render thread reads it at
+-- once, while this thread still reads it for the log.
 applyParsedSky :: CallbackContext -> SkyParams -> IO ()
-applyParsedSky ctx sky = do
+applyParsedSky ctx parsedSky = do
+  let !sky = workedOutSky parsedSky
+      !(sx, sy, sz) = spSunDirection sky
+      !(slR, slG, slB) = spSunlightColor sky
+      !(ccR, ccG, ccB) = spCloudColor sky
   writeIORef (ccSkyParamsRef ctx) sky
-  let (sx, sy, sz) = spSunDirection sky
-      (slR, slG, slB) = spSunlightColor sky
-      (ccR, ccG, ccB) = spCloudColor sky
-  writeIORef (ccEnvParamsRef ctx) $ EnvironmentParams
-    { epSunDirection    = (sx, sy, sz)
-    , epSunColor        = (slR * 3.0, slG * 3.0, slB * 3.0)
-    , epAmbientIntensity = let (_, _, ab) = spAmbientColor sky
-                           in max 0.1 ab
-    }
+  let !env = EnvironmentParams
+        { epSunDirection    = (sx, sy, sz)
+        , epSunColor        = (slR * 3.0, slG * 3.0, slB * 3.0)
+        , epAmbientIntensity = let (_, _, ab) = spAmbientColor sky
+                               in max 0.1 ab
+        }
+  writeIORef (ccEnvParamsRef ctx) env
+  keepFixedSky (ccFixedSky ctx) (sky, env)
   writeIORef (ccSunDirTargetRef ctx) (sx, sy, sz)
   writeIORef (ccEEPActiveRef ctx) True
   -- bug-fsi-cloudy-sky 2026-05-17 side-fix: sun-at-horizon (elev≈0) is dawn/dusk,

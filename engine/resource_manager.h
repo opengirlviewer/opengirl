@@ -119,7 +119,7 @@ public:
     // DEVICE_LOCAL pool + ONE full-size staging mirror (was FIF-indexed
     // per-frame arenas re-uploaded whole every frame + carry-memcpy'd on
     // cache-hit frames). invBind content is immutable per mesh, so entries
-    // upload once (append-only; vk_engine owns the resident map).
+    // upload once (append-only until vk_engine, which owns the resident map, empties it: emptyInvBindPoolIfDue).
     // invBind capacity is PER-MESH, not per-avatar: every distinct rigged
     // mesh contributes 159 mat4s. History: 128k overflowed at ~800 meshes
     // (2026-06-11 "giant mutation"); 512k (32MB ≈ 3,300 meshes) overflowed at
@@ -505,6 +505,7 @@ public:
         // RICH2 MAT1: only the numeric role is demanded (authored normal/specular, PBR
         // data maps). ONE UNORM image from the undilated pixels; dataCompanion ignored.
         bool numericOnly = false;
+        bool allSizes = false;     // every smaller copy down to one point: such an item is never packed
         const void* linearPixels = nullptr; // optional undilated numeric RGBA; null means identical
         /* TAM T2 (bake decoded-cache): PRE-ENCODED BC7 BLOCKS instead of RGBA.
          * When bc7Blocks != nullptr this item skips the GPU encode entirely --
@@ -537,6 +538,7 @@ public:
         const uint8_t* roleUUID=nullptr; // borrowed only across creation; copied into resource
         bool dataCompanion = true; // 1176 explicit caller demand; legacy APIs remain paired
         bool numericOnly = false;  // RICH2 MAT1: see TextureBatchItem::numericOnly
+        bool allSizes = false;     // see TextureBatchItem::allSizes
         const void* linearPixels = nullptr;
         /* TAM T2: pass-through to TextureBatchItem. When set, createTextureExBatch
          * does NO conversion and NO dilation (there are no pixels to convert --
@@ -922,6 +924,22 @@ public:
     // P8b-3: Descriptor pool fullness check
     bool isDescriptorPoolNearFull() const { return _descriptorSetAllocCount >= (_descriptorSetMax * 9 / 10); }
     bool isDescriptorPoolFull() const { return _descriptorSetAllocCount >= _descriptorSetMax; }
+    // [POOLFULL] materials that were refused because the pool had no room, since the start.
+    uint64_t getMaterialRefusedTotal() const { return _materialRefusedTotal; }
+    // [POOLFULL] something was freed since the last refusal: whoever got "none" may ask again. Not "below the maximum":
+    // a driver may say "full" before our own count does, and then everybody would ask in every frame. True once: the next
+    // refusal arms it again.
+    bool takeMaterialRoomAgain() {
+        if (_descriptorSetAllocCount >= _materialRefusedAtCount) return false;
+        _materialRefusedAtCount = 0;
+        return true;
+    }
+    // [POOLFULL] places taken in the uniform buffers of the materials (= materials alive, or one leaks).
+    uint64_t getMaterialUniformPlaces() const {
+        uint64_t n = 0;
+        for (const auto& block : _uboMemPool[0]) n += block.refCount;
+        return n;
+    }
 
     // Session-17 Option E: material-destroy queue for render-thread-safe bulk destruction.
     // Thread-safe enqueue (UDP/FFI/render thread); render-thread-only drain with
@@ -1217,6 +1235,13 @@ private:
     uint32_t _materialAllocCount = 0;
     uint32_t _descriptorSetAllocCount = 0;
     uint32_t _descriptorSetMax = 0;
+    // [POOLFULL] one line per filling of the pool, not one per part (createMaterial, under its caller's lock).
+    uint64_t _materialRefusedTotal = 0;
+    uint64_t _materialRefusedAtLine = 0;
+    uint32_t _materialRefusedAtCount = 0;   // materials alive at the last refusal, 0 = nobody waits
+    bool     _poolNearSaid = false;
+    uint32_t _poolFullSaidAt = 0;           // materials alive when the "no room" line was printed, 0 = not printed
+    void     noteMaterialRefused(VkResult answer);
     // Host-RAM churn instrument (2026-07-03): monotonic cumulative image-create
     // counter. Bumped alongside every _textureAllocCount++ create site; NEVER
     // decremented. atomic — createTextureBatch runs off the render thread.

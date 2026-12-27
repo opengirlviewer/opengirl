@@ -1,3 +1,4 @@
+#include <string>
 #include "../renderer_c_api.h"
 #include "../ui_components.h"
 #include "../ui_input_buffers.h"
@@ -9,14 +10,61 @@ static UICommand_C cmd(UiKit::Op op,uint32_t id=0,const char* text="",float a=0,
  UICommand_C x{};x.type=UI_COMPONENT;x.id=id;x.f[0]=float(op);x.f[1]=a;x.f[2]=b;x.f[3]=c;
  std::snprintf(x.text,sizeof(x.text),"%s",text);return x;
 }
+#include "ui_shape_slider_cases.h"
+
+// The pager at the foot of People, in a window tall enough to show the foot (in the cases below the foot of the narrow
+// window at 2x lies under the fold, and ImGui skips what is not in sight). The first frame has a scroll bar in the foot, as
+// any first layout can have. Returns whether ">" stands beside "<" from the third frame on.
+// old = the place of the old pager, from the window's width: the negative control.
+static bool PagerBeside(int th,float scale,float width,bool old){
+ ImGui::CreateContext();auto& io=ImGui::GetIO();io.DisplaySize=ImVec2(2400,2400);io.DeltaTime=1.f/60;
+ io.IniFilename=nullptr;io.LogFilename=nullptr;io.BackendFlags|=ImGuiBackendFlags_RendererHasTextures;
+ auto* font=io.Fonts->AddFontDefault();UiPick::Apply(th);ImGui::GetStyle().ScaleAllSizes(1.5f*scale);ImGui::GetStyle().FontScaleMain=scale;
+ bool all=true;
+ for(int frame=0;frame<6;++frame){
+  ImGui::NewFrame();UiKit::Context k;UIEvent_C events[8]{};uint32_t n=0;char input[256]{},last[256]{};
+  auto run=[&](UICommand_C x){k.dispatch(x,font,font,input,last,events,n,8);};
+  run(cmd(UiKit::KitStyleBegin,0,"",scale));
+  ImGui::SetNextWindowPos(ImVec2(20,20));ImGui::SetNextWindowSize(ImVec2(width,1000*scale));
+  ImGui::Begin("pager",nullptr,ImGuiWindowFlags_NoSavedSettings);
+  run(cmd(UiKit::KitBodyBegin));run(cmd(UiKit::KitListBegin));run(cmd(UiKit::KitListEnd));run(cmd(UiKit::KitBodyEnd));
+  run(cmd(UiKit::KitFooterBegin));run(cmd(UiKit::KitFooterLabel,0,"Selected: Aurora"));
+  check(!ImGui::GetCurrentWindow()->SkipItems,"the foot of the window is in sight");
+  const char* caption="Page 12";
+  if(old){ImGui::SameLine(ImMax(0.f,ImGui::GetWindowWidth()-ImGui::CalcTextSize(caption).x-80*scale-ImGui::GetCurrentWindow()->WindowPadding.x));
+   ImGui::AlignTextToFramePadding();ImGui::TextUnformatted(caption);}
+  else run(cmd(UiKit::KitPagerBegin,0,caption));
+  ImGui::SameLine();run(cmd(UiKit::KitDisabledButton,0,"<",1,28,28));
+  const float y=ImGui::GetItemRectMin().y;
+  ImGui::SameLine();run(cmd(UiKit::KitDisabledButton,0,">",1,28,28));
+  if(frame>1)all=all&&ImGui::GetItemRectMin().y==y;
+  if(frame==0)ImGui::Dummy(ImVec2(1,200*scale));
+  run(cmd(UiKit::KitFooterEnd));ImGui::End();run(cmd(UiKit::KitStyleEnd));ImGui::Render();
+  for(auto* texture:ImGui::GetPlatformIO().Textures)if(texture->Status==ImTextureStatus_WantCreate||texture->Status==ImTextureStatus_WantUpdates){texture->SetTexID(1);texture->SetStatus(ImTextureStatus_OK);}
+ }
+ UiPick::ForgetMaterials();ImGui::DestroyContext();return all;
+}
 int main(){
  check(31011%16==1107%16,"old People/IM modulo collision witness");
  UiInputs::Buffers inputs;
  std::strcpy(inputs.get(31011),"resident query");std::strcpy(inputs.get(1107),"draft chat text");
  check(std::strcmp(inputs.get(31011),"resident query")==0&&std::strcmp(inputs.get(1107),"draft chat text")==0,
        "People search and IM drafts have independent storage");
+ {// a chat: [time] name words, one row each; a web link is a button with a plate
+  std::vector<UICommand_C> list;auto add=[&](uint32_t type,float mode=0){UICommand_C c{};c.type=type;c.f[0]=mode;list.push_back(c);};
+  add(UI_BEGIN_CHILD);for(int i=0;i<30;++i){add(UI_COLOR_TEXT);add(UI_SAME_LINE);add(UI_BUTTON,3);add(UI_SAME_LINE);add(UI_TEXT);}
+  add(UI_SET_SCROLL_Y);add(UI_END_CHILD);add(UI_COLOR_BUTTON);const uint32_t n=uint32_t(list.size());
+  check(UiKit::plainRows(list.data(),n,10),"rows of words only: one height");
+  auto link=[&](int row){auto l=list;l[1+row*5+4].type=UI_COLOR_BUTTON;return UiKit::plainRows(l.data(),n,10);};
+  check(!link(29)&&!link(21),"a web link in sight: rows of two heights");check(link(3),"a web link far above does not matter");
+  auto l=list;l[1+25*5+2].f[0]=0;check(!UiKit::plainRows(l.data(),n,10),"an ordinary button in sight counts too");
+ }
  check(UiKit::fitWidth(450,312)==312,"oversize input fits the live child width");
  check(UiKit::fitWidth(450,1)==1,"small input width remains bounded");
+ for(int th=0;th<3;++th)for(float scale:{1.f,1.5f,2.f})for(float width:{660.f,1040.f}){
+  check(PagerBeside(th,scale,width,false),"the next-page button stands beside the previous-page button");
+  check(!PagerBeside(th,scale,width,true),"placed from the window's width, one scroll bar sends the next-page button to a second line for good");
+ }
  int cases=0,clicks=0,negativeCases=0;
  for(int th=0;th<3;++th)for(float scale:{1.f,1.5f,2.f})for(float width:{1040.f,660.f})for(bool negative:{false,true}){
   if(negative&&(scale!=2.f||width!=660.f))continue;
@@ -91,7 +139,15 @@ int main(){
    for(int row=0;row<14;++row){
     run(cmd(UiKit::KitRow,31100+row,"Aurora Long Resident Name",row==0,row%2==0));
     run(cmd(UiKit::KitIdentityUsername,0,"aurora.resident"));
+    const ImDrawList* rows=ImGui::GetWindowDrawList();const int before=rows->VtxBuffer.Size;const ImVec2 at=ImGui::GetCursorScreenPos();
     run(cmd(UiKit::KitIdentityInitials,0,"AL"));
+    if(row<2&&frame==2&&th<2&&!negative){   // the disc behind the initials is seen, in a picked row (0) and in another
+     ImU32 disc=0;                          // its colour at its left edge: 16 px in, half way down the row of 50
+     for(int i=before;i<rows->VtxBuffer.Size;++i){const auto& v=rows->VtxBuffer[i];
+      if(v.col>>IM_COL32_A_SHIFT==255&&std::fabs(v.pos.x-at.x-16*scale)<3*scale&&std::fabs(v.pos.y-at.y-25*scale)<6*scale)disc=v.col;}
+     const ImVec4 a=ImGui::ColorConvertU32ToFloat4(disc),b=ImGui::GetStyleColorVec4(row?ImGuiCol_ChildBg:ImGuiCol_Header);
+     check(disc&&std::sqrt((a.x-b.x)*(a.x-b.x)+(a.y-b.y)*(a.y-b.y)+(a.z-b.z)*(a.z-b.z))>=.05f,"People: the disc behind the initials stands out from its row");
+    }
     if(row==0&&frame==2){
      auto lo=ImGui::GetItemRectMin(),hi=ImGui::GetItemRectMax();
      const auto clip=ImGui::GetCurrentWindow()->ClipRect;
@@ -109,8 +165,11 @@ int main(){
    run(cmd(UiKit::KitButton,31201,"IM",1,-.5f,36));ImGui::SameLine();run(cmd(UiKit::KitButton,31202,"Add Friend",1,-1,36));
    run(cmd(UiKit::KitDetailEnd));run(cmd(UiKit::KitBodyEnd));
    run(cmd(UiKit::KitFooterBegin));run(cmd(UiKit::KitFooterLabel,0,"Selected: Aurora"));
-   run(cmd(UiKit::KitPagerBegin,0,"1-14 received"));ImGui::SameLine();run(cmd(UiKit::KitDisabledButton,0,"<",1,28,28));
-   ImGui::SameLine();run(cmd(UiKit::KitDisabledButton,0,">",1,28,28));run(cmd(UiKit::KitFooterEnd));
+   const std::string caption=frame?"Page "+std::to_string(frame):"1-14 received";
+   run(cmd(UiKit::KitPagerBegin,0,caption.c_str()));
+   ImGui::SameLine();run(cmd(UiKit::KitDisabledButton,0,"<",1,28,28));
+   ImGui::SameLine();run(cmd(UiKit::KitDisabledButton,0,">",1,28,28));
+   run(cmd(UiKit::KitFooterEnd));
    ImGui::End();run(cmd(UiKit::KitStyleEnd));ImGui::Render();
    if(frame>1)check(ImGui::GetDrawData()->TotalVtxCount>0,"real ImGui draw commands emitted");
    for(uint32_t e=0;e<n;++e){check(events[e].type==EVT_BUTTON_CLICKED&&events[e].id==31100,"identity click emits only the selected row ID");++emitted;}
@@ -121,5 +180,6 @@ int main(){
   UiPick::ForgetMaterials();ImGui::DestroyContext();
  }
  check(negativeCases==3,"all themes preserve the old narrow2x header failure");
+ shape::run();
  std::printf("PASS ui-components: %d theme/scale/width cases, %d isolated row clicks, bounded search inputs\n",cases,clicks);
 }

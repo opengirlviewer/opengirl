@@ -8,6 +8,7 @@ module Viewer.TeleportHandler
   , TeleportRetryController
   , TeleportFailureDecision(..)
   , newTeleportRetryController
+  , teleportRetryWithHooks
   , teleportStartRequest
   , teleportRequestSucceeded
   , teleportRequestFailed
@@ -51,8 +52,8 @@ import Renderer.FFI (rendererPaletteClear, rendererSceneClear, rendererSceneSetE
 import Viewer.Materials (queueMatCacheDestroy)
 import Viewer.HudMove (HudMaterialKey)
 import Viewer.Login (SimConnection(..), openUdpCircuit, sendCompleteAgentMovement)
-import Viewer.UdpCircuit (UdpConfig(..), resetForTeleport, resetSceneStateForTeleport, runReceiveLoop, receiveLoopLastResort, animCarryMark)
-import Viewer.Capabilities (requestCapabilities)
+import Viewer.UdpCircuit (UdpConfig(..), arriveByTeleport, resetForTeleport, resetSceneStateForTeleport, runReceiveLoop, receiveLoopLastResort, animCarryMark)
+import Viewer.Capabilities (capsTeleportDeadlineUs, requestCapabilitiesBounded)
 import Viewer.EventQueue (EQCallback(..), runEventQueue)
 import Viewer.TextureCache (TextureCache, clearTextureCache)
 import Viewer.MeshCache (MeshCache, MeshBuffersH, resetBufferSwapped)
@@ -66,16 +67,18 @@ import qualified Viewer.SceneDoubleBuffer as SDB
 import Viewer.AvatarAttachmentCache (AttachmentCache, snapshotAll, restoreCached, clearRestored, expireStale, enforceCap, drainExpireQueue)
 import Viewer.SelfAvatarShelter (shelterSelf)
 import Viewer.Camera (Vec3)
+import Viewer.Avatar.RootLift (RootLift)
 import Viewer.VisualParams (AvatarDistortions)
 import Viewer.AnimationState (AvatarAnimState(..))
 import Viewer.StrictPublish (atomicModifyIORefForced)   -- sweep batch 2: the TP anim wipe is one CAS
 import qualified Viewer.AnimeshAnim as AA
 import Viewer.AnimationCache (AnimCache, animCacheCensus, retireAnimCacheAssets)
 import Viewer.PrimMesh (FaceRange)
-import Viewer.GUI.PanelState (GUIState, guiLogInfo)
+import Viewer.GUI.PanelState (GUIState(gsParcelMusicURL, gsMusicPlaying), guiForgetObjects, guiLogInfo)
 import Viewer.TeleportFailurePolicy
 import Viewer.TeleportFFI
 import Viewer.AutoRun (stopAutoRun)
+import Viewer.UiHidden (showUi)
 import qualified Viewer.NetworkReplay as NetReplay
 import Audio.WorkerClient (AudioWorker, workerKill)
 import Audio.SoundCache (ActiveSounds, stopAllActiveSounds)
@@ -99,6 +102,8 @@ data TeleportRetryController = TeleportRetryController
   , trcRetryPendingRef :: !(IORef (Maybe Word64))
   , trcIsRunning    :: !(IO Bool)
   , trcOnTerminal   :: !(String -> Int -> IO ())
+  , trcOnNewRequest :: !(IO ())   -- ^ before each new request (never before a retry)
+  , trcOnArrived    :: !(IO ())   -- ^ after each arrival, asked for by us or not
   }
 
 -- | Default-ON bounded failure handling. @=0@ is the exact retreat to the old
@@ -131,12 +136,20 @@ newTeleportRetryController isRunning onTerminal = do
     , trcRetryPendingRef = retryPending
     , trcIsRunning = isRunning
     , trcOnTerminal = onTerminal
+    , trcOnNewRequest = pure ()
+    , trcOnArrived = pure ()
     }
+
+-- | The same controller with something to do at each new request and at each arrival. Both run outside the state
+-- lock, on the caller's thread (render, UDP or event queue): they must not block.
+teleportRetryWithHooks :: IO () -> IO () -> TeleportRetryController -> TeleportRetryController
+teleportRetryWithHooks onNew onArrived ctrl = ctrl { trcOnNewRequest = onNew, trcOnArrived = onArrived }
 
 -- | Register and issue a new user/automation request as attempt 1. Incrementing
 -- the generation invalidates any delayed retry belonging to an older request.
 teleportStartRequest :: TeleportRetryController -> IO () -> IO ()
-teleportStartRequest ctrl request =
+teleportStartRequest ctrl request = do
+  trcOnNewRequest ctrl
   withMVar (trcStateLock ctrl) $ \_ -> do
     generation <- atomicModifyIORef' (trcGenerationRef ctrl) $ \g ->
       let !g' = g + 1 in (g', g')
@@ -147,8 +160,9 @@ teleportStartRequest ctrl request =
 
 -- | A finish/local event commits the request and invalidates pending retries.
 teleportRequestSucceeded :: TeleportRetryController -> IO ()
-teleportRequestSucceeded ctrl =
+teleportRequestSucceeded ctrl = do
   withMVar (trcStateLock ctrl) $ \_ -> invalidateTeleportRequest ctrl
+  trcOnArrived ctrl
 
 invalidateTeleportRequest :: TeleportRetryController -> IO ()
 invalidateTeleportRequest ctrl = do
@@ -303,6 +317,9 @@ data TeleportContext = TeleportContext
     -- the @[TP-CLEAR]@ pre-clear rows and for the Phase-2 retire below.
   , tcAnimCache            :: !AnimCache
   , tcAvatarDistortionsRef :: !(IORef (Map.Map LLUUID AvatarDistortions))
+    -- [ROOTLIFT] Height numbers of the avatars whose shape is in an engine slot. Render thread only; emptied in the
+    -- same breath as the slots.
+  , tcAvatarRootLiftRef    :: !(IORef (Map.Map LLUUID RootLift))
     -- OPENGIRL_GPU_SKIN_SPLIT off-heap per-avatar buffers (Ptr Float). Freed
     -- ONLY via the palette-invalidation queue on appearance change; on a
     -- cross-region TP old-region avatars never invalidate, so these LEAK every
@@ -508,6 +525,8 @@ handlePendingTeleport ctx = do
   pending <- teleportHasPending
   if not pending then pure ()
   else do
+    -- [UIHIDDEN] A teleport brings a hidden UI back: its screen, and whatever it has to say.
+    _ <- showUi "teleport"
     -- Auto-run ends at a teleport (owner 11-10: after a map TP he kept walking). The movement
     -- block's own teleport check never sees one: this handler runs the whole TP inside one
     -- render-thread call and returns with the engine phase back at Idle.
@@ -603,6 +622,9 @@ handleLivePendingTeleport ctx = do
       Just worker -> workerKill worker
       Nothing -> pure ()
     writeIORef (tcParcelStreamRef ctx) Nothing
+    -- The old land's address is over too: music switched on before the new land's address is here must not connect to it.
+    writeIORef (gsParcelMusicURL (tcGuiState ctx)) ""
+    writeIORef (gsMusicPlaying (tcGuiState ctx)) False
     -- Stop active sounds
     stopAllActiveSounds (tcActiveSoundsRef ctx)
     -- Wait for old recv thread to die
@@ -638,6 +660,8 @@ handleLivePendingTeleport ctx = do
         teleportReset
       Just (Right newSock) -> do
         resetForTeleport (tcUdpCfg ctx) newSock
+        byTeleport <- teleportGetRegionHandle >>= arriveByTeleport (tcUdpCfg ctx)
+        putStrLn $ "[TP] arrived " ++ (if byTeleport then "by teleport: the first update says stand up" else "over a border: no word about standing")
         sendCompleteAgentMovement newSock (scAgentId sc) (scSessionId sc) (scCircuitCode sc)
         putStrLn "[TP] Phase 3: connected, starting recv thread"
         hFlush stdout
@@ -645,7 +669,7 @@ handleLivePendingTeleport ctx = do
 
         -- Start new recv thread
         newRecvTid <- forkIO $ receiveLoopLastResort (tcUdpCfg ctx) $
-                                 runReceiveLoop (tcUdpCfg ctx) 86400 Nothing
+                                 runReceiveLoop (tcUdpCfg ctx) Nothing Nothing   -- [NO-END] no limit: people stay for days
         writeIORef (tcRecvTidRef ctx) newRecvTid
 
         -- === PHASE 4: Caps + EQG restart (SYNCHRONOUS) ===
@@ -653,8 +677,11 @@ handleLivePendingTeleport ctx = do
         -- next TP's TeleportFinish (EQG-only) never arrives.
         teleportAdvancePhase tpLoading
 
-        -- Fetch caps synchronously — blocks until we have them
-        newCaps <- requestCapabilities (tcHttpMgr ctx) tpSeedCap (tcCapNames ctx)
+        -- Fetch caps synchronously, for at most capsTeleportDeadlineUs (S1-1): the fetch is on a worker, so a sim
+        -- that stalls it can no longer hold hs-render past that. No caps = an empty map, as when every try
+        -- failed; the EQG health worker then re-fetches from the seed banked below.
+        capsResult <- requestCapabilitiesBounded capsTeleportDeadlineUs (tcHttpMgr ctx) tpSeedCap (tcCapNames ctx)
+        let newCaps = either (const Map.empty) id capsResult
         _ <- swapMVar (tcCapsMVar ctx) newCaps
         _ <- tcApplyCaps ctx newCaps
         -- Bank the seed for the EQG health checker's fresh-URL recovery path.
@@ -847,6 +874,7 @@ teleportLocalTeardown ctx = do
     -- === PHASE 2: Clear caches ===
     putStrLn "[TP] Phase 2: clearing caches"
     hFlush stdout
+    guiForgetObjects (tcGuiState ctx)   -- [OBJECT-NUMBER] the menu and the Inspector name objects of the old region
     tcSplashProgress ctx tpSplashThreadsStopped
     tpHeapLine "2"
 
@@ -1236,6 +1264,7 @@ teleportLocalTeardown ctx = do
     -- records, the pid map, and the 2C-v2 carry-state together.
     rendererSceneClear
     rendererPaletteClear  -- Free C++ palette memory (safe: we're on render thread)
+    writeIORef (tcAvatarRootLiftRef ctx) Map.empty  -- the call above also empties the appearance slots
     writeIORef (tcSgPaletteIdCacheRef ctx) Map.empty
     writeIORef (tcSgAvatarPidRef ctx) Map.empty
     writeIORef (tcSgLastGenRef ctx) 0

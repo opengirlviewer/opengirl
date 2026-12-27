@@ -80,11 +80,13 @@ import           Viewer.Frame.AvatarClosure (avatarClosureEnabled, avatarMeshGro
 import           Viewer.PrimGeom (llPcodeAvatar)
 import           Viewer.MeshCache
                    ( setAvatarAdmitSet
+                   , setAvatarOwedPartSet   -- [MUDDY F1] the pump's avatar lane marker
                    , getFrustumResidentSet
                    , rendererMeshSnapshotResolved
                    , noteMeshBudget, bdAdmitRelease, bdAdmitHold, bdAdmitNres   -- [M6k-W2] witness
                    )
 import qualified Viewer.Frame.TelPhase as TPH  -- [TELPHASE R5 2026-09-14] diagnostic-cadence de-clustering
+import qualified Viewer.MeshPumpBudget as MPB  -- [MUDDY F1] owedPartSet: the pump's avatar lane marker
 import qualified Viewer.AvatarAdmitFFI as AF   -- [AV-ADM lane-HPSCENE 2026-11-19] engine per-root part stats
 import qualified Viewer.Frame.FrustSplit as FS -- [AV-ADM] fpRelocateOn: the engine arm needs the engine-owned fp
 import           Renderer.FFI
@@ -262,6 +264,7 @@ resetAvatarResidency = do
   writeIORef admitBandRef (-1, 0, 0)
   writeIORef avadmPushedRef Nothing   -- [AV-ADM] lids are region-local: re-push after TP
   setAvatarAdmitSet Set.empty
+  setAvatarOwedPartSet Set.empty      -- [MUDDY F1] the old region's avatars are gone
 {-# INLINE resetAvatarResidency #-}
 
 -- ── One candidate avatar ────────────────────────────────────────────────────────
@@ -694,6 +697,11 @@ computeAvatarAdmit objectsRaw avatars distMap (camX, camY, camZ) frameCount = do
     writeIORef admitOwedRef owed1
     writeIORef admitBandRef (bandIx, relToggles1, restoredCum1)
     setAvatarAdmitSet admitMesh
+    -- [MUDDY F1] the pump's avatar lane marker: every delivered avatar not yet mesh-complete, in or off the frustum
+    -- (the admit set above is off-frustum only and empty past the 0.92 valve, exactly where the pump pauses).
+    -- Replaced whole each pass, so a completed or departed avatar leaves it here; forced by the setter.
+    let !owedParts = MPB.owedPartSet [ (acResolved c, acNParts c, acParts c) | c <- cands ]
+    setAvatarOwedPartSet owedParts
     -- [M6k-W2 lane M 10-02] PRESSURE LOADGATE witness: log each REFUSAL, per off-frustum unresolved part of every
     -- candidate this pass did not select, under the budget that refused it (the 0.92 release valve, the [0.80, 0.92)
     -- hold, the VRAM-derived N_res ceiling). In-frustum parts are the pump's decision, not this one.
@@ -731,6 +739,7 @@ computeAvatarAdmit objectsRaw avatars distMap (camX, camY, camZ) frameCount = do
               ++ " admitMesh=" ++ show (Set.size admitMesh)
               ++ " complete=" ++ show complete
               ++ " held=" ++ show held
+              ++ " owedParts=" ++ show (Set.size owedParts)   -- [MUDDY F1] the pump's avatar lane marker
               ++ " nRes=" ++ show nRes
               ++ " pressure=" ++ showD2 combinedPressure
               ++ " vtxAtlasMB=" ++ show vtxAtlasMB

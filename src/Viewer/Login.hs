@@ -8,6 +8,7 @@ module Viewer.Login
   , LoginResult
   , LoginError(..)
   , renderLoginFailure
+  , passwordRefusedAdvice
   , loginConsentRequired
   , loginRetryable
   , handleLoginResponse
@@ -31,8 +32,10 @@ module Viewer.Login
   , clearCircuitState
   , logoutAbandonedSession
   , logoutAbandonedCircuit
+  , logoutAcceptedReply
     -- * Password hashing
   , hashPassword
+  , loginWithPasswordForms
   , effectiveStartLocation
   , buildLoginParams
   , buildLoginParamsWith
@@ -45,9 +48,9 @@ import Control.Applicative ((<|>))
 import Control.Concurrent (threadDelay)
 import Control.Exception (SomeException, IOException, try)
 import System.Timeout (timeout)
-import Control.Monad (when)
+import Control.Monad (unless, when)
 import Data.Bits (shiftR)
-import Data.Char (digitToInt, isHexDigit, isSpace)
+import Data.Char (digitToInt, isDigit, isHexDigit, isSpace)
 import Data.IORef
 import Data.List (stripPrefix)
 import Data.Maybe (fromMaybe, isJust)
@@ -78,6 +81,7 @@ import Viewer.LaunchDisposition (LoginConsent(..))
 import Viewer.LaunchManifest (maskAvatarId, maskAvatarName, maskFolderId)
 import Viewer.LoginMachine (MachineIdentity(..), describeMachineIdentity, probeMachineIdentity)
 import Viewer.Maturity (noteLoginMaturity)
+import Viewer.Release.Endpoints (releaseBuild)
 import Viewer.LoginMfa
   ( MfaSecret, MfaWireNames(..), mfaFieldNameKnown, mfaRequestFields
   , mfaTrustedFromReply, mfaWireNames )
@@ -86,7 +90,7 @@ import Viewer.LoginMfa
 data LoginCredentials = LoginCredentials
   { lcFirstName :: !String
   , lcLastName  :: !String
-  , lcPassword  :: !String     -- ^ Plaintext password (will be MD5-hashed)
+  , lcPassword  :: !String     -- ^ The password as typed ('hashPassword' makes what goes out)
   , lcStart     :: !String     -- ^ "last", "home", or "uri:Region&x&y&z"
   , lcLoginURI  :: !String     -- ^ e.g. "https://login.agni.lindenlab.com/cgi-bin/login.cgi"
   , lcChannel   :: !String     -- ^ e.g. "OpenGirl"
@@ -172,13 +176,16 @@ type LoginResult = Either LoginError SimConnection
 renderLoginFailure :: LoginError -> String
 renderLoginFailure loginError = case loginError of
   LoginDenied reason message
-    | not (blank (headline message)) -> headline message
+    -- The grid's first line says only "Sorry! We couldn't log you in."; the part that helps
+    -- is in the bullets below it, so the advice is ours.
+    | reason == "key" -> (if blank (headline message) then "The grid refused this login." else headline message)
+                         ++ " " ++ passwordRefusedAdvice
+    | not (blank (paragraph message)) -> paragraph message
     | not (blank reason) -> "The grid refused this login (" ++ reason ++ ")."
     | otherwise -> "The grid refused this login."
-  LoginHttpError detail ->
-    "Could not reach the login server. " ++ headline detail
-  LoginXmlError detail ->
-    "The login server sent a reply OpenGirl could not read. " ++ headline detail
+  LoginHttpError detail -> loginServerFailure detail
+  LoginXmlError _ ->
+    "The login server sent a reply OpenGirl could not read. Try again in a few minutes."
   LoginTosRequired _ ->
     "This account must accept the Terms of Service before it can log in."
   LoginCriticalRequired _ ->
@@ -187,20 +194,53 @@ renderLoginFailure loginError = case loginError of
     | not (blank (headline message)) -> headline message
     | otherwise -> "This account needs a sign-in code from its authenticator app; log in from OpenGirl's login screen to enter it."
   LoginUpdateRequired message
-    | not (blank (headline message)) -> headline message
+    | not (blank (paragraph message)) -> paragraph message
     | otherwise -> "The grid requires a newer viewer version."
-  LoginUdpError detail ->
-    "Your login was accepted, but OpenGirl could not connect to the region. " ++ headline detail
+  LoginUdpError _ ->
+    "Your login was accepted, but the region did not answer. It may be down, or a firewall may be blocking OpenGirl. Try again in a minute."
   where
     blank = all isSpace
-    -- The grid's denial is a whole support article: a headline, then several
-    -- paragraphs of bullet points about Caps Lock and where to mail support.
-    -- A banner gets the headline.  The complete text is already on stdout via
-    -- the LOGIN FAILED line, which is where the whole of it belongs.
-    headline raw =
-      let firstParagraph = takeWhile (/= '\n') (dropWhile isSpace raw)
-          trimmed = reverse (dropWhile isSpace (reverse firstParagraph))
-      in if length trimmed > 160 then take 157 trimmed ++ "..." else trimmed
+    -- The complete text is already on stdout via the LOGIN FAILED line, which is where the
+    -- whole of it belongs; the banner gets one line or one paragraph of it.
+    headline = cut 160 . takeWhile (/= '\n') . dropWhile isSpace
+    -- The grid's lines up to the first empty line or bullet, as one line: "The system is
+    -- logging you out right now." alone hid "Please wait a minute before you try again."
+    -- A line that only leads into the bullets goes with them.
+    paragraph raw =
+      let (body, rest) = break (\l -> blank l || bullet l) (dropWhile blank (lines raw))
+          kept = case rest of
+            (l : _) | bullet l, length body > 1 -> init body
+            _ -> body
+      in cut 240 (unwords (words (unwords kept)))
+    bullet l = take 1 (dropWhile isSpace l) `elem` ["*", "-", "\8226", "\226"]   -- a bullet sign, decoded or as its first UTF-8 byte
+    cut n text =
+      let trimmed = reverse (dropWhile isSpace (reverse text))
+      in if length trimmed > n then take (n - 3) trimmed ++ "..." else trimmed
+
+-- | What to do about a refused user name or password: the end of the banner for that refusal
+-- and for no other (until 2026-12-22 the chooser printed "Check the password and try again."
+-- under every failure, an unplugged network cable included).
+passwordRefusedAdvice :: String
+passwordRefusedAdvice = "Check the user name and the password, then try again."
+
+-- | The login request got no usable answer.  'loginRequest' writes @HTTP 1: \<exception\>@ (or
+-- @HTTP exception: ...@) when there was no HTTP reply at all, else the server's status.  The
+-- exception's text is http-client's dump of the whole request, so it goes to the log only; its
+-- reason is what follows the request block, and only that part may be searched (the block itself
+-- names its timeout setting).  Pure.
+loginServerFailure :: String -> String
+loginServerFailure detail
+  | Just text <- noReply =
+      if any (`T.isInfixOf` snd (T.breakOnEnd (T.pack "\n}") (T.pack text))) [T.pack "Timeout", T.pack "timed out"]
+        then "The login server did not answer in time. Check your internet connection, or try again in a minute."
+        else "OpenGirl could not reach the login server. Check your internet connection, then try again."
+  | Just rest <- stripPrefix "HTTP " detail
+  , (code, _) <- span isDigit rest, not (null code) =
+      "The login server has a problem right now (HTTP " ++ code ++ "). Try again in a few minutes."
+  | otherwise = "The login server sent an empty reply. Try again in a few minutes."
+  where
+    noReply = stripPrefix "HTTP 1: " detail <|> stripPrefix "HTTP exception: " detail
+{-# INLINE loginServerFailure #-}
 
 -- | A refusal that only the person can clear by agreeing to something: the
 -- consent it needs and the grid's full text to show them.  The viewer never
@@ -222,11 +262,26 @@ loginRetryable _ = False
 -- Password hashing
 -- ============================================================
 
--- | Hash password for SL login: "$1$" + MD5 hex of plaintext.
+-- | The password as it goes to the login server: "$1$" + the MD5 hex of the
+-- UTF-8 bytes of its first 16 letters.  [B6] The login screen of Linden's own
+-- viewer sends exactly this, so a password that signs in there signs in here:
+-- its password box holds 16 characters (not bytes), a 17th is refused, a longer
+-- paste is cut, and the MD5 is taken over what the box holds.  We used to hash
+-- the whole text, one byte per letter: a different hash for every password with
+-- more than 16 letters or with an accent.
+-- Read in github.com/secondlife/viewer, release 26.4 (e960123):
+-- indra/newview/skins/default/xui/en/panel_login.xml:144,
+-- indra/llui/lllineeditor.cpp:1027 (typed) and :1360 (pasted),
+-- indra/newview/llpanellogin.cpp:648 and :686.
 hashPassword :: String -> String
-hashPassword plain =
-  let digest = MD5.md5 (LBS.fromStrict (BS8.pack plain))
-  in "$1$" ++ show digest
+hashPassword = hashLetters . take loginPasswordLetters
+
+hashLetters :: String -> String
+hashLetters sent = "$1$" ++ show (MD5.md5 (LBS.fromStrict (TE.encodeUtf8 (T.pack sent))))
+
+-- | How many letters of a password Linden's login screen sends.
+loginPasswordLetters :: Int
+loginPasswordLetters = 16
 
 -- | Canonicalize the login protocol's specific-location value.  START_LOC is
 -- operator-facing and commonly names a region in human-readable form.  The
@@ -337,7 +392,7 @@ login creds = do
     ++ " read_critical=" ++ show (ConsentCriticalMessage `elem` lcConsents creds)
     ++ (if null (lcConsents creds) then " (no consent given)" else " (given by the person in the login menu)")
   -- Fix B: Retry full login sequence up to 3 times
-  loginWithRetry machine creds Nothing 1
+  loginWithRetry machine creds Nothing Nothing 1
 
 -- | Retry the full login (XMLRPC + UDP circuit) up to maxAttempts times.
 -- Each XMLRPC login tells the login server to kick any stale session,
@@ -346,14 +401,18 @@ login creds = do
 -- sign-in code is already spent: the retry sends the trusted value that
 -- success earned instead ('loginRetryCredentials'), and the connection that
 -- finally opens still hands that value back to be saved.
-loginWithRetry :: MachineIdentity -> LoginCredentials -> Maybe MfaSecret -> Int -> IO LoginResult
-loginWithRetry machine creds earned attempt = do
+-- @accepted@: the last reply the grid accepted whose region never answered.
+loginWithRetry :: MachineIdentity -> LoginCredentials -> Maybe MfaSecret -> Maybe XmlRpcValue -> Int -> IO LoginResult
+loginWithRetry machine creds earned accepted attempt = do
   let maxAttempts = 3 :: Int
   when (attempt > 1) $
     putStrLn $ "[Login] Retry attempt " ++ show attempt ++ "/" ++ show maxAttempts
   exchanged <- loginRequest machine creds
   case exchanged of
-    Left err -> pure (Left err)
+    Left err -> do
+      -- An accepted retry replaces the session before it; a refused or failed one does not.
+      mapM_ logoutAcceptedReply accepted
+      pure (Left err)
     Right reply -> do
       result <- parseSuccessResponse reply
       case result of
@@ -365,9 +424,35 @@ loginWithRetry machine creds earned attempt = do
           putStrLn $ "[Login] UDP circuit failed: " ++ msg
           putStrLn $ "[Login] Waiting " ++ show waitSecs ++ "s for sim to clear stale circuit..."
           threadDelay (waitSecs * 1000000)
-          loginWithRetry machine retryCreds earned' (attempt + 1)
+          loginWithRetry machine retryCreds earned' (Just reply) (attempt + 1)
         Right sc -> pure (Right sc { scMfaTrusted = scMfaTrusted sc <|> earned })
+        Left err@(LoginUdpError _) -> do
+          -- Giving up on a login the grid accepted: say goodbye, or the person's next
+          -- try can be told "already logged in".
+          logoutAcceptedReply reply
+          pure (Left err)
         other -> pure other
+
+-- | Log out the session an accepted login reply describes, when its region never
+-- answered and we stop trying. The region may only be slow, so the same fire-and-forget
+-- logout as 'logoutAbandonedCircuit' (2 s cap) goes to it. A reply without the circuit
+-- fields sends nothing.
+logoutAcceptedReply :: XmlRpcValue -> IO ()
+logoutAcceptedReply reply =
+  case (,,,,) <$> str "sim_ip" <*> int "sim_port" <*> int "circuit_code"
+              <*> (str "session_id" >>= uuidFromString) <*> (str "agent_id" >>= uuidFromString) of
+    Nothing -> pure ()
+    Just (simIp, simPort, code, sessionId, agentId) -> do
+      putStrLn "[Login] The region never answered: logging out the accepted session"
+      _ <- timeout 2000000 $
+        sendStaleLogout simIp simPort (fromIntegral code) sessionId agentId
+      pure ()
+  where
+    str k = lookupStruct k reply >>= rpcString
+    int k = case lookupStruct k reply of
+      Just (RpcInt i)    -> Just i
+      Just (RpcString s) -> readMaybeInt s
+      _                  -> Nothing
 
 -- | The credentials for a retry after an XMLRPC success whose UDP circuit
 -- failed, and the trusted value carried so far: the value this reply earned,
@@ -404,9 +489,29 @@ loginRequest machine creds = do
           ++ " code_name=" ++ nameState (mwCodeField mfaWireNames)
           ++ " trusted_name=" ++ nameState (mwTrustedField mfaWireNames)
 
-  -- Build XMLRPC request body
-  let params = buildLoginParams machine creds
-      xmlBody = encodeMethodCall "login_to_simulator" [params]
+  loginWithPasswordForms (postLogin creds) creds (buildLoginParams machine creds)
+
+-- | Send the login request, and for a password with more than 16 letters maybe a second one.  [B6] The form that
+-- Linden's viewer sends ('hashPassword') goes first.  Only when the grid calls it a wrong name or password (reason
+-- "key") the whole text is tried, once: that is what OpenGirl used to send, and an update must not lock out
+-- anyone it let in.  Every other answer stands.  The sender is an argument so that the gate can count requests.
+loginWithPasswordForms :: (XmlRpcValue -> IO (Either LoginError XmlRpcValue)) -> LoginCredentials -> XmlRpcValue
+                       -> IO (Either LoginError XmlRpcValue)
+loginWithPasswordForms post creds params = do
+  firstAnswer <- post params
+  case (firstAnswer, params) of
+    (Left (LoginDenied "key" _), RpcStruct fields) | not (null (drop loginPasswordLetters (lcPassword creds))) ->
+      post (RpcStruct (Map.insert "passwd" (RpcString (hashLetters (lcPassword creds))) fields)) >>= signedIn "whole"
+    _ -> signedIn "first 16 letters" firstAnswer
+  where
+    signedIn form answer = do
+      either (const (pure ())) (const (putStrLn ("[Login] password form that signed in: " ++ form))) answer
+      pure answer
+
+-- | POST one login request and classify the reply.
+postLogin :: LoginCredentials -> XmlRpcValue -> IO (Either LoginError XmlRpcValue)
+postLogin creds params = do
+  let xmlBody = encodeMethodCall "login_to_simulator" [params]
       bodyBS = BS8.pack xmlBody
 
   -- POST to login URI
@@ -529,6 +634,8 @@ parseSuccessResponse val = do
 
       -- [MATURITY] Duet 139: what the account may see and its content setting (llstartup.cpp:3958-3972).
       noteLoginMaturity (lu "agent_access_max") (lu "agent_region_access")
+      -- [SET-HOME] Where the account's home is, for our own checks. A release build never prints it: people send us their logs.
+      unless releaseBuild $ putStrLn ("[HOME] saved home at login: " ++ fromMaybe "none" (lu "home"))
       let secureSession = fromMaybe nullUUID (luUUID "secure_session_id")
           seedCap       = fromMaybe "" (lu "seed_capability")
           regionX       = fromMaybe 0 (luInt "region_x")

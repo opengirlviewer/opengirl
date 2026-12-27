@@ -17,6 +17,7 @@ import qualified Data.ByteString.Lazy as LBS
 import qualified Data.Map.Strict as Map
 import qualified Data.Vector as V
 import qualified Viewer.ReplayHttpClient as HC
+import Viewer.HttpErrorText (showHttpError)
 import qualified Network.HTTP.Client.TLS as TLS
 import qualified Network.HTTP.Types.Status as HT
 import System.IO (hFlush, stdout)
@@ -25,7 +26,7 @@ import LLCommon.UUID (LLUUID, uuidToString, nullUUID, isNull)
 import LLCommon.LLSD (LLSD(..), asInteger, asString, asUUID)
 import LLCommon.LLSDSerialize (deserialize)
 import Viewer.UdpCircuit (UdpConfig, sendRezMultipleAttachments)
-import Viewer.LaunchManifest (maskFolderId)
+import Viewer.LaunchManifest (maskFolderId, maskUuidsIn)
 -- httpLbsCaptured (2026-08-01): both attachment-inventory caps POSTs were
 -- outside the capture wrapper — the replayed self-avatar "loses her clothes"
 -- because FetchInventoryDescendents2/FetchInventory2 had no canned responses.
@@ -137,7 +138,7 @@ fetchCOFContents mgr capUrl folderId ownerId = do
     httpLbsCaptured req mgr
   case result :: Either SomeException (HC.Response LBS.ByteString) of
     Left e -> do
-      putStrLn $ "[Attach] FetchInventoryDescendents2 HTTP error: " ++ show e
+      putStrLn $ "[Attach] FetchInventoryDescendents2 HTTP error: " ++ showHttpError e
       pure []
     Right resp -> do
       let status = HT.statusCode (HC.responseStatus resp)
@@ -152,7 +153,7 @@ fetchCOFContents mgr capUrl folderId ownerId = do
           case deserialize body' of
             Left err -> do
               putStrLn $ "[Attach] LLSD parse error: " ++ err
-              putStrLn $ "[Attach] Response first 300 bytes: " ++ BS8.unpack (BS8.take 300 body)
+              putStrLn $ "[Attach] Response first 300 bytes: " ++ take 300 (maskUuidsIn (BS8.unpack (BS8.take 1200 body)))
               hFlush stdout
               pure []
             Right llsd -> do
@@ -251,7 +252,7 @@ resolveLinkedItems mgr capUrl ownerId linkItems = do
         httpLbsCaptured req mgr
       case result :: Either SomeException (HC.Response LBS.ByteString) of
         Left e -> do
-          putStrLn $ "[Attach] FetchInventory2 HTTP error: " ++ show e
+          putStrLn $ "[Attach] FetchInventory2 HTTP error: " ++ showHttpError e
           pure []
         Right resp -> do
           let status = HT.statusCode (HC.responseStatus resp)

@@ -83,6 +83,7 @@ renderUnifiedSearch :: GUIState -> IO [UICmd]
 renderUnifiedSearch gs = do
   let uss = gsUnifiedSearch gs
   activeTab <- readIORef (ussActiveTab uss)
+  bringForward <- atomicModifyIORef' (ussSelectTab uss) (\wanted -> (Nothing, wanted))
   filterG <- readIORef (ussFilterG uss)
   filterM <- readIORef (ussFilterM uss)
   filterA <- readIORef (ussFilterA uss)
@@ -95,7 +96,8 @@ renderUnifiedSearch gs = do
   detailCmds <- renderDetailPane gs activeTab
   detailW <- readIORef (gsSearchDetailW gs)
 
-  let windowW = 700 :: Float
+  let selected tab = bringForward == Just tab
+      windowW = 700 :: Float
       windowH = 500 :: Float
 
   return $
@@ -103,10 +105,10 @@ renderUnifiedSearch gs = do
     , panelWindowCommand "Search"
     -- Tab bar
     , TabBarBegin idTabBar "##search_tabs"
-    , TabItem (idTabBar + 1) "People"  False, TabItemEnd
-    , TabItem (idTabBar + 2) "Groups"  False, TabItemEnd
-    , TabItem (idTabBar + 3) "Places"  False, TabItemEnd
-    , TabItem (idTabBar + 4) "Events"  False, TabItemEnd
+    , TabItem (idTabBar + 1) "People"  (selected SearchPeople), TabItemEnd
+    , TabItem (idTabBar + 2) "Groups"  (selected SearchGroups), TabItemEnd
+    , TabItem (idTabBar + 3) "Places"  (selected SearchPlaces), TabItemEnd
+    , TabItem (idTabBar + 4) "Events"  (selected SearchEvents), TabItemEnd
     , TabBarEnd
     -- Search bar row
     , InputTextPersist idSearchInput searchText 0

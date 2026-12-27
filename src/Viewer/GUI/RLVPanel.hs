@@ -16,7 +16,7 @@ import Data.Word (Word32)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Control.Monad (forM_)
-import Data.List (nub)
+import Data.List (nub, partition)
 
 import Viewer.UITypes
 import Viewer.Config (ViewerConfig(..), PrivacyConfig(..), CrashConsent(..))
@@ -65,7 +65,10 @@ renderRLVPanel st = do
   exceptions  <- rlvGetExceptions st
   sources     <- rlvGetSourceObjects st
 
-  let totalRestrictions = sum (map (length . snd) restrictions)
+  let -- [RLV-PANEL] a rule this viewer only stores is not an active restriction: it is counted and listed apart
+      (applied, asked)  = partition (rlvIsApplied . fst) restrictions
+      count             = sum . map (length . snd)
+      totalRestrictions = count restrictions
       totalExceptions   = length exceptions
 
   return $
@@ -86,18 +89,28 @@ renderRLVPanel st = do
     ]
     ++
     -- Summary
-    [ UIText $ "Active restrictions: " <> T.pack (show totalRestrictions)
-    , UIText $ "Exceptions: " <> T.pack (show totalExceptions)
+    [ UIText $ "Active restrictions: " <> T.pack (show (count applied)) ]
+    ++
+    [ UIText $ "Asked for, not applied: " <> T.pack (show (count asked)) | not (null asked) ]
+    ++
+    [ UIText $ "Exceptions: " <> T.pack (show totalExceptions)
     , UIText $ "Source objects: " <> T.pack (show (length sources))
     , Separator
     ]
     ++
     -- Restrictions by command
-    (if null restrictions
+    (if null applied
      then [ColorText "No active restrictions" 0.5 0.5 0.5]
      else
        [ ColorText "Active Restrictions" 0.8 0.8 1.0 ]
-       ++ concatMap renderRestrictionGroup (concatMap keyGroups restrictions)
+       ++ concatMap renderRestrictionGroup (concatMap keyGroups applied)
+    )
+    ++
+    (if null asked
+     then []
+     else
+       [ ColorText "Asked For, Not Applied" 0.7 0.7 0.7 ]
+       ++ concatMap renderRestrictionGroup (concatMap keyGroups asked)
     )
     ++
     [ Separator ]
@@ -162,16 +175,16 @@ keyGroups :: (Text, [RLVRestriction]) -> [(Text, Text, [RLVRestriction])]
 keyGroups (cmd, rs) =
   [ (cmd, k, [ r | r <- rs, rlvRestrictionKey r == k ]) | k <- nub (map rlvRestrictionKey rs) ]
 
--- | Render a group of restrictions for a single (command, option).
+-- | Render a group of restrictions for a single (command, option). [RLV-PANEL] Plain lines, as in 'renderSource': these were
+-- trees, and TreePop closed one that the user had never opened (ImGui's error box over the window).
 renderRestrictionGroup :: (Text, Text, [RLVRestriction]) -> [UICmd]
 renderRestrictionGroup (cmd, key, rs) =
   let desc = rlvCommandDesc cmd
       sourceCount = length rs
       sourceList = T.intercalate ", " (map (truncateName . rrSourceName) rs)
-  in [ TreePush (hashText key) (key <> " (" <> T.pack (show sourceCount) <> ")")
+  in [ UIText (key <> " (" <> T.pack (show sourceCount) <> ")")
      , UIText $ "  " <> desc
      , ColorText ("  Sources: " <> sourceList) 0.7 0.7 0.7
-     , TreePop
      ]
 
 -- | Render a source object entry with clear button.
@@ -181,11 +194,10 @@ renderSource restrictions (idx, (uuid, name)) =
       cmdList = T.intercalate ", " cmds
       btnId = rlvClearSourceBtnBase + fromIntegral idx
       displayName = if T.null name then truncateUUID uuid else name
-  in [ TreePush (hashText uuid) displayName
+  in [ UIText displayName
      , ColorText ("  UUID: " <> truncateUUID uuid) 0.6 0.6 0.6
      , UIText $ "  Commands: " <> cmdList
      , Button btnId ("Clear##src" <> T.pack (show idx))
-     , TreePop
      ]
 
 -- | Render a single exception entry.
@@ -194,8 +206,13 @@ renderException e =
   UIText $ "  " <> reCommand e <> " -> " <> truncateUUID (reOption e)
     <> " (from " <> truncateUUID (reSourceUUID e) <> ")"
 
--- | Get a short description for a command.
+-- | What a held rule does, in a few words. [RLV-PANEL] A rule this viewer does not apply ('rlvRules') says so,
+-- whatever its name: until 12-22 the panel told the user "Teleport by location blocked" while it was not. Its
+-- own words below wait for the day it is applied.
 rlvCommandDesc :: Text -> Text
+rlvCommandDesc cmd | not (rlvIsApplied cmd) = "Asked for by an object, not applied in this version"
+rlvCommandDesc "sit"        = "Sitting down blocked"
+rlvCommandDesc "detach"     = "Taking off blocked"
 rlvCommandDesc "tploc"      = "Teleport by location blocked"
 rlvCommandDesc "tplure"     = "Teleport lures blocked"
 rlvCommandDesc "tplm"       = "Teleport to landmark blocked"
@@ -235,7 +252,3 @@ truncateName t
   | T.null t  = "(unknown)"
   | T.length t > 24 = T.take 21 t <> "..."
   | otherwise = t
-
--- | Simple hash for generating tree node IDs from text.
-hashText :: Text -> Word32
-hashText t = fromIntegral $ T.foldl' (\acc c -> acc * 31 + fromEnum c) (5381 :: Int) t

@@ -22,6 +22,9 @@ Line numbers below identify the cfa snapshot; function/anchor names are stable.
 - Menu-bar backdrop (7561–7562): Cottage-only Paint, horizontal grain.
 - RenderWindowTitleBarContents (7623–7624 and matching pop): Cottage cream
   title text via UiPick::Hex(CottageCream).
+- NavUpdateCreateTabbingRequest (14760), 2026-12-21: `|| g.NavId == 0` in the choice of NavTabbingDir. Esc clears
+  NavId and leaves NavCursorVisible set; Tab then looked for the item after one that isn't there and did nothing.
+  Test: ui-command-loop-selftest, "after Esc, Tab shows the cursor again".
 
 ## imgui_widgets.cpp
 
@@ -31,6 +34,9 @@ Line numbers below identify the cfa snapshot; function/anchor names are stable.
   around the internal child so text-entry backgrounds remain solid.
 - Input frame (5618): EntryOutline uses the original parent, frame rectangle,
   adjacent material, hover and active state. Keep it inside the existing clip.
+- ButtonEx: a disabled button is drawn solid with UiPick::GreyedButton() at the alpha from before BeginDisabled,
+  same rectangle and label place; without a plate it takes TextDisabled. Other disabled widgets still fade.
+- CloseButton: the X takes UiPick::MarkInk, so it stays readable on the hover plate.
 
 ## Upstream base (recorded 2026-11-05, lane-ALPHA)
 
@@ -54,6 +60,8 @@ the Vulkan backend (below).
   (`ImGui_ImplVulkan_Detached*`: memory type, error check, setup render state, create-or-resize buffer). The
   buffer helper is FAIL-CLOSED: on a create / allocate / bind failure it leaves the buffer and memory null with
   size 0 (the next frame retries) and the draw is skipped for that frame, instead of mapping a null pointer.
+- `.cpp` `ImGui_ImplVulkan_AddTexture`, 2026-12-21: returns VK_NULL_HANDLE when the descriptor pool is full; writing
+  the null set crashes the driver.
 - `.cpp` `ImGui_ImplVulkan_DestroyDeviceObjects`: also destroys `bd->MainWindowRenderBuffers` (the detached
   path's per-slot buffers).
 
@@ -66,7 +74,7 @@ the Vulkan backend (below).
 
 ## Upgrade checks
 
-Inventory with git grep -n -e UiPick -e ui_pick_theme -- engine/vendor/imgui.
+Inventory with git grep -n -e UiPick -e ui_pick_theme -e OpenGirl -- engine/vendor/imgui.
 Review any added/removed call, not just compilation. Run material/cache/contrast,
 pre-first-frame initialization and entry-outline CPU controls. Require unchanged
 Goth/Baby native images and a zero-pixel Cottage status crop against the accepted

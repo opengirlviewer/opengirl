@@ -31,6 +31,7 @@ module Texture.WorkerClient
   , clearTextureCache
   ) where
 
+import Audio.Icy (workerLine)
 import Viewer.LaunchManifest (maskUserPath)
 import Viewer.ReplayProcess (CreateProcess(..), StdStream(..), ProcessHandle,
                        proc, shell, createProcess, waitForProcess,
@@ -361,7 +362,7 @@ sendCmd tw cmd = do
 
 sendCmd' :: WorkerProc -> String -> IO ()
 sendCmd' wp cmd =
-  (hPutStrLn (wpStdin wp) cmd >> hFlush (wpStdin wp)) `catch` onErr
+  (hPutStrLn (wpStdin wp) (workerLine cmd) >> hFlush (wpStdin wp)) `catch` onErr
   where
     onErr :: SomeException -> IO ()
     onErr _ = pure ()

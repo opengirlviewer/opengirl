@@ -7,12 +7,15 @@
 -- Each panel reads GUI state and produces [UICmd] for submitUI.
 module Viewer.GUI.Panels
   ( renderAllPanels
+  , renderMuteList
   , processUIEvents
   , landmarkPeopleColor
   , PanelContext(..)
   , panelToggleId
   , dockNamedPanel
   , dockNamedPanelDefault
+  , noticeDraft
+  , noticeTooLong
   , floatNamedPanel
   , floatAllDockedPanels
   , panelFloatWindowName
@@ -32,25 +35,27 @@ module Viewer.GUI.Panels
   , forgetRedockedRects -- m31 DOCKBUG_REDOCK_GATE (12-13)
   , renderPanelControl
   , renderVoicePanel
+  , renderCommandsDialog -- m31 CHAT_COMMANDS_GATE types every command this window lists (2026-12-22)
   , renderNotificationModal
   , renderPayDialog -- m31 gate PAY section (lane-PAY)
   , renderFriends
+  , renderToasts
   , renderIM
   , renderChat -- production renderer used by bounded offline material proof
   , renderInventory -- [INVFILTER] driven directly by app/InvFilterBench.hs (memo checks + timing)
   , deriveInventoryView -- [INV46] the R reference in app/InvFilterBench.hs
   , ellieTextCommands
   , ellieResultCommands
+  , renderElliePanel -- ellie-names-selftest
   , ellieDeclaredPlacement -- m31 ELLIE_CENTRE_GATE (backlog (a), 2026-12-08)
-  , extractMsgURLs
+  , linkAt
   , openURLInBrowser
   ) where
 
 import Viewer.HudVisibility (hudsHiddenRef, toggleHudsHidden, objectTextHiddenRef, toggleObjectTextHidden)
 import Data.IORef
 import Data.Word
-import Control.Monad (when, forM, forM_, void, unless)
-import System.IO.Unsafe (unsafePerformIO)
+import Control.Monad (when, forM_, void, unless)
 import System.IO (hPutStrLn, hFlush, stderr)
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -62,14 +67,15 @@ import Data.Bits ((.&.))
 import Data.Foldable (toList)
 import Data.List (sortBy, nub, isPrefixOf, find, intercalate)
 import Data.Maybe (fromMaybe, isJust, listToMaybe)
-import Data.Char (isAlphaNum)
+import Data.Char (isAlphaNum, isMark, isSpace)
+import Data.Typeable (typeOf)
 import Data.Ord (comparing)
 import Numeric (showFFloat)
 import Data.Time.Clock (getCurrentTime, diffUTCTime, UTCTime(..))
 import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds, posixSecondsToUTCTime)
 import Data.Time.Format (formatTime, defaultTimeLocale)
 import Data.Time.LocalTime (getCurrentTimeZone, utcToZonedTime)
-import Control.Exception (evaluate, try, SomeException)
+import Control.Exception (evaluate, try, SomeException(..))
 import Foreign.C.String (CWString, withCWString)
 import Foreign.C.Types (CInt (..))
 import Foreign.Marshal.Alloc (alloca)
@@ -87,12 +93,13 @@ import Viewer.Skeleton (attachmentPointNames)                -- [STEP-A] Attach.
 import LLMessage.RegionHandle (fromRegionHandle)
 import Viewer.UITypes
 import qualified Data.Text.Encoding as TE
-import Viewer.UIFFI (getInputBuf, setInputBuf, getLastInputText, setDockTopInset, setDockBottomInset, getWorkAreaTop, getOnAirWidth, getStatusHeight, getDockedPanelIds)
+import Viewer.UIFFI (getInputBuf, setInputBuf, getLastInputText, setDockTopInset, setDockBottomInset, getWorkAreaTop, keptBandFor, keptViewRect, getOnAirWidth, getStatusHeight, getDockedPanelIds)
 import Viewer.GUI.ViewRect (centralKnown, viewRectFor, lensShiftsFor, wedgeEdges, wedgeBand)
 import Renderer.FFI (getViewCentralRect, setLensShift, getPanelsRect)
 import Renderer.FFI (rendererSetSSAOEnabled, rendererSetSSAOQuality,
                      rendererGetInputHeight,
                      rendererSetShadowQuality, rendererGetShadowQuality, rendererSetShadowsOff,
+                     rendererSetWaterQuality, rendererGetWaterQuality,
                      rendererSetRTShadowsEnabled, rendererSetRTReflectionsEnabled,
                      rendererSetUpscaleEnabled, rendererSetUpscaleSharpness,
                      rendererSetRenderResolution,
@@ -120,12 +127,13 @@ import qualified Viewer.IMDialog as IMD
 import Viewer.GUI.PanelState
 import qualified Viewer.PayPrice as PayPrice
 import qualified Viewer.ScriptPrompts as ScriptPrompts
+import Viewer.BetaGate (clipUtf8)
 import Viewer.CameraDefaults (cameraOpenButton, cameraPanelBody, handleCameraDefaultEvent, saveCameraDefaults)
 import Viewer.AvatarPrefs
   (avatarsOpenButton, avatarsPanelBody, handleAvatarPrefEvent, saveAvatarPrefs)
 import Viewer.CameraWall (CameraWallKnobs(..), collisionCameraOpenButton, collisionCameraPanelBody, handleCameraWallEvent)
 import Viewer.GraphicsPrefs
-  ( advancedGraphicsOpenButton, advancedGraphicsPanelBody
+  ( advancedGraphicsOpenButton, advancedGraphicsPanelBody, waterQualitySection
   , handleGraphicsPrefEvent, applyGraphicsKnobs )
 import Viewer.InventoryModel
 import Viewer.InventoryDerived (InvDerived(..))
@@ -141,7 +149,8 @@ import qualified Viewer.ScriptPermissions as SP
 import Viewer.PickDesc (pickDescView)
 import qualified Viewer.AnnotationTool as Annot
 import Viewer.GUI.AreaSearch
-import Viewer.GUI.MeshUpload
+import Viewer.GUI.UploadPanel (chooseFile, renderUploadPanel, uploadPanelEvent)
+import qualified Viewer.GUI.UploadWindow as Upload
 import Viewer.GUI.EventSearch (renderEventSearch, renderEventDetail)
 import Viewer.GUI.PeoplePanel (renderPeoplePanel, viewportWindowRect, placeViewportWindow)
 import Viewer.GUI.TieredFilter (tieredFilter)
@@ -153,10 +162,11 @@ import qualified Viewer.Frame.BottleneckMap as BMAP   -- [BMAP] core-utilisation
 import qualified Viewer.DiskCacheCap as DCC           -- [DISKGUARD-UI] the free-disk guard's Preferences line
 import Viewer.HudLock (hudIsLocked)
 import qualified Viewer.Ellie.Types as Ellie
+import qualified Viewer.Ellie.Notice as EllieNotice
 import qualified Viewer.Ellie.Providers as EllieProviders
 import Viewer.GUI.Emoji (replaceEmoji, emojiList)
 import Viewer.GUI.WorldMap (renderWorldMapPanel, mapDefaultCanvas, worldMapCanvasFor)
-import Viewer.GUI.ChatPanel (renderGroupChatPanel, handleGroupChatEvent)
+import Viewer.GUI.ChatPanel (ChatBoxes, chatBoxes, chatBoxLine, chatWindowSize, imClearCmds, renderGroupChatPanel, handleGroupChatEvent)
 import Viewer.GUI.BuildTools (renderBuildTools, renderLandTools)
 import Viewer.GUI.UnifiedSearch (renderUnifiedSearch, searchSplitterId, searchDetailDrag)
 import Viewer.GUI.PeopleSearch (peopleSplitterId, peopleDetailDrag)
@@ -457,10 +467,10 @@ s3ScaledPanels = Set.fromList ["Friends", "Groups", "Perf", "Derender", "Worn", 
 
 renderAllPanels :: GUIState -> PanelContext -> IO [UICmd]
 renderAllPanels gs ctx = do
-  imDraftFollowKeys gs
   uiScale <- (1.5 *) <$> readIORef (gsUiScale gs)
   -- The engine publishes the live work-area top (menu-bar bottom) every frame.
   -- The corner-dock quadrants are cut from THAT band, not from a baked 1.5x.
+  keptBandFor (pcWinWidth ctx, pcWinHeight ctx)   -- [KEEPPLACE] before the first of the two measurements is read
   workAreaTopPx <- getWorkAreaTop
   measuredStatusHeight <- getStatusHeight
   haveStatusSession <- statusSessionKnown <$> readIORef (gsOurAgentId gs)
@@ -473,7 +483,7 @@ renderAllPanels gs ctx = do
   appliedSlots <- readIORef (gsDockApplied gs)
   appliedFloatSizes <- readIORef (gsFloatSizeApplied gs)
   -- G2 / G2b (lane-GUI 12-13): the world (central dock) node's rect from the last UI frame.
-  centralRaw <- getViewCentralRect
+  centralRaw <- keptViewRect =<< getViewCentralRect
   toolbarCollapsed <- readIORef (gsToolbarCollapsed gs)  -- G2c
   -- GUI-1: the panels pulled out THIS frame (they are the ones that must not inherit a
   -- dock node's size).
@@ -695,7 +705,11 @@ renderAllPanels gs ctx = do
     , if isOpen "Perf" then dock "Perf" (renderPerfPanel gs ctx) else pure []
     , if isOpen "Derender" then dock "Derender" (renderDerender gs) else pure []
     , if isOpen "Network" then dock "Network" (pure (renderNetwork (findSlotForPanel dl "Network") ctx)) else pure []
-    , if isOpen "IM" then dock "IM" (renderIM gs) else pure []
+    , if isOpen "IM" then do
+        -- The pop-outs behind it are windows of their own: a corner slot places the Messages window alone.
+        (messages, popOuts) <- break (== EndWindow) <$> renderIM gs
+        (++ popOuts) <$> dock "IM" (pure messages)
+      else renderPopOuts gs   -- [POPOUT-STAYS]
     , if isOpen "Minimap" then dock "Minimap" (renderMinimap gs ctx) else pure []
     , if isOpen "Groups" then dock "Groups" (renderGroups gs) else pure []
     , if isOpen "Inventory" then case pcInventory ctx of
@@ -705,6 +719,8 @@ renderAllPanels gs ctx = do
     , renderInspector gs ctx
     , renderProfile gs
     , renderGroupProfile gs
+    , renderGroupJoin gs
+    , renderDebitAsk gs
     , renderSendNotice gs
     , renderContextMenu gs
     -- bug-mesh-highlight-v2-cleanup (2026-05-16): yeuph 13:59Z visual debris
@@ -745,10 +761,10 @@ renderAllPanels gs ctx = do
          if prefsCentered then renderPreferencesCentered gs winW winH else pure []
     , if isOpen "Environment" then dock "Environment" (renderEnvironmentPanel gs) else pure []
     , if isOpen "Landmarks" then dock "Landmarks" (renderLandmarks gs ctx) else pure []
-    , if isOpen "MeshUpload" then do
-        tickMeshUploadYaw gs
-        dock "MeshUpload" (renderMeshUpload gs)
-      else pure []
+    -- "Upload a model": its size comes from the room between the bars (UploadWindow.placesOf), its work runs in PanelSubmit.
+    , if isOpen "MeshUpload"
+        then renderUploadPanel (gsUploadPanel gs) (Upload.Frame userS 0 (fst barBand) winW (snd barBand - fst barBand))
+        else pure []
     , if statusVisible then renderStatusBar gs ctx else pure []
     , if isOpen "MuteList" then dock "MuteList" (renderMuteList gs) else pure []
     , if isOpen "Notifications" then dock "Notifications" (renderNotifications gs) else pure []
@@ -792,7 +808,7 @@ renderAllPanels gs ctx = do
     -- New agent panels
     , if isOpen "Voice" then dock "Voice" (renderVoicePanel (gsVoiceUI gs)) else pure []
     , if isOpen "BabyGrid" then dock "BabyGrid" (do s <- readIORef (gsBabyGridStats gs); renderBabyGridPanel s) else pure []
-    , if isOpen "GroupChat" then dock "GroupChat" (renderGroupChatPanel (renderTextWithURLs . replaceEmoji) gs) else pure []
+    , if isOpen "GroupChat" then dock "GroupChat" (numberLinks gs =<< renderGroupChatPanel (renderTextWithURLs . replaceEmoji) gs) else pure []
     , if isOpen "Music" then dock "Music" (renderMusicPlayer gs) else pure []
     , if isOpen "DJ" then dock "DJ" (renderDJPanel gs ctx) else pure []
     , Broadcast.renderBroadcastBadge (gsBroadcast gs) (isOpen "DJ") (uiScale / 1.5) winW winH dockTopY
@@ -803,7 +819,7 @@ renderAllPanels gs ctx = do
         Just invState -> renderGivePicker gs invState
         Nothing -> pure []
     , if isOpen "Toolbar" then renderBottomBar gs panels ctx else pure []
-    , renderRestartWarning gs winW
+    , renderRestartWarning gs userS winW dockTopY
     , renderRecBadge userS winW dockTopY
     ]
   return (map placementCmd placementRequests ++ concat cmds)
@@ -823,8 +839,18 @@ toggleAudioPrefs gs = do
 -- | Process UI events related to panel toggling.
 processUIEvents :: GUIState -> [UIEvent] -> IO ()
 processUIEvents gs events = mapM_ (Broadcast.handleBroadcastEvent (gsBroadcast gs) (gsPanelOpen gs)) events
-  >> mapM_ (\e -> PMF.parcelMediaFormEvent e >>= \mine -> unless mine (handleEvent e)) events
+  >> mapM_ (\e -> PMF.parcelMediaFormEvent e >>= \mine -> unless mine (uploadEvent e >>= \ours -> unless ours (handleEvent e))) events
   where
+    -- "Upload a model" (14000-14099). Before 'handleEvent', whose CheckboxToggled equation would take the rights box.
+    uploadEvent = uploadPanelEvent uploadAsk (gsUploadPanel gs)
+    uploadAsk ask = case ask of
+      Upload.WantFile      -> splashWorldWindow >>= chooseFile (gsUploadPanel gs)
+      Upload.WantItem _    -> openPanel "Inventory"
+      Upload.WantInventory -> openPanel "Inventory"
+      -- Not in this version: with 'NoUploadYet' the window asks for neither. The part that talks to Second Life takes these two.
+      Upload.WantPrice     -> pure ()
+      Upload.WantUpload _  -> pure ()
+    openPanel name = modifyIORef' (gsPanelOpen gs) (Map.insert name True)
     -- COLLISION CAMERA (2026-09-13 rework): 6140 opens the panel; 6141-6150 are
     -- its controls and fold into camWallKnobsRef. The debounced writer persists
     -- them to viewer_config.json "camera" (CameraWall.cameraWallConfigTick).
@@ -906,7 +932,7 @@ processUIEvents gs events = mapM_ (Broadcast.handleBroadcastEvent (gsBroadcast g
             modifyIORef' (djChatNotify (gsDJ gs)) not
             savePreferences gs "preferences.txt"
           19024 -> modifyIORef' (gsShowTimestamps gs) not
-          19026 -> modifyIORef' (gsBusyMode gs) not
+          19026 -> readIORef (gsBusyMode gs) >>= guiSetBusyMode gs . not
           19027 -> modifyIORef' (gsAwayMode gs) not
           19040 -> modifyIORef' (gsChatLogEnabled gs) not
           19041 -> modifyIORef' (gsAutoDeclineObjects gs) not
@@ -1129,7 +1155,7 @@ processUIEvents gs events = mapM_ (Broadcast.handleBroadcastEvent (gsBroadcast g
       writeIORef (gsWorldSoundMuted gs) soundMutedByDefault
       writeIORef (gsParcelMusicMuted gs) soundMutedByDefault
       writeIORef (gsShowTimestamps gs) True
-      writeIORef (gsBusyMode gs) False
+      guiSetBusyMode gs False
       writeIORef (gsAwayMode gs) False
       writeIORef (gsToastDuration gs) 8.0
       writeIORef (gsChatLogEnabled gs) True
@@ -1148,6 +1174,7 @@ processUIEvents gs events = mapM_ (Broadcast.handleBroadcastEvent (gsBroadcast g
       writeIORef (gsSharpMaps gs) 0; setMapSharpSetting MapSharpAuto  -- MAT S3: Auto
       writeIORef (gsSSAOEnabled gs) True; rendererSetSSAOEnabled 1
       writeIORef (gsSSAOQuality gs) 1; rendererSetSSAOQuality 1
+      writeIORef (gsWaterQuality gs) 1; rendererSetWaterQuality 1  -- Standard
       -- Shadow default is Medium (2048) -- the pre-slider behaviour.
       writeIORef (gsShadowQuality gs) 1; rendererSetShadowQuality (shadowTierTexels 1)
       writeIORef (gsRTShadowsEnabled gs) False; rendererSetRTShadowsEnabled 0
@@ -1239,6 +1266,11 @@ processUIEvents gs events = mapM_ (Broadcast.handleBroadcastEvent (gsBroadcast g
     -- [SHADOWS-OFF] (2026-11-18): item 4 = "Off" (no casters drawn, maps cleared once to fully lit). Any tier
     -- pick turns shadows back on first, then takes the tier path above; the tier itself is kept while Off.
     -- Only these two explicit choices set the saved state (Just); a tier pick while never-Off leaves it Nothing.
+    -- Water quality: ask the engine, then show what it really draws (High falls back to Standard on a card that can't).
+    handleEvent (ComboSelected 19047 idx) = do
+      rendererSetWaterQuality (if idx == 2 then 2 else 1)
+      drawn <- rendererGetWaterQuality
+      writeIORef (gsWaterQuality gs) (fromIntegral drawn)
     handleEvent (ComboSelected 19044 4) = do
       off <- readIORef (gsShadowsOff gs)
       unless (off == Just True) $ do
@@ -1436,7 +1468,7 @@ processUIEvents gs events = mapM_ (Broadcast.handleBroadcastEvent (gsBroadcast g
     handleEvent (ButtonClicked 8950) =
       modifyIORef' (gsIMSessions gs) $ Map.map (\s -> s { isUnread = 0 })
     -- Quick Actions: panel toggles + state toggles
-    handleEvent (ButtonClicked 27020) = modifyIORef' (gsBusyMode gs) not
+    handleEvent (ButtonClicked 27020) = readIORef (gsBusyMode gs) >>= guiSetBusyMode gs . not
     handleEvent (ButtonClicked 27021) = modifyIORef' (gsAwayMode gs) not
     handleEvent (ButtonClicked 27030) = guiTogglePanel gs "Preferences"
     handleEvent (ButtonClicked 27031) = guiTogglePanel gs "Inventory"
@@ -1447,7 +1479,9 @@ processUIEvents gs events = mapM_ (Broadcast.handleBroadcastEvent (gsBroadcast g
     handleEvent (ButtonClicked 27034) = guiTogglePanel gs "EventSearch"
     handleEvent (ButtonClicked 27035) = guiTogglePanel gs "Groups"
     -- Friends online-only toggle
-    handleEvent (ButtonClicked 9950) = modifyIORef' (gsFriendsOnlineOnly gs) not
+    handleEvent (ButtonClicked bid) | bid == fromIntegral W.friendsOnlineToggle = do
+      onlyOnline <- atomicModifyIORef' (gsFriendsOnlineOnly gs) (\v -> (not v, not v))
+      guiLogInfo gs $ "[Friends] Filter: " ++ if onlyOnline then "online only" else "all"
     -- Nearby sort toggle
     handleEvent (ButtonClicked 3005) = modifyIORef' (gsNearbySortMode gs) (\m -> if m == 0 then 1 else 0)
     -- Draw distance quick adjust (status bar)
@@ -1572,64 +1606,22 @@ processUIEvents gs events = mapM_ (Broadcast.handleBroadcastEvent (gsBroadcast g
     handleEvent (ButtonClicked 2102) = guiClosePayDialog gs  -- Pay dialog window X
     handleEvent (ButtonClicked 2104) = guiClearPick gs  -- Inspector window X
     handleEvent (ButtonClicked 2105) = guiClearProfile gs  -- Profile window X
-    handleEvent (ButtonClicked 2106) = writeIORef (gsGroupProfile gs) Nothing  -- Group Info window X
+    handleEvent (ButtonClicked 2106) = guiCloseGroupInfo gs  -- Group Info window X
     handleEvent (ButtonClicked 2107) = writeIORef (gsNoticeSending gs) False  -- Send Notice window X
+    handleEvent (ButtonClicked bid) | bid == 2114 || bid == fromIntegral W.groupJoinCancel =
+      writeIORef (gsGroupJoinAsk gs) Nothing  -- Join group window X / Cancel (joins nothing)
+    handleEvent (ButtonClicked bid) | bid == 2115 || bid == fromIntegral W.debitAskCancel =
+      writeIORef (gsDebitAsk gs) Nothing  -- "take L$" question X / Cancel (grants nothing; the toast stays)
     handleEvent (ButtonClicked 2108) = writeIORef (gsCommandsOpen gs) False  -- Commands help window X
     handleEvent (ButtonClicked 2109) = writeIORef (gsAboutOpen gs) False  -- About window X
     handleEvent (ButtonClicked eid)
-      | eid >= 8200 && eid < 8300 = do
-          -- IM window clear button. H5: resolve by stable key-order index (Map.elemAt),
-          -- the inverse of the render-side Map.findIndex — immune to message-count re-sorts.
-          sessions <- readIORef (gsIMSessions gs)
-          let idx = fromIntegral (eid - 8200) :: Int
-          if idx < Map.size sessions
-            then modifyIORef' (gsIMSessions gs) $
-                   Map.adjust (\s -> s { isMessages = Seq.empty }) (fst (Map.elemAt idx sessions))
-            else pure ()
-      | eid >= 8300 && eid < 8400 = do
-          -- IM window close button. H5: stable key-order index (Map.elemAt).
-          sessions <- readIORef (gsIMSessions gs)
-          let idx = fromIntegral (eid - 8300) :: Int
-          if idx < Map.size sessions
-            then guiCloseIMSession gs (fst (Map.elemAt idx sessions))
-            else pure ()
-      | eid >= 8400 && eid < 8500 = do
-          -- IM inbox "Open" button: pop out conversation. H5: stable key-order index (Map.elemAt).
-          sessions <- readIORef (gsIMSessions gs)
-          let idx = fromIntegral (eid - 8400) :: Int
-          if idx < Map.size sessions
-            then guiOpenIMWindow gs (fst (Map.elemAt idx sessions))
-            else pure ()
-      | eid >= 9000 && eid < 9100 = do
-          -- Friend IM button. H13: index the SAME filtered list render used,
-          -- so a search filter can't open an IM with the wrong friend.
-          friends <- readIORef (gsFriends gs)
-          search <- readIORef (gsFriendsSearch gs)
-          onlineOnly <- readIORef (gsFriendsOnlineOnly gs)
-          let combined = friendsRenderOrder friends search onlineOnly
-              idx = fromIntegral (eid - 9000) :: Int
-          if idx < length combined
-            then do
-              let (uuidStr, fi) = combined !! idx
-                  name = if T.null (fiName fi) then T.pack uuidStr else fiName fi
-              case uuidFromString uuidStr of
-                Just uuid -> guiOpenIMSession gs (uuidBytes uuid) name
-                Nothing   -> pure ()
-            else pure ()
       | eid >= 9200 && eid < 9300 =
           -- Nearby avatar IM button: EventHandlers.handleUIEvents opens it, mapping the
           -- DISPLAY row back to its avatar (A9). Opening it here too, by gsNearby index,
-          -- added a second conversation with the wrong avatar. Kept as a no-op arm so the
-          -- band does not fall through to the group-chat arm below.
+          -- added a second conversation with the wrong avatar.
           pure ()
       | eid >= 9300 && eid < 9400 = do
           -- Nearby avatar Profile button — handled in WorldDemo (needs UDP)
-          pure ()
-      | eid >= 9400 && eid < 9500 = do
-          -- Group Chat button — handled in WorldDemo (needs UDP for session start)
-          pure ()
-      | eid >= 9500 && eid < 9600 = do
-          -- Friend Profile button — handled in WorldDemo (needs UDP)
           pure ()
       -- B1 dispatcher-dedup: removed a dead duplicate un-derender ("Show") arm
       -- for 4100-4199 that lived here. The canonical narrowed arm at the top of
@@ -1655,37 +1647,27 @@ processUIEvents gs events = mapM_ (Broadcast.handleBroadcastEvent (gsBroadcast g
       | eid >= 13100 && eid < 13200 = do
           -- Folder context menu trigger — handled in OpenGirl.hs
           pure ()
-      | eid >= 11500 && eid < 11600 = do
-          -- Toast dismiss button
-          toasts <- readIORef (gsToasts gs)
-          let idx = fromIntegral (eid - 11500) :: Int
-          if idx < length toasts
-            then guiDismissToast gs (tnId (toasts !! idx))
-            else pure ()
-    -- Mute list unmute buttons (10200-10299)
+      | Just (toast, W.ToastDismiss) <- W.toastButtonAt (fromIntegral eid) =
+          guiDismissToast gs (fromIntegral toast)
+    -- Mute list: Unmute, by the person's slot. [UNMUTE-ONE] The row is gone with the click and the next one lies under
+    -- the mouse: for 0.7 s after it no Unmute counts, or a double click frees the next person, too.
     handleEvent (ButtonClicked eid)
-      | eid >= 10200 && eid < 10300 = do
-          mutedSet <- readIORef (gsMuted gs)
-          let mutedList = Set.toList mutedSet
-              idx = fromIntegral (eid - 10200) :: Int
-          when (idx < length mutedList) $ do
-            let uuidStr = mutedList !! idx
-            guiUnmuteAvatar gs uuidStr
-    -- Mesh Upload panel events (14000-14099)
-    handleEvent evt@(ButtonClicked eid)
-      | eid >= 14000 && eid < 14100 = handleMeshUploadEvent gs evt
-    handleEvent evt@(SliderChanged eid _)
-      | eid >= 14000 && eid < 14100 = handleMeshUploadEvent gs evt
-    handleEvent evt@(TextChanged eid)
-      | eid >= 14000 && eid < 14100 = handleMeshUploadEvent gs evt
-    -- Group Chat panel events (9100-9399): tab switch, close, clear, mute, popout, participant mute
+      | Just slot <- W.unmuteButtonAt (fromIntegral eid) = do
+          now <- getCurrentTime
+          freedAt <- readIORef (gsUnmutedAt gs)
+          slots <- readIORef (gsFriendSlots gs)
+          unless (maybe False (\t -> let d = diffUTCTime now t in d >= 0 && d < 0.7) freedAt) $
+            forM_ [u | (u, s) <- Map.toList slots, s == slot] $ \u -> do
+              writeIORef (gsUnmutedAt gs) (Just now)
+              guiUnmuteAvatar gs u
+    -- Group Chat panel events: search (9101), its tabs (WidgetIds.IMGroupTab), its buttons (WidgetIds.groupChatButton)
     handleEvent (TextChanged 9101) = do
       text <- getLastInputText
       writeIORef (gsGroupChatSearch gs) (T.pack text)
     handleEvent evt@(TabChanged tid _)
-      | tid >= 9100 && tid < 9200 = do _ <- handleGroupChatEvent gs evt; pure ()
+      | Just (_, W.IMGroupTab) <- W.imButtonAt (fromIntegral tid) = do _ <- handleGroupChatEvent gs evt; pure ()
     handleEvent evt@(ButtonClicked eid)
-      | eid >= 9200 && eid < 9400 = do _ <- handleGroupChatEvent gs evt; pure ()
+      | isJust (W.groupChatButtonAt (fromIntegral eid)) = do _ <- handleGroupChatEvent gs evt; pure ()
     handleEvent _ = pure ()
     -- Fold a camera-default UI event into gsCamDefaults and persist on change.
     applyCamDefault ev = do
@@ -1732,11 +1714,14 @@ renderElliePanel uiScale band state = do
   -- [TPV-2e] Ellie keeps (and resends) handle text ("avatar 3"); the owner reads names.
   -- Screen only: the local handle table never leaves the viewer.
   handles <- readIORef (Ellie.ellieAvatarHandles state)
-  let shown = Ellie.displayWithAvatarNames handles
+  let shown = Ellie.displayWithAvatarNames handles . Ellie.ellieWithoutDetail
   lines0 <- map (\line -> line { Ellie.ellieLineText = shown (Ellie.ellieLineText line) }) . toList
               <$> readIORef (Ellie.ellieLines state)
   result <- shown <$> readIORef (Ellie.ellieResult state)
   pending <- readIORef (Ellie.elliePending state)
+  pendingPlace <- readIORef (Ellie.elliePendingPlace state)
+  held <- readIORef (Ellie.ellieHeld state)
+  questionOut <- readIORef (Ellie.ellieInFlight state)
   scrollBottom <- readIORef (Ellie.ellieScrollBottom state)
   when scrollBottom (writeIORef (Ellie.ellieScrollBottom state) False)
   status <- readIORef (Ellie.ellieStatus state)
@@ -1804,55 +1789,80 @@ renderElliePanel uiScale band state = do
           speakerLine ellieName (Ellie.ellieOfferLine a b)
           ++ [ ColorButton (fromIntegral (W.ellieProviderUseBase + ib))
                  ("Use " <> Ellie.epeLabel b <> "##ellie_offer_use") 0.50 0.38 0.72 ]
-          ++ (if Ellie.epeRuntimeReady a && not (null (Ellie.epeSetupScript a))
-                then [ SameLine
-                     , ColorButton (fromIntegral (W.ellieProviderSignInBase + ia))
-                         ("Sign in to " <> Ellie.epeLabel a <> "##ellie_offer_signin") 0.23 0.20 0.33 ]
-                else [])
+          ++ (let signInButton label =     -- the same button the provider's own row has
+                    [ SameLine
+                    , ColorButton (fromIntegral (W.ellieProviderSignInBase + ia))
+                        (label <> "##ellie_offer_signin") 0.23 0.20 0.33 ]
+              in case Ellie.ellieProviderRowButton active a of
+                   Ellie.EllieRowInstall -> signInButton "Install"
+                   Ellie.EllieRowSignIn -> signInButton ("Sign in to " <> Ellie.epeLabel a)
+                   _ -> [])
           ++ [Spacer (px 8)]
-        Ellie.EllieOfferNoneUsable -> speakerLine ellieName Ellie.ellieNothingSignedInLine
+        Ellie.EllieOfferNoneUsable -> speakerLine ellieName (Ellie.ellieNothingUsableLine active slots)
         Ellie.EllieOfferNone -> []
       greeting
         | null lines0 && not offering = speakerLine ellieName Ellie.ellieGreeting
         | otherwise = []
-      transcript =
-        greeting ++ concatMap renderLine lines0 ++ offerBlock
-          ++ (if null lines0 then tryAsking else [])
-      lastLineText = case reverse lines0 of
-        (l : _) -> Just (Ellie.ellieLineText l)
-        [] -> Nothing
-      -- the footer no longer repeats a failure the transcript's last line already shows
+      -- A notice that waits for its OK has the pane to itself and is read from its first line: with
+      -- large text in a small window its end alone was in sight, above the button that agrees to it.
+      -- A pane of its own, because no command scrolls to a line in the middle of the chat.
+      noticeWaits = held /= Nothing
+      paneId = if noticeWaits then "##ellie_notice" else "##ellie_scrollback"
+      transcript
+        | noticeWaits = noticeBlock ++ offerBlock
+        | otherwise = greeting ++ concatMap renderLine lines0 ++ offerBlock
+            ++ (if Ellie.ellieNothingAnswered lines0 && not working then tryAsking else [])
+      working = questionOut || status `elem` [Ellie.EllieProviderWorking, Ellie.EllieProviderAnswering]
+      -- the notice before the first question to a company, under the question it holds
+      noticeBlock = case held of
+        Nothing -> []
+        Just (EllieNotice.EllieHeld question notice) ->
+          speakerLine ("You", (0.45, 0.75, 0.95)) (EllieNotice.ellieNoticeQuestion question)
+          ++ speakerLine ellieName (T.intercalate "\n\n" (EllieNotice.ellieNoticeLines notice))
+      -- the footer does not repeat what the transcript shows (its older lines too: such a line
+      -- came back under the box with every question and pushed the box up and down)
       -- [r4] nor one Ellie's offer already says in her words (A3 / A4): a not-signed-in
       -- provider's start-up error ("Ellie is not signed in to ...; zero provider attempts")
       -- sat under her offer line, which mockup r2 does not draw
-      resultCmd
-        | T.null result || Just result == lastLineText || offering = []
-        | otherwise = ellieResultCommands result
+      -- It stands ABOVE the box in a child of fixed height, so the box never moves under the mouse.
+      resultCmd = case ellieResultCommands (Ellie.ellieResultLine offering lines0 result) of
+        [] -> []
+        said -> [BeginChild "##ellie_result" 0 (px 48) False] ++ said ++ [EndChild]
+      -- both ends stay readable: the place's name and, after it, its region
+      goLabel place
+        | T.length place > 60 = T.take 28 place <> "..." <> T.takeEnd 29 place
+        | otherwise = place
       proposalRow = case pending of
+        _ | Just (EllieNotice.EllieHeld _ notice) <- held ->
+          [ ColorButton (fromIntegral W.ellieNoticeOk) (goLabel (EllieNotice.ellieNoticeOkLabel notice)) 0.25 0.62 0.48, SameLine
+          , ColorButton (fromIntegral W.ellieNoticeNo) "Not now" 0.23 0.20 0.33 ]
         Nothing -> []
+        Just _ | not (T.null pendingPlace) ->   -- a teleport: the button names the real destination
+          [ ColorButton (fromIntegral W.ellieConfirm) ("Go to " <> goLabel pendingPlace) 0.25 0.62 0.48, SameLine
+          , ColorButton (fromIntegral W.ellieReject) "Stay here" 0.65 0.28 0.34 ]
         Just _ ->
           [ ColorText "Shall I go ahead?" 0.90 0.90 0.93, SameLine
           , ColorButton (fromIntegral W.ellieConfirm) "Confirm" 0.25 0.62 0.48, SameLine
           , ColorButton (fromIntegral W.ellieReject) "Reject" 0.65 0.28 0.34 ]
       footerH = px 42 + (if null proposalRow then 0 else px 40) + (if null resultCmd then 0 else px 54)
       (sr, sg, sb) = if dimAll then (0.23, 0.20, 0.28) else (0.50, 0.38, 0.72)
-      scrollCmd = if scrollBottom then [SetScrollY 999999.0] else []
+      scrollCmd = if scrollBottom then [SetScrollY (if noticeWaits then 0 else 999999.0)] else []
   providerBlock <- if foldOpen || offering then renderEllieProviderSelector s state else pure []
   pure $
     ellieDeclaredPlacement uiScale band
     ++ [ PanelSpec.panelWindowCommand "Ellie" ]
     ++ header
     ++ providerBlock
-    ++ [Spacer (px 4), BeginChild "##ellie_scrollback" 0 (negate footerH) True]
+    ++ [Spacer (px 4), BeginChild paneId 0 (negate footerH) True]
     ++ transcript
     ++ scrollCmd
     ++ [EndChild]
+    ++ resultCmd
     ++ proposalRow
     ++ [ InputTextPersist (fromIntegral W.ellieInput) "##ellie_input" (px 456)
        , SameLine
        , ColorButton (fromIntegral W.ellieSend) "Send" sr sg sb
        ]
-    ++ resultCmd
     ++ [EndWindow]
 
 -- | Backlog (a) (Envy GO 2026-12-08): Ellie's declared first-use placement, before her window.
@@ -1955,8 +1965,9 @@ renderEllieControlsPanel state uiScale winW winH = do
     , PanelSpec.panelWindowCommand "EllieControls"
     , ColorText "ELLIE CONTROLS" 0.78 0.58 0.92
     , headerCmd
-    , UIText "Ellie talks through whichever provider is live here. Each one signs in"
-    , UIText "through its own browser login; no API key is stored by the viewer."
+      -- One item, so it wraps with the window; two broke badly in a narrow one.
+    , UIText ("Ellie sends nothing until you ask her something. Then the company with the "
+        <> "filled dot answers. You sign in on its own page, in your browser.")
     ]
     ++ selector
     ++ [EndWindow]
@@ -2020,13 +2031,13 @@ renderPanelControl panels enginePanelVisible =
      , Checkbox (panelToggleId "Worn")         "Currently Worn" (isOpen "Worn")
      , Checkbox (panelToggleId "Outfits")      "Outfits"       (isOpen "Outfits")
      , Checkbox (panelToggleId "RecentItems")  "Recent Items"  (isOpen "RecentItems")
-     , Checkbox (panelToggleId "AvatarEditor") "Avatar Editor" (isOpen "AvatarEditor")
+     , Checkbox (panelToggleId "AvatarEditor") "My avatar"     (isOpen "AvatarEditor")
      , Separator
      -- Build
      , ColorText "Build" 0.9 0.9 0.4
      , Checkbox (panelToggleId "BuildTools") "Build Tools" (isOpen "BuildTools")
      , Checkbox (panelToggleId "LandTools")  "Land Tools"  (isOpen "LandTools")
-     , Checkbox (panelToggleId "MeshUpload") "Mesh Upload" (isOpen "MeshUpload")
+     , Checkbox (panelToggleId "MeshUpload") "Upload a model (check only)" (isOpen "MeshUpload")
      , Separator
      -- Develop
      , ColorText "Develop" 0.7 0.5 0.9
@@ -2095,6 +2106,7 @@ renderLogEntry (LogEntry lvl msg ts) =
 -- | Chat panel: message history + input field.
 renderChat :: GUIState -> IO [UICmd]
 renderChat gs = do
+  writeIORef (gsChatUnread gs) 0   -- [CHAT-NEWS] on the screen
   messages <- readIORef (gsChatMessages gs)
   scrollBottom <- readIORef (gsChatScrollBottom gs)
   chatInput <- readIORef (gsChatInput gs)
@@ -2122,7 +2134,7 @@ renderChat gs = do
                  (drop (max 0 (length filtered - 100)) filtered)
       -- Use index for clickable name buttons (IDs 10000-10199)
       -- Group consecutive messages from the same sender for cleaner display
-      chatCmds = rowsOrNoMatches chatSearch (null filtered) (renderGroupedChat showTs 0 Nothing msgs)
+      chatRows = rowsOrNoMatches chatSearch (null filtered) (renderGroupedChat showTs 0 Nothing msgs)
       scrollCmd = if scrollBottom && not scrollLocked then [SetScrollY 999999.0] else []
       -- Per-frame auto-follow (yeuph 2026-09-13). The one-shot above only fires on
       -- the frame a message lands; this keeps the pane pinned across relayout,
@@ -2138,7 +2150,7 @@ renderChat gs = do
                        then "LOCKED(" <> T.pack (show newSinceLock) <> ")"
                        else "LOCKED"
                   else "Follow"
-      filterBtns = [ fBtn 7040 "All" 0
+      filterBtns = [ ButtonStrip 4, fBtn 7040 "All" 0
                    , SameLine, fBtn 7041 "Say" 1
                    , SameLine, fBtn 7042 "Shout" 2
                    , SameLine, fBtn 7043 "Whisper" 3
@@ -2149,14 +2161,11 @@ renderChat gs = do
                    , Tooltip "Copy visible chat to clipboard"
                    , SameLine
                    ] ++ (if scrollLocked
-                         then [ColorButton 7049 lockLabel 0.6 0.3 0.1
+                         then [ColorButton 7049 lockLabel 0.6 0.4 0.1
                               , Tooltip "Scroll locked — click to jump to bottom"]
                          else [Button 7049 lockLabel
                               , Tooltip "Click to lock scroll (stop auto-scrolling on new messages)"])
-  -- Collect all unique URLs from visible messages for click handling
-  -- Uses nub to deduplicate — URL button index maps to position in this list
-  let allURLs = nub $ concatMap (\cm -> extractMsgURLs (cmMessage cm)) msgs
-  writeIORef (gsRenderedURLs gs) allURLs
+  chatCmds <- numberLinks gs chatRows
   -- Sender per visible row, so the name-button id (an index into THIS window)
   -- resolves against the same list the render used. See gsRenderedChatSenders.
   -- One entry per element of msgs, in order, built by the SAME pass that feeds
@@ -2179,13 +2188,14 @@ renderChat gs = do
     (map (\cm -> let lifted = fst (liftRelaySpeaker (cmFrom cm) (replaceEmoji (cmMessage cm)))
                  in (lifted, if lifted == cmFrom cm then cmSource cm else "")) msgs)
   writeIORef (gsChatScrollBottom gs) False
+  scale <- readIORef (gsUiScale gs)
   let (cx, cy) = panelCascadePos 2002
-  return $ [ SetWindowPos cx cy
-           , SetWindowSize 600 400
-           , PanelSpec.panelWindowCommand "Chat" ]
+  return $ [ SetWindowPos cx cy ]
+        ++ chatWindowSize scale (600, 400) (380, 320)
+        ++ [ PanelSpec.panelWindowCommand "Chat" ]
         ++ filterBtns
         ++ [ filterBoxCmd 3008
-           , BeginChildSpaced "##chat_scroll" 0 (negate (max 46 (ih1001 + 12))) False 0.5 ]  -- Half leading, including wrapped lines; shrink as input grows.
+           , BeginChildSpaced "##chat_scroll" 0 (negate (max (46 * scale) (ih1001 + 12))) False 0.5 ]  -- Half leading, including wrapped lines; shrink as input grows.
         ++ chatCmds
         ++ [UIText " "]  -- bottom padding (yeuph 2026-09-13: descenders were clipped by the pane edge)
         ++ scrollCmd
@@ -2288,18 +2298,22 @@ renderChatOverlay gs winW winH = do
   uiScale <- (1.5 *) <$> readIORef (gsUiScale gs)  -- #10 effective UI scale
   if not enabled then return []
   else do
+    writeIORef (gsChatUnread gs) 0   -- [CHAT-NEWS] on the screen
     messages <- readIORef (gsChatMessages gs)
     scrollBottom <- readIORef (gsChatScrollBottom gs)
     scrollLocked <- readIORef (gsChatScrollLock gs)
     chatInput <- readIORef (gsChatInput gs)
     maxLines <- readIORef (gsChatOverlayLines gs)
     showTs <- readIORef (gsShowTimestamps gs)
+    nameCacheMap <- readIORef (gsNameCache gs)
     let allMsgs = toList messages
-        -- Take the last N messages
-        recentMsgs = drop (max 0 (length allMsgs - maxLines)) allMsgs
+        -- Take the last N messages. A link to a person becomes the name first, as in the Chat window: relay objects write
+        -- one in every line, and each would be a wide blue button.
+        recentMsgs = map (\cm -> cm { cmMessage = resolveAgentLinks nameCacheMap (cmMessage cm) })
+                         (drop (max 0 (length allMsgs - maxLines)) allMsgs)
         -- Group consecutive messages from the same sender
         grouped = groupConsecutive recentMsgs
-        chatCmds = concatMap (renderOverlayGroup showTs) grouped
+        chatRows = concatMap (renderOverlayGroup showTs) grouped
         -- Position: full width, above the favorites bar and toolbar
         -- Toolbar is at winH - 56, favorites at winH - 82
         -- Overlay sits above those
@@ -2307,6 +2321,7 @@ renderChatOverlay gs winW winH = do
         barY = winH - 48 * panelGeometryScale - barH
         scrollCmd = if scrollBottom then [SetScrollY 999999.0] else []
         followCmd = if scrollLocked then [] else [ScrollFollowBottom]
+    chatCmds <- numberLinks gs chatRows
     return $ [ SetWindowPosAlways 0 barY
              , SetWindowSizeAlways winW barH
              , PanelSpec.panelWindowCommand "ChatOverlay"
@@ -2350,9 +2365,7 @@ renderOverlayGroup showTs (sender, msgs) = case msgs of
              else [ ColorText timeP 0.3 0.3 0.4
                   , SameLine
                   , ColorText (sender <> ": ") 0.5 0.7 1.0
-                  , SameLine
-                  , ColorText msg 0.85 0.85 0.85
-                  ]
+                  ] ++ body msg 0.85
         renderCont cm =
           let msg = replaceEmoji (cmMessage cm)
               timeP = if showTs then "[" <> cmTime cm <> "] " else ""
@@ -2360,10 +2373,12 @@ renderOverlayGroup showTs (sender, msgs) = case msgs of
           in if isAction
              then let actionText = if T.length msg > 4 then T.drop 4 msg else ""
                   in [ ColorText (timeP <> "  * " <> sender <> " " <> actionText) 0.8 0.6 1.0 ]
-             else [ ColorText (timeP <> "  ") 0.3 0.3 0.4
-                  , SameLine
-                  , ColorText msg 0.75 0.75 0.75
-                  ]
+             else ColorText (timeP <> "  ") 0.3 0.3 0.4 : body msg 0.75
+        -- [LINE-START] A link is a button here too, as in the Chat window.
+        body msg grey
+          | null [ () | ColorButton{} <- parts ] = [SameLine, ColorText msg grey grey grey]
+          | otherwise                            = parts
+          where parts = renderTextWithURLs msg
     in renderFirst first ++ concatMap renderCont rest
 
 -- | Friends panel: online/offline groups with search filter.
@@ -2379,19 +2394,13 @@ renderFriends gs = do
   let armedUuid = case removeArm of
         Just (u, t) | diffUTCTime nowFr t <= 5 -> Just u
         _ -> Nothing
+  slots <- guiFriendSlots gs (map fst (friendsRenderOrder friends searchText onlineOnly))
   let -- H13: derive the row order from friendsRenderOrder so the friend-action
       -- handlers (which now use the SAME helper) index the identical filtered list.
       allFriends = Map.toList friends
       combined = friendsRenderOrder friends searchText onlineOnly
       (onlineAll, offlineAll) = span (fiOnline . snd) combined
-      -- PPL-1: each friend-action button id band (IM 9000-9099, Profile 9500-9599,
-      -- TP Request 35100-35199, TP Offer 9700-9799, Remove 9900-9999) is only
-      -- 100 ids wide. Rows are numbered by
-      -- position in (online ++ offline), so a >=100th row leaks out of its band and
-      -- misroutes to a Nearby/chat handler. Cap the rendered rows so the highest
-      -- index used is 98 (well within the band). The emitted indices stay a prefix
-      -- of `combined`, so the existing handler resolution (index into `combined`)
-      -- still maps every emitted button to the correct friend.
+      -- Rows drawn at once. Each button carries its person (WidgetIds.friendButton), so the cap only limits the length.
       maxFriendRows = 99 :: Int
       online = take maxFriendRows onlineAll
       offline = take (max 0 (maxFriendRows - length online)) offlineAll
@@ -2403,7 +2412,7 @@ renderFriends gs = do
            , PanelSpec.panelWindowCommand "Friends"
            , filterBoxCmd 3003
            , SameLine
-           , Button 9950 filterLabel
+           , Button (fromIntegral W.friendsOnlineToggle) filterLabel
            , Tooltip "Toggle online-only filter"
            , SameLine
            , UIText (T.pack $ show (length onlineAll + length offlineAll) ++ "/" ++ show (length allFriends))
@@ -2411,58 +2420,53 @@ renderFriends gs = do
         ++ [ ColorText (T.pack $ "Online (" ++ show (length online) ++ ")") 0.2 1.0 0.2
            , Separator
            ]
-        ++ concatMap (renderFriend5 notesMap armedUuid) (zip [0..] online)
+        ++ concatMap (renderFriend5 notesMap armedUuid slots) online
         ++ (if onlineOnly then []
             else [ Separator
                  , ColorText (T.pack $ "Offline (" ++ show (length offline) ++ ")") 0.5 0.5 0.5
                  , Separator
                  ]
-              ++ concatMap (renderFriend5 notesMap armedUuid) (zip [length online..] offline))
+              ++ concatMap (renderFriend5 notesMap armedUuid slots) offline)
         -- S3 GUI review 5 (2026-11-05): no friends = a grey hint, not an empty well (Worn's "(nothing worn)" style).
         ++ (if null allFriends then [ColorText "(no friends yet)" 0.4 0.4 0.4] else [])
         ++ rowsOrNoMatches searchText (null combined && not (null allFriends)) []   -- [INVSEARCH] F3
         ++ [ EndChild, EndWindow ]
 
-renderFriend :: (Int, (String, FriendInfo)) -> [UICmd]
-renderFriend (idx, (_, fi)) =
-  let name = if T.null (fiName fi) then "(loading...)" else fiName fi
-      color = if fiOnline fi then (0.8, 1.0, 0.8) else (0.5, 0.5, 0.5)
-      (r, g, b) = color
-  in [ TableNextCol, ColorText name r g b
-     , TableNextCol, Button (9000 + fromIntegral idx) ("IM##fr" <> T.pack (show idx))
-     , TableNextCol, Button (9500 + fromIntegral idx) ("P##fr" <> T.pack (show idx))
-     , TableNextCol, Button (fromIntegral (W.friendTpRequest idx)) ("Request Teleport##fr" <> T.pack (show idx))
-     , TableNextCol, Button (9700 + fromIntegral idx) ("Offer Teleport##fr" <> T.pack (show idx))
-     ]
+-- | [RIGHTS] What the letters beside a friend's name mean, and whose side is whose.  A tooltip holds 127 bytes.
+friendRightsHint :: Text
+friendRightsHint = "M = may see on the map, E = may edit objects\nLeft: they let you, right: you let them\nChange it in chat: /mapright, /editright"
 
 -- | Render the friends table with 6 columns (add Remove column).
-renderFriend5 :: Map.Map String Text -> Maybe String -> (Int, (String, FriendInfo)) -> [UICmd]
-renderFriend5 notesMap armedUuid (idx, (uuid, fi)) =
+renderFriend5 :: Map.Map String Text -> Maybe String -> Map.Map String Int -> (String, FriendInfo) -> [UICmd]
+renderFriend5 notesMap armedUuid slots (uuid, fi) =
   let name = if T.null (fiName fi) then "(loading...)" else fiName fi
       color = if fiOnline fi then (0.8, 1.0, 0.8) else (0.5, 0.5, 0.5)
       (r, g, b) = color
       -- Compact rights indicator
       rGiven = fiRightsGiven fi
       rHas = fiRightsHas fi
-      rightsStr = (if rHas .&. 1 /= 0 then "M" else ".") ++ (if rHas .&. 2 /= 0 then "E" else ".")
-               ++ "/" ++ (if rGiven .&. 1 /= 0 then "M" else ".") ++ (if rGiven .&. 2 /= 0 then "E" else ".")
+      letters rights = (if rights .&. friendRightCanSeeMap /= 0 then "M" else ".")
+                    ++ (if rights .&. friendRightCanModifyObjects /= 0 then "E" else ".")
+      rightsStr = letters rHas ++ "/" ++ letters rGiven
       noteText = Map.findWithDefault T.empty uuid notesMap
       noteMark = if T.null noteText then "" else " *"
       -- Owner 09-27: names stay whole (a name breaks only BETWEEN words, never inside one) and the
       -- button spacing no longer grows with the window. The old 6-column table stretched every column
       -- equally (name squeezed to 1/6, buttons drifting apart). Now: the label word by word as atomic
       -- tokens, then wrap-aware buttons packed at the normal item spacing; a row flows onto a second line
-      -- only when the panel is too narrow. Button ids unchanged (handlers index the same row order).
-      label = name <> " " <> T.pack rightsStr <> noteMark
-      nameCmds = intercalate [SameLine] [ [ColorTextAtomic w r g b] | w <- T.words label ]
-      sfx = "##fr" <> T.pack (show idx)
+      -- only when the panel is too narrow. Ids and labels carry the person's slot, never the row.
+      word w = ColorTextAtomic w r g b
+      nameCmds = intercalate [SameLine] ([ [word w] | w <- T.words name ] ++ [[word (T.pack rightsStr), Tooltip friendRightsHint]]
+                                         ++ [ [word w] | w <- T.words noteMark ])
+      slot = Map.findWithDefault 0 uuid slots   -- every row drawn has one (guiFriendSlots above)
+      sfx = "##fr" <> T.pack (show slot)
+      btn act lbl = ButtonWrap (fromIntegral (W.friendButton slot act)) (lbl <> sfx)
   in nameCmds ++
-     [ SameLine, ButtonWrap (9000 + fromIntegral idx) ("IM" <> sfx)
-     , SameLine, ButtonWrap (9500 + fromIntegral idx) ("Profile" <> sfx)
-     , SameLine, ButtonWrap (fromIntegral (W.friendTpRequest idx)) ("Request TP" <> sfx)
-     , SameLine, ButtonWrap (9700 + fromIntegral idx) ("Offer TP" <> sfx)
-     , SameLine, ButtonWrap (9900 + fromIntegral idx)
-         ((if armedUuid == Just uuid then "Sure? Remove" else "Remove") <> sfx)
+     [ SameLine, btn W.FriendIM "IM"
+     , SameLine, btn W.FriendProfile "Profile"
+     , SameLine, btn W.FriendRequestTP "Request TP"
+     , SameLine, btn W.FriendOfferTP "Offer TP"
+     , SameLine, btn W.FriendRemove (if armedUuid == Just uuid then "Sure? Remove " <> name else "Remove")
      , Tooltip (if armedUuid == Just uuid
                   then "Click again within 5 seconds to end this friendship"
                   else "Remove this friend (asks once more)")
@@ -2590,22 +2594,18 @@ renderGroups gs = do
   imSessions <- readIORef (gsIMSessions gs)
   pendingLeave <- readIORef (gsGroupLeaveConfirm gs)
   noticeBodies <- readIORef (gsNoticeBodies gs)
-  let needle = T.toLower searchText
-      filtered = filter (\gi -> T.null needle
-                             || T.isInfixOf needle (T.toLower (T.pack (giName gi)))
-                             || T.isInfixOf needle (T.toLower (T.pack (giTitle gi))))
-                 $ sortBy (comparing giName) groups
+  let filtered = groupsRenderOrder groups searchText
       -- Count unread group IMs per group
       groupUnread gid = sum [isUnread s | (k, s) <- Map.toList imSessions
                             , isGroup s
                             , uuidToString (LLUUID k) == gid]
-      groupCmds = concatMap renderGroup (zip [0..] filtered)
+      groupCmds = concatMap renderGroup (zip [0..] (take W.groupRowSpan filtered))
       renderGroup (idx, gi) =
-        let chatBtnId = 9400 + (idx :: Word32)
-            activeBtnId = 10300 + (idx :: Word32)
-            leaveBtnId = 10400 + (idx :: Word32)
-            membersBtnId = 20000 + (idx :: Word32)
-            infoBtnId = 20300 + (idx :: Word32)
+        let chatBtnId = fromIntegral W.groupChatBase + (idx :: Word32)
+            activeBtnId = fromIntegral W.groupActiveBase + idx
+            leaveBtnId = fromIntegral W.groupLeaveBase + idx
+            membersBtnId = fromIntegral W.groupMembersBase + idx
+            infoBtnId = fromIntegral W.groupInfoBase + idx
             name = T.pack (giName gi)
             title = if null (giTitle gi) then "" else T.pack (giTitle gi)
             idxStr = T.pack (show idx)
@@ -2661,9 +2661,8 @@ renderGroups gs = do
         _ -> []
       noticeCmds = concatMap (\(idx, gn) ->
         let i = idx :: Int
-        in [ ColorText ("[" <> gnTime gn <> "] ") 0.4 0.4 0.4
-           , SameLine
-           , ColorText (gnGroupName gn) 0.5 0.7 1.0
+        in (if T.null (gnTime gn) then [] else [ ColorText ("[" <> gnTime gn <> "] ") 0.4 0.4 0.4, SameLine ]) ++
+           [ ColorText (gnGroupName gn) 0.5 0.7 1.0
            , SameLine
            ] ++ uiTextFull (" - " <> gnSubject gn)
            ++ [ ColorText ("  from " <> gnSender gn) 0.5 0.5 0.5
@@ -2681,9 +2680,10 @@ renderGroups gs = do
   -- Write flat list for EventHandlers button lookup
   writeIORef (gsGroupMembersFlat gs) flatLookup
   writeIORef (gsGroupNoticeRowIds gs) readRows
-  let allMembersCmds = if Map.null membersMap
+  let allMembersCmds = if null allSortedMembers
         then case loadingGid of
           Just _ -> [ColorText "Loading members..." 0.5 0.5 0.5]
+          Nothing | not (Map.null membersMap) -> [ColorText "No members to show." 0.5 0.5 0.5]
           Nothing -> [ColorText "Click \"Members\" on a group to load its member list." 0.5 0.5 0.5]
         else concatMap (\(idx, gmi) ->
           let gIdx = fromIntegral idx :: Word32
@@ -2697,7 +2697,10 @@ renderGroups gs = do
              , SameLine, Button btnIdIM ("IM##gm" <> T.pack (show gIdx))
              , SameLine, Button btnIdProfile ("Profile##gm" <> T.pack (show gIdx))
              ]
-          ) (zip [0 :: Int ..] allSortedMembers)
+          ) (zip [0 :: Int ..] (take W.groupMemberSpan allSortedMembers))
+          ++ (if length allSortedMembers > W.groupMemberSpan
+                then [ColorText ("(the first " <> T.pack (show W.groupMemberSpan) <> " are shown)") 0.5 0.5 0.5]
+                else [])
   let totalGroupUnread = sum [groupUnread (giGroupId gi) | gi <- groups]
       groupsTabLabel = if totalGroupUnread > 0
                        then "Groups(" <> T.pack (show totalGroupUnread) <> ")"
@@ -2733,7 +2736,7 @@ renderGroups gs = do
            , SameLine
            , ColorText (T.pack (show noticeCount <> " notices")) 0.5 0.5 0.5
            , SameLine
-           , Button 9455 "Send Notice"
+           , MainAction, Button 9455 "Send Notice"
            , Separator
            , BeginChild "##notices_scroll" 0 0 False
            ] ++ (if noticeCount == 0
@@ -2749,9 +2752,27 @@ renderGroups gs = do
            , TabBarEnd
            , EndWindow ]
 
+-- | What the Send Notice window holds: subject and message. A box's live text; Enter empties a box after reporting it,
+-- then the text is in the IORef.
+noticeDraft :: GUIState -> IO (Text, Text)
+noticeDraft gs = (,) <$> boxText 9462 (gsNoticeSubject gs) <*> boxText 9463 (gsNoticeBody gs)
+  where boxText wid ref = getInputBuf wid >>= \s -> if null s then readIORef ref else pure (T.pack s)
+
+-- | Why a notice can't go out: the grid takes 63 bytes of subject and 960 of message. It isn't cut to fit, because a
+-- notice can't be taken back once the whole group has it.
+noticeTooLong :: (Text, Text) -> Maybe Text
+noticeTooLong (subject, body)
+  | bytes subject > 63 = Just (over "subject" (bytes subject) 63)
+  | bytes body > 960   = Just (over "message" (bytes body) 960)
+  | otherwise          = Nothing
+  where
+    bytes = BS.length . TE.encodeUtf8
+    over what n limit = "The " <> what <> " is too long: " <> tshowN n <> " of " <> tshowN (limit :: Int) <> ". Shorten it to send."
+    tshowN = T.pack . show
+
 -- | Send Group Notice dialog popup.
 -- Button IDs: 9460 = Send, 9461 = Cancel; TextChanged 9462 = subject, 9463 = body
--- Group selection buttons: 9470-9569
+-- Group selection buttons: WidgetIds.groupNoticeToBase + index
 renderSendNotice :: GUIState -> IO [UICmd]
 renderSendNotice gs = do
   sending <- readIORef (gsNoticeSending gs)
@@ -2759,11 +2780,12 @@ renderSendNotice gs = do
     groups <- readIORef (gsGroups gs)
     subject <- readIORef (gsNoticeSubject gs)
     body <- readIORef (gsNoticeBody gs)
+    tooLong <- noticeTooLong <$> noticeDraft gs
     let groupBtns = concatMap (\(idx, gi) ->
-          let bid = 9470 + fromIntegral idx :: Word32
+          let bid = fromIntegral (W.groupNoticeToBase + idx) :: Word32
               label = T.pack (giName gi) <> "##gn" <> T.pack (show idx)
           in [Button bid label]
-          ) (zip [0 :: Int ..] (take 99 groups))
+          ) (zip [0 :: Int ..] (take W.groupRowSpan groups))
     return $ [ SetWindowPos 300 200
              , SetWindowSize 340 0
              , PanelSpec.panelWindowCommand "SendNotice"
@@ -2778,18 +2800,89 @@ renderSendNotice gs = do
              , InputText 9462 subject
              , ColorText "Message:" 0.6 0.6 0.6
              , InputText 9463 body
-             , Separator
+             ] ++ [ ColorText why 1.0 0.45 0.35 | Just why <- [tooLong] ]
+          ++ [ Separator
              , Button 9461 "Cancel"
              , EndWindow
              ]
 
--- | Group profile popup (shown when gsGroupProfile is Just).
+-- | Grant on a script's "take L$" request opens this; only its Yes grants (EventHandlers, WidgetIds.debitAskYes).
+renderDebitAsk :: GUIState -> IO [UICmd]
+renderDebitAsk gs = do
+  mAsk <- readIORef (gsDebitAsk gs)
+  now <- getMonotonicTime
+  let yes = fromIntegral W.debitAskYes
+  counts <- guiPayDrawn gs now [yes] [ (yes, debitWhat a) | Just a <- [mAsk] ]
+  pure $ case mAsk of
+    Nothing -> []
+    Just a ->
+      [ SetWindowPos 400 220
+      , SetWindowSize 380 0
+      , PanelSpec.panelWindowCommand "DebitAsk"
+      , Button (fromIntegral W.debitAskCancel) "Cancel##debit"
+      , Separator
+      , UIText "Let this object take L$ from your account?"
+      , UIText ("Owner: \"" <> daOwner a <> "\"")   -- first: an object's name wraps, and could hold a false "Owner:" line
+      , UIText ("Object: \"" <> daObject a <> "\"")
+      , UIText "It can then take any amount, at any time, without asking again."
+      , costButton counts yes "Yes, let it take L$##debit"
+      , EndWindow ]
+
+-- | A button that costs L$: greyed until it counts ('guiPayDrawn').
+{-# INLINE costButton #-}
+costButton :: (Word32 -> Bool) -> Word32 -> Text -> UICmd
+costButton counts i label = if counts i then Button i label else ButtonWaiting i label False
+
+-- | The question a Join Group click opens (gsGroupJoinAsk). Joining charges the group's fee at once, so the fee is
+-- on the button that spends it; the join itself is sent in EventHandlers (WidgetIds.groupJoinYes).
+renderGroupJoin :: GUIState -> IO [UICmd]
+renderGroupJoin gs = do
+  now <- getMonotonicTime
+  mAsk <- readIORef (gsGroupJoinAsk gs)
+  let yes = fromIntegral W.groupJoinYes
+  counts <- guiPayDrawn gs now [yes] [ (yes, joinWhat ask fee) | Just ask <- [mAsk], JoinFor fee <- [groupJoinChoice now ask] ]
+  case mAsk of
+    Nothing -> return []
+    Just ask -> do
+      let cancel lbl = Button (fromIntegral W.groupJoinCancel) (lbl <> "##gjoin")
+          -- Cancel and Try again stay on the first line, Join under the question: the fee arrives while the window
+          -- is open, and Join must not land under a click on its way to either of them.
+          body = case groupJoinChoice now ask of
+            JoinWaiting  -> [ cancel "Cancel", Separator, ColorText "Asking the group for its joining fee..." 0.6 0.6 0.6 ]
+            JoinNoAnswer -> [ cancel "Cancel", SameLine, Button (fromIntegral W.groupJoinRetry) "Try again##gjoin", Separator
+                            , UIText "Couldn't get this group's joining fee. Nothing was charged." ]
+            JoinClosed   -> [ cancel "Close", Separator, UIText "This group is closed: you need an invitation to join." ]
+            JoinFor fee
+              | fee > 0   -> [ cancel "Cancel", Separator
+                             , UIText ("Join " <> gjaName ask <> " for L$" <> T.pack (show fee) <> "?")
+                             , costButton counts yes ("Join for L$" <> T.pack (show fee) <> "##gjoin") ]
+              | otherwise -> [ cancel "Cancel", Separator
+                             , UIText ("Join " <> gjaName ask <> "? It is free.")
+                             , costButton counts yes "Join##gjoin" ]
+      return $ [ SetWindowPos 400 220
+               , SetWindowSize 360 0
+               , PanelSpec.panelWindowCommand "GroupJoin"
+               , ColorText (gjaName ask) 0.5 0.9 1.0
+               , Separator ]
+            ++ body ++ [ EndWindow ]
+
+-- | The Group Info window ('GroupInfoView').
 renderGroupProfile :: GUIState -> IO [UICmd]
 renderGroupProfile gs = do
+  view <- readIORef (gsGroupInfo gs)
   maybeGP <- readIORef (gsGroupProfile gs)
-  case maybeGP of
-    Nothing -> return []
-    Just gpd -> do
+  case view of
+    GroupInfoClosed -> return []
+    GroupInfoRaise gid -> [] <$ writeIORef (gsGroupInfo gs) (GroupInfoOpen gid)
+    GroupInfoOpen gid | Just gpd <- maybeGP, gpdGroupId gpd == gid -> renderGroupInfo gs gpd
+    GroupInfoOpen _ -> return
+      [ SetWindowPos 380 180, SetWindowSize 360 380, PanelSpec.panelWindowCommand "GroupInfo"
+      , ColorText "Loading group info..." 0.5 0.5 0.5
+      , Button 20400 "Close##gprofile"
+      , EndWindow ]
+
+renderGroupInfo :: GUIState -> GroupProfileData -> IO [UICmd]
+renderGroupInfo gs gpd = do
       nameCache <- readIORef (gsNameCache gs)
       roles <- readIORef (gsGroupRoles gs)
       titles <- readIORef (gsGroupTitles gs)
@@ -3118,7 +3211,7 @@ renderDerenderItem names (idx, localId) =
       idStr = T.pack $ "#" ++ show localId
   in [ TableNextCol, UIText name
      , TableNextCol, ColorText idStr 0.5 0.5 0.5
-     , TableNextCol, Button btnId "Show"
+     , TableNextCol, Button btnId ("Show##" <> T.pack (show idx))   -- [TWIN-NAMES] one name for each row
      ]
 
 -- | Object inspector: shows picked object info with derender button.
@@ -3529,7 +3622,7 @@ renderProfile gs = do
             Nothing -> []
           -- About section: edit mode vs view mode
           aboutText = T.pack (apAboutText prof)
-          -- The box holds 500 bytes (ProfileEdit); Edit (EventHandlers 4216) puts the About in it.
+          -- Whole and small enough for the box (ProfileEdit); Edit (EventHandlers 4216) puts it in there.
           aboutFits = ProfileEdit.aboutEditable aboutText
           aboutSection = if editMode && isOwnProfile
             then if aboutFits
@@ -3537,15 +3630,13 @@ renderProfile gs = do
                    , SameLine, ColorText " (editing; Ctrl+Enter = new line)" 0.8 0.8 0.3
                    , InputTextMulti aboutInputId T.empty 8
                    ]
-              -- Over 500 bytes: shown whole, not edited. In the box it would be cut, and Save
-              -- would then send the cut text over the server's copy.
+              -- Too long for the box, or perhaps cut already: shown, not edited. Save would send
+              -- the cut text over the server's copy.
               else [ ColorText "About:" 0.6 0.6 0.6
                    , BeginChild "##about" 0 aboutH True ]
                    ++ uiTextFull aboutText
                    ++ [ EndChild
-                      , ColorText ("This About is " <> T.pack (show (ProfileEdit.aboutByteLength aboutText))
-                                   <> " bytes; editing here holds " <> T.pack (show ProfileEdit.aboutEditByteCap)
-                                   <> ", so it stays read-only for now.") 0.8 0.6 0.3
+                      , ColorText (ProfileEdit.aboutReadOnlyNote aboutText) 0.8 0.6 0.3
                       ]
             -- Owner 09-27: "About" much larger, in a pane whose height the user drags (HSplitter
             -- 16260 below it; default 260 px, was a fixed 100). The window's default size grew too.
@@ -3830,7 +3921,7 @@ renderEnvironmentPanel gs = do
     , Tooltip "Server-driven day/night cycle (region time)"
     , SameLine, if skyPreset == 1 then ColorButton 19091 "Sunrise" 0.5 0.4 0.2 else Button 19091 "Sunrise"
     , SameLine, if skyPreset == 2 then ColorButton 19092 "Midday" 0.5 0.5 0.2 else Button 19092 "Midday"
-    , if skyPreset == 3 then ColorButton 19093 "Sunset" 0.5 0.3 0.2 else Button 19093 "Sunset"
+    , if skyPreset == 3 then ColorButton 19093 "Sunset" 0.5 0.35 0.2 else Button 19093 "Sunset"
     , SameLine, if skyPreset == 4 then ColorButton 19094 "Midnight" 0.2 0.2 0.4 else Button 19094 "Midnight"
     , EndWindow
     ]
@@ -3893,14 +3984,9 @@ renderPreferencesInner gs tabBase tabLabel = do
   chatFilter <- readIORef (gsChatFilter gs)
   showTs <- readIORef (gsShowTimestamps gs)
   busyOn <- readIORef (gsBusyMode gs)
-  awayOn <- readIORef (gsAwayMode gs)
   toastDur <- readIORef (gsToastDuration gs)
   chatLogOn <- readIORef (gsChatLogEnabled gs)
-  autoDecObj <- readIORef (gsAutoDeclineObjects gs)
   autoDecGrp <- readIORef (gsAutoDeclineGroupInvites gs)
-  chatFont <- readIORef (gsChatFontScale gs)
-  maxBw <- readIORef (gsMaxBandwidth gs)
-  autoAfk <- readIORef (gsAutoAfkMinutes gs)
   chatOverlay <- readIORef (gsChatOverlay gs)
   chatOvlLines <- readIORef (gsChatOverlayLines gs)
   ssaoOn <- readIORef (gsSSAOEnabled gs)
@@ -3961,7 +4047,7 @@ renderPreferencesInner gs tabBase tabLabel = do
            ] ++ (if activeTab == 0 then
            [ UIText "UI Theme"
            , if uiTheme == 0 then ColorButtonWrap 19060 "CaliGirl" 0.86 0.31 0.59 else ButtonWrap 19060 "CaliGirl"
-           , SameLine, if uiTheme == 1 then ColorButtonWrap 19061 "CottageGirl" 0.74 0.42 0.27 else ButtonWrap 19061 "CottageGirl"
+           , SameLine, if uiTheme == 1 then ColorButtonWrap 19061 "CottageGirl" 0.74 0.50 0.27 else ButtonWrap 19061 "CottageGirl"
            , SameLine, if uiTheme == 2 then ColorButtonWrap 19062 "GothGirl" 0.90 0.70 0.30 else ButtonWrap 19062 "GothGirl"
            , ColorText "  Live theme; your choice is saved for next launch" 0.5 0.5 0.5
            , Separator
@@ -3978,10 +4064,10 @@ renderPreferencesInner gs tabBase tabLabel = do
            , Separator
            , SliderFloat 6001 "Draw Distance" drawDist 16 512
            , UIText "Presets:"
-           , SameLine, Button 19030 "Low (64m)"
-           , SameLine, Button 19031 "Med (128m)"
-           , SameLine, Button 19032 "High (256m)"
-           , SameLine, Button 19033 "Ultra (512m)"
+           , SameLine, ButtonWrap 19030 "Low (64m)"
+           , SameLine, ButtonWrap 19031 "Med (128m)"
+           , SameLine, ButtonWrap 19032 "High (256m)"
+           , SameLine, ButtonWrap 19033 "Ultra (512m)"
            , Separator
            , UIText "Render Resolution"
            , SameLine, Checkbox 19046 "Windowed" windowed
@@ -4001,7 +4087,7 @@ renderPreferencesInner gs tabBase tabLabel = do
            , Tooltip "Server-driven day/night cycle"
            , SameLine, if skyPreset == 1 then ColorButton 19091 "Sunrise" 0.5 0.4 0.2 else Button 19091 "Sunrise"
            , SameLine, if skyPreset == 2 then ColorButton 19092 "Midday" 0.5 0.5 0.2 else Button 19092 "Midday"
-           , SameLine, if skyPreset == 3 then ColorButton 19093 "Sunset" 0.5 0.3 0.2 else Button 19093 "Sunset"
+           , SameLine, if skyPreset == 3 then ColorButton 19093 "Sunset" 0.5 0.35 0.2 else Button 19093 "Sunset"
            , SameLine, if skyPreset == 4 then ColorButton 19094 "Midnight" 0.2 0.2 0.4 else Button 19094 "Midnight"
            , Separator
            -- 2026-09-13 (owner): "Show avatar name tags" (19068) MOVED to the Avatars panel.
@@ -4061,6 +4147,7 @@ renderPreferencesInner gs tabBase tabLabel = do
            , TabItem (tabBase + 3) "Chat" False
            ] ++ (if activeTab == 2 then
            [ UIText "Chat Type Filter"
+           , ButtonStrip 4
            , if chatFilter == 0 then ColorButton 19020 "All" 0.15 0.55 0.15 else Button 19020 "All"
            , SameLine, if chatFilter == 1 then ColorButton 19021 "Say" 0.15 0.55 0.15 else Button 19021 "Say"
            , SameLine, if chatFilter == 2 then ColorButton 19022 "Shout" 0.15 0.55 0.15 else Button 19022 "Shout"
@@ -4070,8 +4157,6 @@ renderPreferencesInner gs tabBase tabLabel = do
            , Separator
            , Checkbox 19040 "Auto-log Chat to File" chatLogOn
            , ColorText "  Saves to chat_YYYY-MM-DD.log daily" 0.5 0.5 0.5
-           , Separator
-           , SliderFloat 19050 "Chat Font Scale" chatFont 0.5 2.0
            , Separator
            , Checkbox 19080 "Chat Overlay Bar" chatOverlay
            , ColorText "  Compact chat bar at bottom of screen" 0.5 0.5 0.5
@@ -4091,14 +4176,9 @@ renderPreferencesInner gs tabBase tabLabel = do
            [ Separator
            , Checkbox 19026 "Busy Mode" busyOn
            , ColorText "  Auto-respond to IMs when enabled" 0.5 0.5 0.5
+           -- [DEAD-SET] Away Mode, Auto-AFK, Chat Font Scale, Max Bandwidth and Auto-decline Object Inventory have no row
+           -- until something behind them works; their values are still loaded and saved.
            , Separator
-           , Checkbox 19027 "Away Mode" awayOn
-           , ColorText "  Show AFK status in status bar" 0.5 0.5 0.5
-           , SliderFloat 19043 "Auto-AFK (minutes)" (fromIntegral autoAfk) 0 30
-           , ColorText (if autoAfk == 0 then "  Auto-AFK disabled" else "  AFK after " <> T.pack (show autoAfk) <> " min idle") 0.5 0.5 0.5
-           , Separator
-           , Checkbox 19041 "Auto-decline Object Inventory" autoDecObj
-           , ColorText "  Decline scripted object offers automatically" 0.5 0.5 0.5
            , Checkbox 19042 "Auto-decline Group Invitations" autoDecGrp
            , ColorText "  Decline group invitations automatically" 0.5 0.5 0.5
            -- [IMPORT] offer the first-launch "bring over from another viewer" window again
@@ -4114,10 +4194,7 @@ renderPreferencesInner gs tabBase tabLabel = do
            -- Network tab
            , TabItem (tabBase + 6) "Network" False
            ] ++ (if activeTab == 5 then
-           [ SliderFloat 19060 "Max Bandwidth (kbps)" (fromIntegral maxBw) 100 3000
-           , ColorText "  The most data OpenGirl downloads each second (lower = objects and textures load more slowly)" 0.5 0.5 0.5
-           , Separator
-           ] ++ betaRows ++
+           betaRows ++
            [ Separator
              -- [DISKGUARD-UI] read-only: what the free-disk guard last saw (texture + mesh cache)
            , ColorText "Disk Cache:" 0.8 0.8 0.8
@@ -4159,12 +4236,13 @@ renderIM :: GUIState -> IO [UICmd]
 renderIM gs = do
   guiRetitleGroupSessions gs
   sessions <- readIORef (gsIMSessions gs)
+  boxes <- chatBoxes (Map.keys sessions)
   activeTab <- readIORef (gsActiveIMTab gs)
+  scale <- readIORef (gsUiScale gs)
+  let placed = uncurry SetWindowPos (panelCascadePos 2009) : chatWindowSize scale (540, 600) (380, 500)
   if Map.null sessions
-    then let (ix, iy) = panelCascadePos 2009
-         in return [ SetWindowPos ix iy
-                , SetWindowSize 500 300
-                , PanelSpec.panelWindowCommand "IM"
+    then return $ placed ++
+                [ PanelSpec.panelWindowCommand "IM"
                 , ColorText "No conversations yet" 0.5 0.5 0.5
                 , UIText "IMs and group chat invitations will appear here."
                 , EndWindow
@@ -4175,39 +4253,19 @@ renderIM gs = do
       forceSelect <- readIORef (gsIMTabForceSelect gs)
       when forceSelect $ writeIORef (gsIMTabForceSelect gs) False
       -- #1b: active-tab input height (last frame), for auto-grow child sizing.
-      -- Same Map.findIndex the pure block uses for inputId (1100+activeIdx); 0
-      -- (=> min reserve) when no valid tab is active.
-      ihActiveIM <- case activeTab of
-        Just k | Map.member k sessions ->
-          realToFrac <$> rendererGetInputHeight (1100 + fromIntegral (Map.findIndex k sessions))
-        _ -> pure 0
-      -- bug-im-tabs (2026-05-14): partner-key→stable-tab-id map. Survives
-      -- message-count-sort re-orderings so ImGui's internal tab-state tracks
-      -- the same widget ID frame-to-frame per partner. Without this stable
-      -- mapping, the index-based tabId = 8500 + idx pattern was racing with
-      -- the per-frame sort + the TabChanged handler's independent re-sort,
-      -- producing the "flicker + can't switch tabs" symptom yeuph reported.
-      tabIdMap0 <- readIORef (gsIMTabIdMap gs)
-      let rawList = Map.toList sessions
-          -- Sort by message count descending (stable — no unread oscillation).
-          -- The sort governs VISUAL ORDER; the tab IDENTITY is partner-keyed
-          -- (via tabIdMap) and therefore stable across re-sorts.
+      -- 0 (=> min reserve) when no valid tab is active.
+      ihActiveIM <- case activeTab >>= (`Map.lookup` boxes) of
+        Just box -> realToFrac <$> rendererGetInputHeight box
+        Nothing  -> pure 0
+      -- [IM-WHOSE] Every button and tab carries its conversation's slot, which is its own for the session: neither the
+      -- order of the list (it follows the number of messages) nor a new conversation can turn a click on one into a
+      -- click on another, and ImGui's tab state follows the conversation, too.
+      slots <- guiIMSlots gs (Map.keys sessions)
+      clearAsk <- readIORef (gsIMClearAsk gs)
+      let -- Sort by message count descending (stable, no unread oscillation): the order on screen, nothing else.
           sessionList = sortBy (\(_, a) (_, b) ->
             compare (Seq.length (isMessages b)) (Seq.length (isMessages a)))
-            rawList
-          -- Extend the map with any partners not yet assigned a stable ID.
-          -- Next-free-ID = max(existing) + 1, base 8500. Word32 space is
-          -- ample; in-memory only (resets on viewer restart) so collisions
-          -- across sessions don't accumulate.
-          assignTabIds m []         = m
-          assignTabIds m ((k,_):xs) =
-            if Map.member k m
-              then assignTabIds m xs
-              else let nextId = if Map.null m then 8500
-                                else maximum (Map.elems m) + 1
-                       m'     = Map.insert k nextId m
-                   in assignTabIds m' xs
-          tabIdMap = assignTabIds tabIdMap0 sessionList
+            (Map.toList sessions)
           totalUnread = sum [isUnread s | (_, s) <- sessionList]
           -- `imTitle` USED TO BE DEFINED HERE AND WAS NEVER REFERENCED (2026-08-02).
           -- Both renderIM branches pass the static "Messages  [Ctrl+T]##hs", so the
@@ -4228,7 +4286,7 @@ renderIM gs = do
             _ -> fst (head sessionList)
           -- Horizontal tab bar for conversations
           tabBarCmds = [TabBarBegin 8500 "##im_tabs"]
-                    ++ concatMap (\(idx, (key, sess)) ->
+                    ++ concatMap (\(key, sess) ->
             let name = isPartnerName sess
                 unread = isUnread sess
                 -- Only force-select on one-shot (new message arrival, user click)
@@ -4237,10 +4295,7 @@ renderIM gs = do
                 badge = if unread > 0
                         then " (" <> T.pack (show unread) <> ")"
                         else ""
-                -- bug-im-tabs: stable tab ID from partner-key map. Falls back
-                -- to index-based pattern only if the map lookup somehow misses
-                -- (shouldn't happen post-assignTabIds; defensive).
-                tabId = Map.findWithDefault (8500 + fromIntegral idx) key tabIdMap :: Word32
+                tabId = imNumber slots key W.IMTab
                 msgCount = Seq.length (isMessages sess)
                 lastMsg = case Seq.viewr (isMessages sess) of
                   Seq.EmptyR -> "No messages yet"
@@ -4276,14 +4331,12 @@ renderIM gs = do
                            <> "###im_tab_" <> T.pack (show tabId)
             -- Closable: yeuph 2026-08-02, "there's no way to close the messages ...
             -- they just kind of stay there indefinitely". The X emits TabClosed
-            -- carrying this tab's stable partner-keyed id, which the handler maps
-            -- back through gsIMTabIdMap -- the same sort-race-free reverse lookup
-            -- TabChanged uses, so closing is immune to the message-count re-sort.
+            -- carrying this tab's number, i.e. the conversation's own slot.
             in [ TabItemClosable tabId stableLabel isSelected
                , Tooltip tipText
                , TabItemEnd
                ]
-            ) (zip [0 :: Int ..] sessionList)
+            ) sessionList
                     ++ [TabBarEnd]
           -- Search bar for filtering messages
           searchCmds = [ ColorText "Search:" 0.5 0.5 0.5, SameLine, filterBoxCmd 8600 ]
@@ -4305,15 +4358,7 @@ renderIM gs = do
                                then [ColorText (isPartnerName sess <> " is typing...") 0.5 0.5 0.7]
                                else []
                   scrollCmd = if isScrollBottom sess then [SetScrollY 999999.0] else []
-                  -- H5: stable ascending-key-order index (Map.findIndex), NOT the
-                  -- volatile message-count sort position — so the widget IDs derived
-                  -- below round-trip to the SAME partner via Map.elemAt at dispatch,
-                  -- immune to message-count re-sorts between render and click.
-                  activeIdx = Map.findIndex currentTab sessions
-                  inputId = 1100 + fromIntegral activeIdx :: Word32
-                  clearId = 8200 + fromIntegral activeIdx :: Word32
-                  closeId = 8300 + fromIntegral activeIdx :: Word32
-                  popoutId = 8400 + fromIntegral activeIdx :: Word32
+                  btn = imNumber slots currentTab
                   msgCount = length msgs
                   totalCount = length allMsgs
                   msgCountText = if T.null imSearch
@@ -4325,30 +4370,20 @@ renderIM gs = do
                   onlineTag = if not (isGroup sess) && partnerOnline currentTab
                               then [ColorText "[Online] " 0.2 0.9 0.2, SameLine]
                               else []
-                  saveId = 8700 + fromIntegral activeIdx :: Word32
-                  muteId = 8900 + fromIntegral activeIdx :: Word32
-                  -- IM camera (yeuph 2026-09-13): same stable key-order slot as
-                  -- every other per-conversation id above, so both ids resolve
-                  -- back to THIS partner via Map.elemAt at dispatch.
-                  cameraId = fromIntegral (W.imCamera activeIdx) :: Word32
-                  nameId   = fromIntegral (W.imName activeIdx) :: Word32
                   muteLabel = if isMuted sess then "Unmute" else "Mute"
                   mutedTag = if isMuted sess
                              then [ColorText "[Muted] " 0.7 0.3  0.3, SameLine]
                              else []
                   -- P2P-only toolbar buttons: distinct TP request/offer, Profile
-                  tpRequestId = fromIntegral (W.imTpRequest activeIdx) :: Word32
-                  tpOfferId = 8800 + fromIntegral activeIdx :: Word32
-                  profileId = 8100 + fromIntegral activeIdx :: Word32
                   p2pButtons = if isGroup sess then []
-                    else [ SameLine, ButtonWrap tpRequestId "Request Teleport"
+                    else [ SameLine, ButtonWrap (btn W.IMRequestTP) "Request Teleport"
                          , Tooltip "Ask this resident to offer you a teleport"
-                         , SameLine, ButtonWrap tpOfferId "Offer Teleport"
+                         , SameLine, ButtonWrap (btn W.IMOfferTP) "Offer Teleport"
                          , Tooltip "Offer teleport"
-                         , SameLine, ButtonWrap cameraId "Camera"
+                         , SameLine, ButtonWrap (btn W.IMCamera) "Camera"
                          , Tooltip ("Move the orbit camera to " <> isPartnerName sess
                                     <> " (must be in this region)")
-                         , SameLine, ButtonWrap profileId "Profile" ]
+                         , SameLine, ButtonWrap (btn W.IMProfile) "Profile" ]
                   -- The counterpart's NAME, as its own line above the button row.
                   -- DOUBLE-click = orbit-focus, identical to left-clicking them in
                   -- the Nearby list (yeuph 2026-09-13). Rendered as a TextButton so
@@ -4363,25 +4398,26 @@ renderIM gs = do
                               then "(unknown resident)" else isPartnerName sess
                   nameLine = if isGroup sess
                     then [ ColorText nameLabel 0.5 0.7 1.0 ]
-                    else [ TextButton nameId nameLabel (-1) 0 0
+                    else [ TextButton (btn W.IMName) nameLabel (-1) 0 0
                          , Tooltip ("Double-click to move the orbit camera to "
                                     <> nameLabel) ]
               in if isWindowOpen sess
               then nameLine ++
                    [ ColorText "This conversation is open in its own window."
                        0.6 0.6 0.6
-                   , ButtonWrap closeId "Dock back here"
+                   , ButtonWrap (btn W.IMClose) "Dock back here"
                    , Tooltip "Close the floating window and show it in this panel"
                    ]
               else nameLine ++ grpTag ++ onlineTag ++ mutedTag
-              ++ [ ColorText msgCountText 0.4 0.4 0.4
-                 , SameLine, ButtonWrap clearId "Clear"
-                 , SameLine, ButtonWrap popoutId "Pop Out"
-                 , SameLine, ButtonWrap saveId "Save"
-                 , SameLine, ButtonWrap muteId muteLabel
+              ++ [ ColorText msgCountText 0.4 0.4 0.4 ]
+              ++ imClearCmds (clearAsk == Just currentTab) btn nameLabel
+              ++ [ SameLine, ButtonWrap (btn W.IMPopOut) "Pop Out"
+                 , SameLine, ButtonWrap (btn W.IMSave) "Save"
+                 , SameLine, ButtonWrap (btn W.IMMute) muteLabel
                  ] ++ p2pButtons ++
-                 [ SameLine, ButtonWrap closeId "X"
-                 , BeginChild (guiConvChildLabel "##im_conv_" currentTab) 0 (negate (max 46 (ihActiveIM + 12))) False  -- #1b
+                 -- [IM-X] No X here: the one on the conversation's tab closes it.  This one sent the pop-out's "back into
+                 -- the window", which does nothing for a conversation that is in the window.
+                 [ BeginChild (guiConvChildLabel "##im_conv_" currentTab) 0 (negate (max (46 * scale) (ihActiveIM + 12))) False  -- #1b
                  ] ++ msgLines ++ typingLine ++ [UIText " "] ++ scrollCmd
                  -- Per-frame auto-follow. The child label is shared by every tab,
                  -- so a tab switch inherits the previous conversation's scroll
@@ -4390,17 +4426,12 @@ renderIM gs = do
                  ++ [ ScrollFollowBottom ]
                  ++ [ EndChild
                     , Separator
-                    , InputTextChat inputId "" 4  -- #1b auto-grow (up to 4 rows)
+                    , chatBoxLine boxes currentTab 4  -- #1b auto-grow (up to 4 rows)
                     ]
           headerText = T.pack (show (length sessionList)) <> " conversations"
                     <> if totalUnread > 0
                        then " (" <> T.pack (show totalUnread) <> " unread)"
                        else ""
-      -- bug-im-tabs (2026-05-14): persist any new partner→tab-id assignments
-      -- from the renderIM-time assignTabIds extension. No-op when no new
-      -- partners joined this frame.
-      when (Map.size tabIdMap /= Map.size tabIdMap0) $
-        writeIORef (gsIMTabIdMap gs) tabIdMap
       -- Clear scroll flag and unread for active tab
       case activeSess of
         Just sess | isScrollBottom sess || isUnread sess > 0 ->
@@ -4414,75 +4445,67 @@ renderIM gs = do
       -- (see contentCmds), so exactly one surface draws any conversation.
       windowCmds <- concat <$> mapM (\(key, sess) ->
         if isWindowOpen sess
-          -- H5: pass the stable key-order slot (Map.findIndex) as the window index, so
-          -- its Clear/Close button IDs round-trip via Map.elemAt at dispatch.
-          then renderIMWindow gs (Map.findIndex key sessions) key sess
+          then renderIMWindow gs boxes slots key sess
           else return []
         ) sessionList
+      content <- numberLinks gs contentCmds
       let markAllBtn = if totalUnread > 0
                        then [SameLine, ButtonWrap 8950 "Mark All Read"]
                        else []
-      let (ix, iy) = panelCascadePos 2009
-      return $ [ SetWindowPos ix iy
-               , SetWindowSize 500 300
-               , PanelSpec.panelWindowWithTitle "IM" ("Messages  [Ctrl+T]##hs")
+      return $ placed ++
+               [ PanelSpec.panelWindowWithTitle "IM" ("Messages  [Ctrl+T]##hs")
                , ColorText headerText 0.6 0.6 0.6
                ] ++ markAllBtn ++
                [ Separator
-               ] ++ tabBarCmds ++ searchCmds ++ contentCmds
+               ] ++ tabBarCmds ++ searchCmds ++ content
                ++ [ EndWindow ]
                ++ windowCmds
   where
     findIdx key pairs = lookup key [(k, i) | (i, (k, _)) <- zip [0::Int ..] pairs]
 
--- | IM draft boxes are keyed by the conversation's SLOT (input 1100 + its index in the
--- key-ordered session map, as the tab and the popout windows use it). A new conversation
--- with a lower key shifted every later one down a slot, which moved a half-typed draft into
--- ANOTHER person's box, where Enter sent it (alpha triage A1, privacy). When the key order
--- changes, each draft moves to its conversation's new slot (every read first, then the
--- writes) and a slot whose owner is new or gone is emptied. Render thread (renderAllPanels),
--- only when the key list changed. The engine gives slots 1100-1199 their own buffers
--- (engine/ui_input_buffers.h), so they no longer alias Chat and other fields modulo 16.
-{-# NOINLINE imSlotKeysRef #-}
-imSlotKeysRef :: IORef [BS.ByteString]
-imSlotKeysRef = unsafePerformIO (newIORef [])
+-- | A pop-out's title. Its ImGui id is the conversation alone ("###"), never the unread count, the name or the place in
+-- the list: with those in it, a message made a new window, which took the keyboard and lost its place. The name is cut so
+-- that the id always fits the 127 bytes a title has, and a "##" in it can't end the visible title.
+imWindowTitle :: Text -> Int -> BS.ByteString -> Text
+imWindowTitle name unread key = clipUtf8 76 shown <> badge <> "###im_" <> convKeyText key
+  where
+    shown | "##" `T.isInfixOf` name || "#" `T.isSuffixOf` name = T.replace "#" "# " name
+          | otherwise = name
+    badge | unread > 0 = " (" <> T.pack (show (min 99999 unread)) <> ")"
+          | otherwise  = ""
 
-imDraftFollowKeys :: GUIState -> IO ()
-imDraftFollowKeys gs = do
-  keys <- Map.keys <$> readIORef (gsIMSessions gs)
-  old <- readIORef imSlotKeysRef
-  when (keys /= old) $ do
-    let oldIdx = Map.fromList (zip old [0 :: Int ..])
-        slotId i = 1100 + fromIntegral i :: Word32
-        inRange i = i < 100
-    moves <- forM (zip [0 :: Int ..] keys) $ \(j, k) -> case Map.lookup k oldIdx of
-      Just i | i == j -> pure Nothing
-             | inRange i -> Just <$> getInputBuf (slotId i)
-      _ -> pure (Just "")
-    forM_ (zip [0 :: Int ..] moves) $ \(j, mDraft) -> case mDraft of
-      Just d | inRange j -> setInputBuf (slotId j) d
-      _ -> pure ()
-    forM_ [length keys .. length old - 1] $ \j -> when (inRange j) $ setInputBuf (slotId j) ""
-    writeIORef imSlotKeysRef keys
+convKeyText :: BS.ByteString -> Text
+convKeyText = T.pack . uuidToString . LLUUID
+
+-- | [POPOUT-STAYS] The popped-out conversations alone, while Messages is closed: closing it is what people pop a
+-- conversation out for. With Messages open 'renderIM' draws them, with the same slots.
+renderPopOuts :: GUIState -> IO [UICmd]
+renderPopOuts gs = do
+  sessions <- readIORef (gsIMSessions gs)
+  if not (any isWindowOpen sessions) then pure [] else do
+    boxes <- chatBoxes (Map.keys sessions)   -- all of them, or the others lose their text
+    slots <- guiIMSlots gs (Map.keys sessions)
+    concat <$> sequence [ renderIMWindow gs boxes slots key sess
+                        | (key, sess) <- Map.toList sessions, isWindowOpen sess ]
 
 -- | Render a single IM conversation as its own floating window.
-renderIMWindow :: GUIState -> Int -> BS.ByteString -> IMSession -> IO [UICmd]
-renderIMWindow gs idx key sess = do
+renderIMWindow :: GUIState -> ChatBoxes -> Map.Map BS.ByteString Int -> BS.ByteString -> IMSession -> IO [UICmd]
+renderIMWindow gs boxes slots key sess = do
+  scale <- readIORef (gsUiScale gs)
+  clearAsk <- readIORef (gsIMClearAsk gs)
   let name = isPartnerName sess
-      unread = isUnread sess
-      title = if unread > 0
-              then name <> " (" <> T.pack (show unread) <> ")##im_" <> T.pack (show idx)
-              else name <> "##im_" <> T.pack (show idx)
-      inputId = 1100 + fromIntegral idx :: Word32   -- unique input per window
-      closeId = 8300 + fromIntegral idx :: Word32   -- unique close per window
+      title = imWindowTitle name (isUnread sess) key
+      btn = imNumber slots key
+      closeId = btn W.IMClose
+      slot = Map.findWithDefault 0 key slots
       allMsgs = toList (isMessages sess)
       msgs = drop (max 0 (length allMsgs - 200)) allMsgs
-      msgLines = concatMap renderIMMsg msgs
+      msgRows = concatMap renderIMMsg msgs
       scrollCmd = if isScrollBottom sess then [SetScrollY 999999.0] else []
       grpTag = if isGroup sess then [ColorText "[Group]" 0.5 0.7 1.0, SameLine] else []
       -- Stagger window positions
-      baseX = 520 + fromIntegral (idx `mod` 4) * 30 :: Float
-      baseY = 100 + fromIntegral (idx `mod` 4) * 30 :: Float
+      baseX = 520 + fromIntegral (slot `mod` 4) * 30 :: Float
+      baseY = 100 + fromIntegral (slot `mod` 4) * 30 :: Float
   -- Clear scroll flag and unread count (window is visible = read)
   when (isScrollBottom sess || isUnread sess > 0) $
     modifyIORef' (gsIMSessions gs) $
@@ -4490,44 +4513,38 @@ renderIMWindow gs idx key sess = do
   let typingLine = if isTyping sess && not (isGroup sess)
                    then [ColorText (isPartnerName sess <> " is typing...") 0.5 0.5 0.7]
                    else []
-  let clearId = 8200 + fromIntegral idx :: Word32  -- unique clear per window
-      msgCountStr = T.pack (show (length msgs)) <> " msgs"
-      -- Same per-conversation slot the docked tab uses. A popped-out session is
-      -- skipped in the tab body (key /= currentTab there), so exactly one of the
-      -- two surfaces emits these ids in any frame — no ImGui id clash.
-      cameraId = fromIntegral (W.imCamera idx) :: Word32
-      nameId   = fromIntegral (W.imName idx) :: Word32
+  let msgCountStr = T.pack (show (length msgs)) <> " msgs"
+      -- The same numbers as in the docked tab. A popped-out session is skipped in the tab body (key /= currentTab
+      -- there), so exactly one of the two surfaces emits these ids in any frame: no ImGui id clash.
       p2pButtons = if isGroup sess then [] else
         [ SameLine
-        , ButtonWrap (fromIntegral (W.imTpRequest idx)) "Request Teleport"
+        , ButtonWrap (btn W.IMRequestTP) "Request Teleport"
         , Tooltip "Ask this resident to offer you a teleport"
         , SameLine
-        , ButtonWrap (8800 + fromIntegral idx) "Offer Teleport"
+        , ButtonWrap (btn W.IMOfferTP) "Offer Teleport"
         , Tooltip "Offer teleport"
         , SameLine
-        , ButtonWrap cameraId "Camera"
+        , ButtonWrap (btn W.IMCamera) "Camera"
         , Tooltip ("Move the orbit camera to " <> name <> " (must be in this region)")
         ]
       -- Double-clickable name line, same contract as the docked tab.
       nameLabel = if T.null name then "(unknown resident)" else name
       nameLine = if isGroup sess
         then [ ColorText nameLabel 0.5 0.7 1.0 ]
-        else [ TextButton nameId nameLabel (-1) 0 0  -- r<0 = theme text colour (contrast on every theme)
+        else [ TextButton (btn W.IMName) nameLabel (-1) 0 0  -- r<0 = theme text colour (contrast on every theme)
              , Tooltip ("Double-click to move the orbit camera to " <> nameLabel) ]
-  ihIM <- realToFrac <$> rendererGetInputHeight inputId  -- #1b auto-grow input height (last frame)
-  return $ [ SetWindowPos baseX baseY
-           , SetWindowSize 380 280
+  msgLines <- numberLinks gs msgRows
+  ihIM <- maybe (pure 0) (fmap realToFrac . rendererGetInputHeight) (Map.lookup key boxes)  -- #1b auto-grow input height (last frame)
+  return $ SetWindowPos baseX baseY : chatWindowSize scale (420, 460) (320, 370) ++
+           [
            -- Real title-bar [X] (yeuph 2026-09-13: "the panel itself doesn't
-           -- have an X"). It emits the SAME per-slot close id as the inner X
-           -- button below, which both dispatchers already route to
+           -- have an X"). It emits the SAME close id as the inner X button
+           -- below, which EventHandlers.imButtonClicked routes to
            -- guiCloseIMSession = un-pop, conversation kept.
-           , PanelSpec.panelWindowWithClose "IMPopout" closeId title
+             PanelSpec.panelWindowWithClose "IMPopout" closeId title
            ] ++ nameLine ++ grpTag ++
-           [ ColorText msgCountStr 0.4 0.4 0.4
-           , SameLine
-           , ButtonWrap clearId ("Clear##imc" <> T.pack (show idx))
-           ] ++ p2pButtons ++
-           [ BeginChild ("##im_msgs_" <> T.pack (show idx)) 0 (negate (max 46 (ihIM + 12))) False ]  -- #1b
+           [ ColorText msgCountStr 0.4 0.4 0.4 ] ++ imClearCmds (clearAsk == Just key) btn nameLabel ++ p2pButtons ++
+           [ BeginChild ("##im_msgs_" <> convKeyText key) 0 (negate (max (46 * scale) (ihIM + 12))) False ]  -- #1b
         ++ msgLines
         ++ typingLine
         ++ [UIText " "]  -- bottom padding (yeuph 2026-09-13: descenders were clipped)
@@ -4535,7 +4552,7 @@ renderIMWindow gs idx key sess = do
         ++ [ ScrollFollowBottom ]
         ++ [ EndChild
            , Separator
-           , InputTextChat inputId "" 4  -- #1b auto-grow (up to 4 rows)
+           , chatBoxLine boxes key 4  -- #1b auto-grow (up to 4 rows)
            , SameLine
            , Button closeId "X"
            , EndWindow
@@ -4552,7 +4569,7 @@ renderIMMsg im =
 
 -- | Render text with clickable URL buttons.
 -- Splits text on URL boundaries and renders URLs as cyan clickable buttons.
--- URLs are registered in gsRenderedURLs for click handling.
+-- 'numberLinks' gives the buttons their numbers.
 -- | Replace @secondlife:///app/agent/<uuid>/<verb>@ with the agent's NAME.
 --
 -- That URI form is how Second Life encodes a clickable avatar name — it is not a
@@ -4634,21 +4651,10 @@ renderTextWithURLsFrom startSameLine txt =
     dropLeadingSameLine (SameLine : rest) = rest
     dropLeadingSameLine other             = other
     renderSegment s
-      | isURL s   = let h = urlHash s
-                        btnId = fromIntegral (W.urlId (T.unpack s)) :: Word32   -- same hash as the click
-                        -- DISPLAY-ONLY truncation. A secondlife:///app/agent/<uuid>/…
-                        -- link is ~60 chars, and rendered full-width as a button it
-                        -- pushed the REST OF THE MESSAGE off the right edge — which is
-                        -- why the parcel-relay object's lines looked like a giant blue
-                        -- URL and nothing else (yeuph's screenshot, 2026-08-02).
-                        -- The hash `h` is still computed from the FULL url, so the
-                        -- button id and gsRenderedURLs lookup are unchanged; only the
-                        -- visible label shrinks, and the full url stays in the tooltip.
-                        shown = if T.length s > 44 then T.take 41 s <> "..." else s
-                    in [ SameLine
-                       , ColorButton btnId (shown <> "##u" <> T.pack (show h)) 0.1 0.3 0.5
-                       , Tooltip ("Click to open: " <> s)
-                       ]
+      | isURL s   = [ SameLine
+                    , ColorButton (fromIntegral W.urlBase) s 0.1 0.3 0.5   -- 'numberLinks' gives it number and name
+                    , Tooltip ("Click to open: " <> s)
+                    ]
       | T.null s  = []
       -- WRAP + TRUNCATION, and they are ONE fix (2026-08-02). A single UIText
       -- carrying a long line did both wrong at once: the engine renders text with
@@ -4668,9 +4674,47 @@ renderTextWithURLsFrom startSameLine txt =
       | otherwise = [SameLine, UITextHang s]
     isURL s = T.isPrefixOf "http://" s || T.isPrefixOf "https://" s
            || T.isPrefixOf "secondlife://" s
-    -- Simple hash to derive a stable button ID from URL text
-    urlHash :: Text -> Int
-    urlHash = abs . T.foldl' (\acc c -> acc * 31 + fromEnum c) 0
+
+-- | Give the link buttons of a window their numbers and names. A link has one number for the session and no two links
+-- share one, so the click opens the link that was drawn. A second copy of a link in the list gets a name of its own:
+-- ImGui takes two buttons with one name for one button, and only the first would answer. PIN_RENDER.
+numberLinks :: GUIState -> [UICmd] -> IO [UICmd]
+numberLinks gs cmds
+  | any isLink cmds = go Map.empty cmds
+  | otherwise       = pure cmds
+  where
+    isLink (ColorButton bid _ _ _ _) = bid == fromIntegral W.urlBase
+    isLink _                         = False
+    go :: Map.Map Int Int -> [UICmd] -> IO [UICmd]
+    go copies (ColorButton bid url r g b : rest) | bid == fromIntegral W.urlBase = do
+      n <- linkNumber gs url
+      let copy = Map.findWithDefault 0 n copies
+          -- DISPLAY-ONLY truncation: a link of 60 characters, drawn in full, pushed the rest of the message off the
+          -- right edge (yeuph's screenshot, 2026-08-02). The tooltip shows more of it, up to the engine's 127 bytes.
+          shown = if T.length url > 44 then T.take 41 url <> "..." else url
+          name = shown <> "##u" <> T.pack (show n) <> "_" <> T.pack (show copy)
+      (ColorButton (fromIntegral (W.urlBase + n)) name r g b :) <$> go (Map.insert n (copy + 1) copies) rest
+    go copies (cmd : rest) = (cmd :) <$> go copies rest
+    go _ []                = pure []
+
+-- | The number of a link: the one it has, or the next. At 50,000 links the table starts over, so that no stream of links
+-- fills the memory; the numbers run on, so one from before opens nothing, never another link.
+linkNumber :: GUIState -> Text -> IO Int
+linkNumber gs url = do
+  LinkNumbers lastNo known <- readIORef (gsLinkNumbers gs)
+  case Map.lookup url known of
+    Just n  -> pure n
+    Nothing -> do
+      let n = lastNo + 1
+          kept = if Map.size known >= 50000 then Map.empty else known
+      writeIORef (gsLinkNumbers gs) $! LinkNumbers n (Map.insert (T.copy url) n kept)
+      pure n
+
+-- | The link that was drawn under this button number.
+linkAt :: GUIState -> Word32 -> IO (Maybe Text)
+linkAt gs bid = do
+  LinkNumbers _ known <- readIORef (gsLinkNumbers gs)
+  pure (listToMaybe [ url | (url, n) <- Map.toList known, W.urlBase + n == fromIntegral bid ])
 
 -- | ShellExecuteExW "open" on a URL, after AllowSetForegroundWindow (cbits/bg_installer.c).
 -- 0 = handed to the default browser, 1 = not opened (+ GetLastError, hInstApp), 7 = not Windows.
@@ -4700,7 +4744,8 @@ openURLInBrowser url
              inst <- peek instP
              pure (rc, err, inst)
       pure $ case r of
-        Left (e :: SomeException) -> Left ("launch threw: " ++ take 160 (show e))
+        -- Its type, not its text: this goes into the run log, which never holds the link ([SEC-5]).
+        Left (SomeException e) -> Left ("launch threw " ++ show (typeOf e))
         Right (0, _, _) -> Right ()
         Right (7, _, _) -> Left "opening links is not supported on this system"
         Right (rc, err, inst) -> Left ("Windows error " ++ show err ++ winErrName err
@@ -4723,13 +4768,6 @@ isSafeLaunchUrl url =
   && any (`isPrefixOf` url) ["http://", "https://", "secondlife://"]
   && all (\c -> c >= '!' && c <= '~' && c /= '"') url
 
--- | Extract all URLs from a message text.
-extractMsgURLs :: Text -> [Text]
-extractMsgURLs txt = filter isURLText (splitOnURLs txt)
-  where
-    isURLText s = T.isPrefixOf "http://" s || T.isPrefixOf "https://" s
-               || T.isPrefixOf "secondlife://" s
-
 -- | Split text into alternating plain/URL segments.
 splitOnURLs :: Text -> [Text]
 splitOnURLs txt
@@ -4742,44 +4780,59 @@ splitOnURLs txt
         ++ splitOnURLs after
 
 -- | Find the next URL in text, returning (before, url, after).
+-- [LINK-SEARCH] Every drawing does this for every line on the screen, so it goes through the line once for each
+-- beginning; it used to measure the rest of the line again at every letter.
 findNextURL :: Text -> Maybe (Text, Text, Text)
 findNextURL txt =
-  let prefixes = ["https://", "http://", "secondlife://"]
-      finds = [(pos, pfx) | pfx <- prefixes
-                           , let pos = indexOf pfx txt
-                           , pos >= 0]
-  in case finds of
-    [] -> Nothing
-    _  -> let (pos, _pfx) = minimumBy' (comparing fst) finds
-              before = T.take pos txt
-              rest = T.drop pos txt
-              urlEnd = findURLEnd rest
-              url = T.take urlEnd rest
-              after = T.drop urlEnd rest
-          in Just (before, url, after)
-  where
-    indexOf needle haystack = go 0 haystack
-      where
-        nLen = T.length needle
-        go i h
-          | T.length h < nLen = -1
-          | T.isPrefixOf needle h = i
-          | otherwise = go (i + 1) (T.tail h)
-    minimumBy' f xs = case xs of
-      [x] -> x
-      (x:rest) -> foldl (\a b -> case f a b of { GT -> b; _ -> a }) x rest
-      [] -> error "minimumBy': empty list"
+  case [ T.length before | beginning <- ["https://", "http://", "secondlife://"]
+                         , let (before, rest) = T.breakOn beginning txt, not (T.null rest) ] of
+    []    -> Nothing
+    found -> let (before, rest) = T.splitAt (minimum found) txt
+                 (url, after)   = T.splitAt (findURLEnd rest) rest
+             in Just (before, url, after)
 
--- | Find the end of a URL (stops at whitespace or certain punctuation).
+-- | [LINK-END] Where the link at the start of this text ends: at white space, a double quote or an angle bracket. What
+-- closes the sentence around it is not part of it: "see https://a.b/c." and "(https://a.b/c)" opened a page that does
+-- not exist. A closing bracket stays when the link itself opens one: "https://a.b/wiki/Foo_(bar)".
 findURLEnd :: Text -> Int
-findURLEnd = go 0
+findURLEnd t = go link (surplus '(' ')') (surplus '[' ']') (surplus '{' '}')
   where
-    go n t
-      | T.null t = n
-      | let c = T.head t
-      , c == ' ' || c == '\n' || c == '\r' || c == '\t'
-        || c == '"' || c == '<' || c == '>' = n
-      | otherwise = go (n + 1) (T.tail t)
+    link = T.takeWhile (\c -> not (isSpace c || c == '"' || c == '<' || c == '>')) t
+    surplus open close = T.count (T.singleton close) link - T.count (T.singleton open) link
+    go :: Text -> Int -> Int -> Int -> Int
+    go u paren square curly = case T.unsnoc u of
+      Just (rest, c)
+        | closesSentence c       -> go rest paren square curly
+        | c == ')' && paren > 0  -> go rest (paren - 1) square curly
+        | c == ']' && square > 0 -> go rest paren (square - 1) curly
+        | c == '}' && curly > 0  -> go rest paren square (curly - 1)
+      _ -> T.length u
+    -- Outside ASCII everything but a letter, a digit or an accent: the French quote, the ellipsis, an emoji.
+    closesSentence c = T.any (== c) ".,;:!?'*" || (c > '~' && not (isAlphaNum c || isMark c))
+
+-- | [SCRIPT-BOX] A window that a script opens (Nothing = it is closed): the width follows the UI scale, the height is the
+-- content's. The size is asked for in the first three frames of a box, and again when its content, the UI scale or the
+-- viewer's window changes:
+-- a size kept from the first box cut the third column of a later one off, or its last row. Not in every frame: the engine
+-- cuts a window to the room between the bars one frame after the content has set its height (ui_components.h,
+-- floaterBeforeBegin), so a box higher than that room changed its height in every frame until it was answered.
+scriptWindow :: GUIState -> Text -> Float -> Float -> Float -> Maybe [UICmd] -> IO [UICmd]
+scriptWindow gs panel x y w content = do
+  scale <- readIORef (gsUiScale gs)
+  win <- readIORef (gsWindowSize gs)
+  boxes <- readIORef (gsScriptBoxNew gs)
+  case content of
+    Nothing -> do
+      when (Map.member panel boxes) $ writeIORef (gsScriptBoxNew gs) $! Map.delete panel boxes
+      pure []
+    Just body -> do
+      let asked = case Map.lookup panel boxes of
+            Just (s, v, b, n) | s == scale && v == win && b == body -> n
+            _ -> 0
+          new = asked < 3
+      when new $ writeIORef (gsScriptBoxNew gs) $! Map.insert panel (scale, win, body, asked + 1) boxes
+      pure $ SetWindowPos x y : [ SetWindowSizeAlways (w * scale) 0 | new ]
+          ++ PanelSpec.panelWindowCommand panel : body ++ [ EndWindow ]
 
 -- | Script dialog popup: shows object message with clickable buttons.
 renderScriptDialog :: GUIState -> IO [UICmd]
@@ -4796,17 +4849,13 @@ renderScriptDialog gs = do
       Just _  -> setInputBuf (fromIntegral W.scriptTextBoxInput) ""
       Nothing -> pure ()
     writeIORef (gsTextBoxShownFor gs) tbKey
-  case maybeDlg of
-    Nothing -> return []
+  scriptWindow gs "ScriptDialog" 400 200 420 $ case maybeDlg of   -- 420: three names of 12 letters side by side
+    Nothing -> Nothing
     -- llTextBox: a line to type, [Submit] (EventHandlers: reply index 0, the typed text as the label) and [Ignore];
     -- never a "!!llTextBox!!" button. PIN_RENDER (per-frame ImGui on hs-render).
     Just sd | ScriptPrompts.isTextBoxDialog (sdButtons sd) ->
-      return $ [ SetWindowPos 400 200
-               , SetWindowSize 300 0
-               , PanelSpec.panelWindowCommand "ScriptDialog" ]
-            ++ ScriptPrompts.textBoxBody (sdObjectName sd) (sdMessage sd)
-            ++ [ EndWindow ]
-    Just sd -> do
+      Just (ScriptPrompts.textBoxBody (sdObjectName sd) (sdMessage sd))
+    Just sd ->
       let msg = sdMessage sd
           objName = sdObjectName sd
           btns = zip [0 :: Word32 ..] (sdButtons sd)
@@ -4815,26 +4864,24 @@ renderScriptDialog gs = do
           displayRows = reverse chunked
           btnCmds = concatMap renderBtnRow displayRows
           ignoreBtnId = fromIntegral W.scriptDialogIgnore :: Word32  -- B1: 7199 -> 34099 (off menu-bar 7100-7140 ImGui-id overlap)
-      return $ [ SetWindowPos 400 200
-               , SetWindowSize 300 0
-               , PanelSpec.panelWindowCommand "ScriptDialog"
-               , ColorText objName 0.4 0.8 1.0
-               , Separator
-               , UIText msg
-               , Separator
-               ]
-            ++ btnCmds
-            ++ [ Separator
-               , Button ignoreBtnId "Ignore"
-               , EndWindow ]
+      in Just $ [ ColorText objName 0.4 0.8 1.0
+                , Separator
+                , UIText msg
+                , Separator
+                ]
+             ++ btnCmds
+             ++ [ Separator
+                , Button ignoreBtnId "Ignore" ]
   where
+    -- [TWIN-NAMES] A script chooses its own words: two "-", or an "Ignore" that would take the click of ours.
+    named i l = l <> "##" <> T.pack (show i)
     renderBtnRow :: [(Word32, Text)] -> [UICmd]
     renderBtnRow [] = []
     renderBtnRow ((i, l):rest) =
       -- B1: script-dialog reply buttons 7100+idx -> WidgetIds private band 34000+idx
       -- (was overlapping menu-bar items 7100-7140 → ImGui active-id cross-talk).
-      Button (fromIntegral (W.scriptDialogBtn (fromIntegral i))) l
-        : concatMap (\(j, m) -> [SameLine, Button (fromIntegral (W.scriptDialogBtn (fromIntegral j))) m]) rest
+      ButtonWrap (fromIntegral (W.scriptDialogBtn (fromIntegral i))) (named i l)
+        : concatMap (\(j, m) -> [SameLine, ButtonWrap (fromIntegral (W.scriptDialogBtn (fromIntegral j))) (named j m)]) rest
     chunksOf3 :: [a] -> [[a]]
     chunksOf3 [] = []
     chunksOf3 xs = let (h, t) = splitAt 3 xs in h : chunksOf3 t
@@ -4846,17 +4893,13 @@ renderLoadURLPrompt :: GUIState -> IO [UICmd]
 renderLoadURLPrompt gs = do
   mp <- readIORef (gsLoadURLPrompt gs)
   case mp of
-    Nothing -> return []
+    Nothing -> scriptWindow gs "LoadURL" 420 240 340 Nothing
     Just m -> do
       resolve <- guiPartyResolver gs
       let owner = ScriptPrompts.luOwnerID m
           kind = if ScriptPrompts.luOwnerIsGroup m then NL.GroupName else NL.AgentName
           ownerLabel = T.pack (fromMaybe (uuidToString owner) (resolve kind owner))
-      return $ [ SetWindowPos 420 240
-               , SetWindowSize 340 0
-               , PanelSpec.panelWindowCommand "LoadURL" ]
-            ++ ScriptPrompts.loadUrlBody ownerLabel m
-            ++ [ EndWindow ]
+      scriptWindow gs "LoadURL" 420 240 340 (Just (ScriptPrompts.loadUrlBody ownerLabel m))
 
 -- | llMapDestination prompt (lane-VIDEO 12-13): the object and the place it suggests. [Teleport] (handled in
 -- EventHandlers) and [Ignore] / X (handled in 'processUIEvents'); nothing moves on receive. PIN_RENDER (per-frame
@@ -4864,18 +4907,13 @@ renderLoadURLPrompt gs = do
 renderScriptTpPrompt :: GUIState -> IO [UICmd]
 renderScriptTpPrompt gs = do
   mp <- readIORef (gsScriptTpPrompt gs)
-  case mp of
-    Nothing -> return []
-    Just m ->
-      return $ [ SetWindowPos 420 260
-               , SetWindowSize 320 0
-               , PanelSpec.panelWindowCommand "ScriptTeleport" ]
-            ++ ScriptPrompts.scriptTpBody m
-            ++ [ EndWindow ]
+  scriptWindow gs "ScriptTeleport" 420 260 320 (ScriptPrompts.scriptTpBody <$> mp)
 
 -- | Pay dialog: modal popup for paying an avatar or object.
 -- Button IDs: 17000-17099 for pay dialog controls.
--- 17000=Pay button, 17001=Cancel, 17010+slot=quick-pay amounts (pdButtons), 17050=amount input
+-- 17000=Pay button, 17001=Cancel, 17002=yes to the question, 17010+slot=quick-pay amounts (pdButtons), 17050=amount input
+-- Cancel is the first row, always: an object's amounts arrive while the window is open and must not take its place.
+-- A quick amount above PayPrice.payAskAbove asks once; the question stands instead of the amounts.
 -- A person gets the standard buttons; an object gets ITS buttons and default amount from its PayPriceReply.
 -- r2 (Envy READ 11-13): an object shows NO box and NO Pay until its first reply (P3; no reply after one re-request =
 -- "didn't send its pay amounts"); the reply's default fills the box only while the box is blank (P1); the Pay button
@@ -4883,8 +4921,9 @@ renderScriptTpPrompt gs = do
 renderPayDialog :: GUIState -> IO [UICmd]
 renderPayDialog gs = do
   maybePay <- readIORef (gsPayDialog gs)
+  now <- getMonotonicTime
   case maybePay of
-    Nothing -> return []
+    Nothing -> [] <$ guiPayDrawn gs now payButtonIds []
     Just pd0 -> do
       -- PIN_RENDER: the engine's box is written on the render thread only. pdPrefill (open, /pay) is forced in;
       -- pdReplyFill (the object's default, left by the UDP thread) goes in only if the box is still blank.
@@ -4914,15 +4953,19 @@ renderPayDialog gs = do
         atomicModifyIORef' (gsPayDialog gs) $ \m -> case m of
           Just p | sameTarget p -> (Just p { pdShownPay = shown }, ())
           other -> (other, ())
+      let quicks = zip [17010 ..] (take 5 (pdButtons pd)) :: [(Word32, Int)]
+      counts <- guiPayDrawn gs now payButtonIds $ map (fmap (payWhat pd)) $ case pdAsk pd of
+        Just amt -> [(17002, amt)]
+        Nothing  -> quicks ++ [ (17000, amt) | Just amt <- [shown] ]
       let name = pdTargetName pd
           targetLabel = if pdIsAvatar pd then "Pay " else "Pay Object: "
           -- Rehearsal L2 (BoxName, 11-13): SameLine only BETWEEN the quick buttons (a trailing one put the next
           -- Separator on this row), and ButtonWrap so a row wider than the pinned 300 px window (a person's
           -- L$1/10/50/100/500) wraps onto a second line instead of running past the right edge.
-          quickBtns = drop 1 (concat [ [SameLine, ButtonWrap (17010 + fromIntegral slot) ("L$" <> T.pack (show amt))]
-                                     | (slot, amt) <- zip [0 :: Int ..] (take 5 (pdButtons pd)) ])
+          quickBtns = drop 1 (concat [ [SameLine, if counts i then ButtonWrap i lbl else ButtonWaiting i lbl True]
+                                     | (i, amt) <- quicks, let lbl = "L$" <> T.pack (show amt) ])
           quickSection
-            | pdAwaitingPrice pd = [ ColorText "Getting this object's pay amounts..." 0.6 0.6 0.6 ]
+            | pdAwaitingPrice pd = [ ColorText "Getting prices..." 0.6 0.6 0.6 ]
             | pdNoReply pd       = [ ColorText "This object didn't send its pay amounts. Try again." 0.9 0.7 0.4 ]
             | null quickBtns     = []
             | otherwise          = ColorText "Quick Pay:" 0.6 0.6 0.6 : quickBtns
@@ -4931,7 +4974,7 @@ renderPayDialog gs = do
           -- right edge (the box takes the auto-resize default width, ~288 px, in the 300 px window), so a typed
           -- amount had no visible Pay button.
           payButton = case shown of
-            Just amt -> [ Button 17000 (PayPrice.payButtonLabel amt <> "###pay17000") ]
+            Just amt -> [ costButton counts 17000 (PayPrice.payButtonLabel amt <> "###pay17000") ]
             Nothing  -> []
           payHint = case shown of
             Just _  -> []
@@ -4952,11 +4995,13 @@ renderPayDialog gs = do
                , SetWindowSizeAlways 300 0   -- after a fit: pins the width; the height fits the content
                , PanelSpec.panelWindowCommand "PayDialog"
                , ColorText (targetLabel <> name) 0.4 0.8 1.0
+               , Button 17001 "Cancel"
                , Separator
-               ] ++ quickSection ++ nothingToPay ++ amountSection ++
-               [ Button 17001 "Cancel"
-               , EndWindow
-               ]
+               ] ++ (case pdAsk pd of
+                      Just amt -> [ UIText ("Pay L$" <> T.pack (show amt) <> " to " <> name <> "?")
+                                  , costButton counts 17002 ("Yes, pay L$" <> T.pack (show amt) <> "###payyes") ]
+                      Nothing -> quickSection ++ nothingToPay ++ amountSection) ++
+               [ EndWindow ]
 
 -- | Notification modal: centered dialog for TP offers, friendship requests, group invites,
 -- object offers.
@@ -4988,7 +5033,7 @@ renderNotificationModal gs = do
                 PendingTPRequest   -> ("Teleport Request",     0.2, 0.8, 1.0, "Offer Teleport")
                 PendingFriend      -> ("Friendship Request",   0.2, 0.9, 0.3, "Accept")
                 PendingGroupInvite -> ("Group Invitation",     0.7, 0.3, 0.9, "Accept")
-                PendingObjectOffer -> (T.pack IMD.objectOfferTitle, 1.0, 0.6, 0.2, "Accept")
+                PendingObjectOffer -> (T.pack IMD.objectOfferTitle, 1.0, 0.65, 0.2, "Accept")
               isObjectOffer = pnType n == PendingObjectOffer
               -- An object's offer: pnMessage is the offer's message (a store object's quoted name +
               -- SLURL shows as the name, and its region as "at <region>", in grey); say what Decline
@@ -5302,7 +5347,7 @@ renderInventory gs inv winW winH = do
                 worn = if inventoryEntryWorn inventoryIndex wornState item then " (worn)" else ""
                 label = T.pack (icon ++ " " ++ pirName projected ++ worn) <> "##ri" <> T.pack iid'
             in case inventoryActionId actionFrame (InventoryItemAction iid') of
-                 Just itemBtnId -> [Button itemBtnId label]
+                 Just itemBtnId -> [ButtonRow itemBtnId label]
                  Nothing -> [ColorText (T.pack (pirName projected ++ " [action unavailable]")) 0.8 0.3 0.3]
           _ -> []
         ) recentItems
@@ -5328,6 +5373,7 @@ renderInventory gs inv winW winH = do
     ourAgent <- readIORef (gsOurAgentId gs)
     everRead <- readIORef (invEverRead inv)
     loadingNow <- readIORef (invLoading inv)
+    silent <- (`Map.withoutKeys` everRead) <$> readIORef (invNoAnswer inv)
     memo <- readIORef (invEReceivedMemo (gsInvEnhanced gs))
     offers <- readIORef (gsInvOfferLog gs)
     -- Names of last owners: written by the UUIDNameReply wiring only (MessageWiring.wireNameReply), read here.
@@ -5375,9 +5421,14 @@ renderInventory gs inv winW winH = do
           in hdr ++ btn ++ [Tooltip tip, SameLine, ColorText (T.pack ("  " ++ (if null crumb then "(top)" else crumb) ++ fromOf item)) 0.4 0.4 0.4]
              ++ rowCmds (Just d) more
         rowCmds prev (_ : more) = rowCmds prev more
-        status = [ ColorText (T.pack ("Still loading " ++ show (rvUnfetched rv)
-                     ++ " folders - this list may be incomplete")) 0.95 0.75 0.3
-                 | rvUnfetched rv > 0 ]
+        status | rvUnfetched rv <= 0 = []
+               -- [INV-ASIDE] all that is left gives no answer even when asked alone: say which, the rest is here
+               | rvUnfetched rv <= Map.size silent =
+                   [ ColorText (T.pack ("No answer from the server for: " ++ intercalate ", " (take 3 (Map.elems silent))
+                       ++ (if Map.size silent > 3 then " ..." else ""))) 0.95 0.75 0.3
+                   , ColorText "It is asked again later. All other folders are loaded." 0.95 0.75 0.3 ]
+               | otherwise = [ ColorText (T.pack ("Still loading " ++ show (rvUnfetched rv)
+                                 ++ " folders - this list may be incomplete")) 0.95 0.75 0.3 ]
         notes = [ ColorText (T.pack (show (rvNoDate rv) ++ " items have no date and are not listed")) 0.5 0.5 0.5
                 | rvNoDate rv > 0 ]
              ++ [ ColorText (T.pack ("Showing first " ++ show receivedMaxRows ++ " of " ++ show (rvTotal rv))) 0.5 0.5 0.5
@@ -5420,10 +5471,10 @@ renderInventory gs inv winW winH = do
           let name = if depth == 0 then "Library (read-only)" else folderTypeIcon (ieType e) ++ ieName e
               label = libIndent depth <> T.pack ((if isOpen then "v " else "> ") ++ name ++ (if isLoading then " ..." else ""))
                       <> "##lf" <> T.pack (ieFolderId e)
-          in Button (fromIntegral (W.libRow i)) label
+          in ButtonRow (fromIntegral (W.libRow i)) label
              : [ Tooltip "Linden Library: read-only. Copy items into your inventory." | depth == 0 ]
         Lib.LibRowItem depth e ->
-          [ Button (fromIntegral (W.libRow i))
+          [ ButtonRow (fromIntegral (W.libRow i))
               (libIndent depth <> "  " <> T.pack (assetTypeIcon (ieAssetType e)) <> " " <> T.pack (ieName e)
                <> "##li" <> T.pack (ieItemId e)) ]
         Lib.LibRowNote depth note -> [ ColorText (libIndent depth <> "  " <> T.pack note) 0.5 0.5 0.5 ]
@@ -5474,7 +5525,7 @@ renderInventory gs inv winW winH = do
           , ButtonWrap 13025 (if sortAsc then "Asc" else "Desc")
           , SameLine
           , ButtonWrap 13024 ("Show: " <> filterLabel)
-          , Button 13020 "+ Folder"
+          , MainAction, Button 13020 "+ Folder"
           , SameLine
           , Button 13022 "Refresh"
           , SameLine
@@ -5492,6 +5543,7 @@ renderInventory gs inv winW winH = do
           ] ++ rootNodes ++ libCmds ++ [ EndChild ]
   return $ [ PanelSpec.panelWindowCommand "Inventory"
            -- View switcher buttons (no ImGui tabs — avoids event noise)
+           , ButtonStrip 4
            , ColorButton 14302 "Browse" (if activeTab == 0 then 0.2 else 0.4) (if activeTab == 0 then 0.7 else 0.4) (if activeTab == 0 then 0.2 else 0.4)
            , SameLine
            , ColorButton 14303 recentTabLabel (if activeTab == 1 then 0.2 else 0.4) (if activeTab == 1 then 0.7 else 0.4) (if activeTab == 1 then 0.2 else 0.4)
@@ -5509,34 +5561,44 @@ renderInventory gs inv winW winH = do
         ++ libCtxPanel
         ++ renamePanel
 
--- | Render the "Give to..." picker popup when an inventory item is pending give.
--- Shows a list of nearby avatars to choose from.
--- Button IDs: 13040 = Cancel, 13041-13139 = avatar selection
+-- | The "Give To..." window: the people who were near when it opened ('GivePending', fixed by id) and,
+-- once a name is clicked, the question that names the item and the person. Only that question's "Give"
+-- sends. The question comes UNDER the list, which stays where it is, so a double click on a name can't
+-- land on "Give". The height follows the content (Always: a first-use size would cut the question off).
+-- Button IDs: 13039 = Give, 13040 = Cancel, 13041-13139 = a person
 renderGivePicker :: GUIState -> InventoryState -> IO [UICmd]
 renderGivePicker gs inv = do
   pending <- readIORef (invGivePending inv)
-  case pending of
-    Nothing -> pure []
-    Just entry -> do
-      avatars <- readIORef (gsNearby gs)
-      let itemName = T.pack (ieName entry)
-          avButtons = concatMap (\(idx, av) ->
-            let bid = 13041 + fromIntegral idx :: Word32
-            in [ Button bid (naName av) ]
-            ) (zip [0 :: Int ..] (take 99 avatars))
-      pure $ [ SetWindowSize 220 0
-             , PanelSpec.panelWindowCommand "InventoryGivePicker"
-             , ColorText ("Give: " <> itemName) 0.8 0.8 0.2
-             , Separator
-             ] ++ (if null avatars
-                   then [ColorText "No nearby avatars" 0.5 0.5 0.5]
-                   else [ BeginChild "##give_list" 0 200 False ]
-                        ++ avButtons
-                        ++ [ EndChild ])
-             ++ [ Separator
-                , Button 13040 "Cancel"
-                , EndWindow
-                ]
+  names <- readIORef (gsNameCache gs)
+  pure $ case pending of
+    Nothing -> []
+    Just gp ->
+      let itemName = ieName (gpItem gp)
+          personRow (idx, who) =
+            Button (13041 + fromIntegral (idx :: Int))
+                   (T.pack (maybe "(name loading)" id (giveName names who) ++ "##give" ++ show idx))
+          question = case gpChosen gp of
+            Nothing -> []
+            Just who -> case giveName names who of
+              Nothing -> [ UIText "This person's name hasn't loaded yet. Wait a moment." ]
+              Just person ->
+                [ if i == (0 :: Int) then UIText (T.pack l) else ColorText (T.pack l) 0.95 0.55 0.45
+                | (i, l) <- zip [0 ..] (giveQuestion itemName person (gpNoCopy gp)) ]
+                ++ [ Button 13039 "Give", SameLine ]
+      in [ SetWindowSizeAlways 300 0
+         , PanelSpec.panelWindowCommand "InventoryGivePicker"
+         , ColorText (T.pack ("Give: " ++ itemName)) 0.8 0.8 0.2
+         , Separator
+         ] ++ (if null (gpPeople gp)
+                 then [ ColorText "Nobody is near you" 0.5 0.5 0.5 ]
+                 else [ BeginChild "##give_list" 0 200 False ]
+                      ++ map personRow (zip [0 ..] (gpPeople gp))
+                      ++ [ EndChild ])
+         ++ [ Separator ]
+         ++ question
+         ++ [ Button 13040 "Cancel"
+            , EndWindow
+            ]
 
 -- folderTypeIcon / assetTypeIcon / projectedInventoryIcon: moved unchanged to
 -- Viewer.GUI.InventoryRows ([INVFILTER]), which the Browse rows and their oracle share.
@@ -5573,6 +5635,7 @@ renderMuteList :: GUIState -> IO [UICmd]
 renderMuteList gs = do
   mutedSet <- readIORef (gsMuted gs)
   nameCache <- readIORef (gsNameCache gs)
+  slots <- guiFriendSlots gs (Set.toList mutedSet)
   let mutedList = Set.toList mutedSet
       entries = map (\uuidStr ->
         let name = case Map.lookup uuidStr nameCache of
@@ -5580,14 +5643,17 @@ renderMuteList gs = do
               Nothing -> uuidStr
         in (uuidStr, name)) mutedList
       totalMuted = length entries
-      entryCmds = concatMap (\(idx, (uuidStr, name)) ->
-        let unmuteId = 10200 + fromIntegral idx :: Word32
+      entryCmds = concatMap (\(uuidStr, name) ->
+        let slot = Map.findWithDefault 0 uuidStr slots   -- every row has a slot
+            unmuteId = fromIntegral (W.unmuteButton slot) :: Word32
         in [ UIText (T.pack name)
            , Tooltip (T.pack uuidStr)
            , SameLine
-           , Button unmuteId ("Unmute##ml" <> T.pack (show idx))
+           -- ImGui knows a button by its label: the person's slot, not the row, or a list that re-sorts between press
+           -- and release unblocks somebody else.
+           , Button unmuteId ("Unmute##ml" <> T.pack (show slot))
            ]
-        ) (zip [0 :: Int ..] entries)
+        ) entries
   let (mx, my) = panelCascadePos 2020
   return $ [ SetWindowPos mx my, PanelSpec.panelWindowCommand "MuteList"
            , ColorText (T.pack (show totalMuted ++ " muted")) 0.6 0.6 0.6
@@ -5958,8 +6024,8 @@ renderRegionInfo gs ctx = do
 
 -- | Big centered overlay warning when region restart is imminent (< 60s).
 {-# INLINE renderRestartWarning #-}
-renderRestartWarning :: GUIState -> Float -> IO [UICmd]
-renderRestartWarning gs winW = do
+renderRestartWarning :: GUIState -> Float -> Float -> Float -> IO [UICmd]
+renderRestartWarning gs userS winW topY = do
   deadline <- readIORef (gsRegionRestart gs)
   case deadline of
     Nothing -> return []
@@ -5973,14 +6039,17 @@ renderRestartWarning gs winW = do
               secs = secsLeft `mod` 60
               timeStr = T.pack $ show mins <> ":" <> (if secs < 10 then "0" else "") <> show secs
               urgency = if secsLeft <= 15 then 1.0 else 0.8 :: Float
-              boxW = 340 :: Float
+              boxW = 340 * userS
+              boxH = 70 * userS
               boxX = (winW - boxW) / 2
-          return [ SetWindowPosAlways boxX 60
-                 , SetWindowSizeAlways boxW 60
+          -- The box is dark red in every theme, so its two lines keep their own light colours too: a light
+          -- theme's inks could not be read on it.
+          return [ SetWindowPosAlways boxX (max 60 (topY + 6 * userS))
+                 , SetWindowSizeAlways boxW boxH
                  , PanelSpec.panelWindowCommand "RestartWarning"
-                 , DrawRectFilled 0 0 boxW 60 (0.6 * urgency) 0.05 0.05
-                 , ColorText ("REGION RESTART IN " <> timeStr) urgency 0.2 0.2
-                 , ColorText "Teleport to safety now!" 0.9 0.7 0.3
+                 , DrawRectFilled 0 0 boxW boxH (0.6 * urgency) 0.05 0.05
+                 , ColorTextAtomicExact ("REGION RESTART IN " <> timeStr) 0.97 0.68 0.73
+                 , ColorTextAtomicExact "Teleport to safety now!" 0.92 0.73 0.33
                  , EndWindow
                  ]
 
@@ -6017,8 +6086,8 @@ renderRecBadge userS winW topY = do
       | otherwise  -> []
     Just privacyOn | sealOn ->
       badgeWindow (0.55, 0.0, 0.0)
-        (if privacyOn then "REC  recording (privacy on, assets sealed)"
-                      else "REC  recording (privacy OFF, assets sealed)")
+        (if privacyOn then "REC  recording (privacy filter on, assets sealed)"
+                      else "REC  recording (privacy filter OFF, assets sealed)")
     Just privacyOn ->
       badgeWindow (0.55, 0.0, 0.0)
         (if privacyOn then "REC  recording (privacy filter on)"
@@ -6039,10 +6108,8 @@ renderToasts :: GUIState -> Float -> Float -> IO [UICmd]
 renderToasts gs winW winH = do
   allToasts <- guiGetToasts gs
   -- MISC-2: cap render to the most-recent 12. Toasts are newest-first
-  -- (guiAddToast prepends), so `take 12` keeps the newest. dismissId = 11500+idx
-  -- would overflow the 11500-11599 band past idx 99. The dismiss handler indexes
-  -- the same front-of-list region, so capping here keeps dismiss ids 0-11
-  -- consistent. A stack taller than the band piles up at its bottom edge: the
+  -- (guiAddToast prepends), so `take 12` keeps the newest.
+  -- A stack taller than the band piles up at its bottom edge: the
   -- newest toast of the pile is whole, and each older one shows its title bar.
   let toasts = take 12 allToasts
   if null toasts
@@ -6055,7 +6122,7 @@ renderToasts gs winW winH = do
           -- Toast 0 at the top; every later one asks for y < 0 = "under the previous one".
           yPos = if idx == 0 then topY else negate topY
           xPos = max 0 (winW - 380)
-          dismissId = 11500 + fromIntegral idx :: Word32
+          dismissId = fromIntegral (W.toastButton (fromIntegral (tnId toast)) W.ToastDismiss) :: Word32
           actionBtns = concatMap (\a -> [Button (taId a) (taLabel a), SameLine]) (tnActions toast)
           title = tnTitle toast
           -- Color-code by toast type based on title
@@ -6174,14 +6241,14 @@ renderMenuBar gs ctx panels = do
         , MenuItem 7125 (mi "Outfits"       ""       (chk "Outfits"))    True
         , MenuItem 7121 (mi "Recent Items"  ""       (chk "RecentItems")) True
         , Separator
-        , MenuItem 7135 (mi "Avatar Editor" ""       (chk "AvatarEditor")) True
+        , MenuItem 7135 (mi "My avatar"     ""       (chk "AvatarEditor")) True
         ]
       -- Build: tools, mesh, land
       buildItems =
         [ MenuItem 7133 (mi "Build Tools"   ""  (chk "BuildTools")) True
         , MenuItem 7134 (mi "Land Tools"    ""  (chk "LandTools"))  True
         , Separator
-        , MenuItem 7304 "Mesh Upload" True
+        , MenuItem 7304 (mi "Upload a model (check only)" "" (chk "MeshUpload")) True
         ]
       -- Develop: diagnostics, settings, advanced
       developItems =
@@ -6208,19 +6275,19 @@ renderMenuBar gs ctx panels = do
       -- Sound controls: right-aligned in the menu bar. ON = the theme's accent,
       -- OFF = a neutral chip darker than the menu bar (theme-aware, so the pair
       -- stops fighting the palette — yeuph 2026-07-03). Reservation widened for
-      -- the real 20px font (the old fixed 130 clipped MUS off the window edge).
+      -- the real 20px font (the old fixed 130 clipped the second one off the window edge).
       (onCol, offCol) = case uiTheme of
         0 -> ((0.95, 0.62, 0.78), (0.90, 0.84, 0.87))  -- CaliGirl light: pastel pink / pale rose-gray
         1 -> ((0.66, 0.57, 0.44), (0.80, 0.74, 0.62))  -- CottageGirl: deep honey / recessed parchment
-        _ -> ((0.169, 0.169, 0.192), (0.086, 0.086, 0.094))  -- GothGirl: selected-tab gray / window black (yeuph)
+        _ -> ((0.2, 0.5, 0.2), (0.086, 0.086, 0.094))  -- GothGirl: "on" (the engine draws this green as the selected-tab gray) / window black (yeuph)
       (sR, sG, sB) = if soundMuted then offCol else onCol
       (mR, mG, mB) = if musicMuted then offCol else onCol
       rightControls =
-        [ SameLineAt (wW - 175)
-        , ColorButton 7011 "SND" sR sG sB
+        [ SameLineAt (wW - 215)
+        , ColorButton 7011 "Sound" sR sG sB
         , Tooltip (if soundMuted then "Sounds OFF" else "Sounds ON")
         , SameLine
-        , ColorButton 7012 "MUS" mR mG mB
+        , ColorButton 7012 "Music" mR mG mB
         , Tooltip (if musicMuted then "Music OFF" else "Music ON")
         ]
   return $ [ MenuBarBegin
@@ -6313,6 +6380,7 @@ renderDJPanel gs ctx = do
   let dj = gsDJ gs
   nowPlaying <- readIORef (djNowPlaying dj)
   listeners  <- readIORef (djListeners dj)
+  musicOff   <- readIORef (gsParcelMusicMuted gs)
   peak       <- readIORef (djPeak dj)
   bitrate    <- readIORef (djBitrate dj)
   statsOk    <- readIORef (djStatsOk dj)
@@ -6382,6 +6450,7 @@ renderDJPanel gs ctx = do
       healthLine
         | not hasStream = ColorText "No stream set on this parcel." 0.6 0.6 0.6
         | statsOk       = ColorText ("LIVE - stats via " <> endpointKind statsUrl) 0.4 0.85 0.4
+        | musicOff      = ColorText "MUS is off: the station isn't asked. MUS on with volume 0 shows them." 0.8 0.65 0.35
         | otherwise     = ColorText "stats unavailable (server may hide or move them)" 0.8 0.65 0.35
       hereBadge = [ SameLine, ColorText (" |  HERE: " <> T.pack (show onParcel)) 0.4 0.8 0.4 ]
       listenerLine
@@ -6492,6 +6561,8 @@ renderCommandsDialog gs = do
     , TableNextCol, UIText "Teleport home"
     , TableNextCol, UIText "/tp x y z"
     , TableNextCol, UIText "Teleport to coordinates"
+    , TableNextCol, UIText "/tp link"
+    , TableNextCol, UIText "Teleport to a place link"
     , TableNextCol, UIText "/sit"
     , TableNextCol, UIText "Sit on selected object"
     , TableNextCol, UIText "/stand"
@@ -6518,6 +6589,8 @@ renderCommandsDialog gs = do
     , TableNextCol, UIText "Emote action"
     , TableNextCol, UIText "/N message"
     , TableNextCol, UIText "Send on channel N"
+    , TableNextCol, UIText "//message"
+    , TableNextCol, UIText "Send on the channel used last"
     , TableNextCol, UIText "/events"
     , TableNextCol, UIText "Open event search"
     , TableNextCol, UIText "/landmark name"
@@ -6572,10 +6645,6 @@ renderCommandsDialog gs = do
     , TableNextCol, UIText ""
     , TableNextCol, UIText "/busy"
     , TableNextCol, UIText "Toggle busy mode"
-    , TableNextCol, UIText "/away"
-    , TableNextCol, UIText "Toggle AFK mode"
-    , TableNextCol, UIText "/autoafk N"
-    , TableNextCol, UIText "Auto-AFK after N min (0=off)"
     , TableNextCol, UIText "/re [msg]"
     , TableNextCol, UIText "Reply to last IM"
     , TableNextCol, UIText "/note name text"
@@ -6769,8 +6838,8 @@ controlsCardCmds =
       , ("F2", "first-person view on / off"), ("F3", "camera back behind you")
       , ("F4", "mouselook on / off (Esc leaves)"), ("F5", "lock the camera where it is") ])
   , ("PICTURES",
-      [ ("F6", "face close-up, no UI"), ("F7", "full body, no UI")
-      , ("F10", "look up at the sky, no UI"), ("F11", "save a screenshot")
+      [ ("F6", "face close-up, no UI (F3 goes back)"), ("F7", "full body, no UI (F3 goes back)")
+      , ("F10", "look up at the sky, no UI (F3 goes back)"), ("F11", "save a screenshot")
       , ("F8", "object names on / off"), ("F9", "hide / show HUDs") ])
   , ("MOUSE ON THINGS",
       [ ("Left-click", "touch it: doors, buttons, vendors")
@@ -6918,13 +6987,14 @@ renderBottomBar gs panels ctx = do
   imSessions <- readIORef (gsIMSessions gs)
   friends <- readIORef (gsFriends gs)
   nearby <- readIORef (gsNearby gs)
+  chatNews <- readIORef (gsChatUnread gs)
   chatOvl <- readIORef (gsChatOverlay gs)
   uiTheme <- readIORef (gsUiTheme gs)
   let -- Owner 09-27: the unread badge was a fixed blue that clashed with GothGirl. Use each theme's
       -- own "selected" colour (the same ones the Preferences UI Theme buttons use).
       (hlR, hlG, hlB) = case uiTheme of
         0 -> (0.86, 0.31, 0.59)   -- CaliGirl pink
-        1 -> (0.74, 0.42, 0.27)   -- CottageGirl honey
+        1 -> (0.74, 0.50, 0.27)   -- CottageGirl honey (0.42 counts as red = danger in UiPick::Red)
         _ -> (0.90, 0.70, 0.30)   -- GothGirl accent
   let isOpen "ChatOverlay" = chatOvl
       isOpen name = Map.findWithDefault False name panels
@@ -6944,8 +7014,13 @@ renderBottomBar gs panels ctx = do
       badged label cnt
         | cnt > 0   = label <> "(" <> T.pack (show cnt) <> ")"
         | otherwise  = label
+      -- [CHAT-NEWS] The number only, no colour: in a club the button would glow all evening (GUI-5 below).  Two digits
+      -- at most, or the whole bar moves with every line.
+      -- "###": the button keeps one name while its words change, or a line between press and release loses the click.
+      chatNewsLabel | chatNews > 99 = "Chat(99+)###tbchat"
+                    | otherwise = badged "Chat" chatNews <> "###tbchat"
       -- Button IDs 7020-7055 for toolbar (essential quick-access only)
-      btns = [ (7020, "Chat",      "Chat",       0 :: Int)
+      btns = [ (7020, chatNewsLabel, "Chat",     0 :: Int)
              , (7023, badged "IMs" imUnread,     "IM",      imUnread)
              , (7021, badged "Friends" friendsOnline, "Friends", friendsOnline)
              -- Nearby removed from the toolbar (yeuph 2026-06-21): the avatar count is
@@ -7041,8 +7116,8 @@ landmarkPeopleColor :: Int -> Int -> (Float, Float, Float)
 landmarkPeopleColor theme n = case (max 0 (min 2 theme), n == 0) of
   (0, False) -> rgb 0x0E 0x6B 0x26
   (0, True)  -> rgb 0xB3 0x00 0x1B
-  (1, False) -> rgb 0x08 0x50 0x1A
-  (1, True)  -> rgb 0x8C 0x0A 0x12
+  (1, False) -> rgb 0x05 0x3F 0x12
+  (1, True)  -> rgb 0x70 0x0A 0x10
   (_, False) -> (0.2, 1.0, 0.2)
   (_, True)  -> (1.0, 0.33, 0.33)
   where rgb r g b = (r / 255, g / 255, b / 255)
@@ -7200,7 +7275,8 @@ renderLandmarks gs ctx = do
         Nothing -> [ SameLine, ColorText "Teleport goes straight there" 0.5 0.5 0.5 ]
       histPickCmds = case histPick of
         Just te | te `elem` histList ->
-          [ SameLine, Button (fromIntegral W.tpHistTeleport) "Teleport"
+          -- [TWIN-NAMES] Not the name of the landmarks' Teleport above it, or this one is dead once a landmark was used.
+          [ SameLine, Button (fromIntegral W.tpHistTeleport) "Teleport##tph"
           , Tooltip ("Teleport to " <> teRegion te <> " (" <> T.pack (show (round (teX te) :: Int))
                      <> ", " <> T.pack (show (round (teY te) :: Int))
                      <> ", " <> T.pack (show (round (teZ te) :: Int)) <> ")") ]
@@ -7499,7 +7575,7 @@ applyBuiltinLayout gs name = do
   case Map.lookup name presets of
     Just (dl, openPanels) -> do
       writeIORef (gsDockLayout gs) dl
-      modifyIORef' (gsPanelOpen gs) $ Map.map (const False)
+      modifyIORef' (gsPanelOpen gs) closeWindowsKeepBars
       mapM_ (\pn -> modifyIORef' (gsPanelOpen gs) $ Map.insert pn True) openPanels
       modifyIORef' (gsPanelOpen gs) $ Map.insert "StatsBar" True
       modifyIORef' (gsPanelOpen gs) $ Map.insert "DockManager" True  -- keep manager open
@@ -7533,7 +7609,7 @@ renderDockManager gs = do
         in [ ColorText (T.pack slotLabel) r g b
            , SameLine, UIText (T.pack $ " " ++ pName ++ " (" ++ wStr ++ ")")
            ] ++ if Map.member slot slots
-                then [SameLine, Button undockId "Undock"]
+                then [SameLine, Button undockId ("Undock##" <> T.pack (show undockId))]
                 else []
       -- Dockable panel list is the manifest projection used by validation and
       -- command routing as well as this UI.
@@ -7647,8 +7723,6 @@ renderQuickActions _gs =
   , ColorText "Status" 0.5 0.7 0.9
   , Button 27020 "Busy Mode"
   , Tooltip "Toggle busy mode (auto-respond to IMs)"
-  , Button 27021 "Away Mode"
-  , Tooltip "Toggle away mode"
   , Separator
   , ColorText "Quick Panels" 0.8 0.8 0.8
   , Button 27030 "Prefs"
@@ -7669,10 +7743,11 @@ renderQuickActions _gs =
 -- | #5 (2026-09-12): centered Escape "game menu". A single Esc opens it (WndProc);
 -- the Esc chain there routes later presses. Log Out (29000) opens the confirm;
 -- Graphics Settings (29001) opens the docked Preferences; Ellie Controls (29004)
--- opens the provider selector (2026-09-13, was a placeholder); Switch Account /
--- Uploads are disabled "coming soon" placeholders (inert ColorButtons — no
--- dispatch handler, so clicks are no-ops). The window [X] (close id 2029) is
--- handled by the standard manifest close guard.
+-- opens the provider selector (2026-09-13, was a placeholder); Check a model (29003) opens
+-- the window "Upload a model" (2026-12-22, was a placeholder); Switch Account is a
+-- disabled "coming soon" placeholder (an inert ColorButton — no dispatch handler, so
+-- a click is a no-op). The window [X] (close id 2029) is handled by the standard
+-- manifest close guard.
 renderGameMenu :: Float -> Float -> [UICmd]
 renderGameMenu winW winH =
   let w = winW * (540 / 3840)
@@ -7692,7 +7767,7 @@ renderGameMenu winW winH =
      ] ++ action 0 29001 "Graphics Settings" ++ [Tooltip "Open Preferences"]
        ++ action 1 29000 "Log Out" ++ [Tooltip "Log out and exit to desktop"]
        ++ comingSoon 2 29002 "Switch Account" "Coming soon - switch to a different account"
-       ++ comingSoon 3 29003 "Uploads" "Coming soon - upload meshes, textures and other assets"
+       ++ action 3 29003 "Check a model" ++ [Tooltip "Look at a model from Blender and check it for Second Life"]
        ++ action 4 29004 "Ellie Controls"
        ++ [Tooltip "Choose which provider Ellie talks through, and sign in"]
        ++ [PopFont, EndWindow]
@@ -7783,6 +7858,7 @@ renderAdvancedGraphicsPanel :: GUIState -> Float -> Float -> Float -> Float -> I
 renderAdvancedGraphicsPanel gs winW winH bandTop bandBot = do
   knobs <- readIORef (gfxKnobsRef gs)
   shadowTierNow <- readIORef (gsShadowQuality gs)
+  waterQual <- readIORef (gsWaterQuality gs)
   shadowsOff <- readIORef (gsShadowsOff gs)
   let shadowQual = if shadowsOff == Just True then 4 else shadowTierNow   -- [SHADOWS-OFF] 4 = the combo's "Off" item
   -- Slightly taller than its siblings: three sliders each carry a hint line, so the
@@ -7807,7 +7883,7 @@ renderAdvancedGraphicsPanel gs winW winH bandTop bandBot = do
          , SetWindowSize w hFit
          , SetWindowSizeOnAppearance w hOpen
          , PanelSpec.panelWindowCommand "AdvancedGraphics"
-         ] ++ advancedGraphicsPanelBody shadowQual knobs ++ [EndWindow]
+         ] ++ advancedGraphicsPanelBody shadowQual knobs ++ waterQualitySection waterQual ++ [EndWindow]
 
 -- | #5 (2026-09-12): the log-out confirmation (gsLogoutConfirmOpen), a portrait
 -- centered panel opened from the GameMenu's Log Out. This is the accidental-quit

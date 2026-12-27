@@ -31,6 +31,8 @@ M31_LINK_STUB(engine_attachment_follow_tick)
 M31_LINK_STUB(engine_avatar_skin_state_count)
 M31_LINK_STUB(engine_avatar_skin_state_set)
 M31_LINK_STUB(engine_avbudget_set_cheap)
+M31_LINK_STUB(engine_avdemand_active)
+M31_LINK_STUB(engine_avwait_budget_held_ids)
 M31_LINK_STUB(engine_avwait_first_v2_zero)
 M31_LINK_STUB(engine_avwait_map_hold_set)
 M31_LINK_STUB(engine_budget_mesh_pump)
@@ -47,6 +49,7 @@ M31_LINK_STUB(engine_clear_mesh_entries)
 M31_LINK_STUB(engine_clear_mesh_ready)
 M31_LINK_STUB(engine_clear_sculpt_registry)
 M31_LINK_STUB(engine_clear_volume_registry)
+M31_LINK_STUB(engine_cloud_held_filter)
 M31_LINK_STUB(engine_committed_handles_validate)
 M31_LINK_STUB(engine_drawbuild_a1_count)
 M31_LINK_STUB(engine_drawbuild_a1_get)
@@ -148,6 +151,7 @@ M31_LINK_STUB(renderer_create_portal)
 M31_LINK_STUB(renderer_create_texture)
 M31_LINK_STUB(renderer_create_texture_ex)
 M31_LINK_STUB(renderer_create_texture_ui)
+M31_LINK_STUB(renderer_demand_numeric_texture)
 M31_LINK_STUB(renderer_destroy_buffer)
 M31_LINK_STUB(renderer_destroy_material)
 M31_LINK_STUB(renderer_destroy_particle_source)
@@ -184,9 +188,13 @@ M31_LINK_STUB(renderer_get_gpu_volumetric_ms)
 M31_LINK_STUB(renderer_get_host_atlas_usage)
 M31_LINK_STUB(renderer_get_hover_pixel_count)
 static char g_gate_input_bufs[16][256] = {{0}};
+/* 1100-1199, the conversations' text boxes, have a buffer each, as in engine/ui_input_buffers.h. */
+static char g_gate_chat_bufs[100][256] = {{0}};
+/* A macro, not a function: the gate takes every function in this file for a stand-in of a DLL function (ffi.stubs.unknown-family). */
+#define GATE_INPUT_BUF(id) ((id) >= 1100 && (id) < 1200 ? g_gate_chat_bufs[(id) - 1100] : g_gate_input_bufs[(id) % 16])
 void renderer_get_input_buf(uint32_t widget_id, char *out, uint32_t max_len) {
     if (!out || max_len == 0) return;
-    strncpy(out, g_gate_input_bufs[widget_id % 16], max_len - 1);
+    strncpy(out, GATE_INPUT_BUF(widget_id), max_len - 1);
     out[max_len - 1] = '\0';
 }
 /* The chat line the gate "typed": TextChanged 1001 reads it from input slot 1001 (alpha A12 gate). */
@@ -199,7 +207,13 @@ M31_LINK_STUB(renderer_get_lens_shift_x)
 /* G2 (lane-GUI 12-13): real signatures, so the out-pointer is filled and the floats are real 0s. */
 float renderer_get_lens_shift_y(void) { return 0.0f; }
 void renderer_set_lens_shift(float sx, float sy) { (void)sx; (void)sy; }
-void renderer_get_view_central(float *out4) { if (out4) { out4[0] = out4[1] = out4[2] = out4[3] = 0.0f; } }
+/* [KEEPPLACE] Where the menu bar ends and the free rectangle between the docks, as the gate says. */
+static float g_gate_band[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+void renderer_gate_set_band(float top, float x0, float y0, float x1, float y1)
+{
+    g_gate_band[0] = top; g_gate_band[1] = x0; g_gate_band[2] = y0; g_gate_band[3] = x1; g_gate_band[4] = y1;
+}
+void renderer_get_view_central(float *out4) { if (out4) { for (int i = 0; i < 4; ++i) out4[i] = g_gate_band[i + 1]; } }
 int renderer_get_panels_rect(float *out4) { if (out4) { out4[0] = out4[1] = out4[2] = out4[3] = 0.0f; } return 0; }
 M31_LINK_STUB(renderer_get_mem_pool_stats)
 float renderer_get_onair_width(void) { return 0.0f; }
@@ -224,7 +238,7 @@ int renderer_get_theme(void) { return g_gate_theme; }
 /* [UPLREJECT-SRC] row 69 v4: returns 0 fields here = no engine diag, bake allowance 0. */
 M31_LINK_STUB(renderer_get_upload_reject_diag)
 M31_LINK_STUB(renderer_get_visible_mesh_hashes)
-float renderer_get_workarea_top(void) { return 0.0f; }
+float renderer_get_workarea_top(void) { return g_gate_band[0]; }
 M31_LINK_STUB(renderer_gpu_cull_set_enabled)
 M31_LINK_STUB(renderer_gpu_cull_visible_count)
 M31_LINK_STUB(renderer_gpu_vendor_id)
@@ -240,11 +254,15 @@ M31_LINK_STUB(renderer_init)
 M31_LINK_STUB(renderer_invalidate_hud_cache)
 M31_LINK_STUB(renderer_is_descriptor_pool_full)
 M31_LINK_STUB(renderer_is_descriptor_pool_near_full)
-M31_LINK_STUB(renderer_is_imgui_enabled)
+/* One flag, as in the engine (overlay_system.h _enabled): Shift+F1 flips it, the Engine checkbox reads and sets it. */
+static uint8_t g_gate_engine_window = 1;
+uint8_t renderer_is_imgui_enabled(void) { return g_gate_engine_window; }
+void renderer_toggle_imgui(void) { g_gate_engine_window = !g_gate_engine_window; }
 /* GUI-6 (2026-09-20, dC): reached by renderAllPanels while the Panels chrome is open
  * (renderPanelControl's Engine checkbox), so these two carry exact signatures. */
-uint8_t renderer_get_engine_panel_visible(void) { return 1; }
-void renderer_set_engine_panel_visible(uint8_t visible) { (void)visible; }
+uint8_t renderer_get_engine_panel_visible(void) { return g_gate_engine_window; }
+void renderer_set_engine_panel_visible(uint8_t visible) { g_gate_engine_window = visible != 0; }
+void renderer_allow_start_error_box(uint8_t allow) { (void)allow; }
 M31_LINK_STUB(renderer_j2c_drain_completions)
 M31_LINK_STUB(renderer_j2c_stats)
 M31_LINK_STUB(renderer_j2c_submit)
@@ -324,8 +342,9 @@ M31_LINK_STUB(renderer_set_hud_camera)
 M31_LINK_STUB(renderer_set_indoor_boxes)
 void renderer_set_input_buf(uint32_t widget_id, const char *text) {
     const char *source = text ? text : "";
-    strncpy(g_gate_input_bufs[widget_id % 16], source, 255);
-    g_gate_input_bufs[widget_id % 16][255] = '\0';
+    char *buf = GATE_INPUT_BUF(widget_id);
+    strncpy(buf, source, 255);
+    buf[255] = '\0';
 }
 M31_LINK_STUB(renderer_set_lights)
 M31_LINK_STUB(renderer_set_parallel_mode)
@@ -395,6 +414,7 @@ M31_LINK_STUB(renderer_terrain_auto_submit)
 M31_LINK_STUB(renderer_terrain_load_heightmap)
 M31_LINK_STUB(renderer_terrain_set_origin)
 M31_LINK_STUB(renderer_terrain_set_params)
+M31_LINK_STUB(renderer_terrain_set_ground_mix)
 M31_LINK_STUB(renderer_terrain_set_textures)
 M31_LINK_STUB(renderer_texture_clear_all)
 M31_LINK_STUB(renderer_texture_clear_claims)
@@ -411,7 +431,9 @@ M31_LINK_STUB(renderer_texture_to_imgui_id)
 M31_LINK_STUB(renderer_texture_try_claim)
 M31_LINK_STUB(renderer_thread_ledger_sample)
 M31_LINK_STUB(renderer_thread_register)
-M31_LINK_STUB(renderer_toggle_imgui)
+M31_LINK_STUB(renderer_ui_picture_clear)
+/* returns 0 here = "refused": there is no ImGui in the gate. */
+M31_LINK_STUB(renderer_ui_picture_set)
 M31_LINK_STUB(renderer_update_crash_heap_bounds)
 M31_LINK_STUB(renderer_update_particle_source)
 M31_LINK_STUB(renderer_update_portal)
@@ -538,7 +560,7 @@ M31_LINK_STUB(scene_worker_lanes_perf)
  * loads no engine DLL.
  */
 M31_LINK_STUB(refit_scan_run)
-M31_LINK_STUB(renderer_get_input_height)
+float renderer_get_input_height(uint32_t widget_id) { (void)widget_id; return 0.0f; }
 M31_LINK_STUB(renderer_is_windowed)
 M31_LINK_STUB(renderer_particle_wire_create_v1)
 M31_LINK_STUB(renderer_particle_wire_destroy_v1)
@@ -577,6 +599,9 @@ M31_LINK_STUB(engine_protect_stats)
 M31_LINK_STUB(engine_protect_union_members)
 M31_LINK_STUB(engine_protect_union_size)
 M31_LINK_STUB(engine_skinned_body_splice)
+/* L1F (62be81d5b) added this Renderer.FFI import with no stub, so m31-gate-phase01 did not link (BoxName, a656bc55f:
+ * "undefined symbol: engine_l1_note_arm_cause"). Returns nothing, the gate never runs a build: link-only. */
+M31_LINK_STUB(engine_l1_note_arm_cause)
 M31_LINK_STUB(feed_build_plan_cancel)
 M31_LINK_STUB(engine_fp_build)
 M31_LINK_STUB(engine_fp_gen)
@@ -907,3 +932,18 @@ M31_LINK_STUB(mesh_redrive_flags)
 /* lane-HPFEED [FOLLOWGATHER-RACE] (2026-11-28): app/AnimeshAnimSelftest.hs imports the G1 follow gather-skip counters
  * for its --followgather-race mode. The gate scans src/ only and never runs that mode: link-only (Envy ruling e). */
 M31_LINK_STUB(scene_follow_gather_stats)
+/* lane-UPLOAD (2026-12-22): Viewer.Upload.Preview draws the model of the upload window with engine/upload_preview.cpp,
+ * which reads its pictures as well. The gate does neither: link-only. */
+M31_LINK_STUB(upload_preview_draw)
+M31_LINK_STUB(upload_preview_fit)
+M31_LINK_STUB(upload_preview_read_picture)
+M31_LINK_STUB(upload_levels_open)   /* Viewer.Upload.Levels over engine/upload_levels.cpp */
+M31_LINK_STUB(upload_levels_drop)
+M31_LINK_STUB(upload_levels_work)
+M31_LINK_STUB(upload_levels_take)
+M31_LINK_STUB(upload_levels_copy)
+M31_LINK_STUB(upload_levels_close)
+/* lane-WATER (2026-12-21): Renderer.FFI imports the Water quality setting (Settings > Advanced Graphics). The gate has no engine and
+ * never opens that page: link-only. */
+M31_LINK_STUB(renderer_set_water_quality)
+M31_LINK_STUB(renderer_get_water_quality)

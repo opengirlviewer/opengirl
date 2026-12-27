@@ -4,6 +4,9 @@ module LLMessage.Properties
   , prop_decodeMatchesSpec
   , prop_decodeRoundtrip
   , prop_encodeMatchesSpec
+  , prop_zero_longRun
+  , prop_zero_encodeWellCoded
+  , prop_zero_checkRunsMatchesDecode
   ) where
 
 import Test.QuickCheck hiding ((.&.))
@@ -183,6 +186,9 @@ llmessageProperties = do
         , ("zero_decode_matches_spec", property prop_decodeMatchesSpec)
         , ("zero_decode_roundtrip", property prop_decodeRoundtrip)
         , ("zero_encode_matches_spec", property prop_encodeMatchesSpec)
+        , ("zero_long_run_256_plus_n", property prop_zero_longRun)
+        , ("zero_encode_never_00_00", property prop_zero_encodeWellCoded)
+        , ("zero_check_runs_matches_decode", property prop_zero_checkRunsMatchesDecode)
         , ("zero_no_zeros", property prop_zero_no_zeros)
         , ("zero_all_zeros", property prop_zero_all_zeros)
         , ("zero_flag", property prop_zero_flag)
@@ -970,7 +976,62 @@ genEncodedPacket = frequency
         pure (packetWithBody (prefix <> BS.singleton 0)))
   , (4, pure (packetWithBody (capEncodedBody 0)))
   , (4, pure (packetWithBody (capEncodedBody 1)))
+    -- long runs: 0x00, k further 0x00 (256 zeros each), then a count
+  , (10, packetWithBody . BS.concat <$> resize 64 (listOf genLongRunToken))
+  , (2, pure (packetWithBody (BS.replicate 300 0)))
+  , (2, pure (packetWithBody (BS.replicate 256 0 <> BS.pack [255, 7])))
+  , (2, pure (packetWithBody (BS.replicate 257 0 <> BS.pack [1])))
   ]
+
+-- | A token mix that exercises the 256-per-extra-0x00 rule: literals, plain
+-- runs, long runs (k extra 0x00), and a run cut off at the end.
+genLongRunToken :: Gen BS.ByteString
+genLongRunToken = frequency
+  [ (4, BS.singleton <$> choose (1, 255))
+  , (3, (\c -> BS.pack [0, c]) <$> choose (1, 255))
+  , (3, do
+        k <- choose (1, 4)
+        c <- choose (1, 255)
+        pure (BS.replicate (1 + k) 0 <> BS.singleton c))
+  , (1, (\k -> BS.replicate k 0) <$> choose (1, 3))
+  ]
+
+-- | @00@, k further @00@, then N decodes to 256*k + N zeros.
+prop_zero_longRun :: Property
+prop_zero_longRun =
+  forAll (choose (0, 4)) $ \k ->
+  forAll (choose (1, 255 :: Int)) $ \n ->
+    let hdr = BS.pack [0x80, 0, 0, 0, 1, 0]
+        coded = hdr <> BS.pack [0x41] <> BS.replicate (1 + k) 0
+                    <> BS.pack [fromIntegral n, 0x42]
+    in zeroCodeDecode coded
+         === hdr <> BS.pack [0x41] <> BS.replicate (256 * k + n) 0 <> BS.pack [0x42]
+
+-- | What we SEND: every 0x00 in an encoded body is followed by a count of
+-- 1-255, so no receiver ever sees a long-run token from us.
+prop_zero_encodeWellCoded :: Property
+prop_zero_encodeWellCoded =
+  forAll genRawPacket $ \pkt ->
+    let body = BS.drop 6 (zeroCodeEncode pkt)
+        ok [] = True
+        ok (0 : c : rest) = c /= 0 && ok rest
+        ok (0 : []) = False
+        ok (_ : rest) = ok rest
+    in BS.length pkt <= 6 || ok (BS.unpack body)
+
+-- | The strict framing walk reports the size the decoder produces, and
+-- refuses exactly the packets whose input ends inside a run.
+prop_zero_checkRunsMatchesDecode :: Property
+prop_zero_checkRunsMatchesDecode =
+  forAll genEncodedPacket $ \pkt ->
+    -- every 0x00 opens or extends a run and counts are never 0x00, so the
+    -- input ends inside a run exactly when its last body byte is 0x00
+    let cutOff = BS.length pkt > 6 && BS.last pkt == 0
+    in case zeroCodeCheckRuns (6 + 65536) pkt of
+         Right n -> not cutOff .&&. n === BS.length (zeroCodeDecode pkt)
+         Left ZeroRunCutOff -> property cutOff
+         Left ZeroRunPastLimit ->
+           property (BS.length (zeroCodeDecode pkt) == 6 + 65536)
 
 genRawPacket :: Gen BS.ByteString
 genRawPacket = frequency

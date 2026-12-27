@@ -4017,6 +4017,8 @@ void ImGui::RenderFrame(ImVec2 p_min, ImVec2 p_max, ImU32 fill_col, bool borders
     ImGuiContext& g = *GImGui;
     ImGuiWindow* window = g.CurrentWindow;
     window->DrawList->AddRectFilled(p_min, p_max, fill_col, rounding);
+    if (UiPick::lookOn)
+        UiLook::Button(window->DrawList, p_min, p_max, fill_col, rounding);
     // Simple inputs remain SOLID; only Cottage action/selection plates have wood.
     if (UiPick::theme == 1 &&
              (fill_col == GetColorU32(ImGuiCol_Button) || fill_col == GetColorU32(ImGuiCol_ButtonHovered) ||
@@ -4026,7 +4028,7 @@ void ImGui::RenderFrame(ImVec2 p_min, ImVec2 p_max, ImU32 fill_col, bool borders
     if (borders && border_size > 0.0f)
     {
         window->DrawList->AddRect(p_min + ImVec2(1, 1), p_max + ImVec2(1, 1), GetColorU32(ImGuiCol_BorderShadow), rounding, 0, border_size);
-        window->DrawList->AddRect(p_min, p_max, GetColorU32(ImGuiCol_Border), rounding, 0, border_size);
+        window->DrawList->AddRect(p_min, p_max, GetColorU32(UiLook::BoxEdge()), rounding, 0, border_size);
     }
 }
 
@@ -4038,7 +4040,7 @@ void ImGui::RenderFrameBorder(ImVec2 p_min, ImVec2 p_max, float rounding)
     if (border_size > 0.0f)
     {
         window->DrawList->AddRect(p_min + ImVec2(1, 1), p_max + ImVec2(1, 1), GetColorU32(ImGuiCol_BorderShadow), rounding, 0, border_size);
-        window->DrawList->AddRect(p_min, p_max, GetColorU32(ImGuiCol_Border), rounding, 0, border_size);
+        window->DrawList->AddRect(p_min, p_max, GetColorU32(UiLook::BoxEdge()), rounding, 0, border_size);
     }
 }
 
@@ -7421,8 +7423,9 @@ static void ImGui::RenderWindowOuterBorders(ImGuiWindow* window)
 {
     ImGuiContext& g = *GImGui;
     const float border_size = window->WindowBorderSize;
-    const ImU32 border_col = GetColorU32(ImGuiCol_Border);
-    if (border_size > 0.0f && (window->Flags & ImGuiWindowFlags_NoBackground) == 0)
+    const ImU32 border_col = UiLook::WindowLine(window);   // OpenGirl: a theme's own line around windows
+    if (border_size > 0.0f && UiLook::BarLine(window, border_size)) {}
+    else if (border_size > 0.0f && (window->Flags & ImGuiWindowFlags_NoBackground) == 0)
         window->DrawList->AddRect(window->Pos, window->Pos + window->Size, border_col, window->WindowRounding, 0, window->WindowBorderSize);
     else if (border_size > 0.0f)
     {
@@ -7437,7 +7440,7 @@ static void ImGui::RenderWindowOuterBorders(ImGuiWindow* window)
         const ImU32 border_col_resizing = GetColorU32((window->ResizeBorderHeld != -1) ? ImGuiCol_SeparatorActive : ImGuiCol_SeparatorHovered);
         RenderWindowOuterSingleBorder(window, border_n, border_col_resizing, ImMax(2.0f, window->WindowBorderSize)); // Thicker than usual
     }
-    if (g.Style.FrameBorderSize > 0 && !(window->Flags & ImGuiWindowFlags_NoTitleBar) && !window->DockIsActive)
+    if (g.Style.FrameBorderSize > 0 && !(window->Flags & ImGuiWindowFlags_NoTitleBar) && !window->DockIsActive && !UiPick::lookOn)
     {
         float y = window->Pos.y + window->TitleBarHeight - 1;
         window->DrawList->AddLine(ImVec2(window->Pos.x + border_size * 0.5f, y), ImVec2(window->Pos.x + window->Size.x - border_size * 0.5f, y), border_col, g.Style.FrameBorderSize);
@@ -7471,6 +7474,9 @@ void ImGui::RenderWindowDecorations(ImGuiWindow* window, const ImRect& title_bar
             title_bar_col |= IM_COL32_A_MASK; // No alpha (we don't support is_docking_transparent_payload here because simpler and less meaningful, but could with a bit of code shuffle/reuse)
         RenderFrame(title_bar_rect.Min, title_bar_rect.Max, title_bar_col, true, window_rounding);
         g.Style.FrameBorderSize = backup_border_size;
+        if (UiPick::lookOn)
+            UiLook::TitleBar(window->DrawList, title_bar_rect.Min, title_bar_rect.Max, window_rounding, title_bar_rect.Min.x + style.FramePadding.x * 2.0f
+                + UiLook::MarkWidth(title_bar_rect.GetWidth(), title_bar_rect.GetHeight()) + CalcTextSize(window->Name, UiLook::TitleEnd(window->Name), true).x, true);
     }
     else
     {
@@ -7482,7 +7488,7 @@ void ImGui::RenderWindowDecorations(ImGuiWindow* window, const ImRect& title_bar
                 if (g.DragDropPayload.IsDataType(IMGUI_PAYLOAD_TYPE_WINDOW) && *(ImGuiWindow**)g.DragDropPayload.Data == window)
                     is_docking_transparent_payload = true;
 
-            ImU32 bg_col = GetColorU32(GetWindowBgColorIdx(window));
+            ImU32 bg_col = UiLook::BarFill(window, GetColorU32(GetWindowBgColorIdx(window)));   // OpenGirl
             if (window->ViewportOwned)
             {
                 bg_col |= IM_COL32_A_MASK; // No alpha
@@ -7524,7 +7530,14 @@ void ImGui::RenderWindowDecorations(ImGuiWindow* window, const ImRect& title_bar
                 ImDrawList* bg_draw_list = window->DockIsActive ? window->DockNode->HostWindow->DrawList : window->DrawList;
                 if (window->DockIsActive)
                     bg_draw_list->ChannelsSetCurrent(DOCKING_HOST_DRAW_CHANNEL_BG);
-                bg_draw_list->AddRectFilled(bg_rect.Min, bg_rect.Max, bg_col, window_rounding, bg_rounding_flags);
+                // OpenGirl: a theme with a new look draws its page or its card here.
+                if (!window->DockIsActive && !window->ViewportOwned && !(flags & ImGuiWindowFlags_ChildWindow) && !UiLook::IsBar(window))
+                    UiLook::WindowShadow(bg_draw_list, window->Pos, window->Pos + window->Size, window_rounding);
+                const bool look_child = (flags & ImGuiWindowFlags_ChildWindow) != 0 && !window->DockIsActive;
+                const UiLook::Ground ground = UiLook::PaintGround(bg_draw_list, look_child && window->ParentWindow ? window->ParentWindow->DrawList : NULL,
+                    bg_rect.Min, bg_rect.Max, bg_col, window_rounding, bg_rounding_flags, look_child);
+                if (ground == UiLook::GroundFlat)
+                    bg_draw_list->AddRectFilled(bg_rect.Min, bg_rect.Max, bg_col, window_rounding, bg_rounding_flags);
                 // Apply through child content as well as window chrome.
                 // Only transcript children use vertical grain; all other wood is horizontal.
                 const bool reading_material = UiPick::IsChatHistory(window->Name);
@@ -7535,7 +7548,8 @@ void ImGui::RenderWindowDecorations(ImGuiWindow* window, const ImRect& title_bar
                     UiPick::WornFrame(bg_draw_list, bg_rect.Min, bg_rect.Max);
                 // One final scene contribution, independent of theme material
                 // layer count. Covers normal, Engine, docked and child panels.
-                UiPick::FrostBackground(bg_draw_list,bg_rect.Min,bg_rect.Max,window_rounding,bg_rounding_flags);
+                if (UiLook::SceneShare(ground) > 0)
+                    UiPick::FrostBackground(bg_draw_list,bg_rect.Min,bg_rect.Max,window_rounding,bg_rounding_flags,UiLook::SceneGain(ground));
                 if (window->DockIsActive)
                     bg_draw_list->ChannelsSetCurrent(DOCKING_HOST_DRAW_CHANNEL_FG);
             }
@@ -7552,7 +7566,11 @@ void ImGui::RenderWindowDecorations(ImGuiWindow* window, const ImRect& title_bar
             if (window->ViewportOwned)
                 title_bar_col |= IM_COL32_A_MASK; // No alpha
             window->DrawList->AddRectFilled(title_bar_rect.Min, title_bar_rect.Max, title_bar_col, window_rounding, ImDrawFlags_RoundCornersTop);
-            UiPick::Paint(window->DrawList, title_bar_rect.Min, title_bar_rect.Max, title_bar_col, window_rounding);
+            if (UiPick::lookOn)
+                UiLook::TitleBar(window->DrawList, title_bar_rect.Min, title_bar_rect.Max, window_rounding, title_bar_rect.Min.x + style.FramePadding.x * 2.0f
+                    + UiLook::MarkWidth(title_bar_rect.GetWidth(), title_bar_rect.GetHeight()) + CalcTextSize(window->Name, UiLook::TitleEnd(window->Name), true).x);
+            else
+                UiPick::Paint(window->DrawList, title_bar_rect.Min, title_bar_rect.Max, title_bar_col, window_rounding);
         }
 
         // Menu bar
@@ -7561,9 +7579,11 @@ void ImGui::RenderWindowDecorations(ImGuiWindow* window, const ImRect& title_bar
             ImRect menu_bar_rect = window->MenuBarRect();
             menu_bar_rect.ClipWith(window->Rect());  // Soft clipping, in particular child window don't have minimum size covering the menu bar so this is useful for them.
             window->DrawList->AddRectFilled(menu_bar_rect.Min, menu_bar_rect.Max, GetColorU32(ImGuiCol_MenuBarBg), (flags & ImGuiWindowFlags_NoTitleBar) ? window_rounding : 0.0f, ImDrawFlags_RoundCornersTop);
-            if (UiPick::theme == 1)
+            if (UiPick::lookOn)
+                UiLook::PaintBar(window->DrawList, menu_bar_rect.Min, menu_bar_rect.Max, GetColorU32(ImGuiCol_MenuBarBg));
+            else if (UiPick::theme == 1)
                 UiPick::Paint(window->DrawList, menu_bar_rect.Min, menu_bar_rect.Max, GetColorU32(ImGuiCol_MenuBarBg), 0.0f, false, false);
-            if (style.FrameBorderSize > 0.0f && menu_bar_rect.Max.y < window->Pos.y + window->Size.y)
+            if (style.FrameBorderSize > 0.0f && !UiPick::lookOn && menu_bar_rect.Max.y < window->Pos.y + window->Size.y)   // OpenGirl: no line across the world between the pieces
                 window->DrawList->AddLine(menu_bar_rect.GetBL() + ImVec2(window_border_size * 0.5f, 0.0f), menu_bar_rect.GetBR() - ImVec2(window_border_size * 0.5f, 0.0f), GetColorU32(ImGuiCol_Border), style.FrameBorderSize);
         }
 
@@ -7623,8 +7643,8 @@ void ImGui::RenderWindowDecorations(ImGuiWindow* window, const ImRect& title_bar
 // Render title text, collapse button, close button
 void ImGui::RenderWindowTitleBarContents(ImGuiWindow* window, const ImRect& title_bar_rect, const char* name, bool* p_open)
 {
-    const bool cottage_title=UiPick::theme==1;
-    if(cottage_title) PushStyleColor(ImGuiCol_Text,UiPick::Hex(UiPick::CottageCream));
+    const bool cottage_title=UiPick::theme==1||UiPick::lookOn;
+    if(cottage_title) PushStyleColor(ImGuiCol_Text,UiPick::TitleInk());
     ImGuiContext& g = *GImGui;
     ImGuiStyle& style = g.Style;
     ImGuiWindowFlags flags = window->Flags;
@@ -7640,24 +7660,25 @@ void ImGui::RenderWindowTitleBarContents(ImGuiWindow* window, const ImRect& titl
 
     // Layout buttons
     // FIXME: Would be nice to generalize the subtleties expressed here into reusable code.
-    float pad_l = style.FramePadding.x;
+    float pad_l = style.FramePadding.x + UiLook::MarkWidth(title_bar_rect.GetWidth() + window->WindowBorderSize * 2, title_bar_rect.GetHeight());   // OpenGirl: the theme mark
     float pad_r = style.FramePadding.x;
     float button_sz = g.FontSize;
+    const float title_lift = UiLook::TitleLift(window->Collapsed);   // OpenGirl: clear of the edge along the bottom
     ImVec2 close_button_pos;
     ImVec2 collapse_button_pos;
     if (has_close_button)
     {
-        close_button_pos = ImVec2(title_bar_rect.Max.x - pad_r - button_sz, title_bar_rect.Min.y + style.FramePadding.y);
+        close_button_pos = ImVec2(title_bar_rect.Max.x - pad_r - button_sz, title_bar_rect.Min.y + style.FramePadding.y - title_lift);
         pad_r += button_sz + style.ItemInnerSpacing.x;
     }
     if (has_collapse_button && style.WindowMenuButtonPosition == ImGuiDir_Right)
     {
-        collapse_button_pos = ImVec2(title_bar_rect.Max.x - pad_r - button_sz, title_bar_rect.Min.y + style.FramePadding.y);
+        collapse_button_pos = ImVec2(title_bar_rect.Max.x - pad_r - button_sz, title_bar_rect.Min.y + style.FramePadding.y - title_lift);
         pad_r += button_sz + style.ItemInnerSpacing.x;
     }
     if (has_collapse_button && style.WindowMenuButtonPosition == ImGuiDir_Left)
     {
-        collapse_button_pos = ImVec2(title_bar_rect.Min.x + pad_l, title_bar_rect.Min.y + style.FramePadding.y);
+        collapse_button_pos = ImVec2(title_bar_rect.Min.x + pad_l, title_bar_rect.Min.y + style.FramePadding.y - title_lift);
         pad_l += button_sz + style.ItemInnerSpacing.x;
     }
 
@@ -7682,7 +7703,8 @@ void ImGui::RenderWindowTitleBarContents(ImGuiWindow* window, const ImRect& titl
     // Title bar text (with: horizontal alignment, avoiding collapse/close button, optional "unsaved document" marker)
     // FIXME: Refactor text alignment facilities along with RenderText helpers, this is WAY too much messy code..
     const float marker_size_x = (flags & ImGuiWindowFlags_UnsavedDocument) ? button_sz * 0.80f : 0.0f;
-    const ImVec2 text_size = CalcTextSize(name, NULL, true) + ImVec2(marker_size_x, 0.0f);
+    const char* name_end = UiLook::TitleEnd(name);   // OpenGirl: a new look leaves the shortcut out
+    const ImVec2 text_size = CalcTextSize(name, name_end, true) + ImVec2(marker_size_x, 0.0f);
 
     // As a nice touch we try to ensure that centered title text doesn't get affected by visibility of Close/Collapse button,
     // while uncentered title text will still reach edges correctly.
@@ -7698,7 +7720,7 @@ void ImGui::RenderWindowTitleBarContents(ImGuiWindow* window, const ImRect& titl
         pad_r = ImMax(pad_r, pad_extend * centerness);
     }
 
-    ImRect layout_r(title_bar_rect.Min.x + pad_l, title_bar_rect.Min.y, title_bar_rect.Max.x - pad_r, title_bar_rect.Max.y);
+    ImRect layout_r(title_bar_rect.Min.x + pad_l, title_bar_rect.Min.y, title_bar_rect.Max.x - pad_r, title_bar_rect.Max.y - title_lift * 2.0f);
     ImRect clip_r(layout_r.Min.x, layout_r.Min.y, ImMin(layout_r.Max.x + g.Style.ItemInnerSpacing.x, title_bar_rect.Max.x), layout_r.Max.y);
     if (flags & ImGuiWindowFlags_UnsavedDocument)
     {
@@ -7713,7 +7735,7 @@ void ImGui::RenderWindowTitleBarContents(ImGuiWindow* window, const ImRect& titl
     }
     //if (g.IO.KeyShift) window->DrawList->AddRect(layout_r.Min, layout_r.Max, IM_COL32(255, 128, 0, 255)); // [DEBUG]
     //if (g.IO.KeyCtrl) window->DrawList->AddRect(clip_r.Min, clip_r.Max, IM_COL32(255, 128, 0, 255)); // [DEBUG]
-    RenderTextClipped(layout_r.Min, layout_r.Max, name, NULL, &text_size, style.WindowTitleAlign, &clip_r);
+    RenderTextClipped(layout_r.Min, layout_r.Max, name, name_end, &text_size, style.WindowTitleAlign, &clip_r);
     if(cottage_title) PopStyleColor();
 }
 
@@ -14756,8 +14778,9 @@ void ImGui::NavUpdateCreateTabbingRequest()
     // (this is ALWAYS ENABLED, regardless of ImGuiConfigFlags_NavEnableKeyboard flag!)
     // See NavProcessItemForTabbingRequest() for a description of the various forward/backward tabbing cases with and without wrapping.
     const bool nav_keyboard_active = (g.IO.ConfigFlags & ImGuiConfigFlags_NavEnableKeyboard) != 0;
+    // OpenGirl: "|| g.NavId == 0". Esc clears NavId and leaves NavCursorVisible set, and from there +1 never found an item: Tab did nothing.
     if (nav_keyboard_active)
-        g.NavTabbingDir = g.IO.KeyShift ? -1 : (g.NavCursorVisible == false && g.ActiveId == 0) ? 0 : +1;
+        g.NavTabbingDir = g.IO.KeyShift ? -1 : ((g.NavCursorVisible == false || g.NavId == 0) && g.ActiveId == 0) ? 0 : +1;
     else
         g.NavTabbingDir = g.IO.KeyShift ? -1 : (g.ActiveId == 0) ? 0 : +1;
     ImGuiNavMoveFlags move_flags = ImGuiNavMoveFlags_IsTabbing | ImGuiNavMoveFlags_Activate;

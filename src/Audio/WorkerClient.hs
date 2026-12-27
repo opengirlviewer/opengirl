@@ -12,6 +12,7 @@ module Audio.WorkerClient
   , spawnAudioWorker
   , workerPlayStream
   , workerStopStream
+  , workerEndMusic
   , workerPlayFile
   , workerPlaySfx
   , workerLoopStart
@@ -33,7 +34,7 @@ module Audio.WorkerClient
 
 import Viewer.ReplayProcess (CreateProcess(..), StdStream(..), ProcessHandle,
                        proc, createProcess, waitForProcess, terminateProcess)
-import System.IO (Handle, hSetBuffering, BufferMode(..), hPutStrLn,
+import System.IO (Handle, hSetBuffering, BufferMode(..), hPutStrLn, hSetEncoding, utf8,
                   hFlush, stdout, hGetLine, hClose, openFile, IOMode(..))
 import System.Exit (ExitCode)
 import Control.Concurrent (forkIO)
@@ -44,7 +45,7 @@ import Control.Monad (when)
 import System.Timeout (timeout)
 import System.Environment (getExecutablePath, lookupEnv)
 import Data.Text (Text)
-import Audio.Icy (icyWireDecode)
+import Audio.Icy (icyWireDecode, workerLine)
 
 -- | A now-playing change the audio worker reported from the live stream.
 --
@@ -140,6 +141,10 @@ doSpawn specRef icyRef exePath = go `catch` spawnErr
             , std_err = UseHandle herrFile
             }
       (Just hin, Just hout, _, ph) <- createProcess cp
+      -- UTF-8 on both ends of the command pipe (audioWorkerMain has the other one). In the PC's code page the write
+      -- threw at a letter the page lacks (a Windows account name in the path of a sound, a land's music address): the
+      -- worker was given up, and the next command started another one.
+      hSetEncoding hin utf8
       hSetBuffering hin LineBuffering
       firstRes <- try (awaitReady hout 4) :: IO (Either SomeException String)
       case firstRes of
@@ -286,7 +291,7 @@ sendCmd aw cmd = do
   case mProc of
     Nothing -> pure ()
     Just wp ->
-      (hPutStrLn (wpStdin wp) cmd >> hFlush (wpStdin wp)) `catch` onErr
+      (hPutStrLn (wpStdin wp) (workerLine cmd) >> hFlush (wpStdin wp)) `catch` onErr
   where
     onErr :: SomeException -> IO ()
     onErr _ = do
@@ -303,6 +308,12 @@ workerPlayStream w url = sendCmd w ("PLAY_STREAM " ++ url)
 {-# INLINE workerStopStream #-}
 workerStopStream :: AudioWorker -> IO ()
 workerStopStream w = sendCmd w "STOP_STREAM"
+
+-- | The person switched music off or pressed Stop: end the connection to the land's music server now. (The worker
+-- ignores STOP_STREAM while music plays, because the region sends an empty address at parcel borders.)
+{-# INLINE workerEndMusic #-}
+workerEndMusic :: AudioWorker -> IO ()
+workerEndMusic w = sendCmd w "END_MUSIC"
 
 -- | Fire-and-forget: play a sound file from disk.
 {-# INLINE workerPlayFile #-}

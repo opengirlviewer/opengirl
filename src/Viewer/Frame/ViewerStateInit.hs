@@ -50,8 +50,6 @@ import System.IO (hFlush, stdout)
 import Control.Monad (when, unless)
 import qualified Data.Vector as V
 import qualified Data.Text as T
-import qualified Data.ByteString as BS
-import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as LBS
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.Key as AKey
@@ -66,9 +64,10 @@ import Viewer.AnimationState (AvatarAnimState)
 import Viewer.AnimationCache (AnimCache, newAnimCache)
 import Viewer.HttpThrottle (HttpThrottle)
 import Viewer.HudLock (hudLoadLocks)
-import Viewer.HudMove (decodeHudPositions)
+import Viewer.HudPlaces (hudPlacesLoad)
 import Renderer.FFI (rendererSetSSAOEnabled, rendererSetSSAOQuality,
-                     rendererSetShadowQuality, rendererGetShadowQuality, rendererSetShadowsOff)
+                     rendererSetShadowQuality, rendererGetShadowQuality, rendererSetShadowsOff,
+                     rendererSetWaterQuality, rendererGetWaterQuality)
 import qualified Viewer.ReplayDriver as ReplayDriver
 import Viewer.Camera (CameraState(..), InputState, defaultInput, slToEnginePos, cameraFramingLine)
 import Viewer.CameraWall (CamWallState(..), initialCamWallState, cameraWallStartup, cameraWallConfigStamp)
@@ -88,7 +87,7 @@ import Viewer.GUI.PanelState
   , gsSkyPreset, gsDrawDistance, gsSSAOEnabled, gsSSAOQuality
   , camWallKnobsRef, camWallConfigStampRef
   , gfxKnobsRef, gfxConfigStampRef
-  , gsShadowQuality, gsShadowsOff, shadowTierTexels, shadowTexelsToTier
+  , gsShadowQuality, gsShadowsOff, shadowTierTexels, shadowTexelsToTier, gsWaterQuality
   , gsRTShadowsEnabled, gsRTReflectionsEnabled, gsUpscaleEnabled
   , gsChatMessages, gsIMSessions, gsEllie
   , gsCamDefaults
@@ -462,6 +461,11 @@ applySavedGraphicsPreferences guiState = do
   live <- rendererGetShadowQuality
   let tier = shadowTexelsToTier live
   writeIORef (gsShadowQuality guiState) tier
+  waterQ <- readIORef (gsWaterQuality guiState)
+  when (waterQ == 2) $ do
+    rendererSetWaterQuality 2
+    drawn <- rendererGetWaterQuality   -- a card that can't draw High stays on Standard: show what is drawn
+    writeIORef (gsWaterQuality guiState) (fromIntegral drawn)
   -- [SHADOWS-OFF] a saved "Off" reaches the engine here; absent (default) or False leaves shadows on.
   shadowsOff <- readIORef (gsShadowsOff guiState)
   when (shadowsOff == Just True) $ rendererSetShadowsOff 1
@@ -677,7 +681,7 @@ initViewerStateC loginYaw guiState = do
           -- hitPrimLid + face + (s,t) = the child prim / surface under the press; a tap (never unsnapped) touches it there (M2 2026-07-10)
           hudDragRef <- newIORef Nothing :: IO (IORef (Maybe (Word8, Word32, Int32, Float, Float, Int32, Int32, Int32, Int32, Bool)))
           -- HUD position offsets keyed by attachment point (stable across sessions)
-          savedOffsets <- loadHudOffsets "hud_positions.json"
+          savedOffsets <- hudPlacesLoad "."
           hudPosOffsetsRef <- newIORef savedOffsets :: IO (IORef (Map.Map Word8 (Float, Float)))
           -- HUD position locks (yeuph 2026-07-11): load the locked-attach-point set
           -- into Viewer.HudLock's module ref so locked HUDs resist drag from frame 1.
@@ -691,16 +695,3 @@ initViewerStateC loginYaw guiState = do
           baselineDumpRef <- newIORef False
           oracleDumpRef <- newIORef False
           pure ViewerStateC{..}
-
--- | Load persisted HUD attachment-point offsets from disk. Relocated
--- verbatim from @app\/OpenGirl.hs@ (was a top-level local binding there,
--- used only by the @savedOffsets@ site now inside 'initViewerStateC').
-loadHudOffsets :: FilePath -> IO (Map.Map Word8 (Float, Float))
-loadHudOffsets path = do
-  result <- try (do
-    bs <- BS.readFile path
-    pure (BS8.unpack bs)
-    ) :: IO (Either SomeException String)
-  case result of
-    Left _ -> pure Map.empty
-    Right contents -> pure (decodeHudPositions contents)

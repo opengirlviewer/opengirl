@@ -201,6 +201,7 @@ void hostAtlasInit(VulkanContext*    ctx,
     atlas.memory              = VK_NULL_HANDLE;
     atlas.fullCount.store(0, std::memory_order_relaxed);
     atlas.materialized.store(false, std::memory_order_relaxed);
+    atlas.refused.store(false, std::memory_order_relaxed);
     atlas.deferredCtx          = ctx;
     atlas.deferredUsage        = usage;
     atlas.deferredPath         = path;
@@ -221,9 +222,18 @@ void hostAtlasInit(VulkanContext*    ctx,
     std::fflush(stdout);
 }
 
+/* A request to an atlas the driver refused counts like one to a full atlas. MeshCache.hs watches that number and drops its
+ * oldest warm meshes when it grows: on an integrated card the only way that memory for new objects comes back. */
+static bool refusedBefore(HostAtlasBuffer& atlas) {
+    if (!atlas.refused.load(std::memory_order_acquire)) return false;
+    atlas.fullCount.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
 void hostAtlasEnsureMaterialized(HostAtlasBuffer& atlas) {
     /* Fast-path: already materialized. Single atomic load, lock-free. */
     if (atlas.materialized.load(std::memory_order_acquire)) return;
+    if (refusedBefore(atlas)) return;
 
     /* Slow-path: take mutex, double-check, then perform actual allocation.
      * The mutex acquisition order is: EnsureMaterialized() → atlas.mutex
@@ -232,6 +242,7 @@ void hostAtlasEnsureMaterialized(HostAtlasBuffer& atlas) {
      * release/acquire pair. */
     std::lock_guard<std::mutex> lock(atlas.mutex);
     if (atlas.materialized.load(std::memory_order_relaxed)) return;
+    if (refusedBefore(atlas)) return;
 
     VulkanContext* const     ctx        = atlas.deferredCtx;
     const VkBufferUsageFlags usage      = atlas.deferredUsage;
@@ -254,6 +265,20 @@ void hostAtlasEnsureMaterialized(HostAtlasBuffer& atlas) {
      * it lands mid-flight. */
     const auto materializeStart = std::chrono::steady_clock::now();
 
+    /* An integrated card with a small shared heap may refuse this much. That is no reason to end the viewer: both callers
+     * in resource_manager.cpp take a missing atlas like a full one. The atlas gets the handles when all four calls said yes. */
+    VkBuffer       buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    void*          mapped = nullptr;
+    const auto refuse = [&](const char* call, VkResult result) {
+        if (buffer != VK_NULL_HANDLE) vkDestroyBuffer(ctx->device, buffer, nullptr);
+        if (memory != VK_NULL_HANDLE) vkFreeMemory(ctx->device, memory, nullptr);
+        atlas.refused.store(true, std::memory_order_release);
+        std::fprintf(stdout, "[host_atlas] %s refused for %s, %u MB (Vulkan error %d). Going on without this atlas.\n",
+                     call, atlas.deferredName, size / (1024u * 1024u), static_cast<int>(result));
+        std::fflush(stdout);
+    };
+
     VkBufferCreateInfo bci = {};
     bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     bci.size  = size;
@@ -265,10 +290,15 @@ void hostAtlasEnsureMaterialized(HostAtlasBuffer& atlas) {
     bci.usage = usage | VK_BUFFER_USAGE_TRANSFER_SRC_BIT
                       | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    VK_CHECK(vkCreateBuffer(ctx->device, &bci, nullptr, &atlas.buffer));
+    VkResult result = vkCreateBuffer(ctx->device, &bci, nullptr, &buffer);
+    if (result != VK_SUCCESS) {
+        buffer = VK_NULL_HANDLE;   // undefined after a refusal
+        refuse("vkCreateBuffer", result);
+        return;
+    }
 
     VkMemoryRequirements reqs;
-    vkGetBufferMemoryRequirements(ctx->device, atlas.buffer, &reqs);
+    vkGetBufferMemoryRequirements(ctx->device, buffer, &reqs);
 
     uint32_t memoryTypeIndex;
     if (path == HOST_ATLAS_PATH_UMA_UNIFIED &&
@@ -286,9 +316,19 @@ void hostAtlasEnsureMaterialized(HostAtlasBuffer& atlas) {
     ai.sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     ai.allocationSize  = reqs.size;
     ai.memoryTypeIndex = memoryTypeIndex;
-    VK_CHECK(vkAllocateMemory(ctx->device, &ai, nullptr, &atlas.memory));
-    VK_CHECK(vkBindBufferMemory(ctx->device, atlas.buffer, atlas.memory, 0));
-    VK_CHECK(vkMapMemory(ctx->device, atlas.memory, 0, reqs.size, 0, &atlas.mapped));
+    result = vkAllocateMemory(ctx->device, &ai, nullptr, &memory);
+    if (result != VK_SUCCESS) {
+        memory = VK_NULL_HANDLE;   // undefined after a refusal
+        refuse("vkAllocateMemory", result);
+        return;
+    }
+    result = vkBindBufferMemory(ctx->device, buffer, memory, 0);
+    if (result != VK_SUCCESS) { refuse("vkBindBufferMemory", result); return; }
+    result = vkMapMemory(ctx->device, memory, 0, reqs.size, 0, &mapped);
+    if (result != VK_SUCCESS) { refuse("vkMapMemory", result); return; }
+    atlas.buffer = buffer;
+    atlas.memory = memory;
+    atlas.mapped = mapped;
 
     /* Publish materialized flag last with release semantics — ensures the
      * buffer/memory/mapped writes are visible to other threads that perform
@@ -316,6 +356,19 @@ void hostAtlasEnsureMaterialized(HostAtlasBuffer& atlas) {
         atlas.alignment, memoryTypeIndex, atlas.mapped,
         modeName, materializeMs);
     std::fflush(stdout);
+}
+
+void hostAtlasEnsureBothOrNone(HostAtlasBuffer& vertex, HostAtlasBuffer& index) {
+    hostAtlasEnsureMaterialized(vertex);
+    hostAtlasEnsureMaterialized(index);
+    HostAtlasBuffer* alone = nullptr;
+    if (index.refused.load(std::memory_order_acquire) && vertex.materialized.load(std::memory_order_acquire)) alone = &vertex;
+    if (vertex.refused.load(std::memory_order_acquire) && index.materialized.load(std::memory_order_acquire)) alone = &index;
+    if (!alone) return;
+    std::fprintf(stdout, "[host_atlas] The other atlas was refused: %s is given back.\n", alone->deferredName);
+    std::fflush(stdout);
+    hostAtlasCleanup(alone->deferredCtx, *alone);
+    alone->refused.store(true, std::memory_order_release);
 }
 
 void hostAtlasCleanup(VulkanContext* ctx, HostAtlasBuffer& atlas) {
@@ -357,6 +410,7 @@ uint32_t hostAtlasSuballocate(HostAtlasBuffer& atlas, uint32_t size) {
      * to first-demote-fire). Fast-path is a single atomic load on subsequent
      * calls. No locks held across the call. */
     hostAtlasEnsureMaterialized(atlas);
+    if (atlas.refused.load(std::memory_order_acquire)) return UINT32_MAX;
 
     std::lock_guard<std::mutex> lock(atlas.mutex);
 

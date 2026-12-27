@@ -11,6 +11,9 @@ module Viewer.GUI.MessageWiring
   , wireNameReply
   , wireGroupNameReply
   , wireInstantMessage
+  , answerWhenBusy
+  , wireStoredMessage
+  , wireGroupNoticesList
   , wireObjectProperties
   , wireMoneyBalance
   , wireScriptDialog
@@ -25,6 +28,7 @@ module Viewer.GUI.MessageWiring
   -- ChatterBox EQG wiring
   , wireChatterBoxInvitation
   , wireChatterBoxSessionStart
+  , wireChatterBoxSessionEvent
   , wireChatterBoxAgentListUpdate
     -- Social enhancements
   , wireProfilePicks
@@ -33,31 +37,36 @@ module Viewer.GUI.MessageWiring
 
 import Viewer.LaunchManifest (maskAvatarName, maskGroupId)
 import Data.IORef
-import Data.List (isInfixOf, isPrefixOf)
+import Data.List (find, isInfixOf, isPrefixOf)
 import Data.Word (Word8, Word32)
 import Data.Bits ((.&.))
-import Control.Monad (unless, when, void)
-import Numeric (showHex)
+import Control.Monad (forM_, unless, when, void)
 import qualified Data.Map.Strict as Map
+import qualified Data.Set as Set
+import qualified Data.Sequence as Seq
 import qualified Data.Text as T
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
-import Data.Time.Clock (addUTCTime, getCurrentTime)
+import Data.Time.Clock (UTCTime, addUTCTime, getCurrentTime)
+import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import GHC.Clock (getMonotonicTime)
 import Data.Char (toLower)
 import System.IO (hFlush, stdout)
 import System.IO.Unsafe (unsafePerformIO)
 import Text.Read (readMaybe)
 
-import LLCommon.UUID (LLUUID(..), uuidToString, uuidFromString)
+import LLCommon.UUID (LLUUID(..), isNull, uuidBytes, uuidToString, uuidFromString)
 import Viewer.GUI.PanelState
 import qualified Viewer.GroupNoticeBody as GNB
 import qualified Viewer.IMDialog as IMD
+import qualified Viewer.OfflineMessages as OM
+import qualified Viewer.SmallFileWriter as SFW
 import Viewer.IMDialog (IMRoute(..))
 import Viewer.ParcelMusicCore (ParcelGeneral(..), parcelToastPerms)
 import Viewer.NameLookup (LookupKind(..), claimLookups, parcelLookups)
 import qualified Viewer.ScriptPrompts as ScriptPrompts
 import Viewer.AlertMessage (alertToast)
+import Viewer.InventoryDirty (noCopyOfferAnswered)
 
 -- | Translate the LL WIRE ChatType byte (0=whisper, 1=normal/say, 2=shout) to the
 -- viewer-INTERNAL chat code (1=say, 2=shout, 3=whisper) used by the chat
@@ -141,9 +150,10 @@ wireChat gs logConsole srcId fromName sourceType chatType message = do
   unless isTypingEvent $
     putStrLn $ "[CHATRX] srcType=" ++ show sourceType ++ " chatType=" ++ show chatType
             ++ " len=" ++ show (length message) ++ " from=" ++ show (maskAvatarName fromName)
-            -- Non-ASCII code points (U+hex), so a UTF-8 round trip can be checked against [CHATTX].
-            ++ (let cps = [ showHex (fromEnum c) "" | c <- message, fromEnum c > 127 ]
-                in if null cps then "" else " nonAscii=" ++ unwords (take 16 cps))
+            -- How many letters are not plain ASCII, so a UTF-8 round trip can be checked against [CHATTX].
+            -- Never which ones ([SEC-5]): for a Japanese or Russian writer those ARE the text.
+            ++ (let n = length (filter ((> 127) . fromEnum) message)
+                in if n == 0 then "" else " nonAscii=" ++ show n)
   when (isScriptDebug && not isEmptyBody) $
     logConsole $ "[Script] " ++ fromName ++ ": " ++ message
   when (isBridgeProtocol && not isEmptyBody) $
@@ -188,6 +198,7 @@ wireChat gs logConsole srcId fromName sourceType chatType message = do
         -- and fall back to the name match.
         let srcKey = if sourceType == 1 then srcId else ""
         guiAddChatFrom gs displayName srcKey message internalChatType
+        guiChatNews gs
         logConsole $ "[Chat] " ++ displayName ++ ": " ++ message
 
 -- | How many buffered presence entries the buddy-list seed has replayed so far
@@ -292,6 +303,95 @@ wireNameReply gs idStr firstName lastName = do
 wireGroupNameReply :: GUIState -> String -> String -> IO ()
 wireGroupNameReply = guiCacheGroupName
 
+-- | [BUSY-ONCE] Busy mode: the one line that says so.  Its kind is the one for automatic answers (20), which no viewer
+-- answers.  A person gets it once until busy mode is switched, and only for words of their own (kind 0): never for an
+-- automatic answer, an object, a message of the grid itself (no sender), nor anybody on the block list.  After Linden's
+-- viewer 6ecec63: llimprocessing.cpp:534-567, llimview.cpp:4058, llagent.cpp:1627.  That viewer does not answer what the
+-- grid had stored while we were away either.  This function cannot tell, so call it only where a live message comes in
+-- ('ucOnIM'), never from 'wireInstantMessage': a login would then send answers.  What goes to everybody does get the
+-- answer here; our parser does not hand us that mark.
+answerWhenBusy :: GUIState -> (String -> Int -> IO ()) -> BS.ByteString -> String -> Int -> IO ()
+answerWhenBusy gs send person personIdStr dialog = do
+  busy <- readIORef (gsBusyMode gs)
+  muted <- guiIsMuted gs personIdStr
+  when (busy && not muted && dialog == 0 && BS.any (/= 0) person) $ do
+    had <- atomicModifyIORef' (gsBusyAnswered gs) $ \s -> (Set.insert person s, Set.member person s)
+    unless had $ do
+      line <- readIORef (gsBusyMessage gs)
+      send (T.unpack line) 20
+
+-- | A group's list of notices, without their texts: 'gnBody' comes from text already fetched this session
+-- (GroupNoticeRequest, IM 37), else stays empty. An entry without an id is no notice (the answer of a group that has
+-- none) and is left out. Gives the number of notices. Receive thread.
+wireGroupNoticesList :: GUIState -> LLUUID -> [(LLUUID, Word32, String, String, Bool, Word8)] -> IO Int
+wireGroupNoticesList gs groupId listed = do
+  let groupIdStr = uuidToString groupId
+      notices = [ n | n@(noticeId, _, _, _, _, _) <- listed, not (isNull noticeId) ]
+  myGroups <- readIORef (gsGroups gs)
+  let groupName = maybe groupIdStr giName (find ((== groupIdStr) . giGroupId) myGroups)
+  bodies <- GNB.nbBodies <$> readIORef (gsNoticeBodies gs)
+  forM_ notices $ \(noticeId, sent, fromName, subject, _hasAttach, _assetType) -> do
+    let nid = uuidBytes noticeId
+        notice = GroupNotice
+          { gnGroupId   = nid  -- reuse for notice ID
+          , gnGroupName = T.pack groupName
+          , gnSender    = T.pack fromName
+          , gnSubject   = T.pack subject
+          , gnBody      = Map.findWithDefault T.empty nid bodies
+          , gnTime      = if sent == 0 then T.empty else T.pack (storedTimeText (posixSecondsToUTCTime (fromIntegral sent)))
+          , gnNoticeId  = nid
+          }
+    atomicModifyIORef' (gsGroupNotices gs) $ \s ->
+      let s' = s Seq.|> notice
+      in (if Seq.length s' > 200 then Seq.drop 1 s' else s', ())
+  pure (length notices)
+
+-- | A message written while we were offline ("Viewer.OfflineMessages"), after the block list has loaded. Receive thread.
+-- Returns when its raw copy may go.
+wireStoredMessage :: GUIState -> (String -> IO ()) -> (String -> IO ()) -> OM.StoredIM -> IO (OM.Leave (IO SFW.Saved))
+wireStoredMessage gs logConsole logConsoleInfo m = do
+  let from = uuidToString (OM.siFrom m)
+      name = OM.siName m
+      text = OM.siText m
+      route = IMD.imRoute (OM.siDialog m)
+      written = posixSecondsToUTCTime (fromIntegral (OM.siTime m))
+      key = uuidBytes (OM.siFrom m)
+      usual t = wireInstantMessage gs logConsole logConsoleInfo key (uuidBytes (OM.siId m)) from name t (OM.siDialog m)
+      atLogout act = act >> pure OM.LeaveAtLogout
+  blocked <- guiIsMuted gs from
+  -- [KEEP-STORED] This PC's file has the blocks of every account used here. Whom only that file blocks is not shown
+  -- either (a block made with an older version stands nowhere else), but the message is not thrown away.
+  own <- Set.member from <$> readIORef (gsBlockedByAccount gs)
+  let shown = storedTimeText written
+      fate = OM.storedFate blocked route
+  putStrLn ("[OFFLINE-IM] type=" ++ show (OM.siDialog m) ++ " " ++ show fate ++ (if blocked && not own then ", copy kept" else ""))
+  hFlush stdout
+  case fate of
+    OM.StoredDrop  -> pure (if own then OM.LeaveNow else OM.LeaveNot)
+    OM.StoredStale -> atLogout $ guiAddChat gs "[System]" (OM.staleLine shown route name text) 0 >> guiNoteAway gs
+    OM.StoredText  -> do
+      -- [RE-LIVE] Not into gsLastIMFrom: this one arrives after the first live lines, and "/re" would go to its writer.
+      logged <- guiAddIMMessageAt gs (Just written) key (T.pack name) (T.pack text) False
+      logConsoleInfo $ "[IM] (" ++ shown ++ ") " ++ name ++ ": " ++ text
+      guiNoteAway gs
+      pure (maybe OM.LeaveAtLogout OM.LeaveAfter logged)
+    OM.StoredChatLine -> atLogout $ usual ("(" ++ shown ++ ") " ++ text) >> guiNoteAway gs
+    OM.StoredNotice   -> atLogout $ wireGroupNotice gs logConsoleInfo (Just written) (uuidBytes (OM.siId m)) name text >> guiNoteAway gs
+    OM.StoredAsUsual  -> atLogout $ usual text
+
+-- | A group notice (32) into the notices list: when it was written (Nothing = now), group, sender, text.
+wireGroupNotice :: GUIState -> (String -> IO ()) -> Maybe UTCTime -> BS.ByteString -> String -> String -> IO ()
+wireGroupNotice gs logConsoleInfo mWritten groupKey fromName message = do
+  -- Message format: "subject|body" or just "subject" (split at the FIRST '|': GNB, QC'd)
+  let (subject, body) = GNB.splitNoticeMessage (T.pack message)
+      groupIdStr = uuidToString (LLUUID groupKey)
+  groups <- readIORef (gsGroups gs)
+  let groupName = case [giName g | g <- groups, giGroupId g == groupIdStr] of
+        (n:_) -> T.pack n
+        []    -> T.pack fromName
+  guiAddGroupNoticeAt gs mWritten groupKey groupName (T.pack fromName) subject body
+  logConsoleInfo $ "[GroupNotice] " ++ fromName ++ ": " ++ T.unpack subject
+
 -- | Wire ImprovedInstantMessage → GUIState.
 -- partnerKey/groupKey are raw 16-byte ByteStrings.
 -- The wire Dialog byte is routed through 'IMD.imRoute' (the one table, keyed by the
@@ -300,6 +400,7 @@ wireInstantMessage :: GUIState -> (String -> IO ()) -> (String -> IO ())
                    -> BS.ByteString -> BS.ByteString -> String -> String -> String -> Int -> IO ()
 wireInstantMessage gs logConsole logConsoleInfo partnerKey groupKey fromAgentIdStr fromName message dialog = do
   muted <- guiIsMuted gs fromAgentIdStr
+  ourAgent <- readIORef (gsOurAgentId gs)
   let route = IMD.imRoute dialog
   if muted && IMD.imRouteMutable route
     then pure ()
@@ -314,7 +415,7 @@ wireInstantMessage gs logConsole logConsoleInfo partnerKey groupKey fromAgentIdS
           panels <- readIORef (gsPanelOpen gs)
           return $ Map.lookup "IM" panels == Just True
         sessions <- readIORef (gsIMSessions gs)
-        let isActive = activeTab == Just partnerKey && imOpen
+        let isActive = activeTab == Just partnerKey && imOpen || maybe False isWindowOpen (Map.lookup partnerKey sessions)
             sessionMuted = case Map.lookup partnerKey sessions of
               Just s  -> isMuted s
               Nothing -> False
@@ -324,6 +425,8 @@ wireInstantMessage gs logConsole logConsoleInfo partnerKey groupKey fromAgentIdS
           _ <- guiAddToast gs (T.pack fromName)
                  (T.pack preview) [] BS.empty dur
           pure ()
+      -- [IMC-3] Once we are in a group's chat the grid sends our own lines back too; the tab shows them already.
+      RouteSessionSend | not (null ourAgent), fromAgentIdStr == ourAgent -> logConsoleInfo "[GroupIM] The group has our line"
       RouteSessionSend -> do  -- Group session message (17)
         let groupLabel = T.pack fromName
             -- #2a (2026-09-12): the sender name is shown by the renderer via the
@@ -338,7 +441,7 @@ wireInstantMessage gs logConsole logConsoleInfo partnerKey groupKey fromAgentIdS
           panels <- readIORef (gsPanelOpen gs)
           return $ Map.lookup "IM" panels == Just True
         sessions <- readIORef (gsIMSessions gs)
-        let isActive = activeTab == Just groupKey && imOpen
+        let isActive = activeTab == Just groupKey && imOpen || maybe False isWindowOpen (Map.lookup groupKey sessions)
             sessionMuted = case Map.lookup groupKey sessions of
               Just s  -> isMuted s
               Nothing -> False
@@ -359,21 +462,16 @@ wireInstantMessage gs logConsole logConsoleInfo partnerKey groupKey fromAgentIdS
         logConsoleInfo $ "[FromTask] " ++ fromName ++ " offers: " ++ message
         void $ guiAddPendingNotif gs PendingObjectOffer
           (T.pack fromName) (T.pack message) (BS.take 16 partnerKey) (BS.take 16 groupKey) BS.empty
-        nextId <- readIORef (gsNextToastId gs)
-        let acceptId = 11600 + nextId `mod` 100
-            declineId = 11700 + nextId `mod` 100
-        _ <- guiAddToast gs (T.pack IMD.objectOfferTitle)
+        _ <- guiAddQuestionToast gs (T.pack IMD.objectOfferTitle)
           -- One line each: the offer (+ the place), then what Decline does (OB4 t0061 ran them together).
           (T.pack $ fromName ++ ": " ++ IMD.objectOfferText message ++ place ++ "\n" ++ IMD.objectOfferDeclineNote)
-          [ ToastAction (T.pack "Accept") acceptId
-          , ToastAction (T.pack "Decline") declineId ]
-          (IMD.objectOfferPayload partnerKey groupKey) 120
+          (T.pack "Accept", T.pack "Decline") (IMD.objectOfferPayload partnerKey groupKey) 120
         pure ()
       RouteObjectIM -> do  -- Object IM (19) or an object's alert IM (31): local chat
-        guiAddChat gs fromName message 1
+        guiAddChat gs fromName message 1 >> guiChatNews gs
         logConsoleInfo $ "[ObjectIM] " ++ fromName ++ ": " ++ message
       RouteConsole -> do  -- Console and chat history (21)
-        guiAddChat gs "[System]" message 0
+        guiAddChat gs "[System]" message 0 >> guiChatNews gs
         logConsoleInfo $ "[Console] " ++ fromName ++ ": " ++ message
       RouteLureOffer -> do  -- Teleport lure (offer) (22)
         logConsoleInfo $ "[TP Offer] " ++ fromName ++ ": " ++ message
@@ -386,10 +484,10 @@ wireInstantMessage gs logConsole logConsoleInfo partnerKey groupKey fromAgentIdS
           (T.pack $ fromName ++ ": " ++ tpMsg) [] BS.empty dur
       RouteLureAccepted -> do  -- Teleport lure accepted by recipient (23)
         logConsoleInfo $ "[Teleport] " ++ fromName ++ " accepted your teleport offer"
-        guiAddChat gs "[System]" (fromName ++ " accepted your teleport offer") 0
+        guiAddChat gs "[System]" (fromName ++ " accepted your teleport offer") 0 >> guiChatNews gs
       RouteLureDeclined -> do  -- Teleport lure declined by recipient (24)
         logConsoleInfo $ "[Teleport] " ++ fromName ++ " declined your teleport offer"
-        guiAddChat gs "[System]" (fromName ++ " declined your teleport offer") 0
+        guiAddChat gs "[System]" (fromName ++ " declined your teleport offer") 0 >> guiChatNews gs
       RouteTeleportRequest -> do  -- Someone asks us to offer them a teleport (26)
         logConsoleInfo $ "[TP Request] " ++ fromName ++ " wants to teleport to you"
         void $ guiAddPendingNotif gs PendingTPRequest
@@ -419,27 +517,23 @@ wireInstantMessage gs logConsole logConsoleInfo partnerKey groupKey fromAgentIdS
         length message `seq` length fromName `seq`
           modifyIORef' (gsInvOfferLog gs) (\l -> let l' = take 200 ((message, fromName) : l) in length l' `seq` l')
         let payload = partnerKey <> groupKey
-        nextId <- readIORef (gsNextToastId gs)
-        let acceptId = 11600 + nextId `mod` 100
-            declineId = 11700 + nextId `mod` 100
-        _ <- guiAddToast gs (T.pack "Inventory Offer")
+        _ <- guiAddQuestionToast gs (T.pack "Inventory Offer")
           (T.pack $ fromName ++ " offers: " ++ message)
-          [ ToastAction (T.pack "Accept") acceptId
-          , ToastAction (T.pack "Decline") declineId ]
-          payload 120
+          (T.pack "Accept", T.pack "Decline") payload 120
         pure ()
       RouteInventoryAccepted -> do  -- The recipient accepted our inventory offer (5)
         logConsoleInfo $ "[Inventory] " ++ fromName ++ " accepted your inventory offer"
-        guiAddChat gs "[System]" (fromName ++ " accepted your inventory offer") 0
+        void (noCopyOfferAnswered fromAgentIdStr)   -- a no-copy item: read its folder again
+        guiAddChat gs "[System]" (fromName ++ " accepted your inventory offer") 0 >> guiChatNews gs
       RouteMessageBox -> do  -- MessageBox (system notification) (1)
-        guiAddChat gs "[System]" message 0
+        guiAddChat gs "[System]" message 0 >> guiChatNews gs
         logConsoleInfo $ "[System] " ++ fromName ++ ": " ++ message
       RouteGotoURL -> do  -- "Go to this URL" (28): a chat line; it opens only when the user clicks it
         logConsoleInfo $ "[URL] " ++ fromName ++ ": " ++ message
-        guiAddChat gs fromName ("[URL] " ++ message) 1
+        guiAddChat gs fromName ("[URL] " ++ message) 1 >> guiChatNews gs
       RouteFriendAccepted -> do  -- Friendship accepted (39)
         logConsoleInfo $ "[Friendship] " ++ fromName ++ " accepted your friendship"
-        guiAddFriend gs fromAgentIdStr fromName True 0 0
+        guiAddFriend gs fromAgentIdStr fromName True 1 1  -- both see each other online, as on our own accept
       RouteFriendDeclined ->  -- Friendship declined (40)
         logConsoleInfo $ "[Friendship] " ++ fromName ++ " declined your friendship"
       RouteGroupInvite -> do  -- Group invitation (3): shown, not answerable yet (no buttons = no join, no fee)
@@ -455,23 +549,10 @@ wireInstantMessage gs logConsole logConsoleInfo partnerKey groupKey fromAgentIdS
               [] BS.empty dur
             pure ()
       RouteGroupNotice -> do  -- Group notice (32)
-        -- Message format: "subject|body" or just "subject" (split at the FIRST '|': GNB, QC'd)
-        let (subjectT, bodyT) = GNB.splitNoticeMessage (T.pack message)
-            subject = T.unpack subjectT
-            body = T.unpack bodyT
-            -- Look up group name from groups list
-            groupIdStr = uuidToString (LLUUID groupKey)
-        groups <- readIORef (gsGroups gs)
-        let groupName = case [giName g | g <- groups
-                             , giGroupId g == groupIdStr] of
-              (n:_) -> T.pack n
-              []    -> T.pack fromName
-        guiAddGroupNotice gs groupKey groupName (T.pack fromName)
-          (T.pack subject) (T.pack body)
-        logConsoleInfo $ "[GroupNotice] " ++ fromName ++ ": " ++ subject
+        wireGroupNotice gs logConsoleInfo Nothing groupKey fromName message
         -- Toast notification
         _ <- guiAddToast gs (T.pack "Group Notice")
-               (T.pack $ fromName ++ ": " ++ subject)
+               (T.pack (fromName ++ ": ") <> fst (GNB.splitNoticeMessage (T.pack message)))
                [] BS.empty 15
         pure ()
       RouteNoticeText -> do  -- Group notice text we asked for (37; GroupNoticeRequest from the Groups "Read" button)
@@ -493,9 +574,12 @@ wireInstantMessage gs logConsole logConsoleInfo partnerKey groupKey fromAgentIdS
             logConsoleInfo $ "[GroupNotice] Requested text " ++ why ++ ", not shown: " ++ take 60 message
       RouteInventoryDeclined -> do  -- The recipient declined our inventory offer (6)
         logConsoleInfo $ "[Inventory] " ++ fromName ++ " declined your inventory offer"
+        -- A declined no-copy item is shown where the server puts it: those folders are read again.
+        noCopy <- noCopyOfferAnswered fromAgentIdStr
         _ <- guiAddToast gs (T.pack "Offer Declined")
-               (T.pack $ fromName ++ " declined your inventory offer")
-               [] BS.empty 8
+               (T.pack $ fromName ++ " declined your inventory offer"
+                 ++ (if noCopy then ". If you had only one, look in its old folder, your Trash and Lost and Found." else ""))
+               [] BS.empty (if noCopy then 20 else 8)
         pure ()
       RouteBusyReply -> do  -- Busy (do-not-disturb) auto-response (20)
         -- Show the busy response as a regular IM (grey text would be nice but we just mark it)
@@ -517,7 +601,7 @@ wireInstantMessage gs logConsole logConsoleInfo partnerKey groupKey fromAgentIdS
                [] BS.empty (fromIntegral (min 30 secs))
         pure ()
       RouteGroupNotice33 -> do  -- 33 (kept: see Viewer.IMDialog) generic group notification
-        guiAddChat gs "[Group]" (fromName ++ ": " ++ message) 0
+        guiAddChat gs "[Group]" (fromName ++ ": " ++ message) 0 >> guiChatNews gs
         logConsoleInfo $ "[GroupNotify] " ++ fromName ++ ": " ++ message
       RouteTypingStart -> guiSetIMTyping gs partnerKey True   -- Typing start (41)
       RouteTypingStop  -> guiSetIMTyping gs partnerKey False  -- Typing stop (42)
@@ -541,6 +625,8 @@ wireObjectProperties gs _logConsole fullIdStr localId name ownerStr desc
     (not (null ourAgent) && map toLower ownerStr == map toLower ourAgent)
     (ownerMask .&. 0x8000 /= 0)   -- [STEP-A] PERM_COPY: gates "Take Copy"
     name
+  -- Duet 81: a tip-jar click opened the Pay window before the name was known; name it now.
+  unless (null fullIdStr) $ guiSetPayDialogName gs fullIdStr name
   maybePick <- readIORef (gsPickedObject gs)
   case maybePick of
     Just po | poLocalID po == localId -> do
@@ -646,7 +732,7 @@ wireParcelProperties gs requestNames pName pDesc musicURL general = do
   let newParcel = T.pack pName
   writeIORef (gsParcelName gs) newParcel
   writeIORef (gsParcelDesc gs) (T.pack pDesc)
-  writeIORef (gsParcelMusicURL gs) (T.pack musicURL)
+  writeIORef (gsParcelMusicURL gs) $! T.pack musicURL   -- forced here: this thread and the render thread both read it
   writeIORef (gsParcelGeneral gs) $! general
   -- UDP and EQ both deliver parcel data, so the sent set is claimed atomically.
   resolve <- guiPartyResolver gs
@@ -688,9 +774,9 @@ wireInventoryNames gs requestNames owners = do
 -- partnerNameRequest sends a name request for the partner UUID if not cached.
 -- The FL picture, FL text and profile URL are kept for profile Save (it sends every field back).
 wireAvatarProperties :: GUIState -> String -> String -> String -> String -> String -> String -> String
-                     -> String -> Word32 -> (String -> IO ()) -> IO ()
+                     -> String -> Word32 -> Bool -> (String -> IO ()) -> IO ()
 wireAvatarProperties gs avIdStr imageId flImageId partnerId aboutText flAboutText bornOn profileURL flags
-                     partnerNameRequest = do
+                     readToEnd partnerNameRequest = do
   nameCache <- readIORef (gsNameCache gs)
   let name = case Map.lookup avIdStr nameCache of
         Just n  -> n
@@ -706,6 +792,7 @@ wireAvatarProperties gs avIdStr imageId flImageId partnerId aboutText flAboutTex
     , apFLImageId   = flImageId
     , apFLAboutText = flAboutText
     , apProfileURL  = profileURL
+    , apReadToEnd   = readToEnd
     }
   unless (null partnerId || partnerId == "00000000-0000-0000-0000-000000000000") $
     unless (Map.member partnerId nameCache) $
@@ -789,7 +876,8 @@ sessionKeyOf = fmap uuidBytes . uuidFromString
 -- sessionID, fromID, fromName, message, dialogType
 wireChatterBoxInvitation :: GUIState -> (String -> IO ()) -> String -> String
                          -> String -> String -> Int -> IO ()
-wireChatterBoxInvitation gs logConsole sessionIdStr fromId fromName message dialogType =
+wireChatterBoxInvitation gs logConsole sessionIdStr fromId fromName message dialogType = do
+  ourAgent <- readIORef (gsOurAgentId gs)
   case (dialogType, sessionKeyOf sessionIdStr, sessionKeyOf fromId) of
     (22, Just lureKey, Just senderKey) ->
       wireInstantMessage gs logConsole logConsole senderKey lureKey
@@ -801,7 +889,15 @@ wireChatterBoxInvitation gs logConsole sessionIdStr fromId fromName message dial
     (26, _, _) -> logConsole $ "[TP Request] ChatterBoxInvitation has invalid UUIDs"
     (_, Nothing, _) -> logConsole $ "[GroupChat] Invitation: bad session UUID: "
                                   ++ maskGroupId sessionIdStr
+    (_, Just _, _) | not (null ourAgent), fromId == ourAgent -> pure ()   -- [IMC-3] our own line, back from the grid
     (_, Just sessionKey, _) -> do
+      -- [IMC-3] An invitation = the grid does not count us in this chat: the next line we type asks first.
+      guiGroupNotJoined gs sessionKey
+      -- [GROUP-BLOCKED] A blocked person's line shows nowhere, as in a chat we are in ('wireInstantMessage').
+      blocked <- guiIsMuted gs fromId
+      unless blocked $ groupLine sessionKey
+  where
+    groupLine sessionKey = do
       let groupLabel = T.pack fromName
           -- ChatterBoxInvitation delivers session MESSAGES as well as genuine
           -- invitations (the name is historical), and in practice the message
@@ -825,7 +921,7 @@ wireChatterBoxInvitation gs logConsole sessionIdStr fromId fromName message dial
       panels    <- readIORef (gsPanelOpen gs)
       sessions  <- readIORef (gsIMSessions gs)
       let imOpen   = Map.lookup "IM" panels == Just True
-          isActive = activeTab == Just sessionKey && imOpen
+          isActive = activeTab == Just sessionKey && imOpen || maybe False isWindowOpen (Map.lookup sessionKey sessions)
           sessionMuted = maybe False isMuted (Map.lookup sessionKey sessions)
       unless (isActive || sessionMuted) $ do
         dur <- readIORef (gsToastDuration gs)
@@ -843,9 +939,14 @@ wireChatterBoxSessionStart gs logConsole sessionIdStr success =
   case sessionKeyOf sessionIdStr of
     Nothing -> logConsole $ "[GroupChat] SessionStart: bad session UUID: "
                          ++ maskGroupId sessionIdStr
-    Just sessionKey ->
+    Just sessionKey -> do
+      waiting <- guiGroupStartAnswer gs sessionKey success
       if success
         then do
+          -- [IMC-3] The Group Chat panel lists what is in this map.  Only an invitation used to put a chat there, and
+          -- somebody who is in the chat gets none.
+          title <- maybe "" isPartnerName . Map.lookup sessionKey <$> readIORef (gsIMSessions gs)
+          guiAddGroupChatSession gs sessionKey title
           -- Mark session as active
           modifyIORef' (gsGroupChatSessions gs) $
             Map.adjust (\gc -> gc { gcSessionActive = True }) sessionKey
@@ -853,15 +954,34 @@ wireChatterBoxSessionStart gs logConsole sessionIdStr success =
         else do
           -- Session failed — notify via system message in the session
           guiAddGroupIMMessage gs sessionKey "System"
-            "Session could not be started." False
+            (groupNotSent "This group's chat could not be opened." waiting) False
           logConsole $ "[GroupChat] Session start FAILED: " ++ maskGroupId sessionIdStr
+
+{-# INLINE wireChatterBoxSessionEvent #-}
+-- | [IMC-3] Wire ChatterBoxSessionEventReply → GUIState: the grid took a line of ours (nothing to do) or refused it.
+-- sessionID, event ("message" = a line), error code, success
+wireChatterBoxSessionEvent :: GUIState -> (String -> IO ()) -> String -> String -> String -> Bool -> IO ()
+wireChatterBoxSessionEvent gs logConsole sessionIdStr event err success = unless success $ do
+  logConsole $ "[GroupChat] The grid refused " ++ show event ++ " (" ++ show err ++ "): " ++ maskGroupId sessionIdStr
+  case sessionKeyOf sessionIdStr of
+    Just sessionKey | event `elem` ["message", "message_session_event"] -> do
+      guiGroupNotJoined gs sessionKey
+      guiAddGroupIMMessage gs sessionKey "System"
+        ("Your message did not reach the group. "
+         <> (if err `elem` ["muted", "muted_error"] then "A group moderator has turned off your text chat."
+                                                    else "Please send it again.")) False
+    _ -> pure ()
 
 {-# INLINE wireChatterBoxAgentListUpdate #-}
 -- | Wire ChatterBoxSessionAgentListUpdates EQG event → GUIState.
 -- sessionID, [(agentID, transition "ENTER"/"LEAVE")]
-wireChatterBoxAgentListUpdate :: GUIState -> (String -> IO ())
+-- It fills the Group Chat panel's list of people and nothing else.  The grid names everybody in the chat once it has let
+-- us in, then each one who comes or goes.  Each used to be a line in the tab ("X joined the session."), counted as unread:
+-- a tab keeps 500 lines, so a big group's people pushed the talk out of it, and they opened a closed tab again.
+-- askNames asks the grid for the names of those we do not know yet; the answers come through wireNameReply.
+wireChatterBoxAgentListUpdate :: GUIState -> (String -> IO ()) -> ([LLUUID] -> IO ())
                               -> String -> [(String, String)] -> IO ()
-wireChatterBoxAgentListUpdate gs logConsole sessionIdStr agents =
+wireChatterBoxAgentListUpdate gs logConsole askNames sessionIdStr agents =
   case sessionKeyOf sessionIdStr of
     Nothing -> logConsole $ "[GroupChat] AgentList: bad session UUID: "
                          ++ maskGroupId sessionIdStr
@@ -874,16 +994,12 @@ wireChatterBoxAgentListUpdate gs logConsole sessionIdStr agents =
               Just n  -> T.pack n
               Nothing -> T.pack (take 8 agentId ++ "...")
         case transition of
-          "ENTER" -> do
-            guiGroupChatAgentEnter gs sessionKey (T.pack agentId) agentName
-            guiAddGroupIMMessage gs sessionKey agentName
-              (agentName <> " joined the session.") False
-          "LEAVE" -> do
-            guiGroupChatAgentLeave gs sessionKey (T.pack agentId)
-            guiAddGroupIMMessage gs sessionKey agentName
-              (agentName <> " left the session.") False
+          "ENTER" -> guiGroupChatAgentEnter gs sessionKey (T.pack agentId) agentName
+          "LEAVE" -> guiGroupChatAgentLeave gs sessionKey (T.pack agentId)
           _ -> pure ()
         ) agents
+      askNames [ who | (agentId, "ENTER") <- agents, not (Map.member agentId nameCache)
+                     , Just who <- [uuidFromString agentId] ]
       logConsole $ "[GroupChat] Agent list update for session " ++ maskGroupId sessionIdStr
                 ++ ": " ++ show (length agents) ++ " changes"
 
@@ -907,20 +1023,23 @@ wireProfilePicks gs logConsoleInfo avIdStr picks = do
     _ -> logConsoleInfo $ "[Profile] Picks for " ++ avIdStr ++ " ignored (different profile open)"
 {-# INLINE wireProfilePicks #-}
 
--- | Wire GrantUserRights inbound → update friend rights (what they grant us).
--- Called when a friend changes the rights they grant to us mid-session.
-wireFriendRightsUpdate :: GUIState -> (String -> IO ()) -> String -> Int -> IO ()
-wireFriendRightsUpdate gs logConsoleInfo friendIdStr rights = do
-  guiSetFriendRightsHas gs friendIdStr rights
-  mName <- guiLookupName gs friendIdStr
-  let displayName = maybe friendIdStr id mName
-      canSeeOnline = rights .&. 1 /= 0
-      canSeeMap    = rights .&. 2 /= 0
-      canModify    = rights .&. 4 /= 0
-      rightsDesc = (if canSeeOnline then "online" else "")
-                ++ (if canSeeMap then (if canSeeOnline then ", map" else "map") else "")
-                ++ (if canModify then (if canSeeOnline || canSeeMap then ", edit" else "edit") else "")
-      desc = if null rightsDesc then "no rights" else rightsDesc
-  logConsoleInfo $ "[Friends] " ++ displayName ++ " updated rights: " ++ desc
-  guiAddChat gs "[Friends]" (displayName ++ " changed your rights: " ++ desc) 0
+-- | [RIGHTS] ChangeUserRights: what one side of a friendship lets the other do has changed.  The message names who GIVES the
+-- rights and who gets them: a friend's change names the friend first and us second, and our own change comes back to us with us
+-- first and the friend second (github.com/secondlife/viewer, indra/newview/llcallingcard.cpp, LLAvatarTracker::processChange).
+-- We read the second one only, as the friend who gave us the rights: our own change stood on the friend's side of the list, and
+-- a friend's change was never seen.
+wireFriendRightsUpdate :: GUIState -> (String -> IO ()) -> LLUUID -> LLUUID -> LLUUID -> Int -> IO ()
+wireFriendRightsUpdate gs logConsoleInfo ourselves giver receiver rights = do
+  let weGive = giver == ourselves
+      friend = uuidToString (if weGive then receiver else giver)
+      change fi = if weGive then fi { fiRightsGiven = rights } else fi { fiRightsHas = rights }
+      may = [ word | (right, word) <- [(friendRightCanSeeOnline, "online"), (friendRightCanSeeMap, "map"), (friendRightCanModifyObjects, "edit")]
+                   , rights .&. right /= 0 ]
+  -- Atomic: names and online marks are written from other threads (B2b).
+  known <- atomicModifyIORef' (gsFriends gs) $ \friends ->
+    (Map.adjust change friend friends, fiName <$> Map.lookup friend friends)
+  case known of
+    Just name -> logConsoleInfo $ "[Friends] " ++ (if weGive then "You let " ++ T.unpack name else T.unpack name ++ " lets you")
+                   ++ ": " ++ (if null may then "nothing" else unwords may)
+    Nothing -> pure ()
 {-# INLINE wireFriendRightsUpdate #-}

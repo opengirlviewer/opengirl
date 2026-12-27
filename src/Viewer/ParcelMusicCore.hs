@@ -46,6 +46,7 @@ module Viewer.ParcelMusicCore
   , ReplyDiff(..)
   , parcelReplyDiff
   , replySequenceId
+  , replyIsOwnLand
   , replyLocalId
   , replyMusicURL
   , listenerUrlProblem
@@ -224,6 +225,11 @@ replySequenceId :: LLSD -> Maybe Int32
 replySequenceId body = case parcelData body of
   Right pd | Just (LLSDInteger i) <- Map.lookup "SequenceID" pd -> Just i
   _ -> Nothing
+
+-- | Is this reply about the land the avatar is in? A parcel it only bumped into answers too: not in its group (-20000),
+-- banned (-30000), not on its access list (-40000).
+replyIsOwnLand :: LLSD -> Bool
+replyIsOwnLand body = maybe True (`notElem` [-20000, -30000, -40000]) (replySequenceId body)
 
 replyLocalId :: LLSD -> Maybe Int32
 replyLocalId body = case parcelData body of

@@ -16,6 +16,19 @@ module Viewer.AnimationState
   , standUpPlayLen
   , standUpFlagAfter
   , standUpFinishStep
+  , AutoFinish(..)
+  , autoFinishStart
+  , autoFinishAnims
+  , autoFinishAgain
+  , autoFinishStep
+  , autoFinishLine
+  , OwnAnim(..)
+  , ownAnimsStep
+  , TpHover(..)
+  , tpHoverKey
+  , tpHoverStart
+  , tpHoverListed
+  , tpHoverStep
   , resolveJointPoses
   , resolveJointPosesRef
   , resolveJointPosesFast
@@ -32,6 +45,7 @@ import Data.Word (Word64)
 import Data.Bits (xor)
 import Data.Int (Int32)
 import qualified Data.Map.Strict as Map
+import qualified Data.Set as Set
 import Data.Vector (Vector)
 import qualified Data.Vector as V
 import qualified Data.Vector.Mutable as VM
@@ -45,7 +59,7 @@ import Viewer.Skeleton (JointDef(..), defaultSkeleton, lookupJointIndex, skeleto
 import Viewer.VisualParams (AvatarDistortions(..), emptyDistortions)
 -- B2 / ANIMFEED-UUID: the (hi,lo) derivation, imported rather than re-implemented so
 -- the stored field and buildAnimFeed can never disagree about what the pair means.
-import LLCommon.UUID (uuidFromString, nullUUID)
+import LLCommon.UUID (LLUUID, uuidFromString, nullUUID)
 import Viewer.Skinning.AnimBlob (uuidToWord64Pair)
 
 -- | Active playback state for one animation.
@@ -258,6 +272,199 @@ standUpFinishStep signalled flying playLen dt st
         let t' = t + max 0 dt
         in if t' >= standUpFlagAfter then (SUFDone 0, SUAFinishFlag) else (SUFStopped t', SUANone)
       SUFDone t -> (SUFDone (t + max 0 dt), SUANone)
+
+-- ================================================================
+-- JUMP + LANDING (2026-12-22): tell the sim that the animation is over
+-- ================================================================
+-- The sim keeps our avatar in its pre-jump and in its two landing animations until the viewer says that the
+-- animation has run out. We never said it: one press of Space, or a fall of a few meters, and she could neither walk
+-- nor jump until Fly or a teleport (login of 2026-12-22, BoxName: 280 s without one position update).
+--
+-- The rule is the Second Life viewer's (https://github.com/secondlife/viewer, commit 6ecec6386d17; LGPL-2.1, Copyright
+-- Linden Research, Inc.), written anew here:
+--   * indra/newview/llagent.cpp:2669-2723 (requestStopMotion, onAnimStop): when one of the three has run out, an
+--     AgentAnimation stop for it, and AGENT_CONTROL_FINISH_ANIM in the next AgentUpdate, once. No flag for a landing
+--     within 1 s of the last jump input: there it cuts the next pre-jump short. For the pre-jump it always goes out, also
+--     with the key still down: the test for the key in onAnimStop finds flags that were cleared a moment before
+--     (llappviewer.cpp:5488, then :5642).
+--   * indra/llcharacter/llmotioncontroller.cpp:698-752, 965-979: it has run out at duration - ease-out; the pre-jump
+--     is still easing in at that time, so for it the end of the duration counts.
+-- Two things are ours, because she must never stay stuck:
+--   * the clock starts when the sim lists the animation, with the lengths of the three built-in assets (read from their
+--     headers), so an asset that is late or missing here changes nothing;
+--   * as long as the sim still lists it, the stop and the flag go out again every second.
+-- PIN_RENDER: stepped from the frame loop, beside [STANDUP].
+
+-- | The three: key, name, seconds until they are over.
+autoFinishAnims :: [(String, String, Float)]
+autoFinishAnims =
+  [ ("7a4e87fe-de39-6fcb-6223-024b00893244", "prejump",   0.3333)  -- 0.333 s, ease-in 0.3, ease-out 0.2
+  , ("7a17b059-12b2-41b1-570a-186368b6aa6f", "land",      0.4)     -- 0.9 s, ease-in 0.2, ease-out 0.5
+  , ("f4f00d6e-b9fe-9292-f4cb-0ae06ea58d57", "soft_land", 1.1143)  -- 1.314 s, ease-in 0.2, ease-out 0.2
+  ]
+
+-- | Seconds until we say it again when the sim still lists the animation.
+autoFinishAgain :: Float
+autoFinishAgain = 1.0
+
+data AutoFinish = AutoFinish
+  { afName      :: !String  -- ^ the one the sim lists ("" = none)
+  , afClock     :: !Float   -- ^ seconds since it was listed, or since our last word about it
+  , afWords     :: !Int     -- ^ how often we have said that it is over
+  , afSinceJump :: !Float   -- ^ seconds since the jump key was last down (while not flying)
+  } deriving (Eq, Show)
+
+autoFinishStart :: AutoFinish
+autoFinishStart = AutoFinish "" 0 0 1000
+
+-- | One frame. @jumpKey@ = the key for up is down; @listed@ = does the sim list this animation for us now? The word that
+-- goes out this frame, if any: the animation to stop, and whether the finish flag goes with it.
+{-# INLINE autoFinishStep #-}
+autoFinishStep :: Bool -> Bool -> Float -> (String -> Bool) -> AutoFinish -> (AutoFinish, Maybe (String, Bool))
+autoFinishStep jumpKey flying dt listed st =
+  case [ a | a@(key, _, _) <- autoFinishAnims, listed key ] of
+    [] -> (AutoFinish "" 0 0 sinceJump, Nothing)
+    (key, name, secs) : _
+      | name /= afName st -> (AutoFinish name 0 0 sinceJump, Nothing)
+      | clock < (if again then autoFinishAgain else secs) -> (st { afClock = clock, afSinceJump = sinceJump }, Nothing)
+      | otherwise -> ( AutoFinish name 0 (afWords st + 1) sinceJump
+                     , Just (key, again || name == "prejump" || sinceJump >= 1.0) )
+  where
+    clock = afClock st + max 0 dt
+    again = afWords st > 0
+    sinceJump | jumpKey && not flying = 0
+              | otherwise = min 1000 (afSinceJump st + max 0 dt)
+
+-- | The log line of a step: our word (the first three for one listing, then every thirtieth), or that the sim let go.
+autoFinishLine :: AutoFinish -> AutoFinish -> Maybe (String, Bool) -> Maybe String
+autoFinishLine old new word = case word of
+  Just (_, flag) | n <= 3 || n `mod` 30 == 0 ->
+    Just ("[ANIMEND] " ++ afName new ++ " is over, word " ++ show n ++ ": stop" ++ (if flag then " + finish flag" else ", no flag"))
+  Nothing | afName old /= "" && afName new /= afName old ->
+    Just ("[ANIMEND] " ++ afName old ++ " left the list " ++ show (afClock old) ++ " s after "
+          ++ (if afWords old > 0 then "word " ++ show (afWords old) else "it came (no word of ours)"))
+  _ -> Nothing
+  where n = afWords new
+
+-- ================================================================
+-- OUR OTHER ANIMATIONS (2026-12-22): the same word for every one that runs out
+-- ================================================================
+-- An animation overrider (AO) puts its own animation in the place of the pre-jump, a landing or the stand-up
+-- (llSetAnimationOverride). The sim then lists that one and waits for its end, so with an AO she would freeze just the
+-- same (by reading; no login with an AO yet). And a gesture that was over stayed on the sim's list for good: she kept its
+-- last pose, and starting it once more did nothing here, because we start only what is new on the list.
+--
+-- The Second Life viewer sends the stop for every animation of our own avatar that doesn't loop and has run out
+-- (llagent.cpp:2669-2680), the finish flag only for the four above. It has run out (llmotioncontroller.cpp:698-752,
+-- 965-979; llkeyframemotion.cpp:730) at duration - ease-out; if the ease-in is longer than that, at the end of the
+-- duration. The clock starts when the animation is listed and its asset is here. When the sim lists a new start of it
+-- (another sequence number), the clock starts again only while it still eases in or after our stop; one that is fully on
+-- goes on to the end of its first start (llmotioncontroller.cpp:400-425). One whose asset never comes gets no stop, there
+-- as here. The facial expressions are code there, not assets, and get their stop too; here they stay on the sim's list,
+-- which holds nobody.
+-- Ours: while the sim still lists it we say it again, after 1 s, then 2, 4, ... at most 60 s. A lost packet must not hold
+-- her, and a sim that keeps an animation on purpose isn't asked every second.
+-- PIN_RENDER: stepped from the frame loop, right after 'autoFinishStep'.
+
+-- | One of our own listed animations that will run out.
+data OwnAnim = OwnAnim
+  { oaStart :: !Int32  -- ^ the sim's number of this start
+  , oaClock :: !Float  -- ^ seconds since it started here, or since our last word about it
+  , oaWords :: !Int    -- ^ how often we have said that it is over
+  } deriving (Eq, Show)
+
+-- | Seconds from its start until an animation is over; Nothing = it loops.
+ownAnimLength :: String -> AnimAsset -> Maybe Float
+ownAnimLength key asset
+  | aaLoop asset && key `notElem` landingsSaidToLoop = Nothing
+  | early >= aaEaseIn asset                          = Just early
+  | otherwise                                        = Just (aaDuration asset)
+  where early = max 0 (aaDuration asset - max 0 (aaEaseOut asset))
+
+-- | Two female landings of the library whose assets say that they loop. The Second Life viewer takes them as not looped
+-- (llkeyframemotion.cpp:1378-1385), else an AO that lands with one of them would hold her.
+landingsSaidToLoop :: [String]
+landingsSaidToLoop = ["ca1baf4d-0a18-5a1f-0330-e4bd1e71f09e", "6a9a173b-61fa-3ad5-01fa-a851cfc5f66a"]
+
+-- | One frame: the new state by animation, and the animations for which a stop goes out now. Not for the four that have a
+-- rule of their own above.
+{-# INLINE ownAnimsStep #-}
+ownAnimsStep :: Float -> AvatarAnimState -> Map.Map String OwnAnim -> (Map.Map String OwnAnim, [String])
+ownAnimsStep dt st old = (new, [ key | (key, a) <- Map.toList new, oaWords a > maybe 0 oaWords (Map.lookup key old) ])
+  where
+    new = Map.mapMaybeWithKey step (asSignaled st)
+    step key start
+      | key == standUpAnimKey || any (\(k, _, _) -> k == key) autoFinishAnims = Nothing
+      | otherwise = do
+          asset <- apAsset <$> Map.lookup key (asPlaying st)
+          secs <- ownAnimLength key asset
+          Just $ case Map.lookup key old of
+            Just (OwnAnim was t n) | was == start || (n == 0 && t > aaEaseIn asset) ->
+              let t' = t + max 0 dt
+                  limit = if n == 0 then secs else min 60 (2 ^ (min 7 n - 1))
+              in if t' < limit then OwnAnim start t' n else OwnAnim start 0 (n + 1)
+            _ -> OwnAnim start 0 0
+
+-- ================================================================
+-- THE HOVER POSE AFTER A TELEPORT (2026-12-23): a net under Viewer.UdpCircuit.arriveByTeleport
+-- ================================================================
+-- A region puts everybody who teleports into the hover pose (4ae8016b, no source); the first list of the new region still
+-- has it. A fall at the arrival ends it. Put straight onto a floor, she kept it (3 of 3 on the floor of Sandbox Wanderton, over
+-- walking, jumping and landing). arriveByTeleport sends the step that we had left out. In case that isn't enough, or its one
+-- packet is lost: still listed 1 s after the loading screen, and she doesn't fly = our stop for it, which ended it in the login
+-- of 12-23; then again after 1, 2, 4 .. 60 s as long as the region lists it.
+-- Only after a teleport, never behind a border or without one, and only a pose without a source ('tpHoverListed'): when a
+-- script lets her float on purpose, the region names the object that plays it. When she flies the pose is hers, and the watch
+-- is over. An animation overrider (AO) that puts its own animation in the place of this one isn't covered.
+-- The loading screen (5 s and more) hides the first seconds from the watch. So "not on the list" can mean that step, or a fall;
+-- the [SELFANIM] rx lines tell: 4ae8016b in the new region's first list, gone in the next, no 666307d9 (falldown) = the step.
+-- PIN_RENDER: stepped from the frame loop, after 'ownAnimsStep'.
+
+tpHoverKey :: String
+tpHoverKey = "4ae8016b-31b9-03bb-c401-b1ea941db41d"
+
+data TpHover = TpHover
+  { thArrival :: !Int    -- ^ which arrival we watch, or watched last (their running number)
+  , thOn      :: !Bool   -- ^ the watch is on
+  , thSeen    :: !Bool   -- ^ the region has listed the pose since then
+  , thClock   :: !Float  -- ^ seconds since the arrival; once it was seen: since then, or since our last word
+  , thWords   :: !Int    -- ^ how often we have said stop
+  } deriving (Eq, Show)
+
+tpHoverStart :: TpHover
+tpHoverStart = TpHover 0 False False 0 0
+
+-- | Does the region hold her in the pose by itself? @sourced@ = the animations on our list that have a source
+-- (Viewer.UdpCircuit.selfAnimSourcedRef). One of those is wanted: an object lets her float, or we play it.
+tpHoverListed :: Set.Set LLUUID -> AvatarAnimState -> Bool
+tpHoverListed sourced st =
+  Map.member tpHoverKey (asSignaled st) && maybe True (`Set.notMember` sourced) (uuidFromString tpHoverKey)
+
+-- | One frame. @arrivals@ = how many teleports have ended so far; @listed@ = 'tpHoverListed' now. The new state, whether our
+-- stop goes out in this frame, and what the log says.
+{-# INLINE tpHoverStep #-}
+tpHoverStep :: Int -> Bool -> Float -> Bool -> TpHover -> (TpHover, Bool, Maybe String)
+tpHoverStep arrivals flying dt listed st
+  | arrivals /= thArrival st  = (TpHover arrivals True False 0 0, False, Nothing)
+  | not (thOn st)             = (st, False, Nothing)
+  | flying                    = over "she flies, the pose is hers"
+  | listed && not (thSeen st) = (st { thSeen = True, thClock = 0 }, False, Nothing)
+  | listed && clock >= wait   = (st { thClock = 0, thWords = said + 1 }, True, word)
+  | listed                    = (st { thClock = clock }, False, Nothing)
+  | thSeen st                 = over ("left the list " ++ show clock ++ " s after " ++ lastly)
+  | clock >= 5                = over "not on the list after this teleport, or played by an object"
+  | otherwise                 = (st { thClock = clock }, False, Nothing)
+  where
+    -- a stall (the loading screen) counts as one frame, else the time could be up before the first list is read
+    clock = thClock st + min 0.1 (max 0 dt)
+    said  = thWords st
+    wait | said == 0 = 1
+         | otherwise = min 60 (2 ^ (min 7 said - 1))
+    word | said < 3 || said `mod` 10 == 9 = Just ("still listed after the teleport, word " ++ show (said + 1) ++ ": stop")
+         | otherwise                      = Nothing
+    lastly | said == 0 = "we first saw it (no word of ours)"
+           | otherwise = "word " ++ show said
+    over why = (st { thOn = False }, False, Just why)
 
 -- | Patch 93 [AgentName V0.6+ T-pose oracle]: bypass that returns all-
 -- defaultJointPose. Yields bind-pose (identity rotation, no position

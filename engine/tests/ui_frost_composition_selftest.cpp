@@ -74,7 +74,11 @@ int main(int argc,char** argv){
     for(int i=0;i<5;++i){
      const float weight=frostWeight(draw,samples[i]);
      std::printf("theme=%d percent=%.0f panel=%d actualBlurContribution=%.6f\n",theme,amount,i,weight);
-     require(std::abs(weight-amount*.01f)<=1.01f/255.f,"complete native panel draw stream preserves requested percent once");
+     // A theme with a new look: a page and a card each show the user's number times their own factor (card factor 0 = solid).
+     const auto& look=UiPick::looks[theme];float want=amount*.01f;
+     if(UiPick::lookOn&&i==2&&look.cardLine)want=ImMin(want*look.cardScene,UiLook::MaxPageScene);
+     else if(UiPick::lookOn&&i<4&&look.pageTop)want=ImMin(want*look.pageScene,UiLook::MaxPageScene);
+     require(std::abs(weight-want)<=1.01f/255.f,"complete native panel draw stream preserves requested percent once");
     }
    }
   }

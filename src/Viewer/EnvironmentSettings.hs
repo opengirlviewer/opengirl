@@ -13,28 +13,39 @@ module Viewer.EnvironmentSettings
   , EnvironmentTrack(..)
   , EnvironmentSettings(..)
   , EnvironmentFetchState(..)
+  , EnvironmentReply(..)
+  , replySettings
+  , environmentPending
+  , answerLimit
+  , giveUpOn
+  , watchForAnswer
   , settingsAssetTypeId
   , defaultEnvironmentFetchState
   , decodeEnvironmentSettings
   , selectEffectiveEnvironment
   , activateEffectiveEnvironment
   , environmentTextureIds
+  , environmentWaveIds
   , parcelEnvironmentUrl
   , summarizeEnvironmentState
   ) where
 
+import Control.Concurrent (threadDelay)
+import Control.Monad (when)
+import Data.IORef (IORef, atomicModifyIORef')
 import Data.List (find)
 import Data.Maybe (mapMaybe)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import qualified Data.Vector as V
+import Data.Word (Word64)
 
 import LLCommon.AssetType (LLAssetType, pattern AT_SETTINGS)
 import LLCommon.LLSD
   ( LLSD(..), asBoolean, asInteger, asReal, asString, asUUID
   , mapGet, mapHas
   )
-import LLCommon.UUID (LLUUID, isNull, uuidToString)
+import LLCommon.UUID (LLUUID, defaultWaterNormal, isNull, uuidToString)
 
 -- | Capability which supplied an environment response.
 data EnvironmentCapability
@@ -111,6 +122,55 @@ data EnvironmentFetchState
       }
   deriving (Eq, Show)
 
+-- | What is known right now about the region's or the parcel's own settings.
+data EnvironmentReply
+  = ReplyPending !Word64                  -- ^ asked for under this epoch, no answer yet
+  | ReplyNone                             -- ^ no settings of its own, or the request failed
+  | ReplySettings !EnvironmentSettings
+  deriving (Eq, Show)
+
+{-# INLINE replySettings #-}
+replySettings :: EnvironmentReply -> Maybe EnvironmentSettings
+replySettings (ReplySettings settings) = Just settings
+replySettings _                        = Nothing
+
+-- | Is an answer that decides the environment still on its way (region first,
+-- then parcel)? Then the sky and water on the screen stay as they are, so nothing
+-- else shows up for a moment between two regions or two parcels. A request whose
+-- answer doesn't come counts as failed after 'answerLimit', so the old ones are
+-- never kept for good. A parcel with water of its own needs nothing from its region.
+{-# INLINE environmentPending #-}
+environmentPending :: EnvironmentReply -> EnvironmentReply -> Bool
+environmentPending region parcel = case (region, parcel) of
+  (_, ReplyPending _)               -> True
+  (ReplyPending _, ReplySettings p) -> null (esWaterSettings p)
+  (ReplyPending _, ReplyNone)       -> True
+  _                                 -> False
+
+-- | How long the sky and water wait for an answer, in microseconds. The HTTP
+-- client's own limit is no help on Windows: a read that has stalled there only
+-- notices it once it returns.
+answerLimit :: Int
+answerLimit = 15 * 1000000
+
+-- | The request of this epoch counts as failed, if it is still open. An answer
+-- that came, or a newer request, stays as it is.
+{-# INLINE giveUpOn #-}
+giveUpOn :: Word64 -> EnvironmentReply -> (EnvironmentReply, Bool)
+giveUpOn epoch reply = case reply of
+  ReplyPending asked | asked == epoch -> (ReplyNone, True)
+  _                                   -> (reply, False)
+
+-- | Runs beside a request: waits, gives up on it if it is still open, and then
+-- shows what there is without it. The request itself goes on, and a late answer
+-- applies as long as its epoch is current.
+{-# INLINE watchForAnswer #-}
+watchForAnswer :: Int -> Word64 -> IORef EnvironmentReply -> IO () -> IO ()
+watchForAnswer microseconds epoch replyRef showWithout = do
+  threadDelay microseconds
+  gaveUp <- atomicModifyIORef' replyRef (giveUpOn epoch)
+  when gaveUp showWithout
+
 -- | Inventory asset type for sky, water, and day-cycle setting objects.
 {-# INLINE settingsAssetTypeId #-}
 settingsAssetTypeId :: LLAssetType
@@ -143,11 +203,14 @@ selectEffectiveEnvironment regionSettings parcelSettings =
 
 -- | Apply one effective environment and request all of its texture references.
 -- The callbacks make the policy independently testable without a renderer or
--- live texture service.
+-- live texture service.  The first one gets the wave pictures, then everything
+-- to fetch, those included.  A parcel with a sky only leaves the region's water in
+-- force ('Viewer.EEPParser.waterInForce'), so the region's wave pictures are asked
+-- for with it.
 {-# INLINE activateEffectiveEnvironment #-}
 activateEffectiveEnvironment
   :: Monad m
-  => ([LLUUID] -> m ())
+  => ([LLUUID] -> [LLUUID] -> m ())
   -> (EnvironmentSettings -> m ())
   -> Maybe EnvironmentSettings
   -> Maybe EnvironmentSettings
@@ -156,28 +219,43 @@ activateEffectiveEnvironment requestTextures applySettings regionSettings parcel
   case selectEffectiveEnvironment regionSettings parcelSettings of
     Nothing -> pure Nothing
     selected@(Just settings) -> do
-      requestTextures (environmentTextureIds settings)
+      let regionWaves
+            | null (esWaterSettings settings) = maybe [] environmentWaveIds regionSettings
+            | otherwise                       = []
+          withThose ids = Set.toList (Set.fromList (ids ++ regionWaves))
+      requestTextures (withThose (environmentWaveIds settings)) (withThose (environmentTextureIds settings))
       applySettings settings
       pure selected
 
 -- | Texture assets referenced by every retained sky/water frame.  Restricting
 -- extraction to documented environment keys avoids accidentally treating
 -- region IDs, frame IDs, or unrelated UUID-valued metadata as textures.
+-- The standard wave picture is left out: our own waves stand in for it.
 {-# INLINE environmentTextureIds #-}
 environmentTextureIds :: EnvironmentSettings -> [LLUUID]
-environmentTextureIds = Set.toList . Set.fromList . collect . esPayload
+environmentTextureIds = assetIdsUnder
+  [ "sun_id", "moon_id", "cloud_id", "bloom_id", "halo_id"
+  , "rainbow_id", "normal_map"
+  ]
+
+-- | The wave pictures among them, of every water in the day.  They hold
+-- directions, not colours, and the engine must know that before one arrives
+-- ('Viewer.TextureCache.requestEnvironmentTextures').
+{-# INLINE environmentWaveIds #-}
+environmentWaveIds :: EnvironmentSettings -> [LLUUID]
+environmentWaveIds = assetIdsUnder ["normal_map"]
+
+assetIdsUnder :: [String] -> EnvironmentSettings -> [LLUUID]
+assetIdsUnder keys = Set.toList . Set.fromList . collect . esPayload
   where
-    textureKeys = Set.fromList
-      [ "sun_id", "moon_id", "cloud_id", "bloom_id", "halo_id"
-      , "rainbow_id", "normal_map"
-      ]
+    textureKeys = Set.fromList keys
     collect (LLSDMap values) = concatMap collectEntry (Map.toList values)
     collect (LLSDArray values) = concatMap collect (V.toList values)
     collect _ = []
     collectEntry (key, value)
       | Set.member key textureKeys =
           let assetId = asUUID value
-          in [assetId | not (isNull assetId)]
+          in [assetId | not (isNull assetId), assetId /= defaultWaterNormal]
       | otherwise = collect value
 
 -- | Add the ExtEnvironment parcel selector without disturbing any capability

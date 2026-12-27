@@ -285,6 +285,33 @@ the one that did the build, or when the build folder was deleted halfway.
 
 Fix: open a new terminal, check `cabal --version` (3.14.2.0), and run `run.bat` again.
 
+### The viewer has GHC's stock runtime
+
+```text
+[rts] STOCK: {facts}. This viewer can freeze or slowly use more memory. Run tools\fetch_rts.ps1, then build again.
+```
+
+Printed by: `tools/check_rts.ps1` line 80.
+
+Cause: the file `integration\rts\lib\libHSrts-1.0.2_thr.a` was missing when the viewer was linked. The build does not
+stop for that: it links the runtime that came with your GHC.
+
+Fix:
+
+1. Run `powershell -NoProfile -ExecutionPolicy Bypass -File tools\fetch_rts.ps1`. If your viewer was already built, the
+   script makes the next build link it again.
+2. Build again (`run.bat`, or `cabal build exe:opengirl` and then `tools\check_rts.ps1`). The line must say `[rts] OURS`.
+
+```text
+[rts] OURS, OLDER: {facts}. Run tools\fetch_rts.ps1, then build again.
+```
+
+Printed by: `tools/check_rts.ps1` line 76. The viewer has our first copy of the runtime, with two of the four fixes. The
+same two steps put the newer one in.
+
+`[rts] UNKNOWN` means the check could not read the program, for example because `llvm-objdump.exe` was not found; the
+line says why. `integration/rts/README.md` tells what the four fixes are.
+
 ## 5. Runtime DLLs
 
 The viewer loads third-party DLLs at run time (OpenJPEG, mpg123, the LLVM and GCC runtimes). A source build gets
@@ -362,7 +389,7 @@ Fix:
 ### A DLL is missing when the viewer or a test starts
 
 This first part comes from Windows, not from our scripts: a dialog says that a `.dll` was not found, or a program
-exits with code `-1073741515` (`0xC0000135`). Our line that copies the DLLs beside the exe: `run.bat` line 57:
+exits with code `-1073741515` (`0xC0000135`). Our line that copies the DLLs beside the exe: `run.bat` line 66:
 `copy /Y libopenjp2.dll "!BUILD!" >nul 2>&1`.
 
 The test gate names the same problem in the first line of `qc_summary.txt`:

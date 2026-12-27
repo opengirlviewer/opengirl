@@ -206,7 +206,7 @@ fetchMaterialJob mdc job = do
     base <- HC.parseRequest cap
     let req=base {HC.method=method,HC.requestBody=HC.RequestBodyBS body,
                   HC.requestHeaders=headers,HC.responseTimeout=HC.responseTimeoutMicro(15*1000000)}
-    resp <- withHttpSlot (throttle mdc) $ httpRenderMaterialsCaptured req (manager mdc)
+    resp <- withHttpSlot (throttle mdc) httpRenderMaterialsCaptured req (manager mdc)
     let code=HT.statusCode(HC.responseStatus resp)
     if code<200 || code>=300 then pure (Left (Just code,"HTTP "++show code))
     else either (\why->Left (Nothing,why)) Right
@@ -392,13 +392,25 @@ decodeMaterialInner bytes = do
       LLSDMap _ -> Right value
       _ -> Left "RenderMaterials binary LLSD must be an array or map"
 
+-- | [MAT-INFLATE-CAP] Largest inflated RenderMaterials payload we accept.
+-- A material entry is a few hundred bytes; a region's whole reply is far
+-- under this.
+maxMaterialInflateBytes :: Int
+maxMaterialInflateBytes = 16 * 1024 * 1024
+
 -- | Try to zlib decompress in IO, catching errors from lazy decompression.
+-- Reads at most cap+1 inflated bytes; more than the cap is refused.
 tryDecompress :: BS.ByteString -> IO (Either String BS.ByteString)
 tryDecompress bs = do
-  result <- try (evaluate (LBS.toStrict (Zlib.decompress (LBS.fromStrict bs))))
+  let capped = LBS.take (fromIntegral maxMaterialInflateBytes + 1)
+                        (Zlib.decompress (LBS.fromStrict bs))
+  result <- try (evaluate (LBS.toStrict capped))
   case result of
     Left e  -> pure (Left (take 200 (show (e :: SomeException))))
-    Right d -> pure (Right d)
+    Right d
+      | BS.length d > maxMaterialInflateBytes ->
+          pure (Left "RenderMaterials zipped payload inflates past cap")
+      | otherwise -> pure (Right d)
 
 -- | Decode authored values. Integer transforms are wire units /10000.
 -- Strict ranges prevent a malformed reply from masquerading as decoded coverage.

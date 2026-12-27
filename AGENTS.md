@@ -108,6 +108,7 @@ cabal update
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\clone_setup.ps1
 "C:\Program Files\Git\bin\bash.exe" ./build_engine.sh
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\fetch_runtime_dlls.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\fetch_rts.ps1
 run.bat
 ```
 - `cabal update` downloads cabal's package list: once per machine. Without it the first viewer build stops ("the
@@ -116,6 +117,7 @@ run.bat
   `cabal.project.local`, and it never overwrites one it did not write.
 - `build_engine.sh` builds the engine: once per clone, and after any `engine/` change.
 - `fetch_runtime_dlls.ps1` (once per clone) fetches the runtime DLLs from the pinned release, sha256-checked.
+- `fetch_rts.ps1` (once per clone, before the first viewer build) fetches our fixed GHC runtime the same way.
 - `run.bat` builds the viewer, stages DLLs and shaders beside the exe, and launches it. It is for a person at the
   keyboard: after a failed build it waits at `pause` for a key, and after a good one it returns only when the viewer
   window closes. **Agents** build with `cabal build exe:opengirl` instead, and check with section 3.
@@ -131,8 +133,10 @@ run.bat
 - After an engine build, `git status` stays clean: `sl-engine-dll.dll`, its import lib, `engine/build_clang/` (the CMake
   build directory) and the compiled shaders in `shaders/` are build output, and `.gitignore` ignores them. Never commit
   them: the release assets carry the prebuilt copies.
-- **Known issue, GHC runtime:** builds from source currently use GHC's stock runtime, which can freeze and slowly use more
-  memory. The release downloads have the fix. A fix for source builds is coming.
+- **GHC runtime:** the viewer links our copy of GHC's runtime with four fixes (a freeze, slow memory growth,
+  a crash and a wait at exit: `integration/rts/README.md`). `fetch_rts.ps1` puts that file in place, sha256-checked. **Without it the build does not
+  fail: it links GHC's stock runtime.** `run.bat` prints which one the finished viewer has (`[rts] OURS` or
+  `[rts] STOCK`; `OURS, OLDER` = run `fetch_rts.ps1` again); a plain `cabal build` prints nothing, so run `tools\check_rts.ps1` after it.
 - **Runtime DLLs:** what you build loads third-party DLLs at run time (OpenJPEG, mpg123, the LLVM and GCC runtimes);
   the repository does not carry them. `tools\fetch_runtime_dlls.ps1` takes them from the release zip pinned in
   `tools/runtime_dlls.txt`, checks every sha256, and puts them in the repo root, where `run.bat` stages them. It stops
@@ -199,13 +203,14 @@ The first line plays the capture offline and keeps the logs; the second renders 
 - **Login name:** the record build signs in to Second Life as **OpenGirlDev**. The user build and the development build
   sign in as **OpenGirl**.
 - **What a recording keeps:** in the record build the **privacy filter** is always on: chat and IM text are emptied,
-  names and avatar UUIDs become stable stand-ins ("Avatar P0003"), and downloaded asset files are encrypted before they
-  are written. The rest is not encrypted, and it holds the session's access links: share a recording only after that
-  session has logged out. `suite/AGENTS.md` has the details. A development build does not encrypt the asset files. **The
-  filter's limits:** free
-  text outside the known carriers (object names, hover text, notecards, group and inventory names) is not inspected,
-  and a filtered replay is consistent but not byte-identical to the unfiltered session. **Never publish a capture of
-  other people without their consent.** Known issue: a filtered capture can replay with some avatars missing.
+  names and the avatar UUIDs the filter recognises become stable stand-ins ("Avatar P0003"), and downloaded asset files
+  are encrypted before they are written. The rest is not encrypted, and it holds the session's access links: share a
+  recording only after that session has logged out, and only with someone you trust. `suite/AGENTS.md` has the details.
+  **The filter's limits:** it can miss an ID, so a recording can still point to a person or a group; region names, places
+  and times stay readable. A development build does not encrypt the asset files, and it keeps free text outside the known
+  carriers (object names, hover text, notecards, group and inventory names). A filtered replay is consistent but not
+  byte-identical to the unfiltered session. **Never publish a capture of other people without their consent.** Known
+  issue: a filtered capture can replay with some avatars missing.
 - **Never drive a live login from automation.** Measurements come from replays; a live session is a human at the
   keyboard.
 - **Read a capture:** `tools/nrpcap_list.py` (summary + format check), `tools/texanim/capdecode.py` (object,

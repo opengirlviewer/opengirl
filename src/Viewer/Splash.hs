@@ -68,6 +68,9 @@ module Viewer.Splash
   , splashTeleportStage
   , splashTeleportFraction
   , splashTeleportActive
+  , splashCoversWorld
+  , splashFlagsForTest
+  , splashThreadGone
   , splashTeleportError
     -- * TPMIN: the teleport screen's minimum time, fill, skip (Viewer.TeleportSplashPolicy decides)
   , splashTpMinOn
@@ -470,11 +473,17 @@ splashStart = do
         wl <- lookupEnv "OPENGIRL_WINDOWED_LOAD"
         -- Live launches load windowed (world window is created windowed; fullscreen applied at handover).
         writeIORef gWindowed (savedWindowed || wl `notElem` map Just ["0","false","False","FALSE","off"])
-        _ <- forkOS $ splashThread `catch` \(e :: SomeException) -> do
-               putStrLn ("[SPLASH] thread stopped: " ++ show e)
-               hFlush stdout
-               writeIORef gRunning False
+        _ <- forkOS $ splashThread `catch` \(e :: SomeException) -> splashThreadGone (show e)
         return ()
+
+-- | The splash thread died of an error. Windows takes a thread's windows with it, so no picture hides the world any more.
+-- [ESC-PICTURE] That flag goes first: left set, 'splashCoversWorld' would take Esc away for the rest of the session.
+splashThreadGone :: String -> IO ()
+splashThreadGone why = do
+  writeIORef gWindowShown False
+  putStrLn ("[SPLASH] thread stopped: " ++ why)
+  hFlush stdout
+  writeIORef gRunning False
 
 -- | Point the splash at the real world window once it exists, so it covers
 -- exactly that rect (handles maximized and borderless-fullscreen alike).
@@ -522,7 +531,9 @@ splashFinish = do
   -- (b): a render-drawn teleport screen closes here, at once (the caller stops drawing it this frame).
   -- Not gated on gRunning: gTpUp is only ever set while it ran, and a splash thread that died
   -- mid-teleport must not leave the render-thread screen 'active' for every later frame.
-  when (up && not vis) $ do
+  -- [ESC-PICTURE] Also when gVisible is still set: a refused teleport sets it, and only the splash thread takes it back,
+  -- which can stall. gTpUp must not outlive the next good teleport because of that.
+  when up $ do
     writeIORef gTarget $! 1.0
     writeIORef gTpUp False
     writeIORef gTpHint False
@@ -624,6 +635,23 @@ splashTeleportActive = do
   up  <- readIORef gTpUp
   tp  <- readIORef gTeleport
   return ((vis || up) && tp)
+
+-- | [ESC-PICTURE] True while a picture really hides the world and the interface: the splash window is on the screen (the launch
+-- picture, the reason of a refused teleport), or the render thread draws the teleport picture. Not 'splashTeleportActive': that
+-- says a picture SHOULD be up, and after a refused teleport only the splash thread takes it back, which can stall; Esc would
+-- then do nothing for the rest of the session.
+splashCoversWorld :: IO Bool
+splashCoversWorld = do
+  shown <- readIORef gWindowShown
+  up    <- readIORef gTpUp
+  tp    <- readIORef gTeleport
+  return (shown || (up && tp))
+
+-- | Tests only (the Gate's [ESC-PICTURE] rows), without a window or a teleport: is the window on the screen, is it asked for,
+-- does the render thread draw the picture, is it a teleport.
+splashFlagsForTest :: (Bool, Bool, Bool, Bool) -> IO ()
+splashFlagsForTest (shown, asked, drawn, tp) =
+  writeIORef gWindowShown shown >> writeIORef gVisible asked >> writeIORef gTpUp drawn >> writeIORef gTeleport tp
 
 -- ================================================================
 -- A16 (owner rule: never a black screen during loading): the render thread's copy

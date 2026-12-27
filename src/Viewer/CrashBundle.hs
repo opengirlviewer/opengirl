@@ -76,6 +76,9 @@ import System.Environment (lookupEnv)
 import System.FilePath ((</>), takeFileName, dropExtension)
 import System.IO (IOMode(..), withBinaryFile, hFileSize, hSeek, SeekMode(..))
 import Data.Text (Text)
+import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
+import Data.Text.Encoding.Error (lenientDecode)
 import Text.Printf (printf)
 import qualified Viewer.Release.Endpoints as Endpoints
 import Viewer.UITypes (UIEvent(..))
@@ -530,9 +533,11 @@ bundleAll env = do
       stampF = root </> "last_bundled.txt"
       runLogF = root </> "run_log.txt"
   createDirectoryIfMissing True root
-  -- previous run's log path, then record this run's
-  prevLog <- readMaybeFile runLogF
-  writeFile runLogF (fromMaybe "" (beCurLog env))
+  -- previous run's log path, then record this run's. UTF-8 both ways: the path can hold any letter (the user's
+  -- folder name), and writeFile would use the console code page. Lenient: a file an older build wrote in that page
+  -- reads as a path that does not exist (one bundle without a log), never as a throw.
+  prevLog <- fmap (T.unpack . TE.decodeUtf8With lenientDecode . BS8.pack) <$> readMaybeFile runLogF
+  BS.writeFile runLogF (TE.encodeUtf8 (T.pack (fromMaybe "" (beCurLog env))))
   stamp <- maybe 0 (fromMaybe 0 . readDouble) <$> readMaybeFile stampF
   haveDir <- doesDirectoryExist (beDumpDir env)
   names <- if haveDir then listDirectory (beDumpDir env) else pure []
@@ -600,7 +605,11 @@ bundleOne env dumpPath logTail = do
                                  pure (("dump=redacted bytes=" ++ show (BS.length out)) : notes)
   logNote <- case logTail of
     Left why -> pure ["log=" ++ why]
-    Right ls -> do writeFile (dir </> "log_tail.txt") (unlines ls); pure ["log=tail lines=" ++ show (length ls)]
+    Right ls -> do
+      -- BS8.pack gives the log's own bytes back (prevLogTail made one Char per byte). writeFile encoded those Chars in
+      -- the console code page and threw: the watchdog's own lines hold an em dash (E2 80 94), one with EVERY dump.
+      BS.writeFile (dir </> "log_tail.txt") (BS8.pack (unlines ls))
+      pure ["log=tail lines=" ++ show (length ls)]
   let st = beStateSnapshot env
   stNote <- case st >>= scrubState of
     Nothing -> pure ["state=none"]

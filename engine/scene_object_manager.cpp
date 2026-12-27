@@ -3800,6 +3800,126 @@ public:
         return errors;
     }
 
+    /* [MUDDY P v4 GHOST] scene_filter_present_avatars: keep (in order, in place) the lids that are a PCODE_AVATAR object
+     * now. One shared lock for the whole batch; the same find + pcode test as avatarWaitPartsOf below. */
+    uint32_t filterPresentAvatars(uint32_t* lids, uint32_t n) const {
+        std::shared_lock lock(_mutex);
+        uint32_t k = 0;
+        for (uint32_t i = 0; i < n; ++i) {
+            const auto it = _objects.find(lids[i]);
+            if (it != _objects.end() && it->second.pcode == PCODE_AVATAR) lids[k++] = lids[i];
+        }
+        return k;
+    }
+
+    /* [MUDDY P v5 KILLFILTER] scene_present_avatar_pairs: keep[i] = 1 iff lids[i] is a PCODE_AVATAR object NOW whose fullId
+     * is uuids[i*16..] (the lid map + the same memcmp as the store's reuse test); returns how many are 1. A lid reused by
+     * another avatar is 0 (keyed uuid + lid). One shared lock for the batch. */
+    uint32_t presentAvatarPairs(const uint8_t* uuids, const uint32_t* lids, uint32_t n, uint8_t* keep) const {
+        std::shared_lock lock(_mutex);
+        uint32_t k = 0;
+        for (uint32_t i = 0; i < n; ++i) {
+            const auto it = _objects.find(lids[i]);
+            const bool ok = it != _objects.end() && it->second.pcode == PCODE_AVATAR &&
+                            std::memcmp(it->second.fullId, uuids + 16u * i, 16) == 0;
+            keep[i] = ok ? 1u : 0u;
+            k += ok ? 1u : 0u;
+        }
+        return k;
+    }
+
+    /* [MUDDY P v4 D1] scene_avatar_range_batch: per lid, is that avatar inside the nearby query's set for (cam, drawDist)?
+     * The verdict IS snapMemberWalkLocked (the A-T store walk: every chain node exists with pcode PRIM/AVATAR, the top has
+     * parentId 0 and rootInRange accepts it), so a seated avatar is judged by its ROOT, as computeNearbySetLocked does. A
+     * second walk under the same lock finds the root only to split the "no" verdict and to print the distance:
+     * out[i] 1 = in range, 0 = beyond draw distance (a root exists, rootInRange refuses it), 2 = chain broken (a missing or
+     * non-PRIM/AVATAR link, a cycle, or > 64 hops: no root reaches it), 3 = not an avatar now. dist[i] = |root - cam| and
+     * reach[i] = drawDist + half the root's largest scale (-1 / -1 when no root). One shared lock for the batch.
+     * Print-only reader (avatar_wait.cpp v4WitnessFrame). */
+    void avatarRangeBatch(const uint32_t* lids, uint32_t n, float camX, float camY, float camZ, float drawDist,
+                          uint8_t* out, float* dist, float* reach) const {
+        std::shared_lock lock(_mutex);
+        for (uint32_t i = 0; i < n; ++i) {
+            dist[i] = -1.f; reach[i] = -1.f;
+            const auto it = _objects.find(lids[i]);
+            if (it == _objects.end() || it->second.pcode != PCODE_AVATAR) { out[i] = 3; continue; }
+            const bool member = snapMemberWalkLocked(lids[i], camX, camY, camZ, drawDist);
+            const CSceneObject* root = nullptr;
+            uint32_t seen[64];
+            uint32_t cur = lids[i];
+            for (int d = 0; d < 64; ++d) {   /* the same walk rules as snapMemberWalkLocked */
+                bool cyc = false;
+                for (int k = 0; k < d; ++k) if (seen[k] == cur) { cyc = true; break; }
+                if (cyc) break;
+                seen[d] = cur;
+                const auto ot = _objects.find(cur);
+                if (ot == _objects.end()) break;
+                const CSceneObject& o = ot->second;
+                if (o.pcode != PCODE_PRIM && o.pcode != PCODE_AVATAR) break;
+                if (o.parentId == 0) { root = &o; break; }
+                cur = o.parentId;
+            }
+            if (root) {
+                const float dx = root->posX - camX, dy = root->posY - camY, dz = root->posZ - camZ;
+                float mx = root->scaleX;
+                if (root->scaleY > mx) mx = root->scaleY;
+                if (root->scaleZ > mx) mx = root->scaleZ;
+                dist[i] = std::sqrt(dx*dx + dy*dy + dz*dz);
+                reach[i] = drawDist + mx * 0.5f;
+            }
+            out[i] = member ? 1 : (root ? 0 : 2);
+        }
+    }
+
+    /* [MUDDY P v3 DROP] ONE avatar's rows of avatarWaitSnapshot above, without walking _objects: a BFS down _childIndex
+     * from the avatar (the change-driven cloud-keep drop reads only the kept avatars). The rows are the ones the up-walk
+     * attributes to this avatar: a part is a hasMeshID object whose nearest PCODE_AVATAR ancestor is this avatar, with
+     * fewer than 64 non-avatar hops between (else an error, as there); the BFS does not descend below another avatar (its
+     * parts are that avatar's) but emits that avatar's own row if it has a mesh (the up-walk never tests the part's own
+     * pcode). animeshHidden = the mark of the level-1 node (the attachment root), the up-walk's last assignment. Each
+     * child is re-checked `parentId == plid` (_childIndex tolerates stale entries). The census oracle in avatar_wait.cpp
+     * compares these rows with the snapshot's. Returns 1 and the avatar row when avatarLid is an avatar, else 0. */
+    uint8_t avatarWaitPartsOf(uint32_t avatarLid, CSceneObject* avatarOut, CAvatarWaitPart* parts, uint32_t partCap,
+                              uint32_t& partCount, uint32_t& errors) const {
+        std::shared_lock lock(_mutex);
+        partCount = 0; errors = 0;
+        const auto av = _objects.find(avatarLid);
+        if (av == _objects.end() || av->second.pcode != PCODE_AVATAR) return 0;
+        if (avatarOut) *avatarOut = av->second;
+        struct Node { uint32_t lid; unsigned level; bool rootAnimesh; };
+        std::vector<Node> queue;
+        const auto pushChildren = [&](uint32_t plid, unsigned level, bool inherit, bool rootLevel) {
+            const auto ci = _childIndex.find(plid);
+            if (ci == _childIndex.end()) return;
+            for (const uint32_t c : ci->second) {
+                const auto o = _objects.find(c);
+                if (o == _objects.end() || o->second.parentId != plid) continue;
+                const bool mark = rootLevel ? scene_animesh_marked(o->second.isSculpt, o->second.sculptType) != 0 : inherit;
+                queue.push_back(Node{c, level, mark});
+            }
+        };
+        pushChildren(avatarLid, 1u, false, true);
+        for (size_t i = 0; i < queue.size(); ++i) {
+            const Node n = queue[i];
+            const auto o = _objects.find(n.lid);
+            if (o == _objects.end()) continue;
+            const CSceneObject& obj = o->second;
+            if (n.level - 1u >= 64u) { if (obj.hasMeshID) ++errors; continue; }
+            if (obj.hasMeshID) {
+                if (partCount < partCap) {
+                    auto& p = parts[partCount]; p.avatarLid = avatarLid;
+                    p.animeshHidden = n.rootAnimesh ? 1u : 0u;
+                    std::memcpy(p.meshId, obj.meshID, 16);
+                    p.texIdCount = std::min<unsigned>(obj.texIdCount, SCENE_MAX_TEX_IDS);
+                    std::memcpy(p.textureIDs, obj.textureIDs, p.texIdCount * 16);
+                }
+                ++partCount;
+            }
+            if (obj.pcode != PCODE_AVATAR) pushChildren(n.lid, n.level + 1u, n.rootAnimesh, false);
+        }
+        return 1;
+    }
+
     uint32_t getAvatars(CSceneObject* outBuf, uint32_t maxOut) const {
         std::shared_lock lock(_mutex);
         uint32_t written = 0;
@@ -6544,6 +6664,29 @@ SCENE_API uint32_t scene_avatar_wait_snapshot(CSceneObject* avatars, uint32_t av
         CAvatarWaitPart* parts, uint32_t partCap, uint32_t* avatarCount, uint32_t* partCount) {
     if (!avatarCount || !partCount || (!avatars && avatarCap) || (!parts && partCap)) return 1;
     return g_sceneManager.avatarWaitSnapshot(avatars, avatarCap, parts, partCap, *avatarCount, *partCount);
+}
+
+SCENE_API uint8_t scene_avatar_wait_parts_of(uint32_t avatarLid, CSceneObject* avatarOut, CAvatarWaitPart* parts,
+        uint32_t partCap, uint32_t* partCount, uint32_t* errors) {
+    if (!partCount || !errors || (!parts && partCap)) return 0;
+    return g_sceneManager.avatarWaitPartsOf(avatarLid, avatarOut, parts, partCap, *partCount, *errors);
+}
+
+SCENE_API uint32_t scene_filter_present_avatars(uint32_t* lids, uint32_t n) {
+    if (!lids || n == 0) return 0;
+    return g_sceneManager.filterPresentAvatars(lids, n);
+}
+
+SCENE_API uint32_t scene_present_avatar_pairs(const uint8_t* uuids, const uint32_t* lids, uint32_t n, uint8_t* keep) {
+    if (!keep || n == 0) return 0;
+    if (!uuids || !lids) { std::memset(keep, 0, n); return 0; }
+    return g_sceneManager.presentAvatarPairs(uuids, lids, n, keep);
+}
+
+SCENE_API void scene_avatar_range_batch(const uint32_t* lids, uint32_t n, float camX, float camY, float camZ,
+                                        float drawDist, uint8_t* out, float* dist, float* reach) {
+    if (!lids || !out || !dist || !reach || n == 0) return;
+    g_sceneManager.avatarRangeBatch(lids, n, camX, camY, camZ, drawDist, out, dist, reach);
 }
 
 SCENE_API uint32_t scene_get_children(uint32_t parentLid,

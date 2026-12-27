@@ -88,7 +88,7 @@ doLoginSession creds seconds = do
       terrainSt <- newTerrainState
       udpCfg <- newUdpConfig (scUdpSocket sc) (scAgentId sc)
                              (scSessionId sc) (scCircuitCode sc) terrainSt
-      runReceiveLoop udpCfg seconds Nothing
+      runReceiveLoop udpCfg (Just seconds) Nothing
 
       -- Clean logout
       putStrLn "Sending LogoutRequest..."

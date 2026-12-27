@@ -70,6 +70,7 @@ Standard variables, not ours; listed so the checker can tell them apart.
 | `LOCALAPPDATA` | `engine/overlay_system.cpp` (+9 more) |
 | `NUMBER_OF_PROCESSORS` | an internal script |
 | `PATH` | `suite/tools/install_claude_code.ps1` (+16 more) |
+| `ProgramFiles` | `src/Viewer/Ellie/Providers.hs` (+1 more) |
 | `SSH_ORIGINAL_COMMAND` | an internal script |
 | `SYSTEMROOT` | `suite/tools/open_claude_code.ps1` (+4 more) |
 | `TEMP` | `tools/fetch_runtime_dlls.ps1` (+10 more) |
@@ -1233,6 +1234,7 @@ Standard variables, not ours; listed so the checker can tell them apart.
 | `OPENGIRL_SELFCLOSURE_ORACLE` | opt-out | on (set 0 to turn off) | viewer | `engine/evict_stage.cpp` |
 | `OPENGIRL_SELFMOTION_LOG` | opt-out | on (set 0 to turn off) | viewer | `app/OpenGirl.hs` |
 | `OPENGIRL_SELFNET_NEGCTL` | opt-in | off (set 1 to turn on) | viewer | `src/Viewer/UdpCircuit.hs` |
+| `OPENGIRL_SELFTEX_ANYCARD` | opt-out | on (set 0 to turn off) | viewer | `src/Viewer/TextureCache.hs` |
 | `OPENGIRL_SELFTEX_RECOVER` | opt-out | on (set 0 to turn off) | viewer | `src/Viewer/TextureCache.hs` |
 | `OPENGIRL_SELFTEX_RECOVER_NEGCTL` | opt-in | off (set 1 to turn on) | viewer | `src/Viewer/TextureCache.hs` |
 | `OPENGIRL_SELF_BLOCK_ZERO` | opt-in | off (set 1 to turn on) | viewer | `app/OpenGirl.hs` |
@@ -1350,6 +1352,7 @@ Standard variables, not ours; listed so the checker can tell them apart.
 | `OPENGIRL_SLIMSPINE_NEGCTL` | opt-in | off (set 1 to turn on) | viewer | `src/Viewer/SlimSpine.hs` |
 | `OPENGIRL_SLIM_CONSUMERS` | opt-out | on (set 0 to turn off) | viewer | `src/Viewer/SlimSpine.hs` |
 | `OPENGIRL_SLIM_OBJECTS` | opt-out | on (set 0 to turn off) | viewer | `src/Viewer/SlimSpine.hs` |
+| `OPENGIRL_SL_GROUND` | opt-out | on (set 0 to turn off) | viewer | `engine/terrain_system.cpp` |
 | `OPENGIRL_SL_MB6` | opt-out | on (set 0 to turn off) | viewer | `engine/draw_builder.cpp` |
 | `OPENGIRL_SL_MB6NEG` | ? | - | viewer | `engine/draw_builder.cpp` |
 | `OPENGIRL_SL_MB6ORC` | ? | - | viewer | `engine/draw_builder.cpp` |
@@ -1409,6 +1412,7 @@ Standard variables, not ours; listed so the checker can tell them apart.
 | `OPENGIRL_STATIC_NEGCTL_MX` | opt-in | off (set 1 to turn on) | viewer | `engine/draw_builder.cpp` |
 | `OPENGIRL_SUBMITLAT` | opt-out | on (set 0 to turn off) | viewer | `engine/vk_engine.cpp` |
 | `OPENGIRL_SUITE_CELL` | value | 9,19 | Suite / dev scripts | `suite/tools/open_claude_code.ps1` |
+| `OPENGIRL_SUN_LIMIT` | opt-out | on (set 0 to turn off) | viewer | `app/OpenGirl.hs` |
 | `OPENGIRL_SWAP_IMAGES` | value | built in | viewer | `engine/swapchain.cpp` |
 | `OPENGIRL_SYNTH_LOD` | ? | - | viewer | `src/Viewer/MeshCache.hs` |
 | `OPENGIRL_SYNTH_LOD_CELL_FRAC` | ? | - | viewer | `src/Viewer/MeshCache.hs` |

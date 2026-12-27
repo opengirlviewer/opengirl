@@ -45,6 +45,7 @@ module Viewer.SceneFFI
   , sceneExpireCachedAttachment
   , sceneRemove
   , sceneRemoveBatch
+  , sceneGetRemovedSinceInto
   , sceneUpdateTerse
   , sceneUpdateSound
   , sceneUpdateSoundGain
@@ -98,7 +99,7 @@ module Viewer.SceneFFI
   , scsnapCounterNames
   , sceneJournalDrainProbe
   , sceneXformDrainProbe
-  , sceneFindByUUID
+  , sceneFindByUUID, sceneNumberNow
   , sceneUpdateTextureIds
   , sceneUpdateFaceData
   , sceneUpdateTEByLid
@@ -2344,11 +2345,13 @@ foreign import ccall "scene_resolve_num_attach_joints"
 -- | RENDER THREAD ONLY. Deep-copies the joint mats of @n@ candidate avatars into
 -- a free ring slot. Returns the slot published into (0xFFFFFFFF if the boot
 -- handshake has not run); writes the running claim-exclusion counter through the
--- last argument. @n == 0@ is a legal snapshot, not a bail.
+-- last argument. @n == 0@ is a legal snapshot, not a bail. Each avatar's root lift
+-- is added to the z of its copied joints (Viewer.Avatar.RootLift).
 foreign import ccall unsafe "scene_joint_snapshot_publish"
   c_scene_joint_snapshot_publish
     :: Ptr Word32          -- avatarLids (n)
     -> Ptr (Ptr Float)     -- wmBufs (n; NULL entry => avatar omitted)
+    -> Ptr Float           -- root lifts dz (n, metres; NULL => 0 for all)
     -> Word32              -- n
     -> Ptr Word32          -- out: slotReuseN (running counter)
     -> IO Word32           -- published slot
@@ -2392,8 +2395,9 @@ foreign import ccall "scene_joint_snapshot_abi"
 -- FROZEN; a contract change takes the NEXT integer, never a re-purposed one.
 -- 1 = the pre-pacing contract (publish/acquire/release/abi).
 -- 2 = intent pacing (adds should_publish + intent).
+-- 3 = publish takes each avatar's root lift.
 jointSnapshotAbiExpected :: Word32
-jointSnapshotAbiExpected = 2
+jointSnapshotAbiExpected = 3
 
 -- | The "nothing claimed" token (mirrors JS_TOK_NONE in scene_resolve.cpp).
 jointSnapTokNone :: Word32
@@ -2661,6 +2665,20 @@ sceneGetChangesSince sinceGen = do
               pure (Just (added, removed))
             else pure Nothing
 
+-- | [WORNOFF] the REMOVE lane of the same journal, into two buffers the caller keeps (32,768 numbers each, so no 256 KB
+-- a frame on the heap). Nothing = the journal does not reach back that far. PIN_SEQ(scene-journal-read).
+{-# INLINE sceneGetRemovedSinceInto #-}
+sceneGetRemovedSinceInto :: Ptr Word32 -> Ptr Word32 -> Word64 -> IO (Maybe [Word32])
+sceneGetRemovedSinceInto addedBuf removedBuf sinceGen =
+  alloca $ \nAddedPtr ->
+    alloca $ \nRemovedPtr -> do
+      ok <- c_scene_get_changes_since sinceGen addedBuf removedBuf 32768 nAddedPtr nRemovedPtr
+      if ok == 0
+        then pure Nothing
+        else do
+          nRemoved <- peek nRemovedPtr
+          Just <$> peekArray (fromIntegral nRemoved) removedBuf
+
 -- | COLLECT RIP rung 0 (2026-09-04): the collect's OWN journal cursor read.
 -- Same C call as 'sceneGetChangesSince' but the cap is the caller's. Keep the
 -- conservative full-buffer refusal too: an older engine may silently truncate
@@ -2842,6 +2860,13 @@ sceneFindByUUID :: LLUUID -> IO Word32
 sceneFindByUUID (LLUUID bs) =
   BSU.unsafeUseAsCStringLen bs $ \(ptr, _) ->
     c_scene_find_by_uuid (castPtr ptr)
+
+-- | [OBJECT-NUMBER] The number an object has in the scene now: the remembered one while it still is this object's, else the
+-- one its full id has. 0 = the object is not in the scene.
+sceneNumberNow :: LLUUID -> Word32 -> IO Word32
+sceneNumberNow full remembered = do
+  there <- sceneGetObject remembered
+  if maybe False ((== uuidBytes full) . csoFullId) there then pure remembered else sceneFindByUUID full
 
 -- | Update only the texture IDs for a scene object (by fullId UUID).
 -- Does NOT bump _transformGen — avoids invalidating transform caches.

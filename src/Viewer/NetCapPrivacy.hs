@@ -58,6 +58,11 @@
 --   'releaseUrlTokenParams', LLSD map keys and LLSD binaries are not tokened; dropped no-layout sends
 --   are inert in replay.
 --
+-- EXTRA HEADER (both flavours): byte 5 counts extra-header bytes after the message number. They
+-- are skipped before the layout is read, and the datagram is written WITHOUT them (byte 5 = 0;
+-- 'joinUdp'): the receiver skips them unread, so a replay reads the same message. A byte 5 that
+-- runs past the datagram: Release drops it, Internal writes it with ids substituted only.
+--
 -- Pure: no IO. Clean-room: built from our own decoders in Viewer.UdpCircuit / PeopleProtocol /
 -- ScriptPrompts and the public message template field order already quoted there.
 module Viewer.NetCapPrivacy
@@ -125,7 +130,8 @@ import qualified Data.Vector as V
 import LLCommon.LLSD (LLSD(..))
 import LLCommon.UUID (LLUUID(..))
 import qualified LLCommon.LLSDSerialize as LLSDS
-import LLMessage.ZeroCoding (zeroCodeDecode, zeroCodeEncode)
+import LLMessage.ZeroCoding (zeroCodeEncode)
+import LLMessage.PacketHeader (decodeAfterAcks, extraHeaderLen)
 
 -- ============================================================
 -- State
@@ -321,11 +327,16 @@ substString st s
 -- ============================================================
 
 -- | A datagram split the way 'Viewer.UdpCircuit.handlePacket' splits it: appended acks off the
--- end of the RAW packet, then zero-decode, then the 6-byte header.
+-- end of the RAW packet, then zero-decode, then the 6-byte header, then the extra header that
+-- byte 5 counts after the message number ('LLMessage.PacketHeader.decodeAfterAcks', the same
+-- function the receive path calls).
 data UdpParts = UdpParts
   { upFlags   :: !Word8
   , upHeader  :: !BS.ByteString   -- 6 bytes, never zero-coded
-  , upBody    :: !BS.ByteString   -- decoded: message number + payload
+  , upBody    :: !BS.ByteString   -- decoded: message number + payload (extra header taken out)
+  , upExtra   :: !(Maybe BS.ByteString)
+      -- ^ the extra header taken out of upBody ("" when byte 5 is 0). Nothing: byte 5 runs past
+      --   the datagram (the receiver drops it); upBody is then every decoded byte after the header.
   , upAckTail :: !BS.ByteString   -- raw appended-ack bytes incl. the count byte ("" if none)
   }
 
@@ -335,8 +346,15 @@ splitUdp raw
   | otherwise =
       let flags = BS.index raw 0
           (stripped, ackTail) = splitAcks flags raw
-          decoded = if testBit flags 7 then zeroCodeDecode stripped else stripped
-      in Just (UdpParts flags (BS.take 6 decoded) (BS.drop 6 decoded) ackTail)
+          hdr = BS.take 6 raw
+      in Just $ case decodeAfterAcks flags (extraHeaderLen raw) stripped of
+           Right (extra, body) -> UdpParts flags hdr body (Just extra) ackTail
+           Left _ -> UdpParts flags hdr (either (const BS.empty) snd (decodeAfterAcks flags 0 stripped))
+                              Nothing ackTail
+
+-- | True when 'splitUdp' took a non-empty extra header out of the body.
+upExtraTaken :: UdpParts -> Bool
+upExtraTaken p = maybe False (not . BS.null) (upExtra p)
 
 -- | Same arithmetic as UdpCircuit.stripAppendedAcks / NetworkReplay.stripAcks.
 splitAcks :: Word8 -> BS.ByteString -> (BS.ByteString, BS.ByteString)
@@ -349,9 +367,13 @@ splitAcks flags pkt
           ackStart = len - 1 - ackCount * 4
       in if ackStart < 6 then (pkt, BS.empty) else BS.splitAt ackStart pkt
 
+-- | Put a (filtered) body back into its datagram. A datagram whose extra header was taken out is
+-- written WITHOUT it (byte 5 = 0): the filter never writes bytes it did not parse there, and the
+-- receiver skips them unread, so the message a replay reads is the same.
 joinUdp :: UdpParts -> BS.ByteString -> BS.ByteString
 joinUdp p body =
-  let pkt = upHeader p <> body
+  let hdr = if upExtraTaken p then BS.take 5 (upHeader p) <> BS.singleton 0 else upHeader p
+      pkt = hdr <> body
       enc = if testBit (upFlags p) 7 then zeroCodeEncode pkt else pkt
   in enc <> upAckTail p
 
@@ -876,6 +898,10 @@ releaseUdpDropTypes = [Low 367, Low 59, Low 171]
 filterUdpIn :: Mode -> PrivState -> BS.ByteString -> (PrivState, Maybe BS.ByteString)
 filterUdpIn mode st raw = case splitUdp raw of
   Nothing -> (st, Just raw)   -- runt: header bytes only, nothing to carry
+  -- Byte 5 runs past the datagram: the receiver drops it. Release: drop (deny by default).
+  -- Internal: ids substituted, nothing parsed (as for an undecodable message number).
+  Just parts | Nothing <- upExtra parts ->
+    if mode == Release then dropIt st else finish st parts (upBody parts) (upBody parts)
   Just parts ->
     let body = upBody parts
     in case decodeMsgNum body of
@@ -911,7 +937,7 @@ filterUdpIn mode st raw = case splitUdp raw of
     dropIt s = (s { psDropped = psDropped s + 1 }, Nothing)
     finish st' parts body0 body1 =
       let body2 = subst st' body1
-      in if body2 == body0 then (st', Just raw) else (st', Just (joinUdp parts body2))
+      in if body2 == body0 && not (upExtraTaken parts) then (st', Just raw) else (st', Just (joinUdp parts body2))
 
 -- ============================================================
 -- LLSD filter (event queue bodies, LLSD HTTP bodies)

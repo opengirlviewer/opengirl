@@ -45,6 +45,7 @@ import System.FilePath (takeDirectory, (</>))
 import qualified Data.ByteString.Base64 as B64
 import qualified Data.Text.Encoding as TE
 
+import Viewer.Mesh.SiblingFile (siblingUri)
 import Viewer.Mesh.Types
 import Viewer.GLTFMaterialCache
   ( GLTFMaterialFactors(..)
@@ -87,7 +88,7 @@ loadGLTF path = do
     Just val -> do
       let dir = takeDirectory path
       buffers <- loadExternalBuffers dir val
-      return $ parseGLTF (T.pack path) val buffers
+      return $ buffers >>= parseGLTF (T.pack path) val
 
 -- | Load a .glb file (binary container).
 {-# INLINE loadGLB #-}
@@ -118,6 +119,7 @@ parseGLTFWithSkeleton name (Object root) buffers = do
   if gltfMaterialTextureInfosSupported root
     then Right ()
     else Left "glTF material textureInfo violates identity or TEXCOORD_0 contract"
+  mapM_ imageFileAllowed (V.toList (lookupArray "images" root))
   let meshesVal  = lookupArray "meshes" root
       accessors  = lookupArray "accessors" root
       bufViews   = lookupArray "bufferViews" root
@@ -204,21 +206,29 @@ glbGet totalBytes = do
 -- External buffer loading
 -- ---------------------------------------------------------------------------
 
-loadExternalBuffers :: FilePath -> Value -> IO [BS.ByteString]
+-- | The data files, or why one of them is not opened: a model may only name files that lie beside it.
+loadExternalBuffers :: FilePath -> Value -> IO (Either String [BS.ByteString])
 loadExternalBuffers dir (Object root) =
   case KM.lookup "buffers" root of
-    Just (Array arr) -> mapM (loadBuffer dir) (V.toList arr)
-    _ -> return []
-loadExternalBuffers _ _ = return []
+    Just (Array arr) -> sequence <$> mapM (loadBuffer dir) (V.toList arr)
+    _ -> return (Right [])
+loadExternalBuffers _ _ = return (Right [])
 
-loadBuffer :: FilePath -> Value -> IO BS.ByteString
+loadBuffer :: FilePath -> Value -> IO (Either String BS.ByteString)
 loadBuffer dir (Object buf) =
   case KM.lookup "uri" buf of
     Just (String uri)
-      | "data:" `T.isPrefixOf` uri -> return $ decodeDataURI uri
-      | otherwise -> BS.readFile (dir </> T.unpack uri)
-    _ -> return BS.empty
-loadBuffer _ _ = return BS.empty
+      | "data:" `T.isPrefixOf` uri -> return $ Right (decodeDataURI uri)
+      | otherwise -> either (return . Left) (\name -> Right <$> BS.readFile (dir </> name)) (siblingUri uri)
+    _ -> return (Right BS.empty)
+loadBuffer _ _ = return (Right BS.empty)
+
+-- | An image is inside the file (a bufferView or a data: URI) or a file beside it. Anything else refuses the model.
+imageFileAllowed :: Value -> Either String ()
+imageFileAllowed (Object img) = case KM.lookup "uri" img of
+  Just (String uri) | not ("data:" `T.isPrefixOf` uri) -> () <$ siblingUri uri
+  _ -> Right ()
+imageFileAllowed _ = Right ()
 
 -- | Decode a data URI (base64).
 decodeDataURI :: Text -> BS.ByteString

@@ -7,18 +7,22 @@ module Viewer.UdpCircuit
   ( UdpConfig(..)
   , newUdpConfig
   , runReceiveLoop
+  , runReceiveLoopFor
     -- * Receive-thread guard (a handler throw must not end the receive thread silently)
   , guardPacket
   , receiveLoopLastResort
   , udpExcIsFatal
   , udpThrowLine
   , udpThrowCountRef
+  , udpExtraHeaderCounts  -- [UDP-XHDR] (read with an extra header, dropped for one past the end)
   , recentKillsRef     -- ghost-leak forensics: kill tombstones (120s TTL)
   , objRequestTimesRef  -- requested-but-not-yet-arrived (lid → time, attempts)
     -- * Friend presence snapshot (OnlineNotification/OfflineNotification)
   , friendOnlineSnapshot
   , teleportRequestStalledSecs  -- [TP-WEDGE] witness (2026-08-02 zombie-session fingerprint)
   , teleportRequestClear
+  , noteHandOff, arriveByTeleport  -- how we came into a region: by a teleport or over a border (2026-12-23)
+  , tpArrivalsRef, countTpArrival, selfAnimSourcedRef, noteOwnAnimSources
   , teleportRequestPendingSince, tpNoReplySecs, tpNoReplyNotice, tpNoReplyDue  -- [TP-NOREPLY] net (2026-12-13)
   , sendAgentUpdate
     -- * [SELFNET] receive-side self-terse witness (DOOR 1 discriminator)
@@ -28,6 +32,7 @@ module Viewer.UdpCircuit
     -- * [RESTART] region-entry epoch (login + every cross-region TP)
   , regionEntryMark
   , regionEntryGen
+  , regionEntryAge
   , animCarryMark
   , animCarryTake
   , sendLogoutRequest
@@ -37,6 +42,8 @@ module Viewer.UdpCircuit
   , sendChatFromViewer
   , sendInstantMessage
   , sendInstantMessageBucket
+  , buildInstantMessagePacket
+  , messageNumber
   , sendTeleportOffer
   , sendTeleportLureRequest
   , buildStartLurePacket
@@ -45,6 +52,11 @@ module Viewer.UdpCircuit
   , sendTeleportHome
   , sendTeleportLandmark
   , sendMoneyBalanceRequest
+  , startBlockList
+  , blockListTick
+  , storedRawAtLogout
+  , sendBlockPerson
+  , sendUnblockPerson
   , sendTeleportToRegion
   , sendTeleportLocal
   , sendRequestObjectProperties
@@ -74,6 +86,7 @@ module Viewer.UdpCircuit
   , sendCreateInventoryItem    -- create an inventory item, e.g. a landmark HERE (UDP Low 305)
   , createInventoryItemPacket  -- the same packet, pure (the m31 gate's byte fixture)
   , sendCopyInventoryItem      -- [LIB] copy one Library item into our inventory (UDP Low 269)
+  , assetUploadLink            -- [ASSETUP] this circuit, as Viewer.Avatar.AssetUpload.runUpload needs it
   , landmarkCreateBegin, landmarkCreateReplied, landmarkCreateExpired  -- landmark creates by CallbackID
   , parseUpdateCreateInventoryItem  -- the Low 267 blocks, pure (the m31 gate's parse fixture)
   , sendAgentAnimation
@@ -89,6 +102,8 @@ module Viewer.UdpCircuit
   , sendEjectUser
   , sendFreezeUser
   , sendTerminateFriendship
+  , sendFriendshipOffer
+  , sendFriendshipAnswer
   , sendGrantUserRights
   , sendActivateGroup
   , sendAgentDataUpdateRequest  -- RLV B2 (Low 386)
@@ -143,6 +158,9 @@ module Viewer.UdpCircuit
   --   HUD context-menu "Detach" (InventoryHandler.detachByObjectFullId).
   , lookupAttachItemByObject
   , lookupAttachObjectByItem  -- RLV B1: item id -> worn object root (the forward bridge)
+  , wornObjectHere            -- the same, and the object is really in the scene (Wear)
+  , recordAttachItem          -- for outfit-wear-selftest
+  , attachBridgeTakes         -- for the property tests
   -- * HC#3.3 synchronous-replay-processing — main-thread dispatcher
   , handlePacket
   , parseAttachItemID
@@ -152,6 +170,10 @@ module Viewer.UdpCircuit
   , parseExtraParams
   , parseExtraParamsCounted
   , parseExtraParamsSpec
+  , AppearanceTail(..)       -- AvatarAppearance (Low 158) after the slider bytes
+  , parseAppearanceTail      -- pure: root-lift-selftest feeds it
+  , animSizeAtLeastOne
+  , omegaGate
   , buildAckPacket
   , buildAckPacketSpec
   -- * Teleport support
@@ -167,6 +189,9 @@ module Viewer.UdpCircuit
   , agentControlYawPos, agentControlYawNeg
   , agentControlFly, agentControlFastAt, agentControlFastLeft, agentControlMouselook
   , agentControlFinishAnim
+  -- * Sitting on the ground
+  , GroundSit(..), groundSitAfter
+  , agentControlSitOnGround, groundSitVar, groundSitStart, groundSitForget, isGroundSitting, groundSitStep, standFromGround
   ) where
 import Viewer.LaunchManifest (maskAvatarId, maskAvatarName, maskFreeText, maskGroupId, maskGroupName)
 import qualified Viewer.PeopleProtocol as PeopleProtocol
@@ -175,16 +200,16 @@ import qualified Viewer.GUI.ProfileEdit as ProfileEdit
 import qualified Viewer.GroupNoticeBody as GNB
 import qualified Viewer.NameRequestBatch as NRB
 import qualified Data.Text as PeopleText
-import Control.Monad (when, unless, void)
+import Control.Monad (forM_, when, unless, void)
 import Data.List (foldl', sortOn, partition)
 import Control.Concurrent (threadDelay, forkIO)
 import Control.Concurrent.MVar (MVar, putMVar)
-import Control.Concurrent.STM (TVar, atomically, readTVar, writeTVar, newTVarIO)
+import Control.Concurrent.STM (STM, TVar, atomically, readTVar, writeTVar, newTVarIO)
 import Control.Exception (SomeException, IOException, try, evaluate,
                           SomeAsyncException, BlockedIndefinitelyOnMVar,
                           BlockedIndefinitelyOnSTM, fromException, throwIO)
 import System.Exit (ExitCode)
-import Data.Bits ((.&.), (.|.), shiftL, shiftR, testBit, complement)
+import Data.Bits ((.&.), (.|.), shiftL, shiftR, testBit, complement, xor)
 import Data.Char (chr, isSpace)
 import Data.IORef
 import Data.Int (Int32)
@@ -202,6 +227,7 @@ import System.IO (hFlush, stdout, stderr, hPutStrLn)
 import qualified System.IO
 import System.IO.Unsafe (unsafePerformIO)
 import GHC.Clock (getMonotonicTime)
+import Linear (V3(..))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Internal as BSI
@@ -217,13 +243,15 @@ import Viewer.RLVState (rlvSetActiveGroup)
 import LLCommon.UUID (LLUUID(LLUUID), uuidToString, uuidFromBytes, nullUUID, generateUUID, uuidFromString, isNull, selfBakedFromTextureIDs, isBakedSentinel, bakedTEIndices)
 import LLCommon.LLSD (LLSD(..), asInteger, asString, asUUID)
 import LLCommon.LLSDSerialize (deserializeNotation)
-import LLMessage.Circuit (pattern LL_ACK_FLAG, pattern LL_RELIABLE_FLAG,
+import LLMessage.Circuit (pattern LL_RELIABLE_FLAG,
                           pattern LL_RESENT_FLAG,
                           pattern LL_PACKET_ID_SIZE)
-import LLMessage.ZeroCoding (zeroCodeDecode, zeroCodeEncode, setZeroCodingFlag)
+import LLMessage.ZeroCoding (zeroCodeEncode, setZeroCodingFlag)
+import LLMessage.PacketHeader (RecvReject(..), stripAppendedAcks, decodeAfterAcks, extraHeaderLen)
 import Viewer.InventoryBulk (BulkUpdate(..), parseBulkUpdateInventory, bulkStaleFolders)
 import Viewer.InventoryDirty (notifyInventoryDirty)
 import Viewer.Library (copyInventoryItemPacket)
+import qualified Viewer.Avatar.AssetUpload as AU
 import LLMessage.InstantMessage (EInstantMessage(IM_GROUP_INVITATION, IM_TASK_INVENTORY_OFFERED, IM_INVENTORY_OFFERED, IM_INVENTORY_ACCEPTED, IM_INVENTORY_DECLINED))
 import Viewer.ParcelMusicTap (noteAlertText, noteParcelRequestPos)
 import Viewer.AlertMessage (decodeAlertMessage, decodeAgentAlertMessage)
@@ -232,6 +260,7 @@ import LLMessage.TeleportFlags (pattern LURE_FLAG_NORMAL_LURE,
                                 pattern TELEPORT_FLAGS_VIA_LURE)
 import qualified Data.Vector as V
 import Viewer.SceneTypes
+import Viewer.SetHome (HomeSpot, homeStartMessage)
 import Viewer.LidCollide (lidCollideSetRegion, lidCollideNoteKill, lidCollideSceneClear)
 import Viewer.Animesh (animeshSculptTypeBit, animeshDrawSculptTypeBit)
 import Viewer.AnimeshAnim (objAnimNoteUdpBad, objAnimNoteUpdate)
@@ -261,6 +290,7 @@ import qualified Viewer.RadiusProbe as RP
 import Viewer.Skeleton (isHUDAttachment, attachmentIDFromState)
 import Viewer.HudKill (hudKillEnqueue)
 import Viewer.ParticlePublication (resetParticlePublication, particleEnqueueEpoch)
+import Viewer.Frame.TerseSettle (writeThenNoteMoved)
 import Viewer.SceneBuffer (SceneBuffer, enqueueInsert, enqueueTerse, enqueueFaceTE, enqueueKill, flushSceneBuffer, applySceneInsert, applySceneKill)
 import Viewer.TextureEntry (parseTextureIDs, parseTextureEntryWithIDs)
 import LLPrimitive.TextureEntry (LLTextureEntry(..))
@@ -274,11 +304,13 @@ import Viewer.Terrain (TerrainState, applyPatchAt, maybeUploadReal,
                        setPendingTerrainDetails, noteTerrainRegion)
 import qualified Viewer.MarkerSchedule as MS
 import qualified Viewer.PayPrice as PayPrice
+import qualified Viewer.AccountBlockList as ABL
+import qualified Viewer.OfflineMessages as OM
+import qualified Viewer.SmallFileWriter as SFW
 import qualified Viewer.ScriptPrompts as ScriptPrompts
 import qualified LLMessage.PatchCode as PC
 import qualified LLMessage.PatchDCT as PDCT
 import qualified Data.Vector.Unboxed as VU
-import Viewer.StrictPublish (atomicModifyIORefForced)
 
 -- | Camera state in SL coordinates: (posX, posY, posZ, fwdX, fwdY, fwdZ)
 type CameraSL = TVar (Float, Float, Float, Float, Float, Float)
@@ -301,7 +333,7 @@ data UdpConfig = UdpConfig
   , ucRequestedIDs  :: !(IORef (Set.Set Word32))  -- ^ LocalIDs already requested (dedup cache misses)
   , ucAcksSent      :: !(IORef Int)       -- ^ Debug counter: total ACKs sent
   , ucLastPacketTime :: !(IORef UTCTime)  -- ^ Last successful packet receive time
-  , ucCircuitAlive   :: !(TVar Bool)      -- ^ False when no packets for 30s or persistent errors
+  , ucCircuitAlive   :: !(TVar Bool)      -- ^ False when no packets for SD.circuitSilenceSec or persistent errors
   , ucRegionName     :: !(IORef String)   -- ^ Region name from RegionHandshake
   , ucWaterHeight    :: !(IORef Float)    -- ^ Water height from RegionHandshake
   , ucRegionFlags    :: !(IORef Word32)   -- ^ Region flags from RegionHandshake
@@ -332,12 +364,12 @@ data UdpConfig = UdpConfig
   , ucRegionHandle  :: !(IORef Word64)     -- ^ Current region handle from ObjectUpdate
   , ucOnSimStats    :: !(IORef (Float -> Float -> Float -> Int -> Int -> IO ()))
     -- ^ SimStats callback: simFPS, physicsFPS, timeDilation, activeScripts, activeObjects
-  , ucOnAvatarProps :: !(IORef (LLUUID -> LLUUID -> LLUUID -> LLUUID -> String -> String -> String -> String -> Word32 -> IO ()))
+  , ucOnAvatarProps :: !(IORef (LLUUID -> LLUUID -> LLUUID -> LLUUID -> String -> String -> String -> String -> Word32 -> Bool -> IO ()))
     -- ^ Avatar properties callback: avatarID, imageID, flImageID, partnerID, aboutText, flAboutText, bornOn, profileURL, flags
   , ucOnParcelProps :: !(IORef (Int -> String -> String -> String -> String -> String -> Int -> Word32 -> Int -> Int -> IO ()))
     -- ^ Parcel properties callback: localID, parcelName, parcelDesc, musicURL, ownerIdStr, groupIdStr, area, parcelFlags, salePrice, category
-  , ucOnAppearance   :: !(IORef (LLUUID -> [Word8] -> IO ()))
-    -- ^ AvatarAppearance callback: senderID, visualParam U8 bytes
+  , ucOnAppearance   :: !(IORef (LLUUID -> [Word8] -> AppearanceTail -> IO ()))
+    -- ^ AvatarAppearance callback: senderID, visualParam U8 bytes, what follows them (outfit version, hover)
   , ucBakedTexCacheRef :: !(IORef [LLUUID])
     -- ^ Cached self-avatar baked texture IDs from AvatarAppearance (reapplied post-TP)
   , ucOnSoundTrigger :: !(IORef (LLUUID -> Float -> Float -> Float -> Float -> IO ()))
@@ -385,8 +417,8 @@ data UdpConfig = UdpConfig
     -- ^ GroupTitlesReply callback: groupId, [(roleId, title, selected)]
   , ucOnGroupNoticesListReply :: !(IORef (LLUUID -> [(LLUUID, Word32, String, String, Bool, Word8)] -> IO ()))
     -- ^ GroupNoticesListReply callback: groupId, [(noticeId, timestamp, fromName, subject, hasAttachment, assetType)]
-  , ucOnGrantRights :: !(IORef (LLUUID -> Int -> IO ()))
-    -- ^ GrantUserRights inbound: agentRelated, relatedRights
+  , ucOnGrantRights :: !(IORef (LLUUID -> LLUUID -> Int -> IO ()))
+    -- ^ ChangeUserRights: who gives the rights, who gets them, all rights they have now
   , ucOnTeleportFinish :: !(IORef (String -> Word16 -> Word64 -> String -> Word8 -> Word32 -> IO ()))
     -- ^ TeleportFinish callback: simIP, simPort, regionHandle, seedCap, simAccess, teleportFlags
   , ucOnTeleportFailed :: !(IORef (String -> String -> IO ()))
@@ -422,7 +454,7 @@ data UdpConfig = UdpConfig
     -- triggerOracleExport + consumeNextMarker on True + clears.
   , ucTerseMovedRef :: !(IORef IntSet.IntSet)
     -- ^ L3 slice-1 (2026-06-12): localIds touched by ImprovedTerseObjectUpdate
-    -- since the render thread last drained. UDP thread inserts (parseTerseBlob);
+    -- since the render thread last drained. The writer of the C++ store inserts (writeThenNoteMoved);
     -- the draw loop swaps to empty once per frame and (a) patches the scene
     -- cache map surgically (updateTerse bumps only _transformGen, which the
     -- cache key ignores), (b) pokes transform-only updates into retained
@@ -459,6 +491,22 @@ data UdpConfig = UdpConfig
   , ucOnRegionIDAndHandleReply :: !(IORef (LLUUID -> Word64 -> IO ()))
     -- ^ RegionIDAndHandleReply (Low 310) callback: region id, region handle, decoded by
     -- 'decodeRegionIDAndHandleReply' (Landmarks r2: the answer to 'sendRegionHandleRequest').
+  , ucOnAssetUpload :: !(IORef (AU.UploadEvent -> IO ()))
+    -- ^ The four messages of an asset upload (RequestXfer Low 156, AbortXfer Low 157, AssetUploadComplete
+    -- Low 334, ConfirmXferPacket High 19), decoded. 'AU.runUpload' registers itself here while it runs.
+  , ucBlocks :: !(IORef ABL.BlockFetch)
+    -- ^ The account's block list ('ABL.blockListNow'). Stepped by the receive thread and the render thread, only
+    -- through 'blockStep'.
+  , ucBlocksFresh :: !(IORef (Maybe [ABL.BlockEntry]))
+    -- ^ A list that has loaded and waits for 'blockListTick' to hand it to 'ucOnBlockList'.
+  , ucOnBlockList :: !(IORef ([ABL.BlockEntry] -> IO ()))
+    -- ^ The loaded list, once per login, on the RENDER thread (every other change of the blocks is made there too).
+  , ucInbox :: !(IORef OM.Inbox)
+    -- ^ Messages written while we were offline ("Viewer.OfflineMessages"): held until the block list counts.
+  , ucOnStoredIM :: !(IORef (OM.StoredIM -> IO (OM.Leave (IO SFW.Saved))))
+    -- ^ One of them, to be shown; receive thread, like 'ucOnIM'. Its answer: when the raw copy may go.
+  , ucRawBook :: !(IORef (OM.RawBook (NS.Socket, Word32) (IO SFW.Saved)))
+    -- ^ The raw copies of this login's stored messages, and the acknowledges that wait for them (socket, sequence).
   }
 
 -- | Create a UdpConfig. Sequence starts at 3 (1=UseCircuitCode, 2=CompleteAgentMovement).
@@ -494,9 +542,9 @@ newUdpConfig sock agentId sessionId circuitCode terrainSt = do
   scriptDialogCbRef <- newIORef (\_ _ _ _ _ -> return ())
   regionHandleRef <- newIORef 0
   simStatsCbRef <- newIORef (\_ _ _ _ _ -> return ())
-  avatarPropsCbRef <- newIORef (\_ _ _ _ _ _ _ _ _ -> return ())
+  avatarPropsCbRef <- newIORef (\_ _ _ _ _ _ _ _ _ _ -> return ())
   parcelPropsCbRef <- newIORef (\_ _ _ _ _ _ _ _ _ _ -> return ())
-  appearanceCbRef <- newIORef (\_ _ -> return ())
+  appearanceCbRef <- newIORef (\_ _ _ -> return ())
   bakedTexCacheRef <- newIORef ([] :: [LLUUID])
   soundTrigCbRef <- newIORef (\_ _ _ _ _ -> return ())
   animCbRef <- newIORef (\_ _ -> return ())
@@ -516,7 +564,7 @@ newUdpConfig sock agentId sessionId circuitCode terrainSt = do
   groupRoleDataCbRef <- newIORef (\_ _ -> return ())
   groupTitlesCbRef <- newIORef (\_ _ -> return ())
   groupNoticesListCbRef <- newIORef (\_ _ -> return ())
-  grantRightsCbRef <- newIORef (\_ _ -> return ())
+  grantRightsCbRef <- newIORef (\_ _ _ -> return ())
   tpFinishCbRef <- newIORef (\_ _ _ _ _ _ -> return ())
   tpFailedCbRef <- newIORef (\_ _ -> return ())
   tpLocalCbRef <- newIORef (\_ _ _ _ _ _ _ -> return ())
@@ -537,23 +585,37 @@ newUdpConfig sock agentId sessionId circuitCode terrainSt = do
   loadUrlCbRef <- newIORef (\_ -> pure ())
   scriptTpCbRef <- newIORef (\_ -> pure ())
   regionIdHandleCbRef <- newIORef (\_ _ -> pure ())
-  return $ UdpConfig sockRef agentId sessionId circuitCode seqR acksR camTV ctrlTV bodyYawTV hsRef reqRef ackCntRef lastPktRef aliveTV regionRef waterRef flagsRef accessRef chatCbRef onlineCbRef nearbyCbRef nameReplyCbRef imCbRef pktsRecvRef pktsSentRef bytesRecvRef bytesSentRef objPropsCbRef moneyCbRef scriptDialogCbRef regionHandleRef simStatsCbRef avatarPropsCbRef parcelPropsCbRef appearanceCbRef bakedTexCacheRef soundTrigCbRef animCbRef objAnimCbRef dirEventsCbRef eventInfoCbRef dirPeopleCbRef dirPlacesCbRef mapBlockCbRef mapItemCbRef invUpdateCbRef groupMembersCbRef groupProfileCbRef agentGroupDataCbRef dirGroupsCbRef scriptQuestionCbRef groupRoleDataCbRef groupTitlesCbRef groupNoticesListCbRef grantRightsCbRef tpFinishCbRef tpFailedCbRef tpLocalCbRef killObjCbRef timeMsgCbRef parcelInfoCbRef attachCacheRef selfShelter Nothing terrainSt Nothing Nothing markerHitFlagRef terseMovedRef nudgeYawTV primLightsRef childEventRef childAgentRef health groupNameCbRef payPriceCbRef loadUrlCbRef scriptTpCbRef regionIdHandleCbRef
+  assetUploadCbRef <- newIORef (\_ -> pure ())
+  blocksRef <- newIORef ABL.blockFetchStart
+  blocksFreshRef <- newIORef Nothing
+  blockListCbRef <- newIORef (\_ -> pure ())
+  inboxRef <- newIORef OM.inboxClosed
+  rawBookRef <- newIORef OM.rawEmpty
+  storedImCbRef <- newIORef (\_ -> pure OM.LeaveNot)
+  return $ UdpConfig sockRef agentId sessionId circuitCode seqR acksR camTV ctrlTV bodyYawTV hsRef reqRef ackCntRef lastPktRef aliveTV regionRef waterRef flagsRef accessRef chatCbRef onlineCbRef nearbyCbRef nameReplyCbRef imCbRef pktsRecvRef pktsSentRef bytesRecvRef bytesSentRef objPropsCbRef moneyCbRef scriptDialogCbRef regionHandleRef simStatsCbRef avatarPropsCbRef parcelPropsCbRef appearanceCbRef bakedTexCacheRef soundTrigCbRef animCbRef objAnimCbRef dirEventsCbRef eventInfoCbRef dirPeopleCbRef dirPlacesCbRef mapBlockCbRef mapItemCbRef invUpdateCbRef groupMembersCbRef groupProfileCbRef agentGroupDataCbRef dirGroupsCbRef scriptQuestionCbRef groupRoleDataCbRef groupTitlesCbRef groupNoticesListCbRef grantRightsCbRef tpFinishCbRef tpFailedCbRef tpLocalCbRef killObjCbRef timeMsgCbRef parcelInfoCbRef attachCacheRef selfShelter Nothing terrainSt Nothing Nothing markerHitFlagRef terseMovedRef nudgeYawTV primLightsRef childEventRef childAgentRef health groupNameCbRef payPriceCbRef loadUrlCbRef scriptTpCbRef regionIdHandleCbRef assetUploadCbRef blocksRef blocksFreshRef blockListCbRef inboxRef storedImCbRef rawBookRef
 
--- | Run the receive loop for the given number of seconds.
+-- | Run the receive loop until the circuit is dead or a teleport has replaced its socket.
+-- [NO-END] The limit is for test programs (Just seconds). A person's session passes Nothing: no end by time. Both session
+-- starts used to pass 86,400 s, so after a day in one region nobody listened to it any more, and 30 s later the person
+-- was logged out with "connection lost".
 -- Uses SO_RCVTIMEO (30ms) so recv returns on timeout for responsive AgentUpdate.
 -- If readyGate is provided, signals it after socket is configured and before
 -- entering the receive loop — caller can wait on this to ensure the receiver
 -- is listening before sending CompleteAgentMovement.
-runReceiveLoop :: UdpConfig -> Int -> Maybe (MVar ()) -> IO ()
-runReceiveLoop cfg seconds readyGate = do
-  putStrLn $ "[UDP] Starting receive loop (" ++ show seconds ++ "s)..."
+runReceiveLoop :: UdpConfig -> Maybe Int -> Maybe (MVar ()) -> IO ()
+runReceiveLoop = runReceiveLoopFor SD.circuitSilenceSec
+
+-- | 'runReceiveLoop' with its own silence limit in seconds (udp-guard-selftest runs it with
+-- a short one).  The limit holds for a silent circuit and for one whose recv keeps failing.
+runReceiveLoopFor :: Double -> UdpConfig -> Maybe Int -> Maybe (MVar ()) -> IO ()
+runReceiveLoopFor silenceLimitSec cfg testSeconds readyGate = do
+  putStrLn $ "[UDP] Starting receive loop (" ++ maybe "no end by time" (\s -> show s ++ "s") testSeconds ++ ")..."
   -- Try to set SO_RCVTIMEO; some Linux kernels reject this via setSocketOption
   sock0 <- readIORef (ucSocketRef cfg)
   -- M19 audit: 30 is MICROSECONDS (network lib) -> 0ms on Windows = recv blocks
   -- with no timeout, which the loop below currently RELIES on: its recv-error
-  -- handler counts every `Left exc` toward a 50-consecutive-error circuit kill,
-  -- so a real timeout (e.g. 30000µs / 30ms) would mark the circuit dead on a
-  -- ~1.5s packet lull. Bumping this REQUIRES first making that handler treat
+  -- handler counts every `Left exc` as a failing circuit (dead after silenceLimitSec)
+  -- and logs it. Bumping this REQUIRES first making that handler treat
   -- WSAETIMEDOUT as a benign loop-back. Intentionally left block-until-packet.
   _ <- (try (NS.setSocketOption sock0 NS.RecvTimeOut 30) :: IO (Either SomeException ()))
   -- Falls through silently if unsupported — recv will just block
@@ -597,7 +659,7 @@ runReceiveLoop cfg seconds readyGate = do
         hFlush stdout
         void $ forkIO $ agentUpdateHeartbeat cfg sock0
   startTime <- getCurrentTime
-  errCountRef <- newIORef (0 :: Int)
+  errCountRef <- newIORef (0 :: Int, startTime)  -- recv errors in a row, and since when
   rxEpoch <- CH.circuitHealthEpoch (ucCircuitHealth cfg)
   loop sock0 cfg rxEpoch (0 :: Int) startTime errCountRef
   where
@@ -612,14 +674,14 @@ runReceiveLoop cfg seconds readyGate = do
           now <- getCurrentTime
           ouShortTailReport now   -- [OU-SHORTTAIL] running line, <= 1 per 10 s, only when it changed
           let elapsed = diffUTCTime now startT
-          -- Check for stale circuit (no packets in 30s)
+          -- Check for stale circuit (no packets for the session's own limit)
           lastPkt <- readIORef (ucLastPacketTime c)
           let stale = diffUTCTime now lastPkt
-          when (n > 0 && stale >= 30) $ do
+          when (n > 0 && realToFrac stale >= silenceLimitSec) $ do
             putStrLn $ "[UDP] No packets for " ++ show (round stale :: Int) ++ "s — circuit dead"
             CH.circuitHealthNoteStaleTimeout (ucCircuitHealth c)
             atomically $ writeTVar (ucCircuitAlive c) False
-          if elapsed >= fromIntegral seconds
+          if maybe False (\s -> elapsed >= fromIntegral s) testSeconds
             then do
               flushAcks c
               -- Print scene graph summary
@@ -665,14 +727,19 @@ runReceiveLoop cfg seconds readyGate = do
                           flushAcks c
                           putStrLn $ "[UDP] Recv loop exiting (socket replaced by teleport) after " ++ show n ++ " packets"
                         else do
-                          ec <- readIORef ecRef
+                          -- Until 2026-12-22 the 50th error in a row (about 5 s) ended the
+                          -- session: a pulled cable or Wi-Fi off never got the silence limit.
+                          (ec, since0) <- readIORef ecRef
                           let ec' = ec + 1
-                          writeIORef ecRef ec'
-                          when (ec' == 1 || ec' `mod` 10 == 0) $
+                              since = if ec == 0 then now else since0
+                              failingSec = realToFrac (diffUTCTime now since) :: Double
+                          ec' `seq` writeIORef ecRef (ec', since)
+                          when (ec' == 1 || ec' == 10 || ec' `mod` 100 == 0) $
                             putStrLn $ "[UDP] Recv error (#" ++ show ec' ++ "): " ++ show exc
-                          if ec' >= 50
+                          if failingSec >= silenceLimitSec
                             then do
-                              putStrLn "[UDP] 50+ consecutive recv errors — circuit dead"
+                              putStrLn $ "[UDP] " ++ show ec' ++ " recv errors in a row for "
+                                ++ show (round failingSec :: Int) ++ "s — circuit dead"
                               atomically $ writeTVar (ucCircuitAlive c) False
                             else do
                               when (ec' >= 5) $ threadDelay 100000  -- 100ms backoff
@@ -685,8 +752,11 @@ runReceiveLoop cfg seconds readyGate = do
                           putStrLn $ "[UDP] Connection closed after " ++ show n ++ " packets"
                           atomically $ writeTVar (ucCircuitAlive c) False
                       | otherwise -> do
-                          writeIORef ecRef 0  -- reset consecutive error count
-                          writeIORef (ucLastPacketTime c) now
+                          -- 'now' is from before recv blocked: after a quiet minute it
+                          -- would date this packet a minute back.
+                          rxAt <- getCurrentTime
+                          writeIORef ecRef (0, rxAt)  -- reset consecutive error count
+                          writeIORef (ucLastPacketTime c) rxAt
                           modifyIORef' (ucPacketsRecv c) (+1)
                           modifyIORef' (ucBytesRecv c) (+ BS.length pkt)
                           CH.circuitHealthNoteRx (ucCircuitHealth c) rxEpoch (BS.length pkt)
@@ -903,31 +973,48 @@ handlePacket cfg raw = do
       -- Resends carry the ORIGINAL sequence number, so they read as backwards
       -- steps and are counted as `ooo`, never as loss.
       when ((flags .&. LL_RESENT_FLAG) == 0) $ selfNetNoteSeq seqNum
-      let
-          decoded = if testBit flags 7
-                    then zeroCodeDecode stripped
-                    else stripped
-          body = BS.drop LL_PACKET_ID_SIZE decoded
+      -- Byte 5 counts extra-header bytes that sit AFTER the message number, inside the
+      -- zero-coded part (LLMessage.PacketHeader). 'decodeAfterAcks' zero-decodes and takes
+      -- them out; with offset 0 it hands back the bytes after the 6-byte header unchanged.
+      let extraLen = extraHeaderLen raw
       if (flags .&. LL_RELIABLE_FLAG) /= 0
         then modifyIORef' (ucPendingAcks cfg) (seqNum :)
         else pure ()
-      dispatchMessage cfg seqNum flags body
+      case decodeAfterAcks flags extraLen stripped of
+        Right (_extra, body) -> do
+          when (extraLen /= 0) $ noteExtraHeader seqNum extraLen
+          dispatchMessage cfg seqNum flags body
+        Left rej -> noteExtraHeaderReject seqNum rej
 
--- | Strip appended acks from raw packet.
-stripAppendedAcks :: Word8 -> ByteString -> (ByteString, [Word32])
-stripAppendedAcks flags pkt
-  | (flags .&. LL_ACK_FLAG) == 0 = (pkt, [])
-  | BS.length pkt < LL_PACKET_ID_SIZE + 1 = (pkt, [])
-  | otherwise =
-    let len = BS.length pkt
-        ackCount = fromIntegral (BS.index pkt (len - 1)) :: Int
-        ackBytes = ackCount * 4
-        ackStart = len - 1 - ackBytes
-    in if ackStart < LL_PACKET_ID_SIZE
-       then (pkt, [])
-       else let stripped = BS.take ackStart pkt
-                acks = [ getU32BE pkt (ackStart + i * 4) | i <- [0..ackCount-1] ]
-            in (stripped, acks)
+-- | Datagrams read with a non-zero extra header, and datagrams dropped because the extra
+-- header ran past the end. The first read is logged once; drops are logged for the first 20
+-- and then every 1000th, so a sender that gets it wrong cannot flood the log.
+udpExtraHeaderCountsRef :: IORef (Int, Int)
+udpExtraHeaderCountsRef = unsafePerformIO (newIORef (0, 0))
+{-# NOINLINE udpExtraHeaderCountsRef #-}
+
+-- | (read with an extra header, dropped for an extra header past the end), since start.
+udpExtraHeaderCounts :: IO (Int, Int)
+udpExtraHeaderCounts = readIORef udpExtraHeaderCountsRef
+{-# INLINE udpExtraHeaderCounts #-}
+
+noteExtraHeader :: Word32 -> Int -> IO ()
+noteExtraHeader seqNum off = do
+  n <- atomicModifyIORef' udpExtraHeaderCountsRef (\(r, d) -> ((r + 1, d), r + 1))
+  when (n == 1) $
+    putStrLn $ "[UDP-XHDR] first datagram with an extra header: offset=" ++ show off
+            ++ " seq=" ++ show seqNum ++ " (skipped after the message number)"
+
+noteExtraHeaderReject :: Word32 -> RecvReject -> IO ()
+noteExtraHeaderReject seqNum rej = do
+  n <- atomicModifyIORef' udpExtraHeaderCountsRef (\(r, d) -> ((r, d + 1), d + 1))
+  when (n <= 20 || n `mod` 1000 == 0) $
+    putStrLn $ "[UDP-XHDR] dropped #" ++ show n ++ " seq=" ++ show seqNum ++ ": " ++ why
+  where
+    why = case rej of
+      RecvExtraPastEnd off avail -> "offset " ++ show off ++ " runs past the datagram ("
+                                    ++ show avail ++ " decoded bytes after the header)"
+      RecvRunt l                 -> "runt (" ++ show l ++ " bytes)"
 
 -- | KickUser body: TargetBlock (IP u32 + port u16) + AgentID + SessionID +
 -- Reason (variable, u16 LE length). Total function; falls back to a generic line.
@@ -943,7 +1030,7 @@ kickUserReason p
 
 -- | Dispatch a message based on its ID bytes.
 dispatchMessage :: UdpConfig -> Word32 -> Word8 -> ByteString -> IO ()
-dispatchMessage cfg _seqNum _flags body
+dispatchMessage cfg seqNum flags body
   | BS.null body = putStrLn "[UDP] Empty message body"
   | otherwise = do
     -- Names the message for [UDP-THROW]. `body` is already evaluated by the BS.null guard
@@ -955,7 +1042,7 @@ dispatchMessage cfg _seqNum _flags body
       _ | b0 /= 0xFF -> do
         let payload = BS.drop 1 body
         case b0 of
-          1  -> handleStartPingCheck cfg payload
+          1  -> handleStartPingCheck cfg payload >> storedTake cfg   -- every few seconds
           11 -> handleLayerData cfg payload
           12 -> handleObjectUpdate cfg payload
           13 -> handleObjectUpdateCompressed cfg payload
@@ -970,6 +1057,9 @@ dispatchMessage cfg _seqNum _flags body
           -- pipeline (blocking enqueueKill → consumer removeBatch → engine
           -- cascade-kill) existed but never received input.
           16 -> handleKillObject cfg payload
+          19 -> handleAssetUpload cfg (fmap AU.GotConfirmXfer . AU.parseConfirmXfer) payload  -- High #19: ConfirmXferPacket
+          18 -> forM_ (ABL.readXferPacket payload) $ \(i, num, bytes) ->   -- High #18: SendXferPacket (only the block list asks for one)
+                  blockStep cfg (ABL.BiXfer i num bytes)
           20 -> handleAvatarAnimation cfg payload
           21 -> handleAvatarSitResponse cfg payload  -- High #21 (sit handshake step 2)
           23 -> handleParcelProperties cfg payload
@@ -1021,7 +1111,7 @@ dispatchMessage cfg _seqNum _flags body
               236    -> handleUUIDNameReply cfg payload
               238    -> handleUUIDGroupNameReply cfg payload  -- Low #238
               250    -> handleAgentMovementComplete cfg payload  -- Low #250 (0x00FA)
-              254    -> handleImprovedInstantMessage cfg payload  -- Low #254
+              254    -> storedSaveRaw cfg seqNum flags payload >> handleImprovedInstantMessage cfg payload  -- Low #254
               171    -> handleAvatarPropertiesReply cfg payload  -- Low #171
               134    -> handleAlertMessage cfg payload       -- Low #134 (was mis-wired 218 = ParcelDwellRequest)
               135    -> handleAgentAlertMessage cfg payload  -- Low #135 [ALERT-TOAST] (was [UDP-UNHANDLED])
@@ -1041,6 +1131,11 @@ dispatchMessage cfg _seqNum _flags body
               409    -> handleMapBlockReply cfg payload      -- Low #409: MapBlockReply
               411    -> handleMapItemReply cfg payload       -- Low #411: MapItemReply
               310    -> handleRegionIDAndHandleReply cfg payload  -- Low #310: RegionIDAndHandleReply (Landmarks r2)
+              156    -> handleAssetUpload cfg (fmap AU.GotRequestXfer . AU.parseRequestXfer) payload  -- Low #156: RequestXfer
+              157    -> do   -- Low #157: AbortXfer. An upload of ours and the account's block list each know their own transfer
+                handleAssetUpload cfg (fmap AU.GotAbortXfer . AU.parseAbortXfer) payload
+                mapM_ (blockStep cfg . ABL.BiAbort) (ABL.readAbortXfer payload)
+              334    -> handleAssetUpload cfg (fmap AU.GotUploadComplete . AU.parseAssetUploadComplete) payload  -- Low #334: AssetUploadComplete
               367    -> handleGroupMembersReply cfg payload  -- Low #367
               389    -> handleAgentGroupDataUpdate cfg payload  -- Low #389
               387    -> handleAgentDataUpdate cfg payload    -- Low #387 (RLV B2: the active group)
@@ -1057,6 +1152,11 @@ dispatchMessage cfg _seqNum _flags body
               322    -> handleOnlineNotification cfg payload True
               323    -> handleOnlineNotification cfg payload False
               150    -> handleSimulatorViewerTimeMessage cfg payload  -- Low #150
+              318    -> forM_ (ABL.readMuteListUpdate payload) $ \(agent, file) ->        -- Low #318: MuteListUpdate
+                          blockStep cfg (ABL.BiUpdate agent file)
+              319    -> blockStep cfg ABL.BiUseCached                                      -- Low #319: UseCachedMuteList
+              261 | ABL.readGenericMethod payload == Just (BS8.pack "emptymutelist") ->               -- Low #261: GenericMessage
+                          blockStep cfg ABL.BiEmpty
               0xFFFB -> handlePacketAckMsg payload
               _      -> noteUnhandled ("low:" ++ show lo) (BS.length payload)  -- unhandled low message ([UDP-UNHANDLED])
 
@@ -1600,7 +1700,9 @@ handleAvatarPropertiesReply cfg payload = do
           flags = if flagsOff + 4 <= len then getU32LE payload flagsOff else 0
       putStrLn $ "[UDP] AvatarPropertiesReply: avatar=" ++ maskAvatarId (uuidToString avatarId) ++ " born=" ++ bornOn ++ " about=" ++ maskFreeText aboutText
       cb <- readIORef (ucOnAvatarProps cfg)
-      cb avatarId imageId flImageId partnerId aboutText flText bornOn profileURL flags
+      -- Last argument: the packet held every field to its end. A cut packet reads as empty texts, which a
+      -- profile Save would send back over the real ones ([PROFILE-CUT]).
+      cb avatarId imageId flImageId partnerId aboutText flText bornOn profileURL flags (flagsOff + 4 <= len)
 
 -- | Handle AlertMessage (Low 134). AlertData: Message (Var1); decode in 'Viewer.AlertMessage'.
 handleAlertMessage :: UdpConfig -> ByteString -> IO ()
@@ -1982,6 +2084,53 @@ teleportRequestMark = do
 teleportRequestClear :: IO ()
 teleportRequestClear = writeIORef tpRequestPendingRef Nothing
 
+-- | ARRIVING BY A TELEPORT (12-23). A teleport and a walk or drive over a border take the same way through
+-- 'resetForTeleport'. What belongs to a teleport alone has to ask here: a driver who is told to stand up behind a border
+-- would be thrown out of the vehicle. The UDP and event queue threads write it BEFORE they hand the new region to the C++
+-- handler (TeleportFinish: its region; CrossedRegion: Nothing), the render thread takes it once the new circuit is open.
+-- One note only, where C++ lets a second hand-off wait: one that comes in before the arrival costs the first its flag, no more.
+{-# NOINLINE tpFinishRegionRef #-}
+tpFinishRegionRef :: IORef (Maybe Word64)
+tpFinishRegionRef = unsafePerformIO (newIORef Nothing)
+
+noteHandOff :: Maybe Word64 -> IO ()
+noteHandOff = atomicWriteIORef tpFinishRegionRef
+
+-- | Right after 'resetForTeleport', with the region we are in now: did a TeleportFinish bring us here? True once for each.
+-- Then the first AgentUpdate to this region says "stand up" (0x00010000), as the Second Life viewer's does
+-- (llviewermessage.cpp, process_teleport_finish, "Make sure we're standing"; https://github.com/secondlife/viewer, release
+-- 6.6.13, LGPL-2.1, Copyright Linden Research, Inc.; the behaviour, not its code). We said it only to the region we left.
+-- The update that carries the flag goes out once: if it is lost, nothing here sends it again. The old heartbeat can't take
+-- it: it looks at its socket before it sends, and the new one starts 0.3 s after the new receive loop. PIN_RENDER.
+arriveByTeleport :: UdpConfig -> Word64 -> IO Bool
+arriveByTeleport cfg region = do
+  byTeleport <- atomicModifyIORef' tpFinishRegionRef $ \was ->
+    if was == Just region then (Nothing, True) else (was, False)
+  when byTeleport $ sendStand cfg
+  when byTeleport countTpArrival
+  pure byTeleport
+
+-- | How many teleports have ended so far, those inside a region too, walks over a border not. With each the watch over the
+-- hover pose begins (Viewer.AnimationState.tpHoverStep, render thread). Counted by the render thread and, for a TeleportLocal, by
+-- the UDP and event queue threads.
+{-# NOINLINE tpArrivalsRef #-}
+tpArrivalsRef :: IORef Int
+tpArrivalsRef = unsafePerformIO (newIORef 0)
+
+countTpArrival :: IO ()
+countTpArrival = atomicModifyIORef' tpArrivalsRef (\n -> (n + 1, ()))
+
+-- | The animations on the region's last list for us that have a source: an object plays them (one of our attachments, a thing
+-- in the world), or we do. What the region started by itself has none. The UDP thread writes the set whole and forced, before
+-- the animation state sees the list ('handleAvatarAnimation'); the render thread reads it.
+{-# NOINLINE selfAnimSourcedRef #-}
+selfAnimSourcedRef :: IORef (Set.Set LLUUID)
+selfAnimSourcedRef = unsafePerformIO (newIORef Set.empty)
+
+noteOwnAnimSources :: [(LLUUID, LLUUID)] -> IO ()
+noteOwnAnimSources animSrcs =
+  atomicWriteIORef selfAnimSourcedRef $! Set.fromList [ anim | (anim, source) <- animSrcs, source /= nullUUID ]
+
 -- | [TP-NOREPLY] (lane-VIDEO 2026-12-13; owner log 12-13: after a dropped region crossing 14 teleport
 -- requests got no answer and nothing on screen said why; the [TP-WEDGE] line went to the console only).
 -- The net's one rule, pure: a request still unanswered 'tpNoReplySecs' or more after it was sent =
@@ -2135,7 +2284,7 @@ rezzCountRef = unsafePerformIO (newIORef 0)
 -- synthetic snapshot — can still resolve item→object and expire the synthetic
 -- (see expireDetachedAttachment). Only genuine attachments populate it
 -- (non-attachment ObjectUpdates carry no AttachItemID). Bounded by
--- 'attachBridgeCap'. Written on the UDP recv thread, read on the render thread —
+-- 'attachBridgeTakes'. Written on the UDP recv thread, read on the render thread —
 -- all mutations are atomic.
 attachItemFullIdRef :: IORef (Map.Map LLUUID LLUUID)
 attachItemFullIdRef = unsafePerformIO (newIORef Map.empty)
@@ -2151,16 +2300,22 @@ cachedProbeCrcRef :: IORef (Map.Map Word32 Word32)
 cachedProbeCrcRef = unsafePerformIO (newIORef Map.empty)
 
 -- | Soft bound on the item→object bridge (worst case ~ attachments × avatars
--- seen this session). Known items always update; only brand-new keys past the
--- cap are dropped.
+-- seen this session). Known items always update; brand-new keys past the
+-- cap are dropped, except our own (see 'attachBridgeTakes').
 attachBridgeCap :: Int
 attachBridgeCap = 8192
 
+-- | Does the bridge take a new item? Up to the cap everybody's. Past it only our own: Detach, Wear and the locks ask
+-- about those alone, and a crowd must not keep them out. While our avatar is not in the scene (local id 0), a thing
+-- may be ours. Arguments: size of the bridge, our avatar's local id, the local id of the one who wears the thing.
+attachBridgeTakes :: Int -> Word32 -> Word32 -> Bool
+attachBridgeTakes size ourLid wearerLid = size < attachBridgeCap || ourLid == 0 || wearerLid == ourLid
+
 -- | Reverse bridge lookup: the inventory item id whose worn object ROOT has
 -- this fullID. Linear scan — the bridge is ≤ 'attachBridgeCap' and this runs
--- only on a HUD context-menu Detach click. The AttachItemID NameValue lives on
--- the linkset ROOT's ObjectUpdate, so callers must pass the root's fullID
--- (a child prim's fullID will miss).
+-- only on a HUD context-menu Detach click. Callers must pass the root's fullID:
+-- a child prim has no AttachItemID, or the item of an earlier life, when it was
+-- worn alone (26 of the 1,294 objects with an item in a recorded club).
 lookupAttachItemByObject :: LLUUID -> IO (Maybe LLUUID)
 lookupAttachItemByObject objId = do
   bridge <- readIORef attachItemFullIdRef
@@ -2173,6 +2328,22 @@ lookupAttachItemByObject objId = do
 {-# INLINE lookupAttachObjectByItem #-}
 lookupAttachObjectByItem :: LLUUID -> IO (Maybe LLUUID)
 lookupAttachObjectByItem itemId = Map.lookup itemId <$> readIORef attachItemFullIdRef
+
+-- | Does a real object of this inventory item hang in the scene now? The bridge alone does not say so: it keeps an item
+-- whose object left without us (a script, the server, another viewer). A copy kept over a teleport does not count, nor
+-- does a part of another thing that still carries this item from an earlier life.
+wornObjectHere :: LLUUID -> IO Bool
+wornObjectHere itemId = lookupAttachObjectByItem itemId >>= \known -> case known of
+  Nothing  -> pure False
+  Just obj -> do
+    lid <- sceneFindByUUID obj
+    if lid == 0 then pure False else (\copy part -> not (copy || part)) <$> scenePartShelterIsSynthetic lid <*> partOfThing lid
+
+-- | Does this object hang on a thing, not on a person?
+partOfThing :: Word32 -> IO Bool
+partOfThing lid = do
+  above <- maybe 0 csoParentId <$> sceneGetObject lid
+  if above == 0 then pure False else maybe False ((/= 47) . csoPCode) <$> sceneGetObject above
 
 -- | Record an item→object mapping (UDP recv thread; atomic — the render-thread
 -- reader in 'expireDetachedAttachment' may run concurrently). Logs the first
@@ -2187,16 +2358,22 @@ lookupAttachObjectByItem itemId = Map.lookup itemId <$> readIORef attachItemFull
 -- source packet alive for the rest of the session; a copy holds 16 bytes. The
 -- item id is fresh today, but is copied too so a future caller that passes a
 -- slice cannot bring the retention back.
-recordAttachItem :: LLUUID -> LLUUID -> IO ()
-recordAttachItem itemId0 objFullId0 = do
+--
+-- @wearerLid@ = the object's parent: the avatar that wears it.
+recordAttachItem :: UdpConfig -> Word32 -> LLUUID -> LLUUID -> IO ()
+recordAttachItem cfg wearerLid itemId0 objFullId0 = do
   let ownUUID (LLUUID b) = LLUUID (BS.copy b)
       !itemId    = ownUUID itemId0
       !objFullId = ownUUID objFullId0
+  size <- Map.size <$> readIORef attachItemFullIdRef
+  ourLid <- if size < attachBridgeCap then pure 0 else sceneFindByUUID (ucAgentId cfg)
   isNew <- atomicModifyIORef' attachItemFullIdRef $ \m ->
     if Map.member itemId m
       then (Map.insert itemId objFullId m, False)
-      else if Map.size m < attachBridgeCap
-        then (Map.insert itemId objFullId m, True)
+      else if attachBridgeTakes size ourLid wearerLid
+        -- One item for one object: a thing that was dropped and attached again from the ground is a new item, its old
+        -- one is gone. Only a new row walks through the list.
+        then (Map.insert itemId objFullId (Map.filter (/= objFullId) m), True)
         else (m, False)
   when isNew $ do
     n <- atomicModifyIORef' bridgeCaptureCountRef (\c -> (c + 1, c + 1))
@@ -2216,11 +2393,14 @@ bridgeCaptureCountRef = unsafePerformIO (newIORef 0)
 -- blob is newline-separated "Name TYPE CLASS SENDTO [=] Value" lines; the
 -- attachment item id is the first UUID-shaped token on the AttachItemID line.
 -- Returns Nothing for non-attachments (no such line) or an unparseable/null id.
+-- The text of a full ObjectUpdate ends with a zero byte. It is cut off here: with it, the id at the end of the last
+-- line was a word of 37 characters and no id, so the viewer did not know the item of any worn thing.
 parseAttachItemID :: ByteString -> Maybe LLUUID
-parseAttachItemID blob
+parseAttachItemID wholeBlob
   | BS.null blob = Nothing
   | otherwise = scanLines 0
   where
+    !blob = BS.takeWhile (/= 0) wholeBlob
     !blobLength = BS.length blob
 
     scanLines !lineStart
@@ -2304,13 +2484,14 @@ parseAttachItemID blob
 
 -- | String/list reference implementation retained as the test oracle.
 parseAttachItemIDSpec :: ByteString -> Maybe LLUUID
-parseAttachItemIDSpec blob
+parseAttachItemIDSpec wholeBlob
   | BS.null blob = Nothing
   | otherwise = firstJust
       [ firstUUID (words l)
       | l <- lines (BS8.unpack blob)
       , case words l of { (w:_) -> w == "AttachItemID"; _ -> False } ]
   where
+    blob = BS.takeWhile (/= 0) wholeBlob
     firstUUID []     = Nothing
     firstUUID (w:ws) = case uuidFromString w of
                          Just u | not (isNull u) -> Just u
@@ -2379,8 +2560,9 @@ expireDetachedAttachment cfg itemId = do
       -- Never enqueue a naked LocalID: it may belong to a real arrival by drain.
       lid <- sceneFindByUUID objFullId
       isSynth <- scenePartShelterIsSynthetic lid
-      -- Consume the bridge entry (the object is going away).
-      atomicModifyIORef' attachItemFullIdRef (\m -> (Map.delete itemId m, ()))
+      -- A real object keeps its row until it has left the scene: if the message got lost, a second click still finds
+      -- the item.
+      when (lid == 0 || isSynth) $ atomicModifyIORef' attachItemFullIdRef (\m -> (Map.delete itemId m, ()))
       putStrLn $ "[DetachExpire] item=" ++ take 8 (uuidToString itemId)
                ++ " obj=" ++ take 8 (uuidToString objFullId)
                ++ " acMatched=" ++ show acMatched
@@ -2641,7 +2823,7 @@ parseObjectBlocks cfg bs remaining parsed = do
       -- Item→object bridge: record AttachItemID → this object's fullID so a later
       -- detach can expire a post-TP synthetic snapshot (expireDetachedAttachment).
       case mAttachItem of
-        Just itemId -> recordAttachItem itemId (soFullID obj)
+        Just itemId -> recordAttachItem cfg (soParentID obj) itemId (soFullID obj)
         Nothing     -> pure ()
       -- C++ scene graph: insert (flat memcpy, no lazy thunks)
       -- Shelter merge: if this object was sheltered pre-TP, merge cached appearance
@@ -2708,7 +2890,7 @@ parseObjectBlocks cfg bs remaining parsed = do
 --       t = 1 - rx^2 - ry^2 - rz^2. If any r component is NaN then t is NaN,
 --       'NaN > 0' is False, and rw is silently rewritten to 0 while rx/ry/rz
 --       stay NaN. The sanitiser eats the EVIDENCE, not the NaN.
---   * UdpCircuit :2221   omega noise gate 'if avx0^2+avy0^2+avz0^2 < 1.0e-4'
+--   * UdpCircuit :2221   omega noise gate 'omegaGate' (was: avx0^2+avy0^2+avz0^2 < 1.0e-4)
 --       False for NaN, so a NaN angular velocity passes straight through.
 --   * SceneDoubleBuffer :3165   applyAngVelFrom zero-guard 'avx == 0 && ...'
 --       False for NaN, so a NaN angvel is NOT skipped: it reaches
@@ -2920,8 +3102,8 @@ nanhuntOmegaMul site lid axisNm tax sr g
 
 -- | Omega noise gate, non-finite branch made EXPLICIT.
 --
--- The gate is @if avx0^2+avy0^2+avz0^2 < 1.0e-4 then (0,0,0) else (...)@. With
--- a non-finite component the sum is NaN, @NaN < 1e-4@ is False, and the value
+-- The gate ('omegaGate') compares the squared speed with a limit. With
+-- a non-finite component the sum is NaN, the comparison is False, and the value
 -- passes through -- the right behaviour arrived at by accident, by the same
 -- accident that hid this whole bug.
 --
@@ -2944,6 +3126,23 @@ nanhuntOmegaGateNonFinite site v@(ax, ay, az) = unsafePerformIO $ do
        ++ " (safety is the integrator guard; this gate must not blind the wire probe)")
   return v
 {-# NOINLINE nanhuntOmegaGateNonFinite #-}
+
+-- | Which spins count. @step@ is the distance between two codes of the packing (0 for F32 fields): zero lies between
+-- the two middle codes, so a component smaller than one step IS zero. Then a spin counts when its squared speed is
+-- above 1.0e-5 (0.00316 rad/s). The first rule is needed for the +-256 packing: its two middle codes are 0.0039 rad/s,
+-- on three axes 4.6e-5 squared, which the limit alone would let through. Compared with the Second Life Viewer,
+-- indra/llmath/llquantize.h:70-84 and indra/newview/llviewerobject.cpp:7339-7346, commit 6ecec638.
+omegaGate :: String -> Float -> (Float, Float, Float) -> (Float, Float, Float)
+omegaGate site step (x0, y0, z0)
+  | nhBad m2     = nanhuntOmegaGateNonFinite site (x0, y0, z0)
+  | m2 <= 1.0e-5 = (0, 0, 0)
+  | otherwise    = (x, y, z)
+  where
+    snap v = if abs v < step then 0 else v
+    x = snap x0
+    y = snap y0
+    z = snap z0
+    m2 = x*x + y*y + z*z
 
 -- [PROJFIX] 2026-07-31 -- THE BIRTH SOURCE OF CATALOG #13, REMOVED.
 --
@@ -3171,7 +3370,7 @@ parseOneObjectBlockTol tolerateShort bs = do
       (texFaces, texIDs) = if teLen > 0 then parseTextureEntryWithIDs teBlob else ([], [])
   -- TextureAnim: Variable 1 (1-byte len prefix)
   off6 <- skipVar1 bs off5
-  let textureAnimBlock = Just (BS.take (off6-off5-1) (BS.drop (off5+1) bs))
+  let textureAnimBlock = Just (animSizeAtLeastOne (BS.take (off6-off5-1) (BS.drop (off5+1) bs)))
   -- NameValue: Variable 2 — skipped for geometry, but sniffed for AttachItemID
   -- (the inventory-item → object-fullID bridge used by expireDetachedAttachment
   -- to remove a post-TP synthetic on detach). skipVar2 already guards the bounds
@@ -3398,11 +3597,7 @@ parseObjectDataBlob blob
             -- It still passes through — on purpose — because this gate is
             -- UPSTREAM of the wire probe and zeroing here would blind the only
             -- lid-aware "the NaN arrived" detector. See nanhuntOmegaGateNonFinite.
-            (avx, avy, avz) =
-              let m2 = avx0*avx0 + avy0*avy0 + avz0*avz0
-              in if nhBad m2
-                   then nanhuntOmegaGateNonFinite "objdata-60" (avx0, avy0, avz0)
-                   else if m2 < 1.0e-4 then (0, 0, 0) else (avx0, avy0, avz0)
+            (avx, avy, avz) = omegaGate "objdata-60" 0 (avx0, avy0, avz0)
         in (px, py, pz, rx, ry, rz, rw, vx, vy, vz, avx, avy, avz)
 
     -- M27: decode the U16-quantized compressed ObjectData block at `base`
@@ -3440,11 +3635,7 @@ parseObjectDataBlob blob
             -- rad/s ≈ >100°/session under the global-clock integration.
             -- Non-finite branch made EXPLICIT (2026-07-31) — pass-through by
             -- design; see nanhuntOmegaGateNonFinite.
-            (avx, avy, avz) =
-              let m2 = avx0*avx0 + avy0*avy0 + avz0*avz0
-              in if nhBad m2
-                   then nanhuntOmegaGateNonFinite "objdata-quant" (avx0, avy0, avz0)
-                   else if m2 < 1.0e-4 then (0, 0, 0) else (avx0, avy0, avz0)
+            (avx, avy, avz) = omegaGate "objdata-quant" (512 / 65535) (avx0, avy0, avz0)
         in (px, py, pz, rx, ry, rz, rw, vx, vy, vz, avx, avy, avz)
 
 -- | Handle ObjectUpdateCached (High 14).
@@ -3661,7 +3852,7 @@ parseCompressedBlocks cfg bs remaining parsed = do
                 MS.recordObjectUuid (soLocalID obj) (uuidToString (soFullID obj))
               -- Item→object bridge (see attachItemFullIdRef / parseObjectBlocks).
               case mAttachItemC of
-                Just itemId -> recordAttachItem itemId (soFullID obj)
+                Just itemId -> recordAttachItem cfg (soParentID obj) itemId (soFullID obj)
                 Nothing     -> pure ()
               -- Force all lazy fields (see parseObjectBlocks for rationale)
               -- C++ scene graph: insert (flat memcpy, no lazy thunks)
@@ -3863,13 +4054,14 @@ parseCompressedBlob updFlags bs = do
       (texFaces, texIDs) = if teLen > 0 then parseTextureEntryWithIDs teBlob else ([], [])
 
   -- Compressed TextureAnim follows TE with a U32 byte count when bit6 is set.
-  -- Absence is unobserved; an explicitly empty block remains a clear.
+  -- Without the bit the object has no animation: an empty block, which ends one that is running. Compared with the
+  -- Second Life Viewer, indra/newview/llvovolume.cpp:504-528, commit 6ecec638.
   textureAnimBlock <- if specCode `testBit` 6 then do
     guard (BS.length bs >= off11+4)
     let n=fromIntegral(getU32LE bs off11) :: Int
     guard (n <= BS.length bs-off11-4)
     pure (Just (BS.take n (BS.drop(off11+4) bs)))
-   else pure Nothing
+   else pure (Just BS.empty)
 
   let volParams = VolumeParams
         { vpPathCurve       = pathCurve
@@ -4590,12 +4782,27 @@ g_region_entry_gen = unsafePerformIO (newIORef 0)
 -- | Bump the region-entry generation. Called from 'handleAgentMovementComplete'
 -- on the UDP receive thread.
 regionEntryMark :: IO ()
-regionEntryMark = atomicModifyIORef' g_region_entry_gen (\ !g -> (g + 1, ()))
+regionEntryMark = do
+  t <- getMonotonicTime
+  writeIORef g_region_entry_t $! t
+  atomicModifyIORef' g_region_entry_gen (\ !g -> (g + 1, ()))
 
 -- | Read the region-entry generation. Called once per frame on the render
 -- thread; a change since the previous frame IS the region-entry event.
 regionEntryGen :: IO Word64
 regionEntryGen = readIORef g_region_entry_gen
+
+-- | When the last region entry was marked ('getMonotonicTime', seconds); negative = none yet.
+{-# NOINLINE g_region_entry_t #-}
+g_region_entry_t :: IORef Double
+g_region_entry_t = unsafePerformIO (newIORef (-1))
+
+-- | Seconds since the last region entry (login or cross-region teleport); -1 before the first one.
+regionEntryAge :: IO Double
+regionEntryAge = do
+  t0 <- readIORef g_region_entry_t
+  t  <- getMonotonicTime
+  pure $! if t0 < 0 then -1 else t - t0
 
 -- ============================================================
 -- [UDP-UNHANDLED] sim messages with no handler (Envy 11-10)
@@ -4849,18 +5056,13 @@ parseTerseBlob cfg blob idx
                   -- ObjectData packing). Our omega integration multiplies angVel
                   -- by a session-long clock (OpenGirl.hs applyAngVel), so that
                   -- noise visibly tilts a static building ~15–27° over a long
-                  -- session (TestVenue 2026-06-09). LL viewers threshold this away —
+                  -- session (TestVenue 2026-06-09). LL viewers cut this away —
                   -- do the same AT THE DECODER so every consumer (C++ scene
                   -- store, Haskell TVar, draw-cache surgical path) sees a true
-                  -- zero. Real llTargetOmega spins are ≥~0.05 rad/s → cut the
-                  -- magnitude at 0.01 rad/s (threshold² = 1e-4).
+                  -- zero. The rule is in 'omegaGate'.
                   -- Non-finite branch made EXPLICIT (2026-07-31) — pass-through
                   -- by design; see nanhuntOmegaGateNonFinite.
-                  (avx, avy, avz) =
-                    let m2 = avx0*avx0 + avy0*avy0 + avz0*avz0
-                    in if nhBad m2
-                         then nanhuntOmegaGateNonFinite "terse" (avx0, avy0, avz0)
-                         else if m2 < 1.0e-4 then (0, 0, 0) else (avx0, avy0, avz0)
+                  (avx, avy, avz) = omegaGate "terse" (128 / 65535) (avx0, avy0, avz0)
               -- Patch 41-v3 (autonomous-geodiff 2026-05-22): log opcode 15 terse for 6650c45d's localId.
               when (localId == 151803595) $
                 System.IO.hPutStrLn System.IO.stderr
@@ -4875,21 +5077,20 @@ parseTerseBlob cfg blob idx
               -- our own latency.
               selfNetNoteTerse localId px py pz
               -- C++ scene graph: terse update (pos/vel/rot/angvel)
+              -- L3 slice-1 (2026-06-12): the moved lid is recorded for the render thread's
+              -- transform-only path (drained once per frame). [TERSE-SETTLE] 2026-12-22: by whoever
+              -- WRITES the store, after the write (the scene-buffer consumer live, this thread in
+              -- replay), never here at receive time. Forced publish as before (writeThenNoteMoved).
+              let !movedRef = ucTerseMovedRef cfg
               case ucSceneBuffer cfg of
                 Just buf ->
                   if hasFullData
-                    then enqueueTerse buf localId px py pz vx vy vz rx ry rz rw avx avy avz
-                    else enqueueTerse buf localId px py pz 0 0 0 0 0 0 1 0 0 0
-                Nothing ->
+                    then enqueueTerse buf movedRef localId px py pz vx vy vz rx ry rz rw avx avy avz
+                    else enqueueTerse buf movedRef localId px py pz 0 0 0 0 0 0 1 0 0 0
+                Nothing -> writeThenNoteMoved movedRef localId $
                   if hasFullData
                     then sceneUpdateTerse localId px py pz vx vy vz rx ry rz rw avx avy avz
                     else sceneUpdateTerse localId px py pz 0 0 0 0 0 0 1 0 0 0
-              -- L3 slice-1 (2026-06-12): record the moved lid for the render
-              -- thread's transform-only path (drained once per frame).
-              -- Sweep batch 1: forced publish, so hs-render's drain reads an evaluated
-              -- IntSet, never a selector thunk of this write (Viewer.StrictPublish).
-              atomicModifyIORefForced (ucTerseMovedRef cfg)
-                (\s -> (IntSet.insert (fromIntegral localId) s, ()))
               -- B0 (scene-graph→C++ migration 2026-06-16): the terse forensic
               -- mirror that wrote terse pose into the ucSceneGraph TVar (old Patch 41,
               -- for the geodiff oracle's resolveWorldTransform) is DELETED. The
@@ -4960,6 +5161,59 @@ agentControlMouselook = 0x00040000  -- mouselook mode  (CONTROL_MOUSELOOK_INDEX 
 -- mouselook left click. Set only by the CROUCH-ON-GROUND stand-up ladder (Viewer.AnimationState).
 agentControlFinishAnim :: Word32
 agentControlFinishAnim = 0x00008000
+
+-- | SITTING ON THE GROUND. An update that carries this flag sits her down, and we hold it in every update while she sits.
+-- So whatever ends the sitting has to take the flag away as well, or the next update sits her down again. Up to 12-23 only
+-- Stand Up and a walk key did; a teleport said "stand up" once with the flag still riding along, and a seat said nothing.
+agentControlSitOnGround :: Word32
+agentControlSitOnGround = 0x00020000
+
+data GroundSit
+  = OffGround
+  | OnGround           -- ^ she sits, the flag goes out with every update
+  | OnGroundSeatAsked  -- ^ she sits and has asked for a seat: no flag, it could pull her off the seat again. If the region
+                       --   refuses the seat, she still sits here: "Get up" stays on the screen and a walk key stands her up.
+  deriving (Eq, Show)
+
+-- | One for the process: there is one avatar. Every session begins with 'groundSitForget'. What ends a sit changes this and
+-- the flag in 'ucControlFlags' in one step: the heartbeat, the event queue and the render thread all come here.
+{-# NOINLINE groundSitVar #-}
+groundSitVar :: TVar GroundSit
+groundSitVar = unsafePerformIO (newTVarIO OffGround)
+
+-- | "Sit on the ground": the frame loop's next 'groundSitStep' puts the flag on.
+{-# INLINE groundSitStart #-}
+groundSitStart :: IO ()
+groundSitStart = atomically (writeTVar groundSitVar OnGround)
+
+{-# INLINE groundSitForget #-}
+groundSitForget :: IO ()
+groundSitForget = atomically (writeTVar groundSitVar OffGround)
+
+{-# INLINE isGroundSitting #-}
+isGroundSitting :: IO Bool
+isGroundSitting = (/= OffGround) <$> atomically (readTVar groundSitVar)
+
+-- | The rule for one frame: does she walk, is she on a seat, how did she sit before.
+{-# INLINE groundSitAfter #-}
+groundSitAfter :: Bool -> Bool -> GroundSit -> GroundSit
+groundSitAfter walking onSeat was = if walking || onSeat then OffGround else was
+
+-- | Once a frame, inside the frame loop's write of the flags: keep the new state, and give back the flag that goes out.
+{-# INLINE groundSitStep #-}
+groundSitStep :: Bool -> Bool -> STM Word32
+groundSitStep walking onSeat = do
+  now <- groundSitAfter walking onSeat <$> readTVar groundSitVar
+  writeTVar groundSitVar now
+  pure (if now == OnGround then agentControlSitOnGround else 0)
+
+-- | A teleport inside the region has ended ('arriveByTeleport' does it for one to another region). Our own request said
+-- "stand up" before it went out; somebody's offer or a script's teleport did not. On a seat this does nothing.
+{-# INLINE standFromGround #-}
+standFromGround :: UdpConfig -> IO ()
+standFromGround cfg = do
+  sits <- isGroundSitting
+  when sits $ sendStand cfg
 
 -- | Re-send CompleteAgentMovement with a fresh sequence number.
 -- Used as auto-recovery when login partially fails (0 skinned draws at frame 300).
@@ -5062,7 +5316,9 @@ handleImprovedInstantMessage cfg payload = do
     else do
       let mb = BS.drop 32 payload
           mbLen = BS.length mb
-      if mbLen < 71
+      -- [IM-NAMELEN] the name length byte sits at offset 71, so the block
+      -- must hold 72 bytes before BS.index mb 71 below.
+      if mbLen < 72
         then pure ()
         else do
           -- H14: per the MessageBlock layout above, Offline@49, Dialog@50, ID@51.
@@ -5097,7 +5353,8 @@ handleImprovedInstantMessage cfg payload = do
                                else BS.empty
                       hexByte w = let hx = "0123456789abcdef"
                                   in [hx !! fromIntegral (w `div` 16), hx !! fromIntegral (w `mod` 16)]
-                  -- [IM-BUCKET] fix #3: one line per group invitation that arrives (message + bucket hex),
+                  -- [IM-BUCKET] fix #3: one line per group invitation that arrives (message LENGTH + bucket hex: never
+                  -- the text, a person sends this log to us: [SEC-5]),
                   -- so the join-fee parse is built from real data; the docs we can read do not place the fee.
                   -- Object offer (9), 11-02: the same line plus the sender and the ID the answer goes back
                   -- with; the docs say nothing about 9's fields, so the live legs read them here.
@@ -5107,16 +5364,107 @@ handleImprovedInstantMessage cfg payload = do
                   when (dialog `elem` map fromEnum [ IM_GROUP_INVITATION, IM_TASK_INVENTORY_OFFERED, IM_INVENTORY_OFFERED
                                                    , IM_INVENTORY_ACCEPTED, IM_INVENTORY_DECLINED ]) $ do
                     putStrLn $ "[IM-BUCKET] dialog=" ++ show dialog ++ " from=" ++ show (maskAvatarName fromName)
-                            ++ " msg=" ++ show message ++ " bucketLen=" ++ show (BS.length bucket)
-                            ++ " hex=" ++ concatMap hexByte (BS.unpack (BS.take 256 bucket))
+                            ++ " msg=" ++ maskFreeText message ++ " bucketLen=" ++ show (BS.length bucket)
+                            -- The bytes only of an invitation, and only its 20 (join fee + role ID): the bucket of an
+                            -- offer holds the item's name.
+                            ++ (if dialog == fromEnum IM_GROUP_INVITATION then " hex=" ++ concatMap hexByte (BS.unpack (BS.take 20 bucket)) else "")
                             ++ " agent=" ++ maybe "?" (maskAvatarId . uuidToString) fromAgentId
                             ++ " id=" ++ uuidToString imSessionId
                     hFlush stdout
+                  replaying <- NetReplay.isReplayActive
                   case fromAgentId of
+                    Just faid | not replaying, OM.isStored (BS.index mb 49) (getU32LE mb 67) ->
+                      storedArrive cfg (OM.StoredIM faid fromName message dialog imSessionId (getU32LE mb 67)
+                                                     (OM.rawName (getU32LE mb 67) payload))
                     Just faid -> do
                       cb <- readIORef (ucOnIM cfg)
                       cb faid fromName message dialog imSessionId
                     Nothing -> pure ()
+
+-- | A stored message, exactly as it came, BEFORE anything reads or filters it, in a file of its own. The grid's store is
+-- empty after one pickup, so the packet is acknowledged only when that file is written ("Viewer.OfflineMessages",
+-- 'OM.RawBook'); until then the grid sends it again. Nobody waits here: the disk's answer goes to a thread of its own
+-- (PIN class FREE: strings and numbers), which sends the acknowledge.
+storedSaveRaw :: UdpConfig -> Word32 -> Word8 -> ByteString -> IO ()
+storedSaveRaw cfg seqNum flags payload =
+  when (BS.length payload >= 103 && OM.isStored (BS.index payload 81) (getU32LE payload 99)) $ do
+    replaying <- NetReplay.isReplayActive
+    unless replaying $ do
+      -- 'handlePacket' put it in just now, on this thread, and flushes after we return.
+      modifyIORef' (ucPendingAcks cfg) (filter (/= seqNum))
+      sock <- readIORef (ucSocketRef cfg)
+      let hex w = [hx (w `shiftR` 4), hx (w .&. 15)]
+          hx n = "0123456789abcdef" !! fromIntegral n
+          name = OM.rawName (getU32LE payload 99) payload
+          owed = [ (sock, seqNum) | (flags .&. LL_RELIABLE_FLAG) /= 0 ]
+      (write, acks) <- atomicModifyIORef' (ucRawBook cfg) (OM.rawArrive name owed)
+      mapM_ (storedAck cfg) acks
+      when write $ do
+        ended <- SFW.swSaveLinesTold (storedRawPath cfg name) SFW.EncUtf8 SFW.MkDir ($ concatMap hex (BS.unpack payload))
+        void $ forkIO $ do
+          ok <- (== SFW.SavedOk) <$> ended
+          (late, leave) <- atomicModifyIORef' (ucRawBook cfg) (OM.rawSaved name ok)
+          unless ok $ putStrLn "[OFFLINE-IM] one could not be saved: not acknowledged, the grid sends it again" >> hFlush stdout
+          mapM_ (storedAck cfg) late
+          storedRawLeave cfg name leave
+
+storedRawPath :: UdpConfig -> String -> FilePath
+storedRawPath cfg name = "offline_messages_raw/" ++ uuidToString (ucAgentId cfg) ++ "/" ++ name ++ ".txt"
+
+-- | Acknowledge one packet, on the socket it came by: after a teleport the number would mean another packet, so nothing.
+storedAck :: UdpConfig -> (NS.Socket, Word32) -> IO ()
+storedAck cfg (sock, seqNum) = do
+  cur <- readIORef (ucSocketRef cfg)
+  when (cur == sock) $ do
+    seq_ <- nextSeq cfg
+    let packet = buildAckPacket seq_ [seqNum]
+    ok <- udpSendSafe "storedAck" sock packet
+    when ok $ do
+      NetCap.captureUdpSend packet
+      atomicModifyIORef' (ucPacketsSent cfg) (\n -> (n + 1, ()))
+      atomicModifyIORef' (ucBytesSent cfg) (\n -> (n + BS.length packet, ()))
+
+storedRawLeave :: UdpConfig -> String -> OM.Leave (IO SFW.Saved) -> IO ()
+storedRawLeave cfg name leave = case leave of
+  OM.LeaveNow       -> SFW.swDelete (storedRawPath cfg name)
+  OM.LeaveAfter ans -> SFW.swDeleteAfter ans (storedRawPath cfg name)
+  OM.LeaveAtLogout  -> pure ()
+  OM.LeaveNot       -> pure ()
+
+-- | For the logout. Call it BEFORE the histories are read; run what it returns after their save was queued, with that
+-- save's answer: the raw copies of the messages that had been shown by the first call go if the save ended well.
+storedRawAtLogout :: UdpConfig -> IO (IO SFW.Saved -> IO ())
+storedRawAtLogout cfg = do
+  names <- OM.rawAtLogout <$> readIORef (ucRawBook cfg)
+  pure $ \ans -> mapM_ (SFW.swDeleteAfter ans . storedRawPath cfg) names
+
+storedArrive :: UdpConfig -> OM.StoredIM -> IO ()
+storedArrive cfg m = do
+  double <- OM.inboxDouble m <$> readIORef (ucInbox cfg)     -- only this thread puts messages in
+  when double $
+    atomicModifyIORef' (ucRawBook cfg) (OM.rawShown (OM.siRaw m) OM.LeaveAtLogout) >>= storedRawLeave cfg (OM.siRaw m)
+  out <- atomicModifyIORef' (ucInbox cfg) (OM.inboxArrive m)
+  open <- OM.inboxIsOpen <$> readIORef (ucInbox cfg)
+  unless open $ putStrLn "[OFFLINE-IM] one held: the block list has not loaded" >> hFlush stdout
+  mapM_ (storedShow cfg) out
+
+storedShow :: UdpConfig -> OM.StoredIM -> IO ()
+storedShow cfg m = do
+  cb <- readIORef (ucOnStoredIM cfg)
+  leave <- cb m
+  atomicModifyIORef' (ucRawBook cfg) (OM.rawShown (OM.siRaw m) leave) >>= storedRawLeave cfg (OM.siRaw m)
+
+-- | The held ones, once the block list counts. Receive thread.
+storedTake :: UdpConfig -> IO ()
+storedTake cfg = atomicModifyIORef' (ucInbox cfg) OM.inboxTake >>= mapM_ (storedShow cfg)
+
+-- | RetrieveInstantMessages (Low 255): send what people wrote while we were offline. Once per login, from
+-- 'blockListTick', after the block list counts.
+sendRetrieveInstantMessages :: UdpConfig -> IO ()
+sendRetrieveInstantMessages cfg = do
+  sendBlockBody cfg ([0xFF, 0xFF, 0x00, 0xFF] ++ uuidBytes (ucAgentId cfg) ++ uuidBytes (ucSessionId cfg))
+  putStrLn "[OFFLINE-IM] asked for the messages written while we were away"
+  hFlush stdout
 
 -- | Send RezMultipleAttachmentsFromInv (Low #396 = 0xFFFF018C), zerocoded.
 -- Rezzes attachment objects from inventory. Max 4 objects per packet.
@@ -5482,7 +5830,7 @@ sendDirFindGroups cfg queryId searchText pageStart = do
         , packS32LE (fromIntegral pageStart)
         ]
   sendCounted cfg packet
-  putStrLn $ "[GROUPS] Sent DirFindQuery(groups): " ++ show searchText
+  putStrLn $ "[GROUPS] Sent DirFindQuery(groups): " ++ maskFreeText searchText
   hFlush stdout
 
 -- | Send JoinGroupRequest (Low #339 = 0x0153).
@@ -5628,9 +5976,39 @@ sendTerminateFriendship cfg friendId = do
   putStrLn $ "[UDP] Sent TerminateFriendship for " ++ maskAvatarId (uuidToString friendId) ++ "..."
   hFlush stdout
 
+-- | Offer friendship: an instant message with dialog 38.  [A5] Its ID names OUR Calling Cards folder, where the new
+-- card goes when they say yes (github.com/secondlife/viewer, release 26.4, indra/newview/llavataractions.cpp:1490).
+-- We used to send the other person's own ID there.
+sendFriendshipOffer :: UdpConfig -> LLUUID -> LLUUID -> String -> IO ()
+sendFriendshipOffer cfg callingCards target myName =
+  sendInstantMessage cfg target callingCards myName "" 38
+
+-- | Answer a friendship offer.  [A5] Yes = AcceptFriendship (Low #297), no = DeclineFriendship (Low #298).  Both name
+-- the offer by the ID its message came with; yes also names our Calling Cards folder, where the new card goes.  The
+-- region holds the offer until one of the two arrives.  Linden's viewer sends the other person no IM of its own (39 /
+-- 40), so neither do we.  Fields: Linden's message_template.msg.  Moment: github.com/secondlife/viewer, release 26.4
+-- (e960123), indra/newview/llviewermessage.cpp:287 and :327.
+sendFriendshipAnswer :: UdpConfig -> LLUUID -> Bool -> LLUUID -> IO ()
+sendFriendshipAnswer cfg callingCards accept offerId = do
+  seq_ <- nextSeq cfg
+  let packet = BS.pack $ concat
+        [ [LL_RELIABLE_FLAG]
+        , packU32BE seq_
+        , [0]
+        , [0xFF, 0xFF, 0x01, if accept then 0x29 else 0x2A]
+        , uuidBytes (ucAgentId cfg)
+        , uuidBytes (ucSessionId cfg)
+        , uuidBytes offerId
+        , if accept then 1 : uuidBytes callingCards else []  -- FolderData, one entry
+        ]
+  sendCounted cfg packet
+  putStrLn $ "[UDP] Sent " ++ (if accept then "AcceptFriendship" else "DeclineFriendship")
+  hFlush stdout
+
 -- | Send GrantUserRights (Low #373 = 0x0175).
--- Grant or revoke friend permissions (map, edit).
--- rights: bitmask (1=map, 2=edit, 4=online)
+-- Grant or revoke friend permissions (online, map, edit).
+-- rights: bitmask, 1 = sees us online, 2 = sees us on the map, 4 = may edit our objects
+-- (github.com/secondlife/viewer, release 26.4 (e960123), indra/llinventory/lluserrelations.h:99-102).
 sendGrantUserRights :: UdpConfig -> LLUUID -> Int -> IO ()
 sendGrantUserRights cfg friendId rights = do
   seq_ <- nextSeq cfg
@@ -5738,9 +6116,9 @@ handleOnlineNotification cfg payload isOnline = do
         cb <- readIORef (ucOnOnline cfg)
         cb agentIds isOnline
 
--- | Handle GrantUserRights (Low #373).
--- AgentData: AgentID(16), SessionID(16)
--- Rights (variable): AgentRelated(16), RelatedRights(S32)
+-- | Handle ChangeUserRights (Low 321).
+-- AgentData: AgentID(16) = who gives the rights
+-- Rights (variable): AgentRelated(16) = who gets them, RelatedRights(S32)
 handleGrantUserRights :: UdpConfig -> ByteString -> IO ()
 handleGrantUserRights cfg payload = do
   let len = BS.length payload
@@ -5751,15 +6129,16 @@ handleGrantUserRights cfg payload = do
     then pure ()
     else do
       let count = fromIntegral (BS.index payload 16) :: Int
+          giver = uuidFromBytes (BS.take 16 payload)
       cb <- readIORef (ucOnGrantRights cfg)
       mapM_ (\i -> do
         let off = 17 + i * 20  -- 16 (UUID) + 4 (S32)
         if off + 20 <= len
-          then case uuidFromBytes (BS.take 16 (BS.drop off payload)) of
-            Just agentId -> do
+          then case (giver, uuidFromBytes (BS.take 16 (BS.drop off payload))) of
+            (Just from, Just agentId) -> do
               let rights = getS32LE payload (off + 16)
-              cb agentId (fromIntegral rights)
-            Nothing -> pure ()
+              cb from agentId (fromIntegral rights)
+            _ -> pure ()
           else pure ()
         ) [0..count-1]
 
@@ -5901,7 +6280,7 @@ sendAgentUpdate cfg (cx,cy,cz) (fx,fy,fz) = do
     -- Clear one-shot flags (STAND_UP = 0x00010000, FINISH_ANIM = 0x00008000) after reading
     let oneShot = 0x00010000 .|. agentControlFinishAnim :: Word32
     when (flags .&. oneShot /= 0) $
-      writeTVar (ucControlFlags cfg) (flags .&. complement oneShot)
+      writeTVar (ucControlFlags cfg) $! (flags .&. complement oneShot)
     pure flags
   when ctlFlagsLogOn $
     putStrLn ("[CTLFLAGS] seq=" ++ show seq_ ++ " flags=0x" ++ showHex controlFlags "")
@@ -6054,38 +6433,11 @@ sendChatFromViewer cfg message chatType channel = do
 
 -- | Send an instant message.
 -- dialog: IM type (0=normal, 41=typing start, 42=typing stop, etc.)
+-- A line in a group's chat (17) and a group notice (32) carry one zero byte as their bucket, "nothing attached", as
+-- Linden's viewer sends them.  [GROUP-BYTE] The grid refused six group lines of six without it (live, 2026-12-22).
 sendInstantMessage :: UdpConfig -> LLUUID -> LLUUID -> String -> String -> Int -> IO ()
-sendInstantMessage cfg toAgentId imSessionId fromName message dialog = do
-  seq_ <- nextSeq cfg
-  let nameBytes = utf8Bytes fromName ++ [0] :: [Word8]
-      nameLen = length nameBytes
-      msgBytes = utf8Bytes message ++ [0] :: [Word8]
-      msgLen = length msgBytes
-      packet = BS.pack $ concat
-        [ [LL_RELIABLE_FLAG]
-        , packU32BE seq_
-        , [0]
-        , [0xFF, 0xFF, 0x00, 0xFE]  -- Low #254: ImprovedInstantMessage
-        -- AgentData:
-        , uuidBytes (ucAgentId cfg)
-        , uuidBytes (ucSessionId cfg)
-        -- MessageBlock:
-        , [0]                                     -- FromGroup (BOOL = false)
-        , uuidBytes toAgentId                     -- ToAgentID
-        , packU32LE 0                             -- ParentEstateID
-        , uuidBytes nullUUID                      -- RegionID
-        , packVec3F 0 0 0                         -- Position
-        , [0]                                     -- Offline (IM_ONLINE=0)
-        , [fromIntegral dialog]                   -- Dialog
-        , uuidBytes imSessionId                   -- ID (session ID)
-        , packU32LE 0                             -- Timestamp
-        , [fromIntegral nameLen]                  -- FromAgentName (Var1 length)
-        , nameBytes                               -- FromAgentName data
-        , [fromIntegral (msgLen .&. 0xFF), fromIntegral (msgLen `shiftR` 8)]  -- Message (Var2 length)
-        , msgBytes                                -- Message data
-        , [0x00, 0x00]                            -- BinaryBucket (Var2 length=0)
-        ]
-  sendCounted cfg packet
+sendInstantMessage cfg toAgentId imSessionId fromName message dialog =
+  sendInstantMessageBucket cfg toAgentId imSessionId fromName message dialog [0 | dialog `elem` [17, 32]]
 
 -- | Build StartLure (Low #70).  Teleport offers are simulator requests, not
 -- ImprovedInstantMessage dialog 22 packets sent directly to another agent.
@@ -6148,19 +6500,41 @@ sendTeleportLureRequest cfg lureId = do
 sendInstantMessageBucket :: UdpConfig -> LLUUID -> LLUUID -> String -> String -> Int -> [Word8] -> IO ()
 sendInstantMessageBucket cfg toAgentId imSessionId fromName message dialog bucket = do
   seq_ <- nextSeq cfg
+  sendCounted cfg (buildInstantMessagePacket seq_ (ucAgentId cfg) (ucSessionId cfg) toAgentId
+    (messageNumber (ucAgentId cfg) toAgentId imSessionId dialog) fromName message dialog bucket)
+
+-- | [TALK-NO] The number (the ID field) a message goes out with: sender, receiver, the number the caller gave, kind.
+-- A talk between two people stands under the number both viewers work out from the two ids: the same one in both
+-- directions, another one for every pair, and our own id for a line to ourselves (Linden's viewer 6ecec63,
+-- indra/newview/llimview.cpp:2343 computeSessionID; it files a message under the number it carries, :3291).
+-- We sent the receiver's own id.  This holds for a typed line (0), the answer of busy mode (20) and the typing
+-- notices (41, 42).  A request to be teleported (26) carries none (llavataractions.cpp:541).  Every other kind keeps
+-- the number it was given: the offer or the lure it answers, the item, the calling cards folder, the group.
+{-# INLINE messageNumber #-}
+messageNumber :: LLUUID -> LLUUID -> LLUUID -> Int -> LLUUID
+messageNumber us them given dialog
+  | dialog == 26 = nullUUID
+  | dialog `notElem` [0, 20, 41, 42] = given
+  | us == them = us
+  | otherwise = LLUUID (BS.pack (zipWith xor (uuidBytes us) (uuidBytes them)))
+
+{-# INLINE buildInstantMessagePacket #-}
+-- | Build ImprovedInstantMessage (Low #254): sequence, agent, session, to, id, from name, message, dialog, bucket.
+buildInstantMessagePacket :: Word32 -> LLUUID -> LLUUID -> LLUUID -> LLUUID -> String -> String -> Int -> [Word8] -> ByteString
+buildInstantMessagePacket seq_ agentId sessionId toAgentId imSessionId fromName message dialog bucket =
   let nameBytes = utf8Bytes fromName ++ [0] :: [Word8]
       nameLen = length nameBytes
       msgBytes = utf8Bytes message ++ [0] :: [Word8]
       msgLen = length msgBytes
       bucketLen = length bucket
-      packet = BS.pack $ concat
+  in BS.pack $ concat
         [ [LL_RELIABLE_FLAG]
         , packU32BE seq_
         , [0]
         , [0xFF, 0xFF, 0x00, 0xFE]  -- Low #254: ImprovedInstantMessage
         -- AgentData:
-        , uuidBytes (ucAgentId cfg)
-        , uuidBytes (ucSessionId cfg)
+        , uuidBytes agentId
+        , uuidBytes sessionId
         -- MessageBlock:
         , [0]                                     -- FromGroup (BOOL = false)
         , uuidBytes toAgentId                     -- ToAgentID
@@ -6178,7 +6552,6 @@ sendInstantMessageBucket cfg toAgentId imSessionId fromName message dialog bucke
         , [fromIntegral (bucketLen .&. 0xFF), fromIntegral (bucketLen `shiftR` 8)]  -- BinaryBucket (Var2)
         , bucket                                  -- BinaryBucket data
         ]
-  sendCounted cfg packet
 
 -- | Send ScriptDialogReply (Low 191). ButtonLabel is Variable 1: the label goes through ScriptPrompts.dialogReplyLabel (<= 254 UTF-8 bytes on a whole char + the NUL), so a long label never wraps the length byte.
 sendScriptDialogReply :: UdpConfig -> LLUUID -> Int -> Int -> String -> IO ()
@@ -6273,32 +6646,62 @@ sendMoneyBalanceRequest cfg = do
   sendCounted cfg packet
   putStrLn "[UDP] Sent MoneyBalanceRequest"
 
--- | Send SetStartLocationRequest (Low #305 = 0x0131).
--- Sets the user's home location to their current position.
-sendSetStartLocation :: UdpConfig -> IO ()
-sendSetStartLocation cfg = do
+-- | One step of the block list's exchange ("Viewer.AccountBlockList"): any thread. Replay: nothing at all.
+blockStep :: UdpConfig -> ABL.BlockIn -> IO ()
+blockStep cfg ev = do
+  replaying <- NetReplay.isReplayActive
+  unless replaying $ do
+    now <- getMonotonicTime
+    -- The transfer id only has to differ from this circuit's earlier ones.
+    let freshId = truncate (now * 1000000) :: Word64
+    outs <- atomicModifyIORef' (ucBlocks cfg) (ABL.stepBlocks (ucAgentId cfg) now freshId ev)
+    mapM_ act outs
+  where
+    act o = case o of
+      ABL.BoAsk -> sendBlockBody cfg (ABL.muteListRequestBody (ucAgentId cfg) (ucSessionId cfg))
+      ABL.BoRequestFile i file -> sendBlockBody cfg (ABL.requestXferBody i file)
+      ABL.BoConfirm i num -> sendBlockBody cfg (ABL.confirmXferBody i num)
+      ABL.BoLoaded es bad -> do
+        say $ "loaded: " ++ show (length es) ++ " entries, " ++ show (Set.size (ABL.blockedPeople es))
+              ++ " blocked people, " ++ show bad ++ " unreadable lines"
+        writeIORef (ucBlocksFresh cfg) (Just es)
+      ABL.BoNoList why -> say ("NOT loaded: " ++ why ++ "; only this PC's own blocks count, and messages from while we were away stay on the grid")
+    say s = putStrLn ("[BLOCKLIST] " ++ s) >> hFlush stdout
+
+-- | Reliable, one body per packet.
+sendBlockBody :: UdpConfig -> [Word8] -> IO ()
+sendBlockBody cfg body = do
   seq_ <- nextSeq cfg
-  (px, py, pz, _, _, _) <- atomically $ readTVar (ucCameraSL cfg)
-  let simName = "home"  -- The sim fills this in
-      nameBytes = utf8Bytes simName :: [Word8]
-      nameLen = length nameBytes
-      packet = BS.pack $ concat
-        [ [LL_RELIABLE_FLAG]
-        , packU32BE seq_
-        , [0]
-        , [0xFF, 0xFF, 0x01, 0x44]  -- Low #324: SetStartLocationRequest (audit fix: was 305 = CreateInventoryItem)
-        , uuidBytes (ucAgentId cfg)
-        , uuidBytes (ucSessionId cfg)
-        , [fromIntegral nameLen], take nameLen nameBytes  -- SimName (Variable1)
-        , packU32LE 0  -- LocationID
-        , packF32 px, packF32 py, packF32 pz  -- LocationPos (LLVector3)
-        , packF32 1, packF32 0, packF32 0     -- LocationLookAt (LLVector3)
-        , [0x01]  -- TypeID = 1 (home)
-        ]
-  sendCounted cfg packet
-  putStrLn $ "[UDP] Sent SetStartLocation at (" ++ show (round px :: Int) ++ ","
-           ++ show (round py :: Int) ++ "," ++ show (round pz :: Int) ++ ")"
-  hFlush stdout
+  sendCounted cfg (BS.pack ([LL_RELIABLE_FLAG] ++ packU32BE seq_ ++ [0] ++ body))
+
+-- | In world: ask for the account's block list. Only the first call per login asks.
+startBlockList :: UdpConfig -> IO ()
+startBlockList cfg = blockStep cfg ABL.BiStart
+
+-- | Render thread, a few times a second: ask again when the grid is silent, and hand over a list that has loaded.
+blockListTick :: UdpConfig -> IO ()
+blockListTick cfg = do
+  blockStep cfg ABL.BiTick
+  fresh <- atomicModifyIORef' (ucBlocksFresh cfg) (\m -> (Nothing, m))
+  forM_ fresh $ \es -> do
+    readIORef (ucOnBlockList cfg) >>= \f -> f es
+    atomicModifyIORef' (ucInbox cfg) (\ib -> (OM.inboxOpen ib, ()))
+    sendRetrieveInstantMessages cfg
+
+-- | Block / unblock a person in the account's list. The name may be empty.
+sendBlockPerson, sendUnblockPerson :: UdpConfig -> LLUUID -> T.Text -> IO ()
+sendBlockPerson cfg who name = sendBlockBody cfg (ABL.updateEntryBody (ucAgentId cfg) (ucSessionId cfg) who name)
+sendUnblockPerson cfg who name = sendBlockBody cfg (ABL.removeEntryBody (ucAgentId cfg) (ucSessionId cfg) who name)
+
+-- | [SET-HOME] The older way to set the home, for a region without the HomeLocation capability:
+-- SetStartLocationRequest (Low 324, content in 'Viewer.SetHome'). The region answers with an alert.
+sendSetStartLocation :: UdpConfig -> HomeSpot -> IO ()
+sendSetStartLocation cfg spot = do
+  seq_ <- nextSeq cfg
+  sendCounted cfg $ BS.concat
+    [ BS.pack ([LL_RELIABLE_FLAG] ++ packU32BE seq_ ++ [0])
+    , homeStartMessage (BS.pack (uuidBytes (ucAgentId cfg))) (BS.pack (uuidBytes (ucSessionId cfg))) spot
+    ]
 
 -- | Send EstateCovenantRequest — not needed for teleport, but included for completeness.
 -- Actually: TeleportLocationRequest (Low 64) for region teleport.
@@ -6614,8 +7017,15 @@ sendObjectDrop cfg lid = do
 -- | Send AgentRequestSit (High 6) to sit on an object.
 -- Audit fix 2026-06-10: was sent as Low 22 = SetSimStatusInDatabase (a
 -- trusted sim-internal message) — sitting never worked.
+-- From the ground: the sit-on-the-ground flag stops BEFORE the request goes out ('OnGroundSeatAsked').
 sendSitRequest :: UdpConfig -> LLUUID -> (Float, Float, Float) -> IO ()
 sendSitRequest cfg targetId (ox, oy, oz) = do
+  atomically $ do
+    sit <- readTVar groundSitVar
+    when (sit == OnGround) $ do
+      writeTVar groundSitVar OnGroundSeatAsked
+      flags <- readTVar (ucControlFlags cfg)
+      writeTVar (ucControlFlags cfg) $! (flags .&. complement agentControlSitOnGround)
   seq_ <- nextSeq cfg
   let packet = BS.pack $ concat
         [ [LL_RELIABLE_FLAG]
@@ -6681,15 +7091,18 @@ sendAgentSit cfg = do
         ]
   sendCounted cfg packet
 
--- | Send AgentUpdate with stand flag (AGENT_CONTROL_STAND_UP = 1 << 16 = 0x00010000).
+-- | Send AgentUpdate with stand flag (AGENT_CONTROL_STAND_UP = 1 << 16 = 0x00010000). It ends a sit on the ground too: Stand
+-- Up, a teleport's request and its arrival all come through here.
 sendStand :: UdpConfig -> IO ()
 sendStand cfg = do
   atomically $ do
+    writeTVar groundSitVar OffGround
     flags <- readTVar (ucControlFlags cfg)
-    writeTVar (ucControlFlags cfg) (flags .|. 0x00010000)
+    writeTVar (ucControlFlags cfg) $! ((flags .&. complement agentControlSitOnGround) .|. 0x00010000)
 
 -- | Send MoneyTransferRequest (Low 311) to pay an object.
--- TransactionType: 5001 = pay object, 5008 = pay avatar (gift)
+-- TransactionType 5008 = pay an object, 5001 = a gift to a person (TRANS_PAY_OBJECT and TRANS_GIFT in the Second Life viewer's
+-- indra/llinventory/lltransactiontypes.h). Until 2026-12-24 we sent the two the wrong way round.
 sendPayObject :: UdpConfig -> LLUUID -> Int -> String -> IO ()
 sendPayObject cfg destId amount desc = do
   seq_ <- nextSeq cfg
@@ -6710,13 +7123,13 @@ sendPayObject cfg destId amount desc = do
         , packS32LE (fromIntegral amount)  -- Amount
         , [0]                          -- AggregatePermNextOwner
         , [0]                          -- AggregatePermInventory
-        , packS32LE 5001               -- TransactionType: pay object
+        , packS32LE 5008               -- TransactionType: pay an object
         , [fromIntegral descLen]       -- Description (Var1)
         ] ++ descBytes
   sendCounted cfg packet
   putStrLn $ "[UDP] Sent pay " ++ show amount ++ "L$ to object"
 
--- | Send MoneyTransferRequest (Low 311) to pay an avatar.
+-- | Send MoneyTransferRequest (Low 311) to pay a person: type 5001, see 'sendPayObject'.
 sendPayAvatar :: UdpConfig -> LLUUID -> Int -> String -> IO ()
 sendPayAvatar cfg destId amount desc = do
   seq_ <- nextSeq cfg
@@ -6737,7 +7150,7 @@ sendPayAvatar cfg destId amount desc = do
         , packS32LE (fromIntegral amount)  -- Amount
         , [0]                          -- AggregatePermNextOwner
         , [0]                          -- AggregatePermInventory
-        , packS32LE 5008               -- TransactionType: gift
+        , packS32LE 5001               -- TransactionType: a gift to a person
         , [fromIntegral descLen]       -- Description (Var1)
         ] ++ descBytes
   sendCounted cfg packet
@@ -6903,11 +7316,44 @@ udpNetworkStats cfg = do
   bs <- readIORef (ucBytesSent cfg)
   return (pr, ps, br, bs)
 
+-- | What an AvatarAppearance carries after its slider bytes. Both fields are evaluated (no thunk leaves the
+-- receive thread).
+data AppearanceTail = AppearanceTail
+  { atCofVersion :: !(Maybe Int32)
+    -- ^ AppearanceData, CofVersion: which version of the outfit folder this appearance was made from.
+  , atHover      :: !(Maybe (V3 Float))
+    -- ^ AppearanceHover, HoverHeight in metres.
+  } deriving (Eq, Show)
+
+-- | The blocks after the slider bytes, from the public message template (all little endian):
+--
+-- > AppearanceData  Variable (1-byte count) { AppearanceVersion U8, CofVersion S32, Flags U32 }   9 bytes each
+-- > AppearanceHover Variable (1-byte count) { HoverHeight LLVector3 }                            12 bytes each
+--
+-- Of several blocks the first counts. A block that is missing or cut short is Nothing, and so is a hover that is not
+-- finite or more than 10 m up or down. Total on every input.
+parseAppearanceTail :: ByteString -> AppearanceTail
+parseAppearanceTail bs = AppearanceTail cof hover
+  where
+    len = BS.length bs
+    countAt o = if o < len then fromIntegral (BS.index bs o) else 0 :: Int
+    nData    = countAt 0
+    hoverOff = 1 + 9 * nData
+    nHover   = countAt hoverOff
+    cof | nData >= 1 && len >= 10 = let !v = getS32LE bs 2 in Just v
+        | otherwise               = Nothing
+    hover | nHover >= 1 && len >= hoverOff + 13 =
+              let !v@(V3 x y z) = V3 (getF32LE bs (hoverOff + 1)) (getF32LE bs (hoverOff + 5)) (getF32LE bs (hoverOff + 9))
+              in if all finite [x, y, z] && abs z <= 10 then Just v else Nothing
+          | otherwise = Nothing
+    finite x = not (isNaN x || isInfinite x)
+
 -- | Handle AvatarAppearance (Low 158, zerocoded).
 -- Layout: Sender { ID: UUID(16), IsTrial: BOOL(1) }
 --         ObjectData { TextureEntry: Variable2 }
 --         VisualParam { Variable1 count, each entry = 1 U8 }
--- We extract the sender UUID and the visual param U8 array.
+--         then 'parseAppearanceTail' (AttachmentBlock after it is not read)
+-- We extract the sender UUID, the visual param U8 array, the outfit version and the hover height.
 handleAvatarAppearance :: UdpConfig -> ByteString -> IO ()
 handleAvatarAppearance cfg payload = do
   let len = BS.length payload
@@ -6955,8 +7401,9 @@ handleAvatarAppearance cfg payload = do
                     then pure ()
                     else do
                       let vpBytes = BS.unpack (BS.take vpCount (BS.drop vpStart payload))
+                          !tailA  = parseAppearanceTail (BS.drop (vpStart + vpCount) payload)
                       cb <- readIORef (ucOnAppearance cfg)
-                      cb senderId vpBytes
+                      cb senderId vpBytes tailA
 
 -- | Handle AvatarAnimation (High 20).
 -- Wire format: Sender block (16-byte UUID), AnimationList variable block
@@ -6986,7 +7433,9 @@ handleAvatarAnimation cfg payload = do
           srcCount = if srcOff < BS.length payload then fromIntegral (BS.index payload srcOff) :: Int else 0
           sources = [ maybe nullUUID id (uuidFromBytes (BS.take 16 (BS.drop (srcOff + 1 + 16 * i) payload)))
                     | i <- [0 .. srcCount - 1], srcOff + 1 + 16 * (i + 1) <= BS.length payload ]
-      selfAnimLeftBehind cfg (zip (map fst anims) (sources ++ repeat nullUUID))
+          animSrcs = zip (map fst anims) (sources ++ repeat nullUUID)
+      noteOwnAnimSources animSrcs
+      selfAnimLeftBehind cfg animSrcs
     cb <- readIORef (ucOnAnimation cfg)
     cb senderId anims
 
@@ -7063,7 +7512,7 @@ selfAnimLeftBehind cfg animSrcs = do
   let srcCls = Map.map (\(s, c, _) -> (s, c))
   when (srcCls prev /= srcCls next) $ do
     putStrLn ("[SELFANIM] rx region=" ++ region ++ " n=" ++ show (length animSrcs) ++ " "
-              ++ unwords [ take 8 (uuidToString a) ++ ":" ++ take 8 (uuidToString s) ++ ":c" ++ show c
+              ++ unwords [ take 8 (uuidToString a) ++ ":" ++ srcKey s ++ ":c" ++ show c
                          | (a, (s, c, _)) <- classified ])
     hFlush stdout
   unless (null kept) $ do
@@ -7085,6 +7534,9 @@ selfAnimLeftBehind cfg animSrcs = do
     hFlush stdout
   where
     self = ucAgentId cfg
+    -- What we started ourselves has our own key as its source: in the log that is av#xxxx.
+    srcKey s | s == self = maskAvatarId (uuidToString s)
+             | otherwise = take 8 (uuidToString s)
     classify s
       | s == nullUUID || s == self = pure 0
       | otherwise = do
@@ -7216,7 +7668,11 @@ baseColorFromOverride _ = Nothing
 -- Wire format: [U8 count] then for each: [U16 LE type] [S32 LE size] [data...]
 -- PARAMS_SCULPT=0x30 or PARAMS_MESH=0x60: 17 bytes = 16-byte UUID + 1-byte sculpt type
 -- PARAMS_RENDER_MATERIAL=0x80: U8 count, then per entry: U8 te_idx + 16-byte UUID
--- Mesh if (sculptType & 0x07) == 5; sculpt map if sculptType 1-4.
+-- Mesh if (sculptType & 0x07) == 5; sculpt map if 1-4, and also if 0 with a picture
+-- (drawn without stitching, like a plane; compared with the Second Life Viewer, indra/llmath/llvolume.cpp:3240-3285,
+-- commit 6ecec638); 0 without a picture is no sculpt. A sculpt keeps its two marks in the returned type:
+-- 0x40 = inside-out, 0x80 = mirrored (Viewer.SculptCache turns the shape). A mesh does not: 0x80 on a non-sculpt is
+-- our own animated-mesh mark (Viewer.Animesh).
 -- Returns (meshUUID, isSculptMap, sculptID, sculptType, renderMaterials)
 -- | Returns (meshUUID, isSculptMap, sculptID, sculptType, renderMaterials, targetOmega, light)
 -- targetOmega is a VESTIGIAL slot as of the 2026-07-31 [PROJFIX]: its only
@@ -7265,8 +7721,8 @@ scanExtraParams lid bs n msh isSc scId scTy rm omega lgt =
                    st = sculptType .&. 0x07
                in if st == 5
                   then scanExtraParams lid rest (n-1) (uuidFromBytes uuidBS) False Nothing 0 rm omega lgt
-                  else if st >= 1 && st <= 4
-                       then scanExtraParams lid rest (n-1) msh True (uuidFromBytes uuidBS) st rm omega lgt
+                  else if st <= 4 && (st /= 0 || maybe False (not . isNull) (uuidFromBytes uuidBS))
+                       then scanExtraParams lid rest (n-1) msh True (uuidFromBytes uuidBS) (st .|. (sculptType .&. 0xC0)) rm omega lgt
                        else scanExtraParams lid rest (n-1) msh isSc scId scTy rm omega lgt
           else if paramType == 0x80 && paramSize >= 1
           then let epData = BS.take paramSize (BS.drop dataStart bs)
@@ -7349,6 +7805,17 @@ scanExtraParams lid bs n msh isSc scId scTy rm omega lgt =
                     (Just (PrimLight cr cg cb ci lRadius lFalloff (lgt >>= plImage)))
           else scanExtraParams lid rest (n-1) msh isSc scId scTy rm omega lgt
 
+-- | TextureAnim of a full update (mode, face, size X, size Y, then three F32): without the SMOOTH bit (0x10) the
+-- picture is a grid of frames, and a grid has at least one column and one row, so a size of 0 is read as 1. A
+-- compressed update is taken as it is. Compared with the Second Life Viewer,
+-- indra/llprimitive/lltextureanim.cpp:139-148 (full) and :169-172 (compressed), commit 6ecec638.
+animSizeAtLeastOne :: ByteString -> ByteString
+animSizeAtLeastOne b
+  | BS.length b == 16, not (BS.index b 0 `testBit` 4), BS.any (== 0) size =
+      BS.concat [BS.take 2 b, BS.map (max 1) size, BS.drop 4 b]
+  | otherwise = b
+  where size = BS.take 2 (BS.drop 2 b)
+
 -- | [LLAW 2026-10-01] PARAMS_LIGHT_IMAGE (0x40) payload: texture UUID(16) +
 -- FOV F32 + focus F32 + ambiance F32 = 28 bytes (public SL protocol). A short
 -- block or a NULL texture is "not a projector" (public: a projector is a light
@@ -7407,8 +7874,8 @@ scanExtraParamsSpec lid bs n msh isSc scId scTy rm omega lgt =
                    st = sculptType .&. 0x07
                in if st == 5
                   then scanExtraParamsSpec lid rest (n-1) (uuidFromBytes uuidBS) False Nothing 0 rm omega lgt
-                  else if st >= 1 && st <= 4
-                       then scanExtraParamsSpec lid rest (n-1) msh True (uuidFromBytes uuidBS) st rm omega lgt
+                  else if st <= 4 && (st /= 0 || maybe False (not . isNull) (uuidFromBytes uuidBS))
+                       then scanExtraParamsSpec lid rest (n-1) msh True (uuidFromBytes uuidBS) (st .|. (sculptType .&. 0xC0)) rm omega lgt
                        else scanExtraParamsSpec lid rest (n-1) msh isSc scId scTy rm omega lgt
           else if paramType == 0x80 && paramSize >= 1
           then let epData = BS.take paramSize (BS.drop dataStart bs)
@@ -7846,7 +8313,7 @@ sendDirFindEvents cfg queryId searchText category queryFlags pageStart = do
         , packS32LE (fromIntegral pageStart)
         ]
   sendCounted cfg packet
-  putStrLn $ "[EVENTS] Sent DirFindQuery: " ++ show queryStr ++ " flags=" ++ show flags
+  putStrLn $ "[EVENTS] Sent DirFindQuery: category=" ++ show category ++ " text=" ++ maskFreeText searchText ++ " flags=" ++ show flags
 
 -- | Send EventInfoRequest (Low #179 = 0xFF,0xFF,0x00,0xB3).
 sendEventInfoRequest :: UdpConfig -> Word32 -> IO ()
@@ -8086,7 +8553,7 @@ sendDirFindPlaces cfg queryId searchText queryFlags pageStart = do
         , packS32LE (fromIntegral pageStart)
         ]
   sendCounted cfg packet
-  putStrLn $ "[PLACES] Sent DirPlacesQuery: " ++ show searchText ++ " flags=" ++ show queryFlags
+  putStrLn $ "[PLACES] Sent DirPlacesQuery: " ++ maskFreeText searchText ++ " flags=" ++ show queryFlags
 
 -- | Handle DirPlacesReply (Low #35).
 -- AgentData: AgentID (16)
@@ -8209,7 +8676,7 @@ sendMapNameRequest cfg name = do
         , take nameLen nameBytes
         ]
   sendCounted cfg packet
-  putStrLn $ "[MAP] Sent MapNameRequest for '" ++ name ++ "'"
+  putStrLn $ "[MAP] Sent MapNameRequest for " ++ maskFreeText name
 
 -- ============================================================
 -- World Map ITEMS: MapItemRequest (Low #410) / MapItemReply (Low #411)
@@ -8325,6 +8792,30 @@ handleRegionIDAndHandleReply cfg payload =
       cb <- readIORef (ucOnRegionIDAndHandleReply cfg)
       cb rid h
 
+-- ============================================================
+-- [ASSETUP] Asset upload: the bytes and the state machine are Viewer.Avatar.AssetUpload (pure).
+-- ============================================================
+
+-- | What 'AU.runUpload' needs from this circuit. A packet goes to the region we are in when it is sent
+-- ('sendCounted' reads the socket that a teleport swaps). A packet sent again keeps its old number, so
+-- it does not go through 'nextSeq'.
+assetUploadLink :: UdpConfig -> AU.UploadLink
+assetUploadLink cfg = AU.UploadLink
+  { AU.ulNextSeq = nextSeq cfg
+  , AU.ulSend    = sendCounted cfg
+  , AU.ulNow     = getMonotonicTime
+  , AU.ulListen  = writeIORef (ucOnAssetUpload cfg)
+  }
+
+-- | One of the server's four upload messages: decode it and hand it to whoever is registered (nobody =
+-- ignored). The event is forced here, on the receive thread, and holds no part of the packet buffer.
+handleAssetUpload :: UdpConfig -> (ByteString -> Maybe AU.UploadEvent) -> ByteString -> IO ()
+handleAssetUpload cfg decode payload = case decode payload of
+  Nothing -> putStrLn $ "[ASSETUP] message of a wrong length dropped (" ++ show (BS.length payload) ++ " bytes)"
+  Just !ev -> do
+    cb <- readIORef (ucOnAssetUpload cfg)
+    cb ev
+
 -- | Handle MapItemReply (Low #411).
 -- AgentData: AgentID(16) + Flags(U32,4)          = 20
 -- RequestData: ItemType(U32,4)                   -> 24
@@ -8374,7 +8865,7 @@ handleGroupMembersReply cfg payload = do
       Nothing -> pure ()
       Just groupId -> do
         let memberCount = fromIntegral (getS32LE payload 48) :: Int
-            -- Parse MemberData blocks starting at offset 52
+            -- MemberData: the block count (U8) at offset 52, the blocks from 53
             parseMembers off acc
               | off + 16 > maxLen = reverse acc
               | otherwise =
@@ -8390,7 +8881,8 @@ handleGroupMembersReply cfg payload = do
                         online = onlineStr == "Online"
                         member = (agentId, title, online, isOwner)
                     in parseMembers nextOff (member : acc)
-            members = parseMembers 52 []
+            -- An empty answer comes as one block with a null id, not as no block.
+            members = filter (\(agentId, _, _, _) -> agentId /= nullUUID) (parseMembers 53 [])
         putStrLn $ "[UDP] GroupMembersReply: " ++ show (length members) ++ "/" ++ show memberCount ++ " members for " ++ maskGroupId (uuidToString groupId)
         hFlush stdout
         cb <- readIORef (ucOnGroupMembersReply cfg)
@@ -8531,13 +9023,16 @@ handleDirGroupsReply cfg payload = do
                     nextOff = off2 + 8
                     result = (groupIdStr, name, members, searchOrder)
                 in parseResults nextOff (n - 1) (result : acc)
-          (results, _endOff) = parseResults 33 blockCount []
+          (blocks, _endOff) = parseResults 33 blockCount []
+          -- An empty answer comes as one block with a null id, not as no block.
+          results = filter (\(gid, _, _, _) -> gid /= uuidToString nullUUID) blocks
       putStrLn $ "[GROUPS] DirGroupsReply: " ++ show (length results) ++ " results"
       hFlush stdout
       cb <- readIORef (ucOnDirGroupsReply cfg)
       cb results
 
 -- | Handle GroupProfileReply (Low #352).
+-- AgentData: AgentID(16)
 -- GroupData: GroupID(16), Name(Var1), Charter(Var2), ShowInList(1),
 --   MemberTitle(Var1), PowersMask(U64:8), InsigniaID(16), FounderID(16),
 --   MembershipFee(S32:4), OpenEnrollment(1), Money(S32:4),
@@ -8545,11 +9040,11 @@ handleDirGroupsReply cfg payload = do
 handleGroupProfileReply :: UdpConfig -> ByteString -> IO ()
 handleGroupProfileReply cfg payload = do
   let maxLen = BS.length payload
-  when (maxLen >= 16) $ do
-    case uuidFromBytes (BS.take 16 payload) of
+  when (maxLen >= 32) $ do
+    case uuidFromBytes (BS.take 16 (BS.drop 16 payload)) of  -- skip AgentID(16)
       Nothing -> pure ()
       Just groupId -> do
-        let (name, afterName) = readVar1 payload 16 maxLen
+        let (name, afterName) = readVar1 payload 32 maxLen
             (charter, afterCharter) = readVar2 payload afterName maxLen
             showInList = if afterCharter < maxLen then BS.index payload afterCharter /= 0 else False
             -- skip MemberTitle (var1), PowersMask (8), InsigniaID (16)
@@ -8573,16 +9068,17 @@ handleGroupProfileReply cfg payload = do
         cb groupId name charter showInList founderId membershipFee openEnroll money memberCount roleCount
 
 -- | Handle GroupRoleDataReply (Low #371).
--- GroupData: GroupID(16) + RequestID(16)
+-- AgentData: AgentID(16)
+-- GroupData: GroupID(16), RequestID(16), RoleCount(S32:4)
 -- RoleData[] (variable): RoleID(16), Name(Var1), Title(Var1), Description(Var1), Powers(U64:8), Members(U32:4)
 handleGroupRoleDataReply :: UdpConfig -> ByteString -> IO ()
 handleGroupRoleDataReply cfg payload = do
   let maxLen = BS.length payload
-  when (maxLen >= 32) $ do
-    case uuidFromBytes (BS.take 16 payload) of
+  when (maxLen >= 52) $ do
+    case uuidFromBytes (BS.take 16 (BS.drop 16 payload)) of  -- skip AgentID(16)
       Nothing -> pure ()
       Just groupId -> do
-        -- Skip RequestID (16 bytes) = offset 32
+        -- RoleData: the block count (U8) at offset 52, the blocks from 53
         let parseRoles off acc
               | off + 16 > maxLen = reverse acc
               | otherwise =
@@ -8598,7 +9094,10 @@ handleGroupRoleDataReply cfg payload = do
                                   else 0
                     nextOff = afterDesc + 12
                 in parseRoles nextOff ((roleId, name, title, desc, memberCount) : acc)
-            roles = parseRoles 32 []
+            -- An empty answer comes as one blank block. The null id alone is not blank: it is the Everyone role.
+            blank (roleId, name, title, desc, _) =
+              roleId == uuidToString nullUUID && all (all (== '\0')) [name, title, desc]
+            roles = filter (not . blank) (parseRoles 53 [])
         putStrLn $ "[UDP] GroupRoleDataReply: " ++ show (length roles) ++ " roles"
         hFlush stdout
         cb <- readIORef (ucOnGroupRoleDataReply cfg)
@@ -8631,7 +9130,7 @@ handleGroupTitlesReply :: UdpConfig -> ByteString -> IO ()
 handleGroupTitlesReply cfg payload = do
   let maxLen = BS.length payload
   when (maxLen >= 48) $ do
-    -- AgentID(16) + GroupID(16) + RequestID(16) = 48 bytes header
+    -- AgentID(16) + GroupID(16) + RequestID(16) = 48 bytes header, then the block count (U8)
     case uuidFromBytes (BS.take 16 (BS.drop 16 payload)) of
       Nothing -> pure ()
       Just groupId -> do
@@ -8649,7 +9148,7 @@ handleGroupTitlesReply cfg payload = do
                                else False
                     nextOff = afterTitle + 17
                 in parseTitles nextOff ((roleId, title, selected) : acc)
-            titles = parseTitles 48 []
+            titles = parseTitles 49 []
         putStrLn $ "[UDP] GroupTitlesReply: " ++ show (length titles) ++ " titles"
         hFlush stdout
         cb <- readIORef (ucOnGroupTitlesReply cfg)
@@ -8729,7 +9228,7 @@ handleGroupNoticesListReply cfg payload = do
   let maxLen = BS.length payload
   when (maxLen >= 32) $ do
     let mGroupId = uuidFromBytes (BS.take 16 (BS.drop 16 payload))  -- skip AgentID(16)
-        dataStart = 32  -- after AgentID(16) + GroupID(16)
+        dataStart = 33  -- after AgentID(16) + GroupID(16) + the block count (U8)
         parseNotices off acc
           | off + 22 > maxLen = reverse acc
           | otherwise =
@@ -8880,7 +9379,7 @@ handleBulkUpdateInventoryUdp payload = case parseBulkUpdateInventory payload of
               ++ " itemFolders=" ++ drop 1 (concatMap ((',' :) . take 8 . uuidToString) (take 16 (buItemFolders bu)))
               ++ " stale=" ++ show (length fids)
               ++ (if buComplete bu then "" else " TRUNCATED len=" ++ show (BS.length payload)
-                                                 ++ " hex=" ++ concatMap hexByte (BS.unpack (BS.take 96 payload))))
+                                                 ++ " hex=" ++ concatMap hexByte (BS.unpack (BS.take 54 (BS.drop 16 payload)))))
     hFlush stdout
     notifyInventoryDirty fids
 

@@ -5,6 +5,7 @@
 #include <chrono>
 void require(bool ok,const char* what){if(!ok){std::fprintf(stderr,"FAIL %s\n",what);std::exit(1);}}
 int main(){
+ UiPick::lookWanted=false;   // the contracts of the look before 12-27 (OpenSuite); the new one: ui_theme_look_selftest.cpp
  const int themeBeforeInit=UiPick::theme;
  const auto initStart=std::chrono::steady_clock::now();
  ImGui::CreateContext();
@@ -129,8 +130,9 @@ int main(){
   require(UiPick::IsChatHistory("Chat/##chat_scroll")&&UiPick::IsChatHistory("Messages/##im_conv_123"),"actual transcript roles");
   require(!UiPick::IsChatHistory("People/##people_results")&&!UiPick::IsChatHistory("input##1001"),"lists and inputs are not transcripts");
   require(UiPick::Contrast(UiPick::Hex(p.input),UiPick::Hex(p.body))<1.5f,"unframed input negative contrast control");
-  require(UiPick::EntryEdgeWidth(1,false)==2&&UiPick::EntryEdgeWidth(2,false)==4&&
-          UiPick::EntryEdgeWidth(1,true)==3&&UiPick::EntryEdgeWidth(2,true)==6,"entry edge scales with UI font scale");
+  const float thin=UiPick::lookOn?1.f:0.f;   // a new look: one pixel thinner
+  require(UiPick::EntryEdgeWidth(1,false)==2-thin&&UiPick::EntryEdgeWidth(2,false)==4-2*thin&&
+          UiPick::EntryEdgeWidth(1,true)==3-thin&&UiPick::EntryEdgeWidth(2,true)==6-2*thin,"entry edge scales with UI font scale");
   for(unsigned bg:{p.body,p.chrome,p.raised,p.selected}){
    for(int state=0;state<3;++state){
     ImVec4 edge=UiPick::EntryEdgeColor(UiPick::Hex(bg),state==1,state==2);

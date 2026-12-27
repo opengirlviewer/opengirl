@@ -72,7 +72,7 @@ maybePollDJStats gs frameNum = do
   case Map.lookup "DJ" panels of
     Just True -> do
       let dj = gsDJ gs
-      curUrl  <- readIORef (gsParcelMusicURL gs)
+      curUrl  <- statsAddress gs
       lastUrl <- readIORef (djLastUrl dj)
       if curUrl /= lastUrl
         then do
@@ -95,6 +95,13 @@ maybePollDJStats gs frameNum = do
             else pure ()
     _ -> pure ()  -- DJ mode off: do not poll.
 
+-- | The address of the land's station, or "" while music is switched off: off means that the viewer doesn't contact the
+-- station, and the numbers come from there too. Music on with volume 0 still shows them.
+statsAddress :: GUIState -> IO Text
+statsAddress gs = do
+  off <- readIORef (gsParcelMusicMuted gs)
+  if off then pure T.empty else readIORef (gsParcelMusicURL gs)
+
 -- | Fire the stat-endpoint probes now.
 --
 -- Reads the parcel Music URL, derives the stats host:port, and starts the
@@ -106,7 +113,7 @@ pollDJStats :: GUIState -> IO ()
 pollDJStats gs = do
   let dj = gsDJ gs
   mode <- replayEgressMode
-  urlT <- readIORef (gsParcelMusicURL gs)
+  urlT <- statsAddress gs
   case if mode == LiveUnrestricted then parseHostPort urlT else Nothing of
     Nothing -> do
       -- Empty or non-http URL: stats unavailable.

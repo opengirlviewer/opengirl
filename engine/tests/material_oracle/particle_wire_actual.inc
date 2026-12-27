@@ -61,6 +61,7 @@ void ParticleSystem::update(float deltaTime, float totalTime, uint32_t frameInde
         // Track approximate active count (compute shader does real lifecycle)
         _totalActiveParticles += src.activeCount;
     }
+    stepWireShare(deltaTime);
     uploadEmitterParams(frameIndex);
 }
 void ParticleSystem::uploadEmitterParams(uint32_t frameIndex) {
@@ -106,7 +107,7 @@ void ParticleSystem::uploadEmitterParams(uint32_t frameIndex) {
             d.lastBurst = src.wireStatus == PW_OK ? uint32_t(b) : 0;
             d.burstAge = float(src.wireAge - double(d.lastBurst)*w.burstPeriod);
             d.burstPeriod = w.burstPeriod; d.particleLifetime = w.particleLifetime;
-            d.wireAlive = src.wireStatus == PW_OK ? 1.0f : 0.0f;
+            d.wireAlive = src.wireStatus == PW_OK ? std::max(_wireShare, std::min(1.0f, float(MIN_WIRE_SHOWN) / p.maxParticles)) : 0.0f;
             std::copy(w.startScale,w.startScale+2,d.scales);
             std::copy(w.endScale,w.endScale+2,d.scales+2);
         }

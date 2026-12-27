@@ -72,9 +72,10 @@ data SceneObject = SceneObject
   , soFaceData    :: ![LLTextureEntry]
   -- Mesh asset UUID (from ExtraParams sculpt entry, type=5)
   , soMeshID      :: !(Maybe LLUUID)
-  -- True if object uses a sculpt map (sculptType 1-4, NOT mesh type 5)
+  -- True if object uses a sculpt map (sculptType 0-4 in the low 3 bits, NOT mesh type 5)
   , soIsSculpt    :: !Bool
-  -- Sculpt texture UUID and type (1=sphere, 2=torus, 3=plane, 4=cylinder)
+  -- Sculpt texture UUID and type (low 3 bits: 0=no stitching, 1=sphere, 2=torus, 3=plane, 4=cylinder;
+  -- 0x40=inside-out, 0x80=mirrored)
   , soSculptID    :: !(Maybe LLUUID)
   , soSculptType  :: !Word8
   -- GLTF render material overrides: face index → material asset UUID (from ExtraParams 0x80)

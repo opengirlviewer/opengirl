@@ -3,11 +3,14 @@
 // P5c: Terrain G-buffer fragment shader with 4-layer height-based splatting (cite: INT-ENV-001)
 // Same Set 1 layout as material descriptor (UBO + 4 samplers)
 // UBO reinterprets fields: albedoFactor.xyz = terrainParams (startHeight, heightRange, detailScale)
+// [SL-GROUND] emissiveFactor.z = 1: the four pictures lie where Second Life shows them (engine/sl_ground_mix.h computes
+// each vertex; the putting together below follows terrainF.glsl of the Second Life viewer, Copyright (C) 2007, Linden
+// Research, Inc., LGPL 2.1, commit 6ecec638). emissiveFactor.xy = where the pictures start.
 
 layout(set = 1, binding = 0) uniform MaterialUBO {
     vec4 albedoFactor;    // x=startHeight, y=heightRange, z=detailScale, w=unused
     vec4 params;          // x=metallic, y=roughness
-    vec4 emissiveFactor;  // unused for terrain
+    vec4 emissiveFactor;  // [SL-GROUND] xy = picture offset, z = 1: Second Life mix
     vec4 uvXform0;        // unused for terrain
     vec4 uvXform1;
     vec4 uvXform2;
@@ -63,7 +66,38 @@ float noise2D(vec2 p) {
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
-void main() {
+// [SL-GROUND] Share of the lower one of two neighbouring pictures, u = place on the scale counted from the lower one.
+// edge.x = where both have half, edge.y / edge.z = how far the soft edge reaches down / up.
+float lowerShare(float u, vec3 edge) {
+    float d = u - edge.x;
+    float x = clamp(d < 0.0 ? d / edge.y : d / edge.z, -1.0, 1.0);
+    return 0.5 - 0.5 * (x * (1.5 - 0.5 * x * x));
+}
+
+// The Second Life viewer mixes the pictures' stored (sRGB) numbers, before they become light.
+vec3 toStored(vec3 c) {
+    return mix(12.92 * c, 1.055 * pow(max(c, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
+}
+vec3 toLight(vec3 s) {
+    return mix(s / 12.92, pow((s + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), s));
+}
+
+vec3 secondLifeGround() {
+    float t = fragTexCoord.x;            // 0 = all of the first picture .. 3 = all of the last
+    vec3 edge = fragVertexColor.rgb;
+    float lowPair = lowerShare(t - 1.0, edge);
+    float low = lowerShare(t, edge), high = lowerShare(t - 2.0, edge);
+    // engine X = -north, Z = -east; our pictures have row 0 at the top
+    vec2 uv = vec2(-fragWorldPos.z, fragWorldPos.x) * material.albedoFactor.z + material.emissiveFactor.xy;
+    vec3 c0 = toStored(texture(layer0Tex, uv).rgb);
+    vec3 c1 = toStored(texture(layer1Tex, uv).rgb);
+    vec3 c2 = toStored(texture(layer2Tex, uv).rgb);
+    vec3 c3 = toStored(texture(layer3Tex, uv).rgb);
+    return toLight(mix(mix(c3, c2, high), mix(c1, c0, low), lowPair));
+}
+
+// The old way (OPENGIRL_SL_GROUND=0, or before a region's settings are known).
+vec3 heightGround() {
     float startHeight = material.albedoFactor.x;
     float heightRange = material.albedoFactor.y;
     float detailScale = material.albedoFactor.z;
@@ -110,7 +144,11 @@ void main() {
     vec3 c2 = texture(layer2Tex, terrainUV).rgb;
     vec3 c3 = texture(layer3Tex, terrainUV).rgb;
 
-    vec3 albedo = c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3;
+    return c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3;
+}
+
+void main() {
+    vec3 albedo = material.emissiveFactor.z > 0.5 ? secondLifeGround() : heightGround();
 
     // Normal (already computed in vertex shader via finite differences)
     vec3 N = normalize(fragNormal);

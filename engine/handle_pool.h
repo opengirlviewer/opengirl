@@ -32,6 +32,12 @@ public:
         return encodeHandle(_slots[index].generation, TAG, index);
     }
 
+    // The handle the next allocate() returns. Nothing is taken.
+    uint64_t peekNext() const {
+        if (_freeList.empty()) return encodeHandle(1, TAG, static_cast<uint32_t>(_slots.size()));
+        return encodeHandle(_slots[_freeList.back()].generation, TAG, _freeList.back());
+    }
+
     // Get a pointer to the stored data, or nullptr if handle is invalid/stale.
     T* get(uint64_t handle) {
         uint16_t gen;

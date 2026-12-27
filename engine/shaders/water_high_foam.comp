@@ -1,0 +1,19 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// The foam picture, drawn once: r = lace (the thin walls between bubbles of two sizes), g = slow noise. It repeats at its edge.
+#include "water_high.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 1, binding = 31, rgba8) writeonly uniform image2D foamOut;
+float lace(vec2 p, int count, float wall, int seed) {
+  float a = 9.0, b = 9.0; for (int i = 0; i < count; ++i) { vec2 d = abs(p - rnd3(ivec2(i, seed), 5).xy); d = min(d, 1.0 - d); float l = length(d); if (l < a) { b = a; a = l; } else if (l < b) b = l; }
+  float w = (b - a)/wall; return exp(-w*w);
+}
+void main() {
+  vec2 p = (vec2(gl_GlobalInvocationID.xy) + 0.5)/256.0; float l = max(0.75*lace(p, 46, 0.030, 1), 0.55*lace(p, 170, 0.014, 2)), s = 0.0, v = 0.0;
+  for (int y = 0; y <= 6; ++y) for (int x = -6; x <= 6; ++x) {                  // every wave up to 6 across the picture, long ones strongest: soft blobs without a preferred direction
+    vec2 k = vec2(x, y); if (y == 0 && x <= 0 || length(k) > 6.5) continue;
+    vec3 r = rnd3(ivec2(x + 6, y), 9); float a = sqrt(-log(1.0 - 0.999*r.x))/(1.0 + length(k));
+    s += a*cos(6.28318530718*(dot(k, p) + r.y)); v += 0.5*a*a;
+  }
+  s = clamp(0.5 + s/(4.2*sqrt(v)), 0.0, 1.0); imageStore(foamOut, ivec2(gl_GlobalInvocationID.xy), vec4(clamp(l + 0.12*s, 0.0, 1.0), s, 0.0, 1.0));
+}

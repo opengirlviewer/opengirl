@@ -1,0 +1,24 @@
+diff --git a/rts/sm/Storage.c b/rts/sm/Storage.c
+index 8ca18ee..f4c34d6 100644
+--- a/rts/sm/Storage.c
++++ b/rts/sm/Storage.c
+@@ -893,6 +893,19 @@ resizeNurseriesEach (W_ blocks)
+             debugTrace(DEBUG_gc, "decreasing size of nursery from %d to %d blocks",
+                        nursery_blocks, blocks);
+ 
++            /* OpenGirl nursery trim fix (not in GHC itself): free inserted
++             * multi-block groups first. scheduleHandleHeapOverflow links them mid-list, where
++             * the front trim below never reaches them, so they would otherwise survive every GC
++             * and pin their megablocks. The guard never takes the nursery under size. */
++            for (bd = nursery->blocks; bd != NULL && nursery_blocks > blocks; bd = next_bd) {
++                next_bd = bd->link;
++                if (bd->blocks > 1 && nursery_blocks - bd->blocks >= blocks) {
++                    dbl_link_remove(bd, &nursery->blocks);
++                    nursery_blocks -= bd->blocks;
++                    freeGroup(bd);
++                }
++            }
++#line 896
+             bd = nursery->blocks;
+             while (nursery_blocks > blocks) {
+                 next_bd = bd->link;

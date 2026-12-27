@@ -1,0 +1,4 @@
+# The fixed GHC runtime a source build links. tools/fetch_rts.ps1 reads this file (integration/rts/README.md).
+release_url https://github.com/Yeuph/opengirlviewer.com/releases/download/ghc-rts-9.12.2-r2/ghc-rts-9.12.2-r2.zip
+zip_sha256 b883812f194e89894e33a0f568627b7377a5312dfa00bca4270e6d0e4c0f8116
+1510fd192481b5c9b45676e9bb9348943a49543cbde87dc8488e52f8bf4f56be  libHSrts-1.0.2_thr.a

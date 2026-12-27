@@ -28,6 +28,12 @@ module Viewer.InventoryModel
   , ItemPlayAction(..)
   , itemPlayAction
   , sendableAssetId
+  , ItemGive(..)
+  , itemGive
+  , GivePending(..)
+  , givePick
+  , giveName
+  , giveQuestion
   , WornKind(..)
   , WornStatus(..)
   , WornItemState(..)
@@ -57,6 +63,7 @@ module Viewer.InventoryModel
   , fullLoadTargets
   ) where
 
+import Data.Bits ((.&.))
 import Data.Char (toLower)
 import Data.List (sortBy)
 import qualified Data.Map.Strict as Map
@@ -374,6 +381,80 @@ sendableAssetId :: String -> Maybe LLUUID
 sendableAssetId s = case uuidFromString s of
   Just u | not (isNull u) -> Just u
   _ -> Nothing
+
+-- Give -------------------------------------------------------------------------
+
+-- | What "Give..." may do with a row (INV-4). A link counts as its TARGET, as in 'itemPlayAction': the
+-- offer used to carry the link's own id and type 24, which is no item the other person can use.
+data ItemGive
+  = GiveAsk !InvEntry !Bool  -- ^ the item to offer, never a link; True = no copy, so it leaves the giver
+  | GiveRefuse !String       -- ^ why it can't be given, in the user's words
+  | GiveUnread !InvEntry     -- ^ its permissions have not been read yet, so there is no answer yet
+  deriving (Eq, Show)
+
+-- | The two owner-permission bits a gift turns on, and the reason a folder is refused.
+giveTransferBit, giveCopyBit :: Word32
+giveTransferBit = 0x00002000
+giveCopyBit     = 0x00008000
+
+giveNoFolders :: String
+giveNoFolders = "whole folders can't be given from OpenGirl yet; give the items one by one"
+
+{-# INLINE itemGive #-}
+itemGive :: InventoryIndex -> WornState -> InvEntry -> ItemGive
+itemGive _ _ InvEntryFolder{} = GiveRefuse giveNoFolders
+itemGive index worn entry@InvEntryItem{}
+  | ieAssetType entry == 25 = GiveRefuse giveNoFolders
+  | ieAssetType entry == 24 = case lookupInventoryItem index (ieAssetId entry) of
+      Just target@InvEntryItem{} | ieAssetType target /= 24, ieAssetType target /= 25 -> decide target
+      _ -> GiveRefuse "it's a link, and the item it points to isn't in your inventory"
+  | otherwise = decide entry
+  where
+    decide t
+      -- An owner always has some permission: 0 = the row came without them (UpdateCreateInventoryItem).
+      | mask == 0 = GiveUnread t
+      | mask .&. giveTransferBit == 0 = GiveRefuse "its permissions don't let you pass it on (no transfer)"
+      | noCopy && inventoryIdWorn index worn (ieItemId t) =
+          GiveRefuse "it's the only one you have and you're wearing it; take it off first"
+      | otherwise = GiveAsk t noCopy
+      where
+        mask = iePermOwner t
+        noCopy = mask .&. giveCopyBit == 0
+
+-- | The open "Give To..." window. The people are fixed by ID when it opens: a row is a place in
+-- 'gpPeople', never in the radar list, which the network thread rewrites while the window is up (A6: an
+-- arrival between the drawing and the click sent the item to the neighbour).
+-- PIN class: PIN_RENDER (the inventory handler writes it, the panel reads it, both on hs-render).
+data GivePending = GivePending
+  { gpItem   :: !InvEntry                  -- ^ the item itself, never a link
+  , gpNoCopy :: !Bool                      -- ^ True = the only one the giver has
+  , gpPeople :: ![(String, String)]        -- ^ (agent id, name) of the people near us as the window opened
+  , gpChosen :: !(Maybe (String, String))  -- ^ whom the question on screen names; Nothing = nobody picked yet
+  }
+  deriving (Eq, Show)
+
+-- | A click on a row of the window picks a person. It sends nothing: the question comes first.
+{-# INLINE givePick #-}
+givePick :: Int -> GivePending -> GivePending
+givePick row gp = case drop row (gpPeople gp) of
+  (who : _) | row >= 0 -> gp { gpChosen = Just who }
+  _ -> gp
+
+-- | The person's name, by id: the name cache first (a name can arrive after the window opened), else
+-- the one the list had. Nothing while all we have is the id: nobody is given anything unnamed.
+{-# INLINE giveName #-}
+giveName :: Map.Map String String -> (String, String) -> Maybe String
+giveName names (personId, listed) =
+  listToMaybe (filter isName (maybe id (:) (Map.lookup personId names) [listed]))
+  where
+    isName n = not (null n) && n /= "(unknown)" && maybe True (const False) (uuidFromString n)
+
+-- | The question every Give asks once before it sends: the item, the person, and what a no-copy gift costs.
+{-# INLINE giveQuestion #-}
+giveQuestion :: String -> String -> Bool -> [String]
+giveQuestion itemName person noCopy =
+  ("Give " ++ itemName ++ " to " ++ person ++ "?")
+  : [ "You have only this one. It will leave your inventory." | noCopy ]
 
 -- Canonical worn state ------------------------------------------------------
 

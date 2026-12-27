@@ -296,6 +296,7 @@ struct TextureExBatchItem {
     const void* bc7Blocks     = nullptr;
     uint32_t    bc7BlockBytes = 0;
     uint32_t    bc7MipLevels  = 0;
+    bool        allSizes      = false;   // every smaller copy down to one point, so not packed (TextureManager::demandNumericRole)
     const uint8_t* bakeUuid   = nullptr;
     int32_t     bakeDiscardLevel = 0;
 };
@@ -391,6 +392,8 @@ void Renderer_SetIndoorBoxes(uint32_t count, const float* boxes, float kSky, flo
 // LIVE (no restart). A request equal to the current size is a cheap no-op, so this
 // is safe to call unconditionally from a slider handler.
 void Renderer_SetShadowQuality(uint32_t sizeTexels);
+void Renderer_SetWaterQuality(uint32_t quality);   // 1 = Standard, 2 = High
+uint32_t Renderer_GetWaterQuality(void);           // what is really drawn
 
 // [SHADOWS-OFF] (2026-11-18) user setting: nonzero = no shadow casters drawn (the maps are cleared once to
 // fully lit), zero = shadows on (the default). Applies LIVE; an unchanged request is a no-op.
@@ -452,6 +455,8 @@ void Renderer_SetTerrainTextures(TextureHandle layer0, TextureHandle layer1,
                                   TextureHandle layer2, TextureHandle layer3);
 void Renderer_SetTerrainParams(float startHeight, float heightRange, float detailScale);
 void Renderer_SetTerrainOrigin(float x, float y, float z);
+// [SL-GROUND] corners in message order 00, 01, 10, 11; globalX / globalY = the region's place in metres.
+void Renderer_SetTerrainGroundMix(const float start[4], const float range[4], uint32_t globalX, uint32_t globalY);
 void Renderer_UpdateTerrainLOD(const float cameraPos[3]);
 const DrawCommand* Renderer_GetTerrainDrawCommands(uint32_t* outCount);
 
@@ -698,6 +703,7 @@ float Renderer_TextureMaxRepeat(const uint8_t uuid[16]);
 uint32_t Renderer_SnapshotMaxRepeats(uint8_t* out, uint32_t maxOut);
 // EVICTION-TEST (yeuph 2026-06-27): hard-pin a resident texture (evictLRU skips pins).
 void Renderer_PinTexture(TextureHandle handle);
+void Renderer_PinWaterTexture(const uint8_t uuid[16], bool on);
 void Renderer_SetHudPinnedTextures(const uint8_t* uuids, uint32_t count);   // [HUDPIN]
 
 // Record the currently-visible texture set (frustum-aware eviction). Always
@@ -789,9 +795,11 @@ void Renderer_GetTextureLookupStats(uint32_t& hits, uint32_t& misses, uint32_t& 
 // Returns 0 if handle is invalid or texture not found. The caller (bridge) casts to VkImageView.
 uint64_t Renderer_ResolveTextureView(TextureHandle handle);
 
-// Convert TextureHandle to ImGui-compatible texture ID (VkDescriptorSet as uint64).
-// Call once per texture, cache the result. Used for UI_DRAW_IMAGE.
+// Make a texture a UI picture and return the id UI_DRAW_IMAGE draws it by: the handle itself (0 if it is no texture).
+// Renderer_DestroyTexture ends the picture; an id kept too long draws nothing. See ui_pictures.h.
 uint64_t Renderer_TextureToImGuiId(TextureHandle handle);
+// The VkDescriptorSet (as uint64) to draw picture `id` with this frame, 0 = draw nothing. UI_DRAW_IMAGE only.
+uint64_t Renderer_UiPictureSet(uint64_t id);
 
 // Texture deferred destroy queue size (for profiling)
 uint32_t Renderer_GetTextureDestroyQueueSize();
@@ -959,6 +967,10 @@ uint32_t Renderer_SceneSnapshotCommittedObjectIds(uint32_t* outIds, uint32_t cap
 // [STATIC-CENSUS v2, THROWAWAY diag] const view of the committed non-rigged lists
 // (transparent=0 opaque, 1 transparent) + their parallel lid arrays. Render thread only;
 // valid until the next scene-graph mutation. Read-only: no graph state is touched.
+// [MATSWEEP] calls fn with every material number the engine can still draw with (draw_builder.cpp, matSweepCollectHeld).
+void Renderer_ForEachDrawnMaterial(void (*fn)(void* ctx, MaterialHandle m), void* ctx);
+// [MATSWEEP] how many of those numbers name no living material (0 = healthy); *looked = how many were looked up.
+uint32_t Renderer_CountDeadDrawnMaterials(uint32_t* looked, MaterialHandle* firstDead);
 uint32_t Renderer_SceneCensusCommitted(int transparent, const DrawCommand** outCmds,
                                        const uint32_t** outLids);
 bool Renderer_SceneCompareCommittedObjectTransform(
@@ -1295,6 +1307,11 @@ uint32_t Renderer_GetDescriptorSetCount();
 uint32_t Renderer_GetDescriptorSetMax();
 bool     Renderer_IsDescriptorPoolNearFull();
 bool     Renderer_IsDescriptorPoolFull();
+// [POOLFULL] true, once, when a material was freed after the last request the pool refused: now asking again makes sense.
+bool     Renderer_TakeMaterialRoomAgain();
+// [POOLFULL] materials alive, materials with descriptor sets, places taken in their uniform buffers, requests refused
+// since the start because the pool had no room. Zeros without an engine. Render thread (selftest).
+void     Renderer_MaterialPoolCounts(uint64_t out[4]);
 
 // Session-36 Item 5: ImagePool state log for TP-disconnect leak verification.
 // Prints "[ImagePool] label=X blocks=N usedMB=N empty=N" via fprintf(stdout).
@@ -1362,3 +1379,4 @@ void Renderer_RequestNumericMaterialRoles(const MaterialParams& params);
 int32_t Renderer_TextureRoleUpgradeDiscard(const uint8_t uuid[16],int32_t requested,bool downgrade);
 
 void Renderer_DemandNumericTexture(const uint8_t uuid[16]);
+void Renderer_DemandWaveTexture(const uint8_t uuid[16]);   // the same for a region's wave picture: with all its smaller copies

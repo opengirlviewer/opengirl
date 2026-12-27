@@ -22,12 +22,14 @@ module Viewer.GUI.PanelState
   , guiLog, guiLogInfo, guiLogWarn, guiLogError
   , guiAddChat
   , guiAddChatFrom
+  , guiChatNews
   , guiSetFriendOnline, guiSetFriendName, guiAddFriend, guiSetFriendRightsGiven
   , guiUpdateNearby
   , guiTogglePanel
+  , closeWindowsKeepBars
   , worldMapCentreOn, worldMapShowAt
   , guiDerender, guiDerenderWithName, guiUnderender, guiClearDerender, guiIsDerendered
-  , guiSetPick, guiClearPick
+  , guiSetPick, guiClearPick, guiForgetObjects
   , PickedObject(..)
   , NetRateState(..)
   , newNetRateState, updateNetRates
@@ -49,7 +51,7 @@ module Viewer.GUI.PanelState
   , guiSetScriptTp, guiClearScriptTp, guiStepScriptTpWindow
   , guiUpdateSimStats
   , ToastNotification(..), ToastAction(..)
-  , guiAddToast, guiAddToastUnlogged, guiDismissToast, guiGetToasts
+  , guiAddToast, guiAddToastUnlogged, guiAddQuestionToast, guiDismissToast, guiGetToasts
   , PendingNotifType(..), PendingNotification(..)
   , guiAddPendingNotif, guiDismissPendingNotif, guiPopNextModal, guiTakePendingNotif
   , guiOpenOldestPending, pendingAutoShows, nextAutoModal
@@ -62,23 +64,28 @@ module Viewer.GUI.PanelState
   , AvatarProfile(..)
   , guiSetProfile, guiClearProfile
   , guiSetOurAgentId, guiStartProfileEdit, guiCancelProfileEdit
-  , guiMuteAvatar, guiUnmuteAvatar, guiIsMuted, saveMuteList, loadMuteList
-  , guiSetIMTyping, guiSetOurTyping
+  , guiMuteAvatar, guiUnmuteAvatar, guiIsMuted, guiAddAccountBlocks, guiAddIMMessageAt, storedTimeText, guiNoteAway, guiAwayTick, saveMuteList, loadMuteList
+  , guiSetIMTyping, guiSetOurTyping, guiSetBusyMode
   , guiCacheObjectName, guiLookupObjectName
   , ContextMenuData(..)
   , guiOpenContextMenu, guiCloseContextMenu, guiSetContextMenuOwned
+  , guiSetPayDialogName, payDialogNamed
   , GroupInfo(..)
   , GroupMemberInfo(..)
   , GroupProfileData(..)
   , GroupRoleInfo(..)
   , GroupTitleInfo(..)
   , guiSetGroupMembers, guiClearGroupMembers
-  , guiSetGroupProfile, guiClearGroupProfile
+  , groupsRenderOrder
+  , guiSetGroupProfile
+  , GroupInfoView(..), guiOpenGroupInfo, guiGroupInfoFollows, guiCloseGroupInfo
+  , GroupJoinAsk(..), GroupJoinChoice(..), groupJoinChoice, guiAskGroupJoin
+  , DebitAsk(..), guiFriendSlots, guiFriendAtSlot, friendRemoveArmed, guiIMSlots, guiIMAtSlot, imNumber
+  , PayShown(..), guiPayDrawn, guiPayArmed, payButtonIds, payWhat, debitWhat, joinWhat
+  , LinkNumbers(..)
   , guiSetGroupRoles, guiSetGroupTitles
   , savePanelState, savePanelStateSnapshot, loadPanelState
   , savePreferences, loadPreferences
-  , MeshUploadState(..)
-  , defaultMeshUploadState, newMeshUploadState
   , PayDialogData(..)
   , guiOpenPayDialog, guiOpenPayDialogWith, guiClosePayDialog, guiApplyPayPrice, guiPayPriceStep
   , guiToggleSoundMuted, guiToggleMusicMuted, soundMutedByDefault
@@ -105,9 +112,11 @@ module Viewer.GUI.PanelState
   , tpHistoryShown
   , guiAddTeleportHistory, saveTeleportHistory, loadTeleportHistory
   , GroupNotice(..)
-  , guiAddGroupNotice
+  , guiAddGroupNotice, guiAddGroupNoticeAt
   , friendsRenderOrder
   , WorldMapState(..)
+  , MapWish(..)
+  , mapWishPlace
   , MapRegionInfo(..)
   , MapTileEntry(..)
   , ProfilePic(..)
@@ -120,6 +129,7 @@ module Viewer.GUI.PanelState
   , guiMarkWorn, guiMarkUnworn, guiApplyCofSnapshot
   , guiAddRecentItem, maxRecentItems
   , saveFriendNotes, loadFriendNotes
+  , guiTellSaved
   , guiSetFriendNote, guiGetFriendNote
   , SavedOutfit(..), loadOutfits, guiGetOutfits
   , ServerOutfit(..), findMyOutfitsFolder, serverOutfitRows
@@ -132,7 +142,7 @@ module Viewer.GUI.PanelState
   , SavedWindowRect(..), LaunchRect(..), LaunchRectSource(..)
   , windowRectFile, parseWindowRect, renderWindowRect, captionOnWorkArea, chooseLaunchRect
   , launchRectSourceName, loadWindowRect, saveWorldWindowRect
-  , saveIMHistory, loadIMHistory
+  , saveIMHistory, saveHistoriesTold, loadIMHistory
   , saveLines
   , guiAddWatch, guiRemoveWatch, guiIsWatched
   , saveWatchlist, loadWatchlist
@@ -168,6 +178,7 @@ module Viewer.GUI.PanelState
   , guiGroupChatAgentEnter, guiGroupChatAgentLeave
   , guiSetGroupChatTyping, guiToggleGroupChatParticipantMute
   , gsGroupChatSessions, gsGroupChatActiveTab, gsGroupChatSearch
+  , GroupLineStep(..), guiGroupLine, guiGroupStartAnswer, guiGroupNotJoined, guiGroupJoinStep, groupNotSent
     -- * Social enhancements (Phase: SOCIAL)
   , ProfilePick(..)
   , guiSetProfilePicks, guiClearProfilePicks
@@ -206,6 +217,7 @@ import Data.IORef
 import Viewer.CameraWall (CameraWallKnobs, defaultCameraWallKnobs, flushCameraWallConfig)
 import Viewer.GraphicsPrefs (GraphicsKnobs, defaultGraphicsKnobs, flushGraphicsConfig)
 import Viewer.MapSharp (setMapSharpSetting, mapSharpSettingFromInt)  -- MAT S3 "Sharp material maps"
+import qualified Viewer.GUI.WidgetIds as W
 import Viewer.StrictPublish (atomicModifyIORefForced_, atomicWriteIORefForced)  -- guiSetContextMenuOwned: recv-thread publish; inventoryIndexOf
 import Data.Bits ((.&.))
 import Data.Char (toLower, toUpper)
@@ -217,18 +229,21 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import qualified Data.Sequence as Seq
 import Data.Foldable (toList)
-import Data.List (intercalate, isSuffixOf, nub, sortOn)
+import Data.List (intercalate, isSuffixOf, nub, sortBy, sortOn)
+import Data.Ord (comparing)
 import Data.Sequence (Seq, (|>))
 import Data.Time.Clock (getCurrentTime, UTCTime(..), diffUTCTime, addUTCTime)
 import GHC.Clock (getMonotonicTime)
 import Data.Time.Calendar (Day(ModifiedJulianDay))
-import Control.Monad (when)
+import Control.Concurrent (forkIO)
+import Control.Monad (unless, void, when)
 import Data.Time.Format (formatTime, defaultTimeLocale)
 import qualified Data.ByteString as BS
 import LLCommon.UUID (LLUUID, nullUUID, uuidToString)
 import Viewer.ParcelMusicCore (ParcelGeneral, parcelGeneralUnknown)
 import Viewer.NameLookup (LookupKind(..))
 import qualified Viewer.GUI.GroupTitle as GroupTitle
+import Viewer.GUI.StatusBar (sltLocalTime)
 import qualified Viewer.PayPrice as PayPrice
 import qualified Viewer.ScriptPrompts as ScriptPrompts
 import qualified Viewer.GroupNoticeBody as GNB
@@ -239,11 +254,11 @@ import Viewer.GUI.PeopleSearch
 import Viewer.GUI.PlacesSearch
 import Text.Read (readMaybe)
 import System.IO (withFile, IOMode(..), hGetContents', stderr, Handle, hSetEncoding, mkTextEncoding, utf8, hFlush, stdout)
-import System.Directory (doesFileExist)
+import System.Directory (doesFileExist, getCurrentDirectory)
 import System.FilePath ((</>), takeBaseName, takeExtension)
 import qualified Viewer.DevRoot as DevRoot
 import Control.Exception (catch, evaluate, SomeException)
-import Viewer.Mesh.Types (MeshModel, PhysicsShape)
+import Viewer.GUI.UploadPanel (UploadPanel, newUploadPanel)
 import Viewer.GUI.Derender
 import qualified Viewer.GUI.PanelSpec as PanelSpec
 import qualified Viewer.AnnotationTool as Annot
@@ -259,6 +274,7 @@ import Data.Int (Int32)
 import Viewer.InventoryModel
 import Viewer.InventoryDerived (InvDerived(..), DerivedNeg(..), fullDerived, stepDerivedWith, derivedWarnings)
 import Viewer.Library (LibraryState, newLibraryState)
+import Viewer.UITypes (UICmd)
 import System.Environment (lookupEnv)
 import Numeric (showFFloat)
 import Viewer.GUI.InventoryRows (BrowseMemo)
@@ -392,11 +408,13 @@ data InventoryState = InventoryState
   , invOpenFolders  :: !(IORef (Set.Set String))  -- ^ Set of open folder UUID strings
   , invNodes        :: !(IORef (Map.Map String [InvEntry]))  -- ^ folder UUID -> children
   , invLoading      :: !(IORef (Set.Set String))  -- ^ folders currently being fetched
+  , invNoAnswer     :: !(IORef (Map.Map String String))  -- ^ [INV-ASIDE] folder -> its name: no answer even when asked alone
   , invSearchText   :: !(IORef Text)          -- ^ Search filter text
   , invSelectedItem :: !(IORef (Maybe InvEntry))   -- ^ Selected item for properties panel
   , invContextMenu  :: !(IORef (Maybe InvEntry))   -- ^ Item with context menu open
   , invFetched      :: !(IORef (Set.Set String))   -- ^ Folders fully fetched from server
   , invEverRead     :: !(IORef (Set.Set String))   -- ^ Folders merged at least once this session. Written only where invFetched is (InventoryHandler.mergeFetchResultWith); NEVER emptied (Refresh empties invFetched, not this). Its only reset is its creation: newInventoryState, called once per session at login (app/OpenGirl.hs, "Initialize inventory state")
+  , invNotComing    :: !(IORef (Set.Set String))   -- ^ Folders no reading is awaited for: the server refused them or left them out of its answer, or the viewer has just made them (empty)
   , invTrashFolderId :: !(IORef LLUUID)            -- ^ Trash folder UUID (type_default=14)
   , invObjectsFolderId :: !(IORef LLUUID)          -- ^ [STEP-A] Objects folder UUID (type_default=6): Take / Take Copy land here
   , invMoveCapUrl   :: !(IORef String)             -- ^ MoveInventoryItem capability URL
@@ -413,7 +431,7 @@ data InventoryState = InventoryState
   , invTypeFilter   :: !(IORef Int)                -- ^ -1=All, or asset type to filter by
   , invRenaming     :: !(IORef (Maybe (String, Text, Bool)))  -- ^ (uuid, text, isFolder) — active rename
   , invFolderCtx    :: !(IORef (Maybe InvEntry))  -- ^ Folder with context menu open
-  , invGivePending  :: !(IORef (Maybe InvEntry))  -- ^ Item pending give (awaiting target pick)
+  , invGivePending  :: !(IORef (Maybe GivePending))  -- ^ The open "Give To..." window: item, people by id, whom the question names
   , invCtxMenuPos   :: !(IORef (Float, Float))    -- ^ Mouse position when context menu opened
   , invFullLoadStarted :: !(IORef Bool)           -- ^ Full-inventory fetch (for search) kicked off once
   , invAutoFetchTried :: !(IORef (String, Set.Set String))  -- ^ [INVROOT] open-but-unfetched folders already auto-fetched, per fetch-cap URL (a TP re-arms)
@@ -438,11 +456,13 @@ newInventoryState = do
   open <- newIORef Set.empty
   nodes <- newIORef Map.empty
   loading <- newIORef Set.empty
+  noAnswer <- newIORef Map.empty
   invSearch <- newIORef T.empty
   selItem <- newIORef Nothing
   ctxItem <- newIORef Nothing
   fetched <- newIORef Set.empty
   everRead <- newIORef Set.empty
+  notComing <- newIORef Set.empty
   trashId <- newIORef nullUUID
   objectsId <- newIORef nullUUID
   moveCap <- newIORef ""
@@ -479,11 +499,13 @@ newInventoryState = do
     , invOpenFolders = open
     , invNodes = nodes
     , invLoading = loading
+    , invNoAnswer = noAnswer
     , invSearchText = invSearch
     , invSelectedItem = selItem
     , invContextMenu = ctxItem
     , invFetched = fetched
     , invEverRead = everRead
+    , invNotComing = notComing
     , invTrashFolderId = trashId
     , invObjectsFolderId = objectsId
     , invMoveCapUrl = moveCap
@@ -531,6 +553,7 @@ data AvatarProfile = AvatarProfile
   , apFLImageId   :: !String     -- ^ First Life picture UUID string
   , apFLAboutText :: !String     -- ^ First Life text
   , apProfileURL  :: !String     -- ^ Profile web URL
+  , apReadToEnd   :: !Bool       -- ^ the reply held every field to its end; False = never send it back
   } deriving (Show)
 
 -- | Group info from login response.
@@ -840,6 +863,7 @@ data PayDialogData = PayDialogData
   , pdPriceAsks  :: !Int             -- ^ RequestPayPrice sent for this window (object: 1 at open, 2 after the re-request)
   , pdAskedAt    :: !Double          -- ^ Monotonic seconds of the last RequestPayPrice
   , pdNoReply    :: !Bool            -- ^ Gave up: no reply after the re-request ("didn't send its pay amounts", P3)
+  , pdAsk        :: !(Maybe Int)     -- ^ A quick amount above 'PayPrice.payAskAbove' waiting for its yes
   , pdShownPay   :: !(Maybe Int)     -- ^ The amount the Pay button showed on the last frame; Pay sends only this (P6)
   } deriving (Show)
 
@@ -853,8 +877,8 @@ data MapRegionInfo = MapRegionInfo
   , mriAgents  :: !Word8        -- ^ Agent count
   } deriving (Show)
 
--- | Status of a map tile in the tile image cache.
-data MapTileEntry = MTEFetching | MTEReady !Word64 | MTEFailed
+-- | Status of a map tile in the tile image cache. Ready = its ImGui id + its texture handle (to free it).
+data MapTileEntry = MTEFetching | MTEReady !Word64 !Word64 | MTEFailed
   deriving (Eq)
 
 -- | Profile picture (owner 09-27): image UUID -> fetch/decode/upload state. PPDecoded is filled by the
@@ -862,6 +886,20 @@ data MapTileEntry = MTEFetching | MTEReady !Word64 | MTEFailed
 -- (PanelSubmit runs there) and stores PPReady (ImGui texture id, w, h). Never freed, like map tiles:
 -- bounded by the distinct profiles viewed in a session (one ~256 px texture each).
 data ProfilePic = PPFetching | PPDecoded !Int !Int !(ForeignPtr Word8) | PPReady !Word64 !Int !Int | PPFailed
+
+-- | A teleport to a region known only by name, waiting for the map's answer (rules: Viewer.GUI.MapTeleport).
+data MapWish = MapWish
+  { mwRegion  :: !Text
+  , mwX       :: !Float
+  , mwY       :: !Float
+  , mwZ       :: !Float
+  , mwAskedAt :: !Double   -- ^ monotonic seconds when it was asked for
+  , mwAsks    :: !Int      -- ^ how often the map was asked
+  } deriving (Eq, Show)
+
+-- | Where the wish goes: region name, x, y, z.
+mapWishPlace :: MapWish -> (Text, Float, Float, Float)
+mapWishPlace w = (mwRegion w, mwX w, mwY w, mwZ w)
 
 -- | State for the world map panel.
 data WorldMapState = WorldMapState
@@ -873,13 +911,18 @@ data WorldMapState = WorldMapState
   , wmsLastFetch  :: !(IORef (Int, Int, Int, Int))  -- ^ Last fetched range (minX,maxX,minY,maxY)
   , wmsNeedsFetch :: !(IORef Bool)    -- ^ True when map blocks need to be re-requested
   , wmsPendingSearch :: !(IORef (Maybe Text))  -- ^ Pending server-side search to auto-center on result
-  , wmsPendingTeleport :: !(IORef (Maybe (Text, Float, Float, Float)))  -- ^ Pending TP: (regionName, x, y, z)
+  , wmsPendingTeleport :: !(IORef (Maybe MapWish))
+    -- ^ A teleport waiting for the map to say where its region is. Changed only through Viewer.GUI.MapTeleport.
   , wmsOurGridX   :: !(IORef Int)     -- ^ Our current grid X (updated each render)
   , wmsOurGridY   :: !(IORef Int)     -- ^ Our current grid Y (updated each render)
   , wmsTileCache  :: !(IORef (Map.Map (Int, Int, Int) MapTileEntry))
     -- ^ Tile image cache: (tileX, tileY, apiZoom) -> tile status
   , wmsTileFetcher :: !(IORef (Int -> Int -> Int -> IO ()))
     -- ^ Callback to fetch a tile: (tileX, tileY, apiZoom) -> async download
+  , wmsTileView   :: !(IORef (Int, Int, Int, Int, Int))
+    -- ^ Tiles drawn last: (minX, maxX, minY, maxY, apiZoom). worldMapTrimTiles never frees these.
+  , wmsTileRetire :: !(IORef [Word64])
+    -- ^ Textures of tiles that left the cache; the render thread destroys them.
   , wmsLandmarkPopulations :: !(IORef (Map.Map Text LandmarkPopulation))
     -- ^ Landmark ASSET id (slAssetId, as received) -> the last live population of its region
     --   (Landmarks P4, 2026-12-17; it was keyed by region name, which a server landmark never had,
@@ -936,6 +979,8 @@ newWorldMapState = do
   foundRegionRef <- newIORef Nothing
   centreOnSelfRef <- newIORef True
   targetPosRef <- newIORef Nothing
+  tileViewRef <- newIORef (0, -1, 0, -1, 0)
+  tileRetireRef <- newIORef []
   return WorldMapState
     { wmsRegions = regions
     , wmsCenterX = cx
@@ -950,6 +995,8 @@ newWorldMapState = do
     , wmsOurGridY = ourGYRef
     , wmsTileCache = tileCacheRef
     , wmsTileFetcher = tileFetcherRef
+    , wmsTileView = tileViewRef
+    , wmsTileRetire = tileRetireRef
     , wmsLandmarkPopulations = landmarkPopsRef
     , wmsLandmarkPopInFlight = landmarkPopInFlightRef
     , wmsLandmarkPopLastRefresh = landmarkPopLastRefreshRef
@@ -1034,83 +1081,6 @@ data ScriptDialogData = ScriptDialogData
   , sdButtons    :: ![Text]
   } deriving (Show)
 
--- | State for the Mesh Upload panel.
-data MeshUploadState = MeshUploadState
-  { musPreviewYaw    :: !(IORef Float)        -- ^ Auto-rotate turntable yaw (radians)
-  , musPreviewPitch  :: !(IORef Float)        -- ^ Pitch angle (radians)
-  , musPreviewZoom   :: !(IORef Float)        -- ^ Zoom factor (1.0 = fit)
-  , musPhysicsMode   :: !(IORef Int)          -- ^ 0=None, 1=FromFile, 2=Decompose
-  , musQuality       :: !(IORef Float)        -- ^ Decomp quality 0.01-1.0
-  , musMaxHulls      :: !(IORef Int)          -- ^ Max hull count for decomp
-  , musLoading       :: !(IORef Bool)         -- ^ Background load in progress
-  , musError         :: !(IORef (Maybe Text)) -- ^ Load/decomp error message
-  , musFilePath      :: !(IORef Text)         -- ^ Current file path
-  , musModelName     :: !(IORef Text)         -- ^ Loaded model name
-  , musVertCount     :: !(IORef Int)          -- ^ Total vertex count
-  , musTriCount      :: !(IORef Int)          -- ^ Total triangle count
-  , musSubmeshCount  :: !(IORef Int)          -- ^ Submesh count
-  , musFormat        :: !(IORef Text)         -- ^ File format string (e.g. "glTF 2.0")
-  , musHullCount     :: !(IORef Int)          -- ^ Decomp result: hull count
-  , musHullVertTotal :: !(IORef Int)          -- ^ Decomp result: total hull vertices
-  -- Flat arrays for wireframe preview
-  , musPositions     :: !(IORef [Float])      -- ^ Flat xyz positions
-  , musIndices       :: !(IORef [Int])        -- ^ Triangle indices
-  , musHullVerts     :: !(IORef [[Float]])    -- ^ Hull vertex lists (flat xyz per hull)
-  -- Upload data (retained for actual upload)
-  , musModel         :: !(IORef (Maybe MeshModel))     -- ^ Loaded model for upload
-  , musPhysicsShape  :: !(IORef (Maybe PhysicsShape))  -- ^ Decomposed physics for upload
-  }
-
-defaultMeshUploadState :: MeshUploadState
-defaultMeshUploadState = error "use newMeshUploadState"
-
-newMeshUploadState :: IO MeshUploadState
-newMeshUploadState = do
-  yaw <- newIORef 0
-  pitch <- newIORef 0.3
-  zoom <- newIORef 1.0
-  physMode <- newIORef 0
-  quality <- newIORef 0.5
-  maxH <- newIORef 256
-  loading <- newIORef False
-  err <- newIORef Nothing
-  fp <- newIORef T.empty
-  mname <- newIORef T.empty
-  vc <- newIORef 0
-  tc <- newIORef 0
-  sc <- newIORef 0
-  fmt <- newIORef T.empty
-  hc <- newIORef 0
-  hvt <- newIORef 0
-  pos <- newIORef []
-  idx <- newIORef []
-  hv <- newIORef []
-  model <- newIORef Nothing
-  physShape <- newIORef Nothing
-  return MeshUploadState
-    { musPreviewYaw = yaw
-    , musPreviewPitch = pitch
-    , musPreviewZoom = zoom
-    , musPhysicsMode = physMode
-    , musQuality = quality
-    , musMaxHulls = maxH
-    , musLoading = loading
-    , musError = err
-    , musFilePath = fp
-    , musModelName = mname
-    , musVertCount = vc
-    , musTriCount = tc
-    , musSubmeshCount = sc
-    , musFormat = fmt
-    , musHullCount = hc
-    , musHullVertTotal = hvt
-    , musPositions = pos
-    , musIndices = idx
-    , musHullVerts = hv
-    , musModel = model
-    , musPhysicsShape = physShape
-    }
-
 -- | Corner dock slots: top-left, bottom-left, top-right, bottom-right
 data DockSlot = DockTL | DockBL | DockTR | DockBR
   deriving (Show, Read, Eq, Ord)
@@ -1159,6 +1129,7 @@ data SearchTab = SearchPeople | SearchGroups | SearchPlaces | SearchEvents
 -- | State for the unified search panel (tab selection + maturity filter).
 data UnifiedSearchState = UnifiedSearchState
   { ussActiveTab  :: !(IORef SearchTab)    -- ^ Currently selected tab
+  , ussSelectTab  :: !(IORef (Maybe SearchTab))   -- ^ Tab to bring forward in the next frame (one shot; ImGui owns the selection otherwise)
   , ussFilterG    :: !(IORef Bool)         -- ^ Show General results
   , ussFilterM    :: !(IORef Bool)         -- ^ Show Mature results
   , ussFilterA    :: !(IORef Bool)         -- ^ Show Adult results
@@ -1167,11 +1138,13 @@ data UnifiedSearchState = UnifiedSearchState
 newUnifiedSearchState :: IO UnifiedSearchState
 newUnifiedSearchState = do
   tab <- newIORef SearchPeople
+  selectTab <- newIORef Nothing
   fG  <- newIORef True
   fM  <- newIORef True
   fA  <- newIORef False
   return UnifiedSearchState
     { ussActiveTab = tab
+    , ussSelectTab = selectTab
     , ussFilterG   = fG
     , ussFilterM   = fM
     , ussFilterA   = fA
@@ -1279,7 +1252,8 @@ data GUIState = GUIState
   , gsIMSessions  :: !(IORef (Map.Map BS.ByteString IMSession))  -- ^ IM conversations keyed by partner UUID bytes
   , gsActiveIMTab :: !(IORef (Maybe BS.ByteString))              -- ^ Currently selected IM tab (partner UUID bytes)
   , gsIMTabForceSelect :: !(IORef Bool)                          -- ^ One-shot: force ImGui to select gsActiveIMTab
-  , gsIMTabIdMap :: !(IORef (Map.Map BS.ByteString Word32))      -- ^ bug-im-tabs (2026-05-14): stable partner-key→tab-id map. Survives message-count-sort reorders so ImGui's internal tab-state tracks the same widget ID frame-to-frame for the same partner. Range 8500..8999.
+  , gsIMSlots :: !(IORef (Map.Map BS.ByteString Int))            -- ^ [IM-WHOSE] conversation -> the slot of its tab and buttons; never given to another one
+  , gsIMClearAsk :: !(IORef (Maybe BS.ByteString))               -- ^ [IM-WHOSE] the conversation whose "Clear" waits for a yes
   , gsNameCache   :: !(IORef (Map.Map String String))            -- ^ UUID string → display name cache
   , gsGroupNameCache :: !(IORef (Map.Map String String))         -- ^ Group UUID string → name (UUIDGroupNameReply; any group, not only ours)
   , gsNameLookupsSent :: !(IORef (Set.Set String))               -- ^ Name lookups already sent this session (Viewer.NameLookup.lookupKey): once per UUID
@@ -1289,6 +1263,7 @@ data GUIState = GUIState
   , gsLoadURLPrompt :: !(IORef (Maybe ScriptPrompts.LoadURLMsg))  -- ^ A script's llLoadURL offer (UDP thread writes it forced; render reads)
   , gsScriptTpPrompt :: !(IORef (Maybe ScriptPrompts.ScriptTeleportMsg))  -- ^ A script's llMapDestination offer (PIN_SOLE_FORCER(gsScriptTpPrompt) = the UDP thread; render reads forced POD)
   , gsScriptTpReplaceWin :: !(IORef ScriptPrompts.ReplaceWindow)  -- ^ UDP thread only: unanswered llMapDestination offers replaced, per minute (spam shows in the log)
+  , gsScriptBoxNew :: !(IORef (Map.Map Text (Float, (Float, Float), [UICmd], Int)))  -- ^ hs-render only: a script's window -> (UI scale, viewer window, content, frames its size was asked for)
   , gsTextBoxShownFor :: !(IORef (Maybe (BS.ByteString, Int, Text)))  -- ^ hs-render only: the llTextBox (object, channel, message) the input line was last cleared for
   , gsSimFPS      :: !(IORef Float)                             -- ^ Sim FPS from SimStats
   , gsPhysFPS     :: !(IORef Float)                             -- ^ Physics FPS from SimStats
@@ -1302,7 +1277,11 @@ data GUIState = GUIState
   , gsPendingNotifs :: !(IORef [PendingNotification])          -- ^ Queue of actionable pending notifications
   , gsActiveModal   :: !(IORef (Maybe Word32))                 -- ^ pnId of notification shown as modal, or Nothing
   , gsProfile      :: !(IORef (Maybe AvatarProfile))           -- ^ Profile being viewed
-  , gsMuted        :: !(IORef (Set.Set String))               -- ^ Muted avatar UUID strings
+  , gsMuted        :: !(IORef (Set.Set String))               -- ^ Everybody muted now: this PC's file and the account's list (what 'guiIsMuted' reads)
+  , gsMutedHere    :: !(IORef (Set.Set String, Set.Set String)) -- ^ (muted on this PC = muted_avatars.txt, unmuted since the start)
+  , gsBlockedByAccount :: !(IORef (Set.Set String))          -- ^ [KEEP-STORED] Of 'gsMuted', whom this account blocks itself: its list and the blocks made since the start
+  , gsAway         :: !(IORef (Int, Double))                   -- ^ messages from while we were away not announced yet; when the last came
+  , gsMuteToGrid   :: !(IORef (Bool -> String -> Text -> IO ()))  -- ^ Tell the grid: True = block, person, name ("" = unknown)
   , gsGroups       :: !(IORef [GroupInfo])                    -- ^ User's group list
   , gsParcelName   :: !(IORef Text)                          -- ^ Current parcel name
   , gsParcelDesc    :: !(IORef Text)                          -- ^ Current parcel description
@@ -1326,7 +1305,8 @@ data GUIState = GUIState
   , gsCameraGuideOpen :: !(IORef Bool)                     -- ^ [CAMGUIDE] the camera guide window is open
   , gsCameraGuideShow :: !(IORef Bool)                     -- ^ [CAMGUIDE] its Show at launch tickbox (Viewer.GUI.CameraGuide)
   , gsFriendRemoveArm :: !(IORef (Maybe (String, UTCTime)))  -- ^ friend uuid whose Remove was clicked once, and when (a 2nd click within 5 s removes)
-  , gsMeshUpload     :: !MeshUploadState                   -- ^ Mesh upload panel state
+  , gsUnmutedAt :: !(IORef (Maybe UTCTime))                -- ^ [UNMUTE-ONE] when an Unmute button last freed somebody
+  , gsUploadPanel    :: !UploadPanel                       -- ^ the window "Upload a model" (panel MeshUpload)
   , gsWorldSoundMuted :: !(IORef Bool)                    -- ^ World/positional sounds muted
   , gsParcelMusicMuted :: !(IORef Bool)                   -- ^ Parcel streaming music muted
   , gsEventSearch     :: !EventSearchState                -- ^ Event search panel state
@@ -1358,7 +1338,8 @@ data GUIState = GUIState
   , gsMinimapLabels  :: !(IORef Bool)                    -- ^ Show avatar name labels on minimap
   , gsGroupMembers   :: !(IORef (Map.Map String [GroupMemberInfo]))  -- ^ groupId → member list
   , gsGroupMembersLoading :: !(IORef (Maybe String))    -- ^ groupId being loaded (Nothing = idle)
-  , gsGroupProfile :: !(IORef (Maybe GroupProfileData))   -- ^ Currently viewed group profile
+  , gsGroupProfile :: !(IORef (Maybe GroupProfileData))   -- ^ The last group profile that came in (Search shows it too)
+  , gsGroupInfo    :: !(IORef GroupInfoView)              -- ^ PIN_RENDER: the Group Info window
   , gsGroupMembersFlat :: !(IORef [(String, Text)])    -- ^ Flat list of (agentIdStr, name) for button lookup
   , gsNoticeBodies   :: !(IORef GNB.NoticeBodies)        -- ^ Notice text: sent set, pending subjects, bodies by id
   , gsGroupNoticeRowIds :: !(IORef [(BS.ByteString, Text)]) -- ^ Per "Read" row (drawn order): (notice id, subject)
@@ -1367,12 +1348,13 @@ data GUIState = GUIState
   , gsTPHistSearch   :: !(IORef Text)                    -- ^ Teleport history search filter
   , gsBusyMode      :: !(IORef Bool)                    -- ^ Busy mode (auto-respond to IMs)
   , gsBusyMessage   :: !(IORef Text)                    -- ^ Custom busy mode auto-response
+  , gsBusyAnswered  :: !(IORef (Set.Set BS.ByteString)) -- ^ Who has had it since busy mode was switched
   , gsShowTimestamps :: !(IORef Bool)                   -- ^ Show timestamps in chat
   , gsToastDuration :: !(IORef Float)                   -- ^ Toast notification duration (seconds)
   , gsOurAgentId   :: !(IORef String)                   -- ^ Our own agent UUID string
   , gsOurAppearanceBytes :: !(IORef (Maybe [Word8]))    -- ^ Our avatar's visual params (from server)
   , gsProfileEditMode :: !(IORef Bool)                  -- ^ Profile edit mode active
-  , gsProfileEditAbout :: !(IORef Text)                 -- ^ Profile about text being edited
+  , gsProfileEditAbout :: !(IORef Text)                 -- ^ The About the edit started from (Save compares it with the one read now)
   , gsGroupRoles :: !(IORef (Map.Map String [GroupRoleInfo]))  -- ^ groupId → role list
   , gsGroupTitles :: !(IORef (Map.Map String [GroupTitleInfo]))  -- ^ groupId → title list
   , gsLastIMFrom :: !(IORef (Maybe (BS.ByteString, Text)))  -- ^ Last P2P IM sender: (partner key, name)
@@ -1422,9 +1404,8 @@ data GUIState = GUIState
   -- Backlog (c): set by guiTogglePanel "Panels". The next Panels build forces the column once
   -- (Always): the GUI-6 reopen rule, and the way back to the column for a floating Panels.
   , gsPanelsRelaunch :: !(IORef Bool)
-  , gsRenderedURLs :: !(IORef [Text])                         -- ^ URLs rendered this frame (for click handling)
-  -- ^ (sender name, sender UUID) per VISIBLE chat row, in render order. Same
-  -- pattern as gsRenderedURLs and for the same reason: the name-button id is an
+  , gsLinkNumbers :: !(IORef LinkNumbers)                     -- ^ link -> the number of its button (Panels.numberLinks)
+  -- ^ (sender name, sender UUID) per VISIBLE chat row, in render order: the name-button id is an
   -- index into the FILTERED, last-100 render window, so it cannot be used to
   -- index the raw gsChatMessages Seq. Doing exactly that is why clicking a name
   -- focused the wrong person or put the camera under the world (yeuph
@@ -1443,13 +1424,18 @@ data GUIState = GUIState
   , gsWindowSize :: !(IORef (Float, Float))
   , gsChatOverlay :: !(IORef Bool)                            -- ^ Chat overlay mode enabled (compact bottom bar)
   , gsChatOverlayLines :: !(IORef Int)                        -- ^ Number of lines to show in chat overlay (default 8)
+  , gsChatLastChannel :: !(IORef (Maybe Int))                 -- ^ [LINE-START] the channel "//text" goes to: the one typed last
+  , gsChatLineRefused :: !(IORef Bool)                        -- ^ [LINE-START] the line just typed was answered, not sent: it goes back into its box
   , gsChatScrollLock :: !(IORef Bool)                         -- ^ Chat scroll lock: when True, new messages don't auto-scroll
   , gsChatNewSinceLock :: !(IORef Int)                        -- ^ Count of new messages since scroll lock was engaged
+  , gsChatUnread :: !(IORef Int)                              -- ^ [CHAT-NEWS] others' lines that came while Chat was not on the screen
   -- Group chat (ChatterBox) session state
   , gsGroupChatSessions :: !(IORef (Map.Map BS.ByteString GroupChatSession))
+  , gsGroupJoins :: !(IORef (Map.Map BS.ByteString GroupJoin))  -- ^ [IMC-3] groups whose chat we asked to join, or are in
   , gsGroupChatActiveTab :: !(IORef (Maybe BS.ByteString))   -- ^ Active group chat tab key
   , gsGroupChatTabForceSelect :: !(IORef Bool)              -- ^ One-shot: force ImGui to select the active group-chat tab (NAMED-1)
   , gsGroupChatSearch :: !(IORef Text)                       -- ^ Group chat search filter
+  , gsGroupPeopleShown :: !(IORef Bool)                      -- ^ The Group Chat panel shows the list of people
     -- Social enhancements
   , gsProfilePicks :: !(IORef [ProfilePick])                  -- ^ Profile picks for currently viewed avatar
   , gsPickExpanded :: !(IORef (String, Set.Set String))       -- ^ Render thread: (avatar id, picks showing their full description)
@@ -1472,6 +1458,7 @@ data GUIState = GUIState
   -- gets read back into here at startup. This is what keeps the slider honest instead
   -- of silently stomping an env-configured tier with the GUI default.
   , gsShadowQuality     :: !(IORef Int)
+  , gsWaterQuality      :: !(IORef Int)                        -- ^ 1 = Standard, 2 = High (0 is kept for a cheaper water later)
   , gsShadowsOff        :: !(IORef (Maybe Bool))               -- ^ [SHADOWS-OFF] Nothing = default (on, never saved); Just = explicit
   , gsRTShadowsEnabled  :: !(IORef Bool)                       -- ^ RT shadows (default: False)
   , gsRTReflectionsEnabled :: !(IORef Bool)                    -- ^ RT reflections (default: False)
@@ -1498,6 +1485,10 @@ data GUIState = GUIState
   , gsPrefsCenteredOpen :: !(IORef Bool)                        -- ^ #7 (2026-09-12): Ctrl+P centered Preferences overlay, independent of the docked Preferences panel (kept OUT of gsPanelOpen so it never docks)
   , gsProfilePics :: !(IORef (Map.Map String ProfilePic))         -- ^ owner 09-27: profile picture cache (image UUID)
   , gsProfilePicFetch :: !(IORef (String -> IO ()))              -- ^ owner 09-27: fetch+decode an image UUID (wired in OpenGirl.hs; no-op under replay)
+  , gsDebitAsk :: !(IORef (Maybe DebitAsk))                      -- ^ Grant was clicked on "take L$": waiting for the second yes
+  , gsPayShown :: !(IORef (Map.Map Word32 PayShown))             -- ^ PIN_RENDER: the paying buttons on screen ('guiPayDrawn')
+  , gsFriendSlots :: !(IORef (Map.Map String Int))              -- ^ friend uuid -> its buttons' slot; never given to another person
+  , gsGroupJoinAsk :: !(IORef (Maybe GroupJoinAsk))             -- ^ A Join Group click waiting for the fee, then for the person's yes
   , gsGroupLeaveConfirm :: !(IORef (Maybe String))              -- ^ owner 09-27: group id awaiting the Leave confirm (Groups panel)
   , gsInvTrashConfirm :: !(IORef (Maybe Int))                   -- ^ 2026-11-10 (review F5): the SAME ref as the session's invTrashConfirm (OpenGirl.hs shares it), so WndProc's Esc can cancel the Empty Trash confirm
   , gsProfileAboutH :: !(IORef Float)                            -- ^ owner 09-27: Profile About pane height in px (HSplitter 16260)
@@ -1506,6 +1497,7 @@ data GUIState = GUIState
   , gsToolbarCollapsed :: !(IORef Bool)                         -- ^ G2c 12-13: the bottom button bar is hidden to its small restore tab
   , gsLogoutConfirmOpen :: !(IORef Bool)                        -- ^ #5 (2026-09-12): "Are you sure you want to log out?" confirm, a small centered panel opened from the Escape GameMenu
   , gsMusicPlaying    :: !(IORef Bool)                          -- ^ Whether parcel music is currently streaming
+  , gsMusicStopped    :: !(IORef Text)                          -- ^ The address the person pressed Stop on ("" = none); see Viewer.MusicSwitch
     -- Landmark editing
   , gsLandmarkRenaming :: !(IORef (Maybe Int))                  -- ^ Index of landmark being renamed (Nothing = not renaming)
   , gsLandmarkRenameText :: !(IORef Text)                       -- ^ Rename input text buffer
@@ -1533,7 +1525,8 @@ maxChatMessages = 200
 newGUIState :: IO GUIState
 newGUIState = do
   panelMap <- loadPanelState "gui_state.txt"
-  newGUIStateWith panelMap
+  -- [BARS-STAY] Nothing in the viewer switches the menu bar off on purpose: a file that says so is from before this rule.
+  newGUIStateWith (Map.insert "MenuBar" True panelMap)
 
 newGUIStateWith :: Map.Map Text Bool -> IO GUIState
 newGUIStateWith panelMap = do
@@ -1567,7 +1560,8 @@ newGUIStateWith panelMap = do
   imSessions <- newIORef Map.empty
   activeIM <- newIORef Nothing
   imTabForce <- newIORef False
-  imTabIdMap <- newIORef Map.empty
+  imSlots <- newIORef Map.empty
+  imClearAsk <- newIORef Nothing
   nameCache <- newIORef Map.empty
   groupNameCache <- newIORef Map.empty
   nameLookupsSent <- newIORef Set.empty
@@ -1578,6 +1572,7 @@ newGUIStateWith panelMap = do
   scriptTpPrompt <- newIORef Nothing
   scriptTpReplaceWin <- newIORef ScriptPrompts.replaceWindow0
   textBoxShownFor <- newIORef Nothing
+  scriptBoxNew <- newIORef Map.empty
   simFps <- newIORef 0
   physFps <- newIORef 0
   tdil <- newIORef 1
@@ -1592,6 +1587,10 @@ newGUIStateWith panelMap = do
   profileRef <- newIORef Nothing
   savedMutes <- loadMuteList
   mutedRef <- newIORef savedMutes
+  mutedHereRef <- newIORef (savedMutes, Set.empty)
+  blockedByAccountRef <- newIORef Set.empty
+  muteToGridRef <- newIORef (\_ _ _ -> pure ())
+  awayRef <- newIORef (0, 0)
   groupsRef <- newIORef []
   parcelRef <- newIORef T.empty
   musicURLRef <- newIORef T.empty
@@ -1614,7 +1613,8 @@ newGUIStateWith panelMap = do
   cameraGuideOpen <- newIORef False
   cameraGuideShow <- newIORef True
   friendRemoveArm <- newIORef Nothing
-  meshUpload <- newMeshUploadState
+  unmutedAt <- newIORef Nothing
+  uploadPanel <- newUploadPanel
   -- SOUND DEFAULT BY FLAVOR (Yeuph 2026-11-13 06:27, via Envy): USER builds start with
   -- world sound and parcel music ON. DEV builds keep the 2026-08-16 muted default, which
   -- existed only so fleet test sessions around the clock stay quiet (see
@@ -1655,6 +1655,7 @@ newGUIStateWith panelMap = do
   groupMembers <- newIORef Map.empty
   groupMembersLoading <- newIORef Nothing
   groupProfile <- newIORef Nothing
+  groupInfoView <- newIORef GroupInfoClosed
   groupMembersFlat <- newIORef []
   noticeBodies <- newIORef GNB.emptyNoticeBodies
   groupNoticeRowIds <- newIORef []
@@ -1662,6 +1663,7 @@ newGUIStateWith panelMap = do
   imSearchRef <- newIORef T.empty
   tpHistSearchRef <- newIORef T.empty
   busyModeRef <- newIORef False
+  busyAnsweredRef <- newIORef Set.empty
   busyMsgRef <- newIORef "The Resident you messaged is in 'busy mode' and may not respond."
   showTimestampsRef <- newIORef True
   toastDurRef <- newIORef 8.0
@@ -1714,15 +1716,20 @@ newGUIStateWith panelMap = do
   savedDock <- loadDockLayout "dock_layout.txt"
   windowSizeRef <- newIORef (1920, 1080)
   writeIORef dockLayoutRef savedDock
-  renderedURLsRef <- newIORef []
+  linkNumbersRef <- newIORef (LinkNumbers 0 Map.empty)
   renderedChatSendersRef <- newIORef []
   chatOverlayRef <- newIORef False
   chatOverlayLinesRef <- newIORef 8
+  chatLastChannelRef <- newIORef Nothing
+  chatLineRefusedRef <- newIORef False
   chatScrollLockRef <- newIORef False
   chatNewSinceLockRef <- newIORef 0
+  chatUnreadRef <- newIORef 0
   gcSessionsRef <- newIORef Map.empty
+  groupJoinsRef <- newIORef Map.empty
   gcActiveTabRef <- newIORef Nothing
   gcTabForceRef <- newIORef True
+  groupPeopleShownRef <- newIORef False
   gcSearchRef <- newIORef T.empty
   profilePicksRef <- newIORef []
   pickExpandedRef <- newIORef ("", Set.empty)
@@ -1737,6 +1744,7 @@ newGUIStateWith panelMap = do
   ssaoEnabledRef <- newIORef True
   ssaoQualityRef <- newIORef 1
   sharpMapsRef <- newIORef 0          -- MAT S3: Auto (picked from the GPU heap)
+  waterQualityRef <- newIORef 1
   shadowQualityRef <- newIORef (-1)   -- -1 = unresolved; startup reads the engine's real tier
   shadowsOffRef <- newIORef Nothing   -- [SHADOWS-OFF] absent = default (on); only an explicit choice is stored
   rtShadowsRef <- newIORef False
@@ -1767,6 +1775,10 @@ newGUIStateWith panelMap = do
   profilePicsRef <- newIORef Map.empty
   profilePicFetchRef <- newIORef (\_ -> pure ())
   groupLeaveConfirmRef <- newIORef Nothing
+  groupJoinAskRef <- newIORef Nothing
+  debitAskRef <- newIORef Nothing
+  payShownRef <- newIORef Map.empty
+  friendSlotsRef <- newIORef Map.empty
   invTrashConfirmRef <- newIORef Nothing
   profileAboutHRef <- newIORef 260
   searchDetailWRef <- newIORef 320
@@ -1777,6 +1789,7 @@ newGUIStateWith panelMap = do
   animGrantedRef <- newIORef False
   getUpRequestedRef <- newIORef False
   musicPlayingRef <- newIORef False
+  musicStoppedRef <- newIORef T.empty
   lmRenamingRef <- newIORef Nothing
   lmRenameTextRef <- newIORef T.empty
   lastFocusedRef <- newIORef Nothing
@@ -1807,7 +1820,8 @@ newGUIStateWith panelMap = do
     , gsIMSessions = imSessions
     , gsActiveIMTab = activeIM
     , gsIMTabForceSelect = imTabForce
-    , gsIMTabIdMap = imTabIdMap
+    , gsIMSlots = imSlots
+    , gsIMClearAsk = imClearAsk
     , gsNameCache = nameCache
     , gsGroupNameCache = groupNameCache
     , gsNameLookupsSent = nameLookupsSent
@@ -1818,6 +1832,7 @@ newGUIStateWith panelMap = do
     , gsScriptTpPrompt = scriptTpPrompt
     , gsScriptTpReplaceWin = scriptTpReplaceWin
     , gsTextBoxShownFor = textBoxShownFor
+    , gsScriptBoxNew = scriptBoxNew
     , gsSimFPS = simFps
     , gsPhysFPS = physFps
     , gsTimeDilation = tdil
@@ -1831,6 +1846,10 @@ newGUIStateWith panelMap = do
     , gsActiveModal = activeModal
     , gsProfile = profileRef
     , gsMuted = mutedRef
+    , gsMutedHere = mutedHereRef
+    , gsBlockedByAccount = blockedByAccountRef
+    , gsMuteToGrid = muteToGridRef
+    , gsAway = awayRef
     , gsGroups = groupsRef
     , gsParcelName = parcelRef
     , gsParcelDesc = parcelDescRef
@@ -1854,7 +1873,8 @@ newGUIStateWith panelMap = do
     , gsCameraGuideOpen = cameraGuideOpen
     , gsCameraGuideShow = cameraGuideShow
     , gsFriendRemoveArm = friendRemoveArm
-    , gsMeshUpload = meshUpload
+    , gsUnmutedAt = unmutedAt
+    , gsUploadPanel = uploadPanel
     , gsWorldSoundMuted = worldMuted
     , gsParcelMusicMuted = musicMuted
     , gsEventSearch = eventSearch
@@ -1887,6 +1907,7 @@ newGUIStateWith panelMap = do
     , gsGroupMembers = groupMembers
     , gsGroupMembersLoading = groupMembersLoading
     , gsGroupProfile = groupProfile
+    , gsGroupInfo = groupInfoView
     , gsGroupMembersFlat = groupMembersFlat
     , gsNoticeBodies = noticeBodies
     , gsGroupNoticeRowIds = groupNoticeRowIds
@@ -1895,6 +1916,7 @@ newGUIStateWith panelMap = do
     , gsTPHistSearch = tpHistSearchRef
     , gsBusyMode = busyModeRef
     , gsBusyMessage = busyMsgRef
+    , gsBusyAnswered = busyAnsweredRef
     , gsShowTimestamps = showTimestampsRef
     , gsToastDuration = toastDurRef
     , gsOurAgentId = ourAgentRef
@@ -1932,18 +1954,23 @@ newGUIStateWith panelMap = do
   , gsElliePlaceDeferred = elliePlaceDeferredRef
   , gsPanelsPlaceDeferred = panelsPlaceDeferredRef
   , gsPanelsRelaunch = panelsRelaunchRef
-    , gsRenderedURLs = renderedURLsRef
+    , gsLinkNumbers = linkNumbersRef
     , gsRenderedChatSenders = renderedChatSendersRef
     , gsProfileSpawnAt = profileSpawnAtRef
     , gsWindowSize = windowSizeRef
     , gsChatOverlay = chatOverlayRef
     , gsChatOverlayLines = chatOverlayLinesRef
+    , gsChatLastChannel = chatLastChannelRef
+    , gsChatLineRefused = chatLineRefusedRef
     , gsChatScrollLock = chatScrollLockRef
     , gsChatNewSinceLock = chatNewSinceLockRef
+    , gsChatUnread = chatUnreadRef
     , gsGroupChatSessions = gcSessionsRef
+    , gsGroupJoins = groupJoinsRef
     , gsGroupChatActiveTab = gcActiveTabRef
     , gsGroupChatTabForceSelect = gcTabForceRef
     , gsGroupChatSearch = gcSearchRef
+    , gsGroupPeopleShown = groupPeopleShownRef
     , gsProfilePicks = profilePicksRef
     , gsPickExpanded = pickExpandedRef
     , gsPickMoreRowIds = pickMoreRowIdsRef
@@ -1958,6 +1985,7 @@ newGUIStateWith panelMap = do
     , gsSSAOQuality = ssaoQualityRef
     , gsSharpMaps = sharpMapsRef
     , gsShadowQuality = shadowQualityRef
+    , gsWaterQuality = waterQualityRef
     , gsShadowsOff = shadowsOffRef
     , gsRTShadowsEnabled = rtShadowsRef
     , gsRTReflectionsEnabled = rtReflRef
@@ -1984,6 +2012,10 @@ newGUIStateWith panelMap = do
     , gsProfilePics = profilePicsRef
     , gsProfilePicFetch = profilePicFetchRef
     , gsGroupLeaveConfirm = groupLeaveConfirmRef
+    , gsGroupJoinAsk = groupJoinAskRef
+    , gsDebitAsk = debitAskRef
+    , gsPayShown = payShownRef
+    , gsFriendSlots = friendSlotsRef
     , gsInvTrashConfirm = invTrashConfirmRef
     , gsProfileAboutH = profileAboutHRef
     , gsSearchDetailW = searchDetailWRef
@@ -1991,6 +2023,7 @@ newGUIStateWith panelMap = do
     , gsToolbarCollapsed = toolbarCollapsedRef
     , gsLogoutConfirmOpen = logoutConfirmOpenRef
     , gsMusicPlaying = musicPlayingRef
+    , gsMusicStopped = musicStoppedRef
     , gsLandmarkRenaming = lmRenamingRef
     , gsLandmarkRenameText = lmRenameTextRef
     , gsLastFocusedPanel = lastFocusedRef
@@ -2045,6 +2078,14 @@ guiLogError gs msg = do
 guiAddChat :: GUIState -> String -> String -> Int -> IO ()
 guiAddChat gs from msg chatType = guiAddChatFrom gs from "" msg chatType
 
+-- | [CHAT-NEWS] Somebody else's line went into Chat: counted on the Chat button until Chat or the chat bar shows it.
+-- Called beside 'guiAddChat', not from it: that also carries our own lines and the viewer's own notes.
+{-# INLINE guiChatNews #-}
+guiChatNews :: GUIState -> IO ()
+guiChatNews gs = do
+  shown <- (||) <$> (Map.findWithDefault False "Chat" <$> readIORef (gsPanelOpen gs)) <*> readIORef (gsChatOverlay gs)
+  unless shown $ atomicModifyIORef' (gsChatUnread gs) (\n -> (n + 1, ()))
+
 -- | 'guiAddChat' for a line that has a known speaker: the agent UUID string goes
 -- into 'cmSource' so the chat pane's name button can find that resident by key
 -- rather than by matching the displayed name against the radar. Every other
@@ -2054,7 +2095,7 @@ guiAddChat gs from msg chatType = guiAddChatFrom gs from "" msg chatType
 guiAddChatFrom :: GUIState -> String -> String -> String -> Int -> IO ()
 guiAddChatFrom gs from srcUuid msg chatType = do
   now <- getCurrentTime
-  let timeStr = T.pack $ formatTime defaultTimeLocale "%H:%M" now
+  let timeStr = liveTimeText now
       entry = ChatMessage (T.pack from) (T.pack msg) chatType timeStr (T.pack srcUuid)
   -- Atomic, like appendLog (W3): this runs on hs-render, on the UDP receive thread, and on worker
   -- threads (an outfit import's notice; a Library copy's outcome line). A read-then-write raced them
@@ -2080,8 +2121,14 @@ guiAddChatFrom gs from srcUuid msg chatType = do
   when logEnabled $ do
     let dateStr = formatTime defaultTimeLocale "%Y-%m-%d" now
         logFile = "chat_" ++ dateStr ++ ".log"
-        logLine = "[" ++ T.unpack timeStr ++ "] " ++ from ++ ": " ++ msg
+        logLine = "[" ++ formatTime defaultTimeLocale "%H:%M" now ++ "] " ++ from ++ ": " ++ msg   -- UTC, like the file name
     SFW.swAppend logFile SFW.EncUtf8 (T.pack (logLine ++ "\n"))
+
+-- | [BARS-STAY] Close every window; the bars stay as they are.  No key and no button brings the menu bar back, and the
+-- log-out saved it as closed: after "/closeall" or a ready-made layout it was gone for good.
+{-# INLINE closeWindowsKeepBars #-}
+closeWindowsKeepBars :: Map.Map Text Bool -> Map.Map Text Bool
+closeWindowsKeepBars = Map.mapWithKey (\name open -> open && name `elem` ["MenuBar", "Toolbar", "StatsBar"])
 
 guiTogglePanel :: GUIState -> Text -> IO ()
 guiTogglePanel gs name = do
@@ -2257,6 +2304,15 @@ guiSetPick gs po = writeIORef (gsPickedObject gs) (Just po)
 guiClearPick :: GUIState -> IO ()
 guiClearPick gs = writeIORef (gsPickedObject gs) Nothing
 
+-- | [OBJECT-NUMBER] We leave the region (a teleport or a border): the open object menu, the Inspector and Build's selection
+-- (nothing fills that one yet) go. They name an object by the number this region gave it, and the next region gives the same
+-- number to another object.
+guiForgetObjects :: GUIState -> IO ()
+guiForgetObjects gs = do
+  writeIORef (gsContextMenu gs) Nothing
+  guiClearPick gs
+  modifyIORef' (gsBuildState gs) $ \bs -> bs { bsSelectedObjects = [] }
+
 -- | Network rate tracker: snapshots stats every second to compute per-second rates.
 data NetRateState = NetRateState
   { nrLastTime     :: !(IORef UTCTime)
@@ -2280,17 +2336,64 @@ maxIMMessages = 500
 -- | Add an IM message to a conversation. Creates the session if it doesn't exist.
 -- partnerKey: raw 16-byte UUID of the conversation partner.
 guiAddIMMessage :: GUIState -> BS.ByteString -> Text -> Text -> Bool -> IO ()
-guiAddIMMessage gs partnerKey partnerName msgText isMe = do
+guiAddIMMessage gs key name text isMe = void (guiAddIMMessageAt gs Nothing key name text isMe)
+
+-- | A live line's time as shown: Second Life time, the top bar's clock.
+liveTimeText :: UTCTime -> Text
+liveTimeText = T.pack . formatTime defaultTimeLocale "%H:%M" . sltLocalTime
+
+-- | A stored message's time as shown: date and time, Second Life time.
+storedTimeText :: UTCTime -> String
+storedTimeText = formatTime defaultTimeLocale "%Y-%m-%d %H:%M" . sltLocalTime
+
+-- | A shown time in the files that are read back (im_history.txt, tp_history.txt; chat_history.txt is written the same
+-- way) names its clock: "14:05 SLT". Builds before 2026-12-22 wrote a bare "14:05", in UTC and without a day, so it
+-- can't be converted: it is shown as "14:05 UTC", and stays so in every later save.
+timeToFile, timeFromFile :: Text -> Text
+timeToFile t
+  | T.null t || T.pack " UTC" `T.isSuffixOf` t = t
+  | otherwise = t <> T.pack " SLT"
+timeFromFile t
+  | T.null t || T.pack " UTC" `T.isSuffixOf` t = t
+  | otherwise = maybe (t <> T.pack " UTC") id (T.stripSuffix (T.pack " SLT") t)
+
+-- | One more message from while we were away is on show; 'guiAwayTick' announces them together.
+guiNoteAway :: GUIState -> IO ()
+guiNoteAway gs = do
+  now <- getMonotonicTime
+  atomicModifyIORef' (gsAway gs) (\(n, _) -> ((n + 1, now), ()))
+
+-- | Render thread: ONE toast for all of them, once none has come for 3 s.
+guiAwayTick :: GUIState -> IO ()
+guiAwayTick gs = do
+  now <- getMonotonicTime
+  n <- atomicModifyIORef' (gsAway gs) (\s@(k, lastT) -> if k > 0 && now - lastT >= 3 then ((0, 0), k) else (s, 0))
+  when (n > 0) $ do
+    dur <- readIORef (gsToastDuration gs)
+    void $ guiAddToast gs (T.pack "While you were away")
+      (T.pack (if n == 1 then "1 message" else show n ++ " messages")) [] BS.empty dur
+
+-- | 'guiAddIMMessage' with the time it was written (Nothing = now). Returns how the write of its log line ends
+-- (Nothing = the log is off).
+guiAddIMMessageAt :: GUIState -> Maybe UTCTime -> BS.ByteString -> Text -> Text -> Bool -> IO (Maybe (IO SFW.Saved))
+guiAddIMMessageAt gs mWritten partnerKey partnerName msgText isMe = do
   now <- getCurrentTime
   active <- readIORef (gsActiveIMTab gs)
-  let timeStr = T.pack $ formatTime defaultTimeLocale "%H:%M" now
+  -- [IM-CLOSED] The tab looked at last is read only while the Messages window is open: a line from that person, or in
+  -- that group, got no number anywhere once the window was closed.
+  imOpen <- Map.findWithDefault False "IM" <$> readIORef (gsPanelOpen gs)
+  let timeStr = maybe (liveTimeText now) (T.pack . storedTimeText) mWritten
+      -- The log file keeps its UTC clock, in the file name and on every line.
+      (dateStr, logTime) = case mWritten of
+        Nothing -> (formatTime defaultTimeLocale "%Y-%m-%d" now, formatTime defaultTimeLocale "%H:%M" now)
+        Just t  -> (formatTime defaultTimeLocale "%Y-%m-%d" t, formatTime defaultTimeLocale "%Y-%m-%d %H:%M" t)
       msg = IMMessage
         { imFrom = if isMe then "You" else partnerName
         , imText = msgText
         , imTime = timeStr
         , imIsMe = isMe
         }
-      isActive = active == Just partnerKey
+      isActive = imOpen && active == Just partnerKey
       addUnread = if isMe || isActive then 0 else 1
   modifyIORef' (gsIMSessions gs) $ \sessions ->
     let sess = case Map.lookup partnerKey sessions of
@@ -2306,7 +2409,7 @@ guiAddIMMessage gs partnerKey partnerName msgText isMe = do
                        -- pinned again on the switch anyway).
                        , isScrollBottom = isMe || isScrollBottom s
                                           || not (isActive || isWindowOpen s)
-                       , isUnread = isUnread s + addUnread
+                       , isUnread = isUnread s + (if isWindowOpen s then 0 else addUnread)   -- [POPOUT-STAYS] in view
                        , isTyping = False }
           Nothing -> IMSession
             { isPartnerName = partnerName
@@ -2336,13 +2439,12 @@ guiAddIMMessage gs partnerKey partnerName msgText isMe = do
   -- Auto-log IM to file. [SMALLFILE-WRITER]: enqueued, never written here (the UDP thread's ucOnIM reaches this
   -- for every arriving IM; the chat-log note above has the why).
   logEnabled <- readIORef (gsChatLogEnabled gs)
-  when logEnabled $ do
-    let dateStr = formatTime defaultTimeLocale "%Y-%m-%d" now
-        safeName = map (\c -> if c `elem` ("/\\:*?\"<>|" :: String) then '_' else c) (T.unpack partnerName)
+  if not logEnabled then pure Nothing else do
+    let safeName = map (\c -> if c `elem` ("/\\:*?\"<>|" :: String) then '_' else c) (T.unpack partnerName)
         logFile = "im_" ++ safeName ++ "_" ++ dateStr ++ ".log"
         sender = if isMe then "You" else T.unpack partnerName
-        logLine = "[" ++ T.unpack timeStr ++ "] " ++ sender ++ ": " ++ T.unpack msgText
-    SFW.swAppend logFile SFW.EncUtf8 (T.pack (logLine ++ "\n"))
+        logLine = "[" ++ logTime ++ "] " ++ sender ++ ": " ++ T.unpack msgText
+    Just <$> SFW.swAppendTold logFile SFW.EncUtf8 (T.pack (logLine ++ "\n"))
   where
     trimSeq s = if Seq.length s > maxIMMessages then Seq.drop 1 s else s
 
@@ -2375,9 +2477,9 @@ guiRetitleGroupSessions gs = do
 -- | Add a group IM message. Like guiAddIMMessage but creates group sessions.
 guiAddGroupIMMessage :: GUIState -> BS.ByteString -> Text -> Text -> Bool -> IO ()
 guiAddGroupIMMessage gs groupKey groupName msgText isMe = do
-  now <- getCurrentTime
-  let timeStr = T.pack $ formatTime defaultTimeLocale "%H:%M" now
+  timeStr <- liveTimeText <$> getCurrentTime
   active <- readIORef (gsActiveIMTab gs)
+  imOpen <- Map.findWithDefault False "IM" <$> readIORef (gsPanelOpen gs)   -- [IM-CLOSED]
   gcActive <- readIORef (gsGroupChatActiveTab gs)
   groups <- readIORef (gsGroups gs)
   -- Owner 09-28 (lane A's note): the third argument is the LINE's sender label, and a new session
@@ -2394,7 +2496,7 @@ guiAddGroupIMMessage gs groupKey groupName msgText isMe = do
         , imTime = timeStr
         , imIsMe = isMe
         }
-      isActive = active == Just groupKey
+      isActive = imOpen && active == Just groupKey
       addUnread = if isMe || isActive then 0 else 1
   modifyIORef' (gsIMSessions gs) $ \sessions ->
     let sess = case Map.lookup groupKey sessions of
@@ -2404,8 +2506,8 @@ guiAddGroupIMMessage gs groupKey groupName msgText isMe = do
                        -- its own active tab, so a group can be on screen while
                        -- gsActiveIMTab names something else.
                        , isScrollBottom = isMe || isScrollBottom s
-                                          || not (isActive || gcActive == Just groupKey)
-                       , isUnread = isUnread s + addUnread
+                                          || not (isActive || gcActive == Just groupKey || isWindowOpen s)
+                       , isUnread = isUnread s + (if isWindowOpen s then 0 else addUnread)
                        , isGroup = True
                        , isPartnerName = GroupTitle.groupSessionTitleAfter pairs groupKey
                                            (Just (isPartnerName s)) }
@@ -2588,14 +2690,16 @@ guiCloseIMSession gs partnerKey =
 -- tabs over again" (2026-08-02). The flicker was the whole fix working except for
 -- the part that actually deletes.
 --
--- Also drops the partner's stable tab id, and clears the active tab if it was this
--- one -- otherwise gsActiveIMTab points at a session that no longer exists.
+-- Also clears the active tab if it was this one -- otherwise gsActiveIMTab points
+-- at a session that no longer exists. Its slot stays its own: a late click on it
+-- finds no conversation and does nothing.
 guiRemoveIMSession :: GUIState -> BS.ByteString -> IO ()
 guiRemoveIMSession gs partnerKey = do
   modifyIORef' (gsIMSessions gs) (Map.delete partnerKey)
-  modifyIORef' (gsIMTabIdMap gs) (Map.delete partnerKey)
   active <- readIORef (gsActiveIMTab gs)
   when (active == Just partnerKey) $ writeIORef (gsActiveIMTab gs) Nothing
+  -- The question that its "Clear" asked goes with it, or it stands there again when that person writes.
+  modifyIORef' (gsIMClearAsk gs) (\asked -> if asked == Just partnerKey then Nothing else asked)
 
 -- | Open (pop out) an IM session as a floating window.
 guiOpenIMWindow :: GUIState -> BS.ByteString -> IO ()
@@ -2618,6 +2722,14 @@ guiSetIMTyping :: GUIState -> BS.ByteString -> Bool -> IO ()
 guiSetIMTyping gs partnerKey typing =
   modifyIORef' (gsIMSessions gs) $
     Map.adjust (\s -> s { isTyping = typing }) partnerKey
+
+-- | Switch busy mode.  Everybody may get its answer again ([BUSY-ONCE]; Linden's viewer: llagent.cpp:1627).
+-- The list is emptied while busy mode is off: a message that comes in between is not answered twice.
+guiSetBusyMode :: GUIState -> Bool -> IO ()
+guiSetBusyMode gs on = do
+  atomicWriteIORef (gsBusyMode gs) False
+  atomicWriteIORef (gsBusyAnswered gs) Set.empty
+  when on $ atomicWriteIORef (gsBusyMode gs) True
 
 -- | Set our typing state for an IM session (we are typing).
 guiSetOurTyping :: GUIState -> BS.ByteString -> Bool -> IO ()
@@ -2712,14 +2824,20 @@ guiStepScriptTpWindow gs now replaced =
 
 -- | Add a toast notification. Auto-expires after given seconds. Logged to the notification history.
 guiAddToast :: GUIState -> Text -> Text -> [ToastAction] -> BS.ByteString -> Float -> IO Word32
-guiAddToast = addToast True
+guiAddToast gs title msg actions = addToast True gs title msg (const actions)
 
 -- | A toast whose event its pending notification already logs with the sender's own message
 -- (a teleport or friendship request): the history keeps ONE entry per event (Envy 11-03).
 guiAddToastUnlogged :: GUIState -> Text -> Text -> [ToastAction] -> BS.ByteString -> Float -> IO Word32
-guiAddToastUnlogged = addToast False
+guiAddToastUnlogged gs title msg actions = addToast False gs title msg (const actions)
 
-addToast :: Bool -> GUIState -> Text -> Text -> [ToastAction] -> BS.ByteString -> Float -> IO Word32
+-- | A toast that asks: the labels of its yes and its no. The two buttons carry the toast's own number.
+guiAddQuestionToast :: GUIState -> Text -> Text -> (Text, Text) -> BS.ByteString -> Float -> IO Word32
+guiAddQuestionToast gs title msg (yes, no) = addToast True gs title msg $ \n ->
+  [ ToastAction yes (fromIntegral (W.toastButton (fromIntegral n) W.ToastYes))
+  , ToastAction no  (fromIntegral (W.toastButton (fromIntegral n) W.ToastNo)) ]
+
+addToast :: Bool -> GUIState -> Text -> Text -> (Word32 -> [ToastAction]) -> BS.ByteString -> Float -> IO Word32
 addToast logged gs title msg actions payload ttlSeconds = do
   now <- getCurrentTime
   -- B2 M1: atomic ID allocation. guiAddToast is called from UDP/EQG callback
@@ -2731,7 +2849,7 @@ addToast logged gs title msg actions payload ttlSeconds = do
         { tnId = tid
         , tnTitle = title
         , tnMessage = msg
-        , tnActions = actions
+        , tnActions = actions tid
         , tnExpiry = expiry
         , tnData = payload
         }
@@ -2745,7 +2863,7 @@ addToast logged gs title msg actions payload ttlSeconds = do
 logNotifyHistory :: GUIState -> UTCTime -> Text -> Text -> IO ()
 logNotifyHistory gs now title msg =
   atomicModifyIORef' (gsNotifyHistory gs) $ \h ->
-    let h' = h |> (T.pack (formatTime defaultTimeLocale "%H:%M" now), title, msg)
+    let h' = h |> (liveTimeText now, title, msg)
     in (if Seq.length h' > 100 then Seq.drop 1 h' else h', ())
 
 -- | Dismiss a toast by ID.
@@ -2882,26 +3000,51 @@ guiStartProfileEdit gs = do
 guiCancelProfileEdit :: GUIState -> IO ()
 guiCancelProfileEdit gs = writeIORef (gsProfileEditMode gs) False
 
--- | Mute an avatar by UUID string. Persists to disk.
+-- | Mute an avatar by UUID string: here, in this PC's file and in the account's list on the grid.
 guiMuteAvatar :: GUIState -> String -> IO ()
 guiMuteAvatar gs uuid = do
-  modifyIORef' (gsMuted gs) (Set.insert uuid)
+  atomicModifyIORef' (gsMutedHere gs) (\(here, freed) -> ((Set.insert uuid here, Set.delete uuid freed), ()))
+  atomicModifyIORef' (gsBlockedByAccount gs) (\s -> (Set.insert uuid s, ()))
+  atomicModifyIORef' (gsMuted gs) (\s -> (Set.insert uuid s, ()))
   saveMuteList gs
+  tellGridMute gs True uuid
 
--- | Unmute an avatar by UUID string. Persists to disk.
+tellGridMute :: GUIState -> Bool -> String -> IO ()
+tellGridMute gs on uuid = do
+  names <- readIORef (gsNameCache gs)
+  send <- readIORef (gsMuteToGrid gs)
+  send on uuid (maybe T.empty T.pack (Map.lookup uuid names))
+
+-- | The account's own list has loaded: (uuid, name) of everybody it blocks. They join the mutes but not this PC's file
+-- (another account may use this PC). Somebody unmuted since the start stays unmuted. Render thread.
+guiAddAccountBlocks :: GUIState -> [(String, String)] -> IO ()
+guiAddAccountBlocks gs people = do
+  (_, freed) <- readIORef (gsMutedHere gs)
+  let new = Set.fromList (map fst people) `Set.difference` freed
+  atomicModifyIORef' (gsBlockedByAccount gs) (\s -> (Set.union s new, ()))
+  atomicModifyIORef' (gsMuted gs) (\s -> (Set.union s new, ()))
+  -- The Mute List shows names; a name we already have wins.
+  -- Short form, as every other writer of this cache: other viewers may store "someuser Resident".
+  let named = Map.fromList [(k, normalizeAvatarName n) | (k, n) <- people, not (null n)]
+  atomicModifyIORef' (gsNameCache gs) (\m -> (Map.union m named, ()))
+
+-- | Unmute an avatar by UUID string, in all three places ('guiMuteAvatar').
 guiUnmuteAvatar :: GUIState -> String -> IO ()
 guiUnmuteAvatar gs uuid = do
-  modifyIORef' (gsMuted gs) (Set.delete uuid)
+  atomicModifyIORef' (gsMutedHere gs) (\(here, freed) -> ((Set.delete uuid here, Set.insert uuid freed), ()))
+  atomicModifyIORef' (gsBlockedByAccount gs) (\s -> (Set.delete uuid s, ()))
+  atomicModifyIORef' (gsMuted gs) (\s -> (Set.delete uuid s, ()))
   saveMuteList gs
+  tellGridMute gs False uuid
 
 -- | Check if an avatar is muted.
 guiIsMuted :: GUIState -> String -> IO Bool
 guiIsMuted gs uuid = Set.member uuid <$> readIORef (gsMuted gs)
 
--- | Save mute list to disk.
+-- | Save this PC's own mutes to disk (not the account's list).
 saveMuteList :: GUIState -> IO ()
 saveMuteList gs = do
-  muted <- readIORef (gsMuted gs)
+  (muted, _) <- readIORef (gsMutedHere gs)
   let content = unlines (Set.toList muted)
   saveLines "muted_avatars.txt" SFW.EncLocale SFW.NoMkDir $ \putL ->
     putL content
@@ -2937,6 +3080,26 @@ guiSetContextMenuOwned gs lid owned canCopy name =
            then m
            else Just $! cm { cmOwnedBySelf = owned, cmCanCopy = canCopy, cmName = nm }
     other -> other
+
+-- | Duet 81: a tip-jar click opens the Pay window at once, often before the object's name is
+-- known ("(unknown)"). Its ObjectPropertiesFamily reply (recv thread) names it here: only a
+-- window still open on that same object, only while it shows no real name, and never for a
+-- person (their window opens with the resolved avatar name). Built + forced before the swap,
+-- like 'guiSetContextMenuOwned', so the render thread never reads a thunk this thread forces.
+guiSetPayDialogName :: GUIState -> String -> String -> IO ()
+guiSetPayDialogName gs uuidStr name =
+  atomicModifyIORefForced_ (gsPayDialog gs) $ \m -> case m of
+    Just pd -> Just $! payDialogNamed uuidStr name pd
+    Nothing -> Nothing
+
+-- | The pure rule behind 'guiSetPayDialogName'.
+{-# INLINE payDialogNamed #-}
+payDialogNamed :: String -> String -> PayDialogData -> PayDialogData
+payDialogNamed uuidStr name pd
+  | null name || pdIsAvatar pd = pd
+  | uuidToString (pdTargetUUID pd) /= uuidStr = pd
+  | pdTargetName pd /= T.pack "(unknown)" && not (T.null (pdTargetName pd)) = pd
+  | otherwise = pd { pdTargetName = T.pack name }
 
 -- | Close context menu.
 guiCloseContextMenu :: GUIState -> IO ()
@@ -3138,7 +3301,6 @@ savePreferences gs path = do
   wm <- readIORef (gsWorldSoundMuted gs)
   mm <- readIORef (gsParcelMusicMuted gs)
   ts <- readIORef (gsShowTimestamps gs)
-  busy <- readIORef (gsBusyMode gs)
   busyMsg <- readIORef (gsBusyMessage gs)
   td <- readIORef (gsToastDuration gs)
   (saveLines path SFW.EncLocale SFW.NoMkDir $ \putL -> do
@@ -3147,7 +3309,6 @@ savePreferences gs path = do
     putL $ "ParcelMusicMuted=" ++ show mm
     putL "SoundPrefsV=2"   -- see loadPreferences: the two keys above are a choice only next to this marker
     putL $ "ShowTimestamps=" ++ show ts
-    putL $ "BusyMode=" ++ show busy
     putL $ "BusyMessage=" ++ T.unpack busyMsg
     putL $ "ToastDuration=" ++ show td
     away <- readIORef (gsAwayMode gs)
@@ -3183,6 +3344,8 @@ savePreferences gs path = do
     -- launch, which is exactly the stale-value trap the avatar-budget slider hit.
     shadowQual <- readIORef (gsShadowQuality gs)
     when (shadowQual >= 0) $ putL $ "ShadowQuality=" ++ show shadowQual
+    waterQual <- readIORef (gsWaterQuality gs)
+    putL $ "WaterQuality=" ++ show waterQual
     -- [SHADOWS-OFF] written ONLY when explicit (loaded from the file, an "Off" pick, or a tier pick made while
     -- Off). Writing the default would turn "never touched" into a saved choice on the first clean exit, and a
     -- later per-device default could no longer tell the two apart (the avatar-budget trap above).
@@ -3252,10 +3415,9 @@ loadPreferences gs path = do
       Just "True"  -> writeIORef (gsShowTimestamps gs) True
       Just "False" -> writeIORef (gsShowTimestamps gs) False
       _ -> pure ()
-    case Map.lookup "BusyMode" entries of
-      Just "True"  -> writeIORef (gsBusyMode gs) True
-      Just "False" -> writeIORef (gsBusyMode gs) False
-      _ -> pure ()
+    -- [BUSY-START] Busy mode itself is neither saved nor read back: it is off after every start, as in Linden's viewer.
+    -- This file serves every account of the folder: read back, a "BusyMode=True" (0.7.3 and older wrote it) answered the
+    -- friends of the account that signed in next, by itself. The text below stays the user's.
     case Map.lookup "BusyMessage" entries of
       Just s  -> writeIORef (gsBusyMessage gs) (T.pack s)
       Nothing -> pure ()
@@ -3320,6 +3482,10 @@ loadPreferences gs path = do
       Just s -> case reads s of
         { [(d, _)] | d >= 0 && d <= 3 -> writeIORef (gsShadowQuality gs) (d :: Int); _ -> pure () }
       Nothing -> pure ()
+    case Map.lookup "WaterQuality" entries of   -- a file from before has no such line: Standard
+      Just s -> case reads s of
+        { [(d, _)] | d >= 1 && d <= 2 -> writeIORef (gsWaterQuality gs) (d :: Int); _ -> pure () }
+      Nothing -> pure ()
     case Map.lookup "ShadowsOff" entries of
       Just "True"  -> writeIORef (gsShadowsOff gs) (Just True)
       Just "False" -> writeIORef (gsShadowsOff gs) (Just False)
@@ -3381,10 +3547,12 @@ guiOpenPayDialog gs uuid name isAv = guiOpenPayDialogWith gs uuid name isAv ""
 
 -- | Open the pay dialog with @prefill@ in the amount box (/pay N, P4; "" = empty). A person: the standard buttons and
 -- the box at once. An object: nothing to pay with until its first PayPriceReply (P3; the caller sends the
--- RequestPayPrice, counted here as ask 1).
+-- RequestPayPrice, counted here as ask 1). Its buttons start their 0.7 s anew: paid, and opened again for the same jar
+-- before a picture without the window was drawn, they would still count from the last time. Render thread.
 guiOpenPayDialogWith :: GUIState -> LLUUID -> Text -> Bool -> Text -> IO ()
 guiOpenPayDialogWith gs uuid name isAv prefill = do
   now <- getMonotonicTime
+  modifyIORef' (gsPayShown gs) (\m -> foldr Map.delete m payButtonIds)
   atomicWriteIORef (gsPayDialog gs) $ Just PayDialogData
     { pdTargetUUID = uuid
     , pdTargetName = name
@@ -3398,6 +3566,7 @@ guiOpenPayDialogWith gs uuid name isAv prefill = do
     , pdPriceAsks  = if isAv then 0 else 1
     , pdAskedAt    = now
     , pdNoReply    = False
+    , pdAsk        = Nothing
     , pdShownPay   = Nothing
     }
 
@@ -3526,7 +3695,7 @@ maxTeleportHistory = 50
 guiAddTeleportHistory :: GUIState -> Text -> Float -> Float -> Float -> IO ()
 guiAddTeleportHistory gs region x y z = do
   now <- getCurrentTime
-  let ts = T.pack $ formatTime defaultTimeLocale "%H:%M" now
+  let ts = liveTimeText now
       entry = TeleportEntry region x y z ts
   modifyIORef' (gsTeleportHistory gs) $ \h ->
     let h' = h |> entry
@@ -3543,7 +3712,7 @@ saveTeleportHistory path entries =
                               ++ show (teX te) ++ "|"
                               ++ show (teY te) ++ "|"
                               ++ show (teZ te) ++ "|"
-                              ++ T.unpack (teTime te)) entries
+                              ++ T.unpack (timeToFile (teTime te))) entries
   ) `catch` \(_ :: SomeException) -> pure ()
 
 -- | Load teleport history from file.
@@ -3559,7 +3728,7 @@ loadTeleportHistory path = do
                              [reg, sx, sy, sz, ts] ->
                                case (readMaybe sx, readMaybe sy, readMaybe sz) of
                                  (Just x, Just y, Just z) ->
-                                   [TeleportEntry (T.pack reg) x y z (T.pack ts)]
+                                   [TeleportEntry (T.pack reg) x y z (timeFromFile (T.pack ts))]
                                  _ -> []
                              _ -> []
                          ]
@@ -3583,14 +3752,28 @@ friendsRenderOrder friends searchText onlineOnly =
                 else filter matches [(k, fi) | (k, fi) <- allFriends, not (fiOnline fi)]
   in online ++ offline
 
+-- | Groups panel rows in render order: by name, the ones the search text matches. As with 'friendsRenderOrder', the
+-- panel and every row button read this one list, so a click acts on the group drawn on that row.
+groupsRenderOrder :: [GroupInfo] -> Text -> [GroupInfo]
+groupsRenderOrder groups searchText =
+  let needle = T.toLower searchText
+      matches gi = T.null needle
+                   || T.isInfixOf needle (T.toLower (T.pack (giName gi)))
+                   || T.isInfixOf needle (T.toLower (T.pack (giTitle gi)))
+  in filter matches (sortBy (comparing giName) groups)
+
 maxGroupNotices :: Int
 maxGroupNotices = 100
 
 -- | Add a group notice (received via IM dialog 32).
 guiAddGroupNotice :: GUIState -> BS.ByteString -> Text -> Text -> Text -> Text -> IO ()
-guiAddGroupNotice gs groupId groupName sender subject body = do
+guiAddGroupNotice gs = guiAddGroupNoticeAt gs Nothing
+
+-- | 'guiAddGroupNotice' with the time it was written (Nothing = now).
+guiAddGroupNoticeAt :: GUIState -> Maybe UTCTime -> BS.ByteString -> Text -> Text -> Text -> Text -> IO ()
+guiAddGroupNoticeAt gs mWritten groupId groupName sender subject body = do
   now <- getCurrentTime
-  let ts = T.pack $ formatTime defaultTimeLocale "%H:%M" now
+  let ts = maybe (liveTimeText now) (T.pack . storedTimeText) mWritten
       notice = GroupNotice
         { gnGroupId   = groupId
         , gnGroupName = groupName
@@ -3615,13 +3798,175 @@ guiClearGroupMembers :: GUIState -> String -> IO ()
 guiClearGroupMembers gs groupId =
   modifyIORef' (gsGroupMembers gs) (Map.delete groupId)
 
--- | Set the currently viewed group profile.
+-- | Store a group profile that came in. It opens no window ('guiOpenGroupInfo' does).
+-- A profile the join question asked for answers the question (fee, open or closed) and stays there.
+-- UDP thread; hs-render reads both refs.
 guiSetGroupProfile :: GUIState -> GroupProfileData -> IO ()
-guiSetGroupProfile gs gpd = writeIORef (gsGroupProfile gs) (Just gpd)
+guiSetGroupProfile gs gpd = do
+  answered <- atomicModifyIORef' (gsGroupJoinAsk gs) $ \m -> case m of
+    Just a | gjaGroupId a == gpdGroupId gpd, Nothing <- gjaTerms a ->
+      let fee = gpdMemberFee gpd; open = gpdOpenEnroll gpd
+      in fee `seq` open `seq` (Just a { gjaTerms = Just (fee, open) }, True)
+    other -> (other, False)
+  unless answered $ writeIORef (gsGroupProfile gs) (Just gpd)
 
--- | Clear the currently viewed group profile.
-guiClearGroupProfile :: GUIState -> IO ()
-guiClearGroupProfile gs = writeIORef (gsGroupProfile gs) Nothing
+-- | Grant was clicked on a script's "take L$" question: the second question, and what its yes will grant.
+data DebitAsk = DebitAsk
+  { daToast  :: !Word32         -- ^ tnId of the toast whose Grant was clicked
+  , daTask   :: !BS.ByteString
+  , daItem   :: !BS.ByteString
+  , daMask   :: !Word32
+  , daObject :: !Text
+  , daOwner  :: !Text
+  } deriving (Show)
+
+-- | A button that costs L$, as it stands on the screen.
+data PayShown = PayShown
+  { psWhat :: !Text     -- ^ whom and how much: a button that pays something else is a new button
+  , psSeen :: !Double   -- ^ seconds it has been on screen like that
+  , psLast :: !Double   -- ^ monotonic seconds of its last drawing
+  } deriving (Show)
+
+-- | THE RULE for every button that costs L$ (Envy 2026-12-22): it counts only once it has been on screen for 0.7 s
+-- with what it pays now. Until then it is drawn as 'ButtonWaiting'. One frame adds at most 0.25 s, so a freeze
+-- between two drawings is not reading time, wherever in the frame it falls.
+-- The renderer calls this in every frame with all paying ids its window can have, and with those it draws now and
+-- what each pays ([] while the window is closed, which forgets them). Answer: does this id count? PIN_RENDER.
+guiPayDrawn :: GUIState -> Double -> [Word32] -> [(Word32, Text)] -> IO (Word32 -> Bool)
+guiPayDrawn gs now family drawn = do
+  old <- readIORef (gsPayShown gs)
+  let entry (i, what) = case Map.lookup i old of
+        Just p | psWhat p == what -> (i, p { psSeen = psSeen p + min 0.25 (max 0 (now - psLast p)), psLast = now })
+        _                         -> (i, PayShown what 0 now)
+      new = Map.fromList (map entry drawn)
+  unless (null drawn && not (any (`Map.member` old) family)) $
+    writeIORef (gsPayShown gs) $! Map.union new (foldr Map.delete old family)
+  pure (\i -> maybe False payCounts (Map.lookup i new))
+
+-- | The click side of the rule: this id counts, and it was drawn with exactly what the click would pay now.
+guiPayArmed :: GUIState -> Word32 -> Text -> IO Bool
+guiPayArmed gs i what = maybe False (\p -> psWhat p == what && payCounts p) . Map.lookup i <$> readIORef (gsPayShown gs)
+
+-- | Every id of the Pay window that can pay or ask: Pay, the yes, the quick amounts.
+payButtonIds :: [Word32]
+payButtonIds = 17000 : 17002 : [17010 .. 17014]
+
+{-# INLINE payCounts #-}
+payCounts :: PayShown -> Bool
+payCounts p = psSeen p >= 0.7
+
+-- | What a paying button pays: the Pay window's target and amount, a script's question, a group and its fee.
+payWhat :: PayDialogData -> Int -> Text
+payWhat pd amt = T.pack (uuidToString (pdTargetUUID pd) ++ (if pdIsAvatar pd then " person " else " object ") ++ show amt)
+
+debitWhat :: DebitAsk -> Text
+debitWhat a = T.pack (show (daToast a) ++ " " ++ show (daMask a))
+
+joinWhat :: GroupJoinAsk -> Int -> Text
+joinWhat a fee = T.pack (gjaGroupId a ++ " " ++ show fee)
+
+-- | The second Remove click ends the friendship from 0.7 s to 5 s after the first.
+{-# INLINE friendRemoveArmed #-}
+friendRemoveArmed :: UTCTime -> UTCTime -> Bool
+friendRemoveArmed now t = let d = diffUTCTime now t in d >= 0.7 && d <= 5
+
+-- | The numbers of the link buttons: the last one given, and each link's own. A link keeps its number and no two links
+-- share one. Given out by 'Viewer.GUI.Panels.numberLinks', looked up by 'Viewer.GUI.Panels.linkAt'; render thread only.
+data LinkNumbers = LinkNumbers !Int !(Map.Map Text Int)
+
+-- | The slots of these friends, new ones numbered after every slot ever given. Render thread only.
+guiFriendSlots :: GUIState -> [String] -> IO (Map.Map String Int)
+guiFriendSlots gs = slotsFor (gsFriendSlots gs)
+
+-- | [IM-WHOSE] The slots of these conversations, by the same rule. Render thread only.
+guiIMSlots :: GUIState -> [BS.ByteString] -> IO (Map.Map BS.ByteString Int)
+guiIMSlots gs = slotsFor (gsIMSlots gs)
+
+slotsFor :: Ord k => IORef (Map.Map k Int) -> [k] -> IO (Map.Map k Int)
+slotsFor ref keys = do
+  m0 <- readIORef ref
+  let m1 = foldl' (\m k -> if Map.member k m then m else Map.insert k (Map.size m) m) m0 keys
+  when (Map.size m1 /= Map.size m0) $ writeIORef ref m1
+  pure m1
+
+{-# INLINE imNumber #-}
+-- | [IM-WHOSE] The number of a conversation's button: its slot, never its place. Whoever draws asks 'guiIMSlots' for all
+-- conversations first, so each has one; the number of a slot not given yet stands for nobody.
+imNumber :: Map.Map BS.ByteString Int -> BS.ByteString -> W.IMButton -> Word32
+imNumber slots key = fromIntegral . W.imButton (Map.findWithDefault (Map.size slots) key slots)
+
+-- | [IM-WHOSE] The conversation a slot belongs to, while it is still there.
+guiIMAtSlot :: GUIState -> Int -> IO (Maybe (BS.ByteString, IMSession))
+guiIMAtSlot gs slot = do
+  slots <- readIORef (gsIMSlots gs)
+  sessions <- readIORef (gsIMSessions gs)
+  pure $ case [k | (k, s) <- Map.toList slots, s == slot] of
+    (k:_) -> (,) k <$> Map.lookup k sessions
+    []    -> Nothing
+
+-- | The friend a slot belongs to, while that person is still a friend.
+guiFriendAtSlot :: GUIState -> Int -> IO (Maybe (String, FriendInfo))
+guiFriendAtSlot gs slot = do
+  slots <- readIORef (gsFriendSlots gs)
+  friends <- readIORef (gsFriends gs)
+  pure $ case [u | (u, s) <- Map.toList slots, s == slot] of
+    (u:_) -> (,) u <$> Map.lookup u friends
+    []    -> Nothing
+
+-- | A Join Group click. The join is sent only after the person has seen the fee and said yes: JoinGroupRequest
+-- itself charges the fee, and the server asks nothing.
+data GroupJoinAsk = GroupJoinAsk
+  { gjaGroupId :: !String               -- ^ Group UUID string
+  , gjaName    :: !Text                 -- ^ Name from the search row
+  , gjaAskedAt :: !Double               -- ^ Monotonic seconds of the click (= of the profile request)
+  , gjaTerms   :: !(Maybe (Int, Bool))  -- ^ (fee in L$, open enrolment) from the group's own profile reply
+  } deriving (Show)
+
+-- | What the question offers right now.
+data GroupJoinChoice
+  = JoinWaiting        -- ^ no reply yet: only Cancel
+  | JoinNoAnswer       -- ^ no reply for 'groupJoinWaitS': Try again or Cancel. Never a join: nobody pays a fee the
+                       --   window can't show (Envy 2026-12-21)
+  | JoinClosed         -- ^ invitation only: only Close
+  | JoinFor !Int       -- ^ open: the fee in L$
+  deriving (Eq, Show)
+
+groupJoinWaitS :: Double
+groupJoinWaitS = 10
+
+groupJoinChoice :: Double -> GroupJoinAsk -> GroupJoinChoice
+groupJoinChoice now a = case gjaTerms a of
+  Just (_, False)  -> JoinClosed
+  Just (fee, True) -> JoinFor fee
+  Nothing | now - gjaAskedAt a >= groupJoinWaitS -> JoinNoAnswer
+          | otherwise -> JoinWaiting
+
+-- | Open the join question for a group (a newer click replaces an older question). The caller requests the profile.
+guiAskGroupJoin :: GUIState -> String -> Text -> IO ()
+guiAskGroupJoin gs gid name = do
+  now <- getMonotonicTime
+  atomicModifyIORef' (gsGroupJoinAsk gs) (const (Just (GroupJoinAsk gid name now Nothing), ()))
+
+-- | The Group Info window, by group id. Only a click on Info / View Info opens it; a profile that comes in does not.
+data GroupInfoView
+  = GroupInfoClosed
+  | GroupInfoRaise !String   -- ^ asked for: one frame is drawn without the window, so that it appears anew, in front
+  | GroupInfoOpen !String
+  deriving (Eq, Show)
+
+-- | Info / View Info was clicked. A window that is open already can lie behind the one with the button.
+guiOpenGroupInfo :: GUIState -> String -> IO ()
+guiOpenGroupInfo gs gid = writeIORef (gsGroupInfo gs) (GroupInfoRaise gid)
+
+-- | Another group was selected in Search: an open window shows that one, a closed one stays closed.
+guiGroupInfoFollows :: GUIState -> String -> IO ()
+guiGroupInfoFollows gs gid = modifyIORef' (gsGroupInfo gs) $ \v -> case v of
+  GroupInfoClosed  -> GroupInfoClosed
+  GroupInfoRaise _ -> GroupInfoRaise gid
+  GroupInfoOpen _  -> GroupInfoOpen gid
+
+guiCloseGroupInfo :: GUIState -> IO ()
+guiCloseGroupInfo gs = writeIORef (gsGroupInfo gs) GroupInfoClosed
 
 -- | Store group roles for a group.
 guiSetGroupRoles :: GUIState -> String -> [GroupRoleInfo] -> IO ()
@@ -3885,26 +4230,21 @@ guiAddRecentItem inv entry = case entry of
     in if Seq.length s' > maxRecentItems then Seq.take maxRecentItems s' else s'
   _ -> pure ()  -- Don't track folders
 
--- | Save friend notes to file.
-saveFriendNotes :: Map.Map String Text -> FilePath -> IO ()
-saveFriendNotes notes path =
-  (saveLines path SFW.EncLocale SFW.NoMkDir $ \putL ->
-    mapM_ (\(k, v) -> putL $ k ++ "|" ++ T.unpack v) (Map.toList notes)
-  ) `catch` \(_ :: SomeException) -> pure ()
+-- | Save friend notes to file. [NOTES-FAVS] In UTF-8: in the console's code page one letter it lacks (a curly quote, a
+-- heart) stopped the whole file, that save and every later one, and nobody was told. The answer says how it ended.
+saveFriendNotes :: Map.Map String Text -> FilePath -> IO (IO SFW.Saved)
+saveFriendNotes notes path = SFW.swSaveLinesTold path SFW.EncUtf8 SFW.NoMkDir $ \putL ->
+  mapM_ (\(k, v) -> putL $ k ++ "|" ++ T.unpack v) (Map.toList notes)
 
--- | Load friend notes from file.
+-- | Load friend notes from file, 0.7.3's too (in the PC's code page).
 loadFriendNotes :: FilePath -> IO (Map.Map String Text)
 loadFriendNotes path = do
-  exists <- doesFileExist path
-  if not exists then return Map.empty
-  else (do
-    contents <- withFile path ReadMode hGetContents'
-    let entries = [ (k, T.pack v) | line <- lines contents
-                  , let (k, rest) = break (== '|') line
-                  , '|':v <- [rest]
-                  , not (null k) ]
-    return (Map.fromList entries)
-    ) `catch` \(_ :: SomeException) -> return Map.empty
+  ls <- map T.unpack <$> SFW.swReadOwnLines path
+  let entries = [ (k, T.pack v) | line <- ls
+                , let (k, rest) = break (== '|') line
+                , '|':v <- [rest]
+                , not (null k) ]
+  return $! Map.fromList entries
 
 -- | Set a friend note.
 guiSetFriendNote :: GUIState -> String -> Text -> IO ()
@@ -3913,7 +4253,8 @@ guiSetFriendNote gs uuidStr note = do
     then modifyIORef' (gsFriendNotes gs) $ Map.delete uuidStr
     else modifyIORef' (gsFriendNotes gs) $ Map.insert uuidStr note
   notes <- readIORef (gsFriendNotes gs)
-  saveFriendNotes notes "friend_notes.txt"
+  saved <- saveFriendNotes notes "friend_notes.txt"
+  guiTellSaved gs "Note not saved" Nothing [("friend_notes.txt", saved)]
 
 -- | Get a friend note.
 guiGetFriendNote :: GUIState -> String -> IO Text
@@ -4195,6 +4536,26 @@ saveUiScale x = SFW.swReplace uiScaleFile SFW.EncLocale SFW.NoMkDir (T.pack (sho
 saveLines :: FilePath -> SFW.Enc -> SFW.MkDir -> ((String -> IO ()) -> IO a) -> IO ()
 saveLines = SFW.swSaveLines
 
+-- | [EXPORT-TRUE] Say how saves ended once the disk has answered ('SFW.swSaveLinesTold'), never before: @okLine n@
+-- in the console for the n files that are really there (Nothing = say nothing: a note, a favorite); every other one by
+-- name with the reason in the console, and ONE toast titled @failTitle@, all with the folder (the names are relative).
+-- Returns at once: the wait is a thread of its own, so a held disk holds neither hs-render nor the writer. PIN class
+-- FREE: names and reasons arrive forced, the rest it reads is plain data.
+guiTellSaved :: GUIState -> Text -> Maybe (Int -> String) -> [(FilePath, IO SFW.Saved)] -> IO ()
+guiTellSaved gs failTitle okLine saves = getCurrentDirectory >>= \dir -> void $ forkIO $ do
+  ends <- mapM snd saves
+  let ok = length (filter (== SFW.SavedOk) ends)
+      bad = [ (f, why) | ((f, _), SFW.SavedNot why) <- zip saves ends ]
+      more = if length bad > 1 then " and " ++ show (length bad - 1) ++ " more" else ""
+  case okLine of
+    Just line | ok > 0 -> guiLogInfo gs (line ok ++ " in " ++ dir)
+    _                  -> pure ()
+  mapM_ (\(f, why) -> guiLogError gs ("Could not save " ++ f ++ " in " ++ dir ++ ": " ++ why)) bad
+  case bad of
+    (f, why) : _ -> void $ guiAddToast gs failTitle
+      (T.pack (f ++ more ++ " could not be written: " ++ why ++ ". Folder: " ++ dir)) [] BS.empty 12.0
+    [] -> pure ()
+
 -- | 'withFile' for the chat / IM history and log files, in UTF-8. The default was the console code page (CP437 on
 -- BoxName), which cannot encode an emoji: hPutStrLn threw on the first one, so saveIMHistory left im_history.txt
 -- cut off at that line (every later session lost; the catch swallowed it), the dated logs dropped the line, and
@@ -4208,15 +4569,26 @@ withUtf8File fp mode act = withFile fp mode $ \h -> do
 
 -- | Save chat history to file. Format: from\tmessage\tchatType\ttime
 saveChatHistory :: Seq ChatMessage -> FilePath -> IO ()
-saveChatHistory msgs fp =
-  catch (saveLines fp SFW.EncUtf8 SFW.NoMkDir $ \putL ->
+saveChatHistory msgs fp = void (saveChatHistoryTold msgs fp)
+
+saveChatHistoryTold :: Seq ChatMessage -> FilePath -> IO (IO SFW.Saved)
+saveChatHistoryTold msgs fp =
+  catch (SFW.swSaveLinesTold fp SFW.EncUtf8 SFW.NoMkDir $ \putL ->
     mapM_ (\cm -> putL $
       T.unpack (cmFrom cm) ++ "\t" ++
       T.unpack (cmMessage cm) ++ "\t" ++
       show (cmChatType cm) ++ "\t" ++
-      T.unpack (cmTime cm)
+      T.unpack (timeToFile (cmTime cm))
     ) (toList msgs)
-  ) (\(_ :: SomeException) -> return ())
+  ) (\(e :: SomeException) -> return (return (SFW.SavedNot (show e))))
+
+-- | Both histories, at logout ('saveChatHistory', 'saveIMHistory'). Returns how it ended: 'SFW.SavedOk' = both are on
+-- the disk.
+saveHistoriesTold :: Seq ChatMessage -> FilePath -> Map.Map BS.ByteString IMSession -> FilePath -> IO (IO SFW.Saved)
+saveHistoriesTold msgs chatFile sessions imFile = do
+  chat <- saveChatHistoryTold msgs chatFile
+  im <- saveIMHistoryTold sessions imFile
+  pure (chat >>= \r -> if r == SFW.SavedOk then im else pure r)
 
 -- | Load chat history from file.
 loadChatHistory :: FilePath -> IO (Seq ChatMessage)
@@ -4237,7 +4609,7 @@ loadChatHistory fp = do
       (from, '\t':rest1) -> case break (== '\t') rest1 of
         (msg, '\t':rest2) -> case break (== '\t') rest2 of
           (ct, '\t':time) -> ChatMessage (T.pack from) (T.pack msg)
-                               (maybe 0 id (readMaybe ct)) (T.pack time) ""
+                               (maybe 0 id (readMaybe ct)) (timeFromFile (T.pack time)) ""
           _ -> ChatMessage (T.pack from) (T.pack msg) 0 "" ""
         _ -> ChatMessage (T.pack from) (T.pack rest1) 0 "" ""
       _ -> ChatMessage "" (T.pack l) 0 "" ""
@@ -4276,8 +4648,11 @@ unescapeIMField [] = []
 -- Session header: SESSION\tpartnerUUIDhex\tpartnerName\tisGroup\tisMuted
 -- Message lines: MSG\tfrom\ttext\ttime\tisMe (from and text escaped)
 saveIMHistory :: Map.Map BS.ByteString IMSession -> FilePath -> IO ()
-saveIMHistory sessions fp =
-  catch (saveLines fp SFW.EncUtf8 SFW.NoMkDir $ \putL ->
+saveIMHistory sessions fp = void (saveIMHistoryTold sessions fp)
+
+saveIMHistoryTold :: Map.Map BS.ByteString IMSession -> FilePath -> IO (IO SFW.Saved)
+saveIMHistoryTold sessions fp =
+  catch (SFW.swSaveLinesTold fp SFW.EncUtf8 SFW.NoMkDir $ \putL ->
     putL imHistoryEscapedMarker >>
     mapM_ (\(key, sess) -> do
       let hexKey = concatMap (\b -> let s = showHexByte b in s) (BS.unpack key)
@@ -4288,12 +4663,12 @@ saveIMHistory sessions fp =
       mapM_ (\im -> putL $ "MSG\t"
         ++ escapeIMField (T.unpack (imFrom im)) ++ "\t"
         ++ escapeIMField (T.unpack (imText im)) ++ "\t"
-        ++ T.unpack (imTime im) ++ "\t"
+        ++ T.unpack (timeToFile (imTime im)) ++ "\t"
         ++ (if imIsMe im then "1" else "0")
         ) (toList (isMessages sess))
       putL ""
     ) (Map.toList sessions)
-  ) (\(_ :: SomeException) -> return ())
+  ) (\(e :: SomeException) -> return (return (SFW.SavedNot (show e))))
   where
     showHexByte b = let h = fromIntegral b :: Int
                         hi = h `div` 16; lo = h `mod` 16
@@ -4344,9 +4719,9 @@ loadIMHistory fp = do
         _ -> Nothing
     parseMsg unesc l = case splitTabs (drop 4 l) of
       (from:text:time:isMe:_) ->
-        IMMessage (T.pack (unesc from)) (T.pack (unesc text)) (T.pack time) (isMe == "1")
+        IMMessage (T.pack (unesc from)) (T.pack (unesc text)) (timeFromFile (T.pack time)) (isMe == "1")
       (from:text:time:_) ->
-        IMMessage (T.pack (unesc from)) (T.pack (unesc text)) (T.pack time) False
+        IMMessage (T.pack (unesc from)) (T.pack (unesc text)) (timeFromFile (T.pack time)) False
       (from:text:_) ->
         IMMessage (T.pack (unesc from)) (T.pack (unesc text)) "" False
       _ -> IMMessage "" (T.pack l) "" False
@@ -4390,13 +4765,13 @@ saveWatchlist wl fp =
     mapM_ (putL) (Set.toList wl)
   ) (\(_ :: SomeException) -> return ())
 
--- | Load watchlist from file.
+-- | Load watchlist from file.  Read and closed at once: 'readFile' kept the file open until somebody looked at the list.
 loadWatchlist :: FilePath -> IO (Set.Set String)
 loadWatchlist fp = do
   exists <- doesFileExist fp
   if not exists then return Set.empty
   else catch
-    (do content <- readFile fp
+    (do content <- withFile fp ReadMode hGetContents'
         return $ Set.fromList $ filter (not . null) $ lines content)
     (\(_ :: SomeException) -> return Set.empty)
 
@@ -4405,37 +4780,33 @@ guiAddFavorite :: GUIState -> Landmark -> IO ()
 guiAddFavorite gs lm = do
   modifyIORef' (gsFavorites gs) $ \favs ->
     if any (\f -> lmName f == lmName lm) favs then favs else favs ++ [lm]
-  favs <- readIORef (gsFavorites gs)
-  saveFavorites favs "favorites.txt"
+  guiSaveFavorites gs
 
 -- | Remove a landmark from favorites by index.
 guiRemoveFavorite :: GUIState -> Int -> IO ()
 guiRemoveFavorite gs idx = do
   modifyIORef' (gsFavorites gs) $ \favs ->
     take idx favs ++ drop (idx + 1) favs
+  guiSaveFavorites gs
+
+-- | Save the favorites as they are now, and say so if that fails.
+guiSaveFavorites :: GUIState -> IO ()
+guiSaveFavorites gs = do
   favs <- readIORef (gsFavorites gs)
-  saveFavorites favs "favorites.txt"
+  saved <- saveFavorites favs "favorites.txt"
+  guiTellSaved gs "Favorites not saved" Nothing [("favorites.txt", saved)]
 
--- | Save favorites to file. Same format as landmarks: name\tregion\tx\ty\tz
-saveFavorites :: [Landmark] -> FilePath -> IO ()
-saveFavorites favs fp =
-  catch (saveLines fp SFW.EncLocale SFW.NoMkDir $ \putL ->
-    mapM_ (\lm -> putL $
-      T.unpack (lmName lm) ++ "\t" ++ T.unpack (lmRegion lm) ++ "\t"
-      ++ show (lmX lm) ++ "\t" ++ show (lmY lm) ++ "\t" ++ show (lmZ lm)
-    ) favs
-  ) (\(_ :: SomeException) -> return ())
+-- | Save favorites to file. Same format as landmarks: name\tregion\tx\ty\tz ([NOTES-FAVS]: as 'saveFriendNotes')
+saveFavorites :: [Landmark] -> FilePath -> IO (IO SFW.Saved)
+saveFavorites favs fp = SFW.swSaveLinesTold fp SFW.EncUtf8 SFW.NoMkDir $ \putL ->
+  mapM_ (\lm -> putL $
+    T.unpack (lmName lm) ++ "\t" ++ T.unpack (lmRegion lm) ++ "\t"
+    ++ show (lmX lm) ++ "\t" ++ show (lmY lm) ++ "\t" ++ show (lmZ lm)
+  ) favs
 
--- | Load favorites from file.
+-- | Load favorites from file, 0.7.3's too (as 'loadFriendNotes').
 loadFavorites :: FilePath -> IO [Landmark]
-loadFavorites fp = do
-  exists <- doesFileExist fp
-  if not exists then return []
-  else catch
-    (do content <- readFile fp
-        let ls = filter (not . null) (lines content)
-        return $ concatMap parseLine ls)
-    (\(_ :: SomeException) -> return [])
+loadFavorites fp = concatMap (parseLine . T.unpack) <$> SFW.swReadOwnLines fp
   where
     parseLine l = case splitTabs l of
       (name:region:xs:ys:zs:_) ->
@@ -4607,6 +4978,20 @@ dockSharesFromLines ls =
       , Just v <- [readMaybe vStr :: Maybe Float]
       ]
 
+-- | The occupied corners in a layout file.  A panel that may not be docked any more is left out ("Upload a model" could be, before
+-- 2026-12-22): the world would still make room for its column, and nothing would be drawn in it.
+dockSlotsFromLines :: [String] -> Map.Map DockSlot Text
+dockSlotsFromLines ls = Map.fromList
+  [ (slot, panel)
+  | l <- ls
+  , take 5 l == "Slot."
+  , let (slotStr, eqName) = break (== '=') (drop 5 l)
+  , '=':name <- [eqName]
+  , Just slot <- [readMaybe slotStr :: Maybe DockSlot]
+  , let panel = T.pack name
+  , PanelSpec.panelCanDock panel
+  ]
+
 -- | Load dock layout from file.
 loadDockLayout :: FilePath -> IO DockLayout
 loadDockLayout path = do
@@ -4615,17 +5000,8 @@ loadDockLayout path = do
   else (do
     contents <- withFile path ReadMode hGetContents'
     let ls = lines contents
-        slots  = [(slot, T.pack name) | l <- ls
-                 , Just rest <- [stripPrefixStr "Slot." l]
-                 , let (slotStr, eqName) = break (== '=') rest
-                 , '=':name <- [eqName]
-                 , Just slot <- [readMaybe slotStr :: Maybe DockSlot]]
-    return $ DockLayout (Map.fromList slots) (dockSharesFromLines ls)
+    return $ DockLayout (dockSlotsFromLines ls) (dockSharesFromLines ls)
     ) `catch` \(_ :: SomeException) -> return emptyDockLayout
-  where
-    stripPrefixStr prefix str
-      | take (length prefix) str == prefix = Just (drop (length prefix) str)
-      | otherwise = Nothing
 
 -- ---------------------------------------------------------------------------
 -- Layout presets
@@ -4664,14 +5040,9 @@ loadLayoutPreset name = do
    Nothing -> return Nothing
    Just contents -> (do
     let ls = lines contents
-        slots  = [(slot, T.pack pn) | l <- ls
-                 , Just rest <- [stripPfx "Slot." l]
-                 , let (ss, eq) = break (== '=') rest
-                 , '=':pn <- [eq]
-                 , Just slot <- [readMaybe ss :: Maybe DockSlot]]
         openPanels = [T.pack pn | l <- ls
                      , Just pn <- [stripPfx "Panel=" l]]
-    return $ Just (DockLayout (Map.fromList slots) (dockSharesFromLines ls), openPanels)
+    return $ Just (DockLayout (dockSlotsFromLines ls) (dockSharesFromLines ls), openPanels)
     ) `catch` \(_ :: SomeException) -> return Nothing
   where
     stripPfx prefix str
@@ -4880,7 +5251,7 @@ data GroupChatSession = GroupChatSession
   , gcParticipants     :: !(Set.Set Text)       -- ^ Display names of current participants
   , gcParticipantIds   :: !(Map.Map Text Text)  -- ^ agentId → display name mapping
   , gcTypingParticipants :: !(Set.Set Text)     -- ^ Names currently typing
-  , gcMutedParticipants  :: !(Set.Set Text)     -- ^ Per-participant mutes (by display name)
+  , gcMutedParticipants  :: !(Set.Set Text)     -- ^ Per-participant mutes (by agent id)
   , gcSessionActive    :: !Bool                 -- ^ True if session start was successful
   } deriving (Show)
 
@@ -4911,6 +5282,70 @@ guiAddGroupChatSession gs sessionKey sessionName = do
 guiRemoveGroupChatSession :: GUIState -> BS.ByteString -> IO ()
 guiRemoveGroupChatSession gs sessionKey =
   modifyIORef' (gsGroupChatSessions gs) $ Map.delete sessionKey
+
+-- | [IMC-3] Where we stand with one group's chat.  The grid takes a line (dialog 17) only from somebody who is in the
+-- group's session; the way in is a start (dialog 15), which it answers through the event queue.  A line typed before
+-- that answer waits here.  Linden's viewer does the same: github.com/secondlife/viewer, release 26.4 (e960123),
+-- indra/newview/llimview.cpp:2151 (the start) and :89 (30 seconds), llfloaterimsession.cpp:276 and :809 (the lines).
+data GroupJoin
+  = GroupAsked !Double [String]   -- ^ the start is out, since when (monotonic seconds); lines waiting, newest first
+  | GroupJoined [String]          -- ^ the grid let us in; lines for the next frame, newest first
+
+-- | What to do with a line typed now: send it, let it wait, or let it wait and send the start.
+data GroupLineStep = GroupLineGo | GroupLineWait | GroupLineAsk
+  deriving (Eq, Show)
+
+groupWaiting :: GroupJoin -> [String]
+groupWaiting (GroupAsked _ held) = held
+groupWaiting (GroupJoined held)  = held
+
+{-# INLINE guiGroupLine #-}
+-- | A line is typed in this group's tab ([] = the person only opened the chat).
+guiGroupLine :: GUIState -> BS.ByteString -> Double -> [String] -> IO GroupLineStep
+guiGroupLine gs key now line = atomicModifyIORef' (gsGroupJoins gs) $ \m -> case Map.lookup key m of
+  Nothing                     -> (Map.insert key (GroupAsked now line) m, GroupLineAsk)
+  Just (GroupJoined [])       -> (m, GroupLineGo)
+  Just (GroupJoined held)     -> (Map.insert key (GroupJoined (line ++ held)) m, GroupLineWait)
+  Just (GroupAsked since held) -> (Map.insert key (GroupAsked since (line ++ held)) m, GroupLineWait)
+
+{-# INLINE guiGroupStartAnswer #-}
+-- | The grid answered a start.  After a no: how many lines were waiting; the next line asks again.
+guiGroupStartAnswer :: GUIState -> BS.ByteString -> Bool -> IO Int
+guiGroupStartAnswer gs key yes = atomicModifyIORef' (gsGroupJoins gs) $ \m ->
+  let held = maybe [] groupWaiting (Map.lookup key m)
+  in if yes then (Map.insert key (GroupJoined held) m, 0) else (Map.delete key m, length held)
+
+{-# INLINE guiGroupNotJoined #-}
+-- | The grid does not count us in this group's chat (it invited us, or refused a line): the next line asks first.
+guiGroupNotJoined :: GUIState -> BS.ByteString -> IO ()
+guiGroupNotJoined gs key = atomicModifyIORef' (gsGroupJoins gs) $ \m -> case Map.lookup key m of
+  Just (GroupJoined []) -> (Map.delete key m, ())
+  _                     -> (m, ())
+
+{-# INLINE guiGroupJoinStep #-}
+-- | Every frame: the lines whose chat has opened, oldest first, and the chats that did not answer within 30 seconds
+-- with the number of lines that waited.  A plain read when nothing waits.
+guiGroupJoinStep :: GUIState -> Double -> IO ([(BS.ByteString, [String])], [(BS.ByteString, Int)])
+guiGroupJoinStep gs now = do
+  joins <- readIORef (gsGroupJoins gs)
+  if any ready joins || any late joins
+    then atomicModifyIORef' (gsGroupJoins gs) $ \m ->
+      ( Map.map (\j -> if ready j then GroupJoined [] else j) (Map.filter (not . late) m)
+      , ( [ (k, reverse (groupWaiting j)) | (k, j) <- Map.toList m, ready j ]
+        , [ (k, length (groupWaiting j)) | (k, j) <- Map.toList m, late j ] ) )
+    else pure ([], [])
+  where
+    ready (GroupJoined held) = not (null held)
+    ready _                  = False
+    late (GroupAsked since _) = now - since > 30
+    late _                    = False
+
+-- | The tab's line about a chat that did not open: what happened, then what became of the lines typed in it.
+groupNotSent :: Text -> Int -> Text
+groupNotSent what n = what <> case n of
+  0 -> ""
+  1 -> " Your message was not sent."
+  _ -> " Your last " <> T.pack (show n) <> " messages were not sent."
 
 {-# INLINE guiGroupChatAgentEnter #-}
 -- | Record an agent entering a group chat session.
@@ -4947,14 +5382,14 @@ guiSetGroupChatTyping gs sessionKey participantName isTyping =
 {-# INLINE guiToggleGroupChatParticipantMute #-}
 -- | Toggle mute for a specific participant within a group chat session.
 guiToggleGroupChatParticipantMute :: GUIState -> BS.ByteString -> Text -> IO ()
-guiToggleGroupChatParticipantMute gs sessionKey participantName =
+guiToggleGroupChatParticipantMute gs sessionKey agentId =
   modifyIORef' (gsGroupChatSessions gs) $
     Map.adjust (\gc ->
       let muted = gcMutedParticipants gc
       in gc { gcMutedParticipants =
-                if Set.member participantName muted
-                then Set.delete participantName muted
-                else Set.insert participantName muted
+                if Set.member agentId muted
+                then Set.delete agentId muted
+                else Set.insert agentId muted
             }) sessionKey
 
 --------------------------------------------------------------------------------

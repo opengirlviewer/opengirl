@@ -6,6 +6,7 @@ module Main (main) where
 
 import qualified OpenGirl.Env
 import Control.Concurrent (threadDelay)
+import Control.Exception (IOException, try)
 import Control.Monad (forM, forM_, unless, when)
 import Data.Maybe (isJust, listToMaybe)
 import qualified Data.ByteString as BS
@@ -16,12 +17,13 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import System.Directory
-  ( createDirectoryIfMissing, doesDirectoryExist, doesFileExist, getCurrentDirectory
+  ( createDirectory, createDirectoryIfMissing, doesDirectoryExist, doesFileExist, getCurrentDirectory
   , getTemporaryDirectory, listDirectory, removePathForcibly, setCurrentDirectory )
 import System.Environment (setEnv, unsetEnv)
 import System.Exit (exitFailure, exitSuccess)
 import System.FilePath (takeDirectory, (</>))
 import System.IO (hFlush, stdout)
+import System.IO.Error (isAlreadyExistsError)
 
 import Viewer.GUI.ImportDialog
 import Viewer.ImportApply
@@ -127,12 +129,10 @@ main = do
       check name ok = do
         say ((if ok then "PASS " else "FAIL ") <> name)
         unless ok (modifyIORef' failures (+ 1))
-  tmp <- getTemporaryDirectory
-  let top = tmp </> "opengirl_import_selftest"
-      src = top </> "Roaming"
+  top <- newRunDir
+  let src = top </> "Roaming"
       out = top </> "ours"
       out2 = top </> "ours_nospace"
-  removePathForcibly top
   writeTree src
   createDirectoryIfMissing True out
   createDirectoryIfMissing True out2
@@ -205,7 +205,8 @@ main = do
   check "preferences: replaced, kept, added"
     (BS8.lines prefs == ["DrawDistance=192.0\r", "ShowTimestamps=True\r", "BusyMessage=Busy right now (sample).\r"])
   favs <- BS.readFile (out </> "favorites.txt")
-  check "favorites.txt: 3 rows, tab separated" (length (BS8.lines favs) == 3 && "Sample Park\tSample Region\t128.0\t64.0\t30.0" `BS.isPrefixOf` favs
+  check "favorites.txt: 3 rows, tab separated, UTF-8" (length (BS8.lines favs) == 3 && "Sample Park\tSample Region\t128.0\t64.0\t30.0" `BS.isPrefixOf` favs
+                                                 && TE.encodeUtf8 "Dock \233t\233\tSecond Place\t" `BS.isInfixOf` favs
                                                  && "Zed Spot\tZed Region\t1.0\t2.0\t3.0" `BS.isInfixOf` favs)
   prefill <- readImportPrefill out
   check "login name pre-fill = first ticked account, name only" (prefill == "Other Resident")
@@ -443,3 +444,19 @@ main = do
   when (n > 0) (putStrLn ("IMPORT SELFTEST: FAIL (" ++ show n ++ ")") >> exitFailure)
   putStrLn "IMPORT SELFTEST: PASS"
   exitSuccess
+
+-- | A new folder under the temp folder, for this run only. Two builds on one box run this program at the same time with
+-- one shared temp folder; with a fixed name one run deleted the other's files (12-23, BoxName). createDirectory fails when
+-- the folder exists, so two runs never get the same one. The run removes it at its end.
+newRunDir :: IO FilePath
+newRunDir = do
+  base <- getTemporaryDirectory
+  let go :: Int -> IO FilePath
+      go n = do
+        let dir = base </> ("import-selftest-" ++ show n)
+        made <- try (createDirectory dir) :: IO (Either IOException ())
+        case made of
+          Right () -> pure dir
+          Left e | isAlreadyExistsError e && n < 1000 -> go (n + 1)
+                 | otherwise -> ioError e
+  go 1

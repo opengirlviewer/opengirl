@@ -68,6 +68,7 @@ import Viewer.LoginMenu
 import Viewer.LoginProviderTiles
   ( OAuthProviderId
   , OAuthProviderState(..)
+  , OAuthSignIn(..)
   , OAuthRuntimeStatus(..)
   , detectOAuthProviderStates
   , oauthProviderSetupScript
@@ -92,6 +93,7 @@ import Viewer.GUI.PanelState
   , newGUIStateWith
   )
 import Viewer.GUI.StatusBar (StatusSnapshot, statusCommands, statusLegacyCommands)
+import Viewer.Frame.UploadShots (uploadShots)
 import Viewer.GUI.Components
 import Data.Time(getCurrentTime)
 import qualified Viewer.GUI.PeopleModel as PM
@@ -131,6 +133,7 @@ data LoginMenuShot
   | LoginShotImport
   | LoginShotMfaCode
   | LoginShotCameraGuide
+  | LoginShotUpload !FilePath
   deriving (Eq, Show)
 
 parseLoginMenuShot :: [String] -> Either String (Maybe LoginMenuShot)
@@ -158,7 +161,8 @@ parseLoginMenuShot (arg:rest)
       "import":_ -> Right (Just LoginShotImport)
       "mfa":_ -> Right (Just LoginShotMfaCode)
       "camguide":_ -> Right (Just LoginShotCameraGuide)
-      [] -> Left "--login-menu-replay-shot requires empty, filled, stored, login, login-enter, tp-offer, tp-friends, tp-friends-empty, tp-p2p, tp-p2p-empty, oauth-missing, import, or mfa"
+      "upload":steps:_ -> Right (Just (LoginShotUpload steps))
+      [] -> Left "--login-menu-replay-shot requires empty, filled, stored, login, login-enter, tp-offer, tp-friends, tp-friends-empty, tp-p2p, tp-p2p-empty, oauth-missing, import, mfa, or upload with a file of steps"
       value:_ -> Left ("unsupported login-menu replay-shot state: " ++ value)
 
 -- | Does this chooser start offer the first-launch import window?  Only a
@@ -208,7 +212,7 @@ runPreSession executablePath launchDirectory legacySearch launchNote = do
           | exitCode == ExitFailure loginRetryExitStatus -> do
               note <- takeLoginFailureNote loginFailureNotePath
               putStrLn $ "[LOGINMENU] login refused; reopening the chooser"
-                      ++ " source=" ++ maybe "unknown" (renderRejectedSource . lfnSource) note
+                      ++ " source=" ++ maybe "unknown" (renderRejectedSourceForLog . lfnSource) note
                       ++ maybe "" (\c -> " consent_required=" ++ show c) (note >>= lfnConsent)
                       ++ (if maybe False lfnMfa note then " sign_in_code_required" else "")
               hFlush stdout
@@ -222,12 +226,6 @@ genericLoginFailure :: LoginFailureNote
 genericLoginFailure = LoginFailureNote RejectedOtherSource
   "The login was refused. Check the account name and password, then try again."
   Nothing False
-
-renderRejectedSource :: RejectedLoginSource -> String
-renderRejectedSource source = case source of
-  RejectedProfile profileId -> "profile@" ++ T.unpack profileId
-  RejectedLegacy -> "creds.txt"
-  RejectedOtherSource -> "other"
 
 runPreSessionShot :: FilePath -> LoginMenuShot -> IO ExitCode
 runPreSessionShot launchDirectory shot = do
@@ -520,7 +518,7 @@ drawMenuFrameWith hwnd renderOverlay model = do
   rendererBeginFrame
   rendererClearDraws
   overlay <- renderOverlay
-  let isPeople (BeginChild label _ _ _) = "##im_" `T.isPrefixOf` label
+  let isPeople (BeginChild label _ _ _) = "##im_" `T.isPrefixOf` label || "##upload_" `T.isPrefixOf` label
       isPeople (BeginChildSpaced label _ _ _ _) = label == "##chat_scroll"
       isPeople (ListRow _ _ _) = True
       isPeople (Kit KitRow _ _ _ _ _) = True
@@ -700,6 +698,8 @@ makeShotOverlay hwnd (ShotPreSession LoginShotImport) = do
        in defaultTicks sampleOwnPrefs sampleFound sampleFree) False Nothing)
 -- [CAMGUIDE] the camera guide window as the first in-world UI build shows it (Show at launch ticked).
 makeShotOverlay _ (ShotPreSession LoginShotCameraGuide) = pure (pure (CameraGuide.cameraGuideCmds True))
+-- The window "Upload a model" with real files, led by a list of steps.
+makeShotOverlay _ (ShotPreSession (LoginShotUpload steps)) = uploadShots steps
 makeShotOverlay _ _ = pure (pure [])
 
 resizeFirstShotWindow :: Float -> Float -> [UICmd] -> [UICmd]
@@ -738,7 +738,7 @@ applyAction legacySearch model action = case action of
       let grants = consentGrantsAfterAgree prompt
           cleared = model { lmConsent = Nothing }
       putStrLn $ "[LOGIN-CONSENT] person agreed to " ++ show (cpConsent prompt)
-              ++ "; retrying source=" ++ renderRejectedSource (cpSource prompt)
+              ++ "; retrying source=" ++ renderRejectedSourceForLog (cpSource prompt)
               ++ " with " ++ unwords (loginConsentArgs grants)
       hFlush stdout
       case cpSource prompt of
@@ -786,7 +786,7 @@ applyAction legacySearch model action = case action of
                                     <> T.pack (renderStoreError storeError)) } })
                 Right () -> do
                   putStrLn $ "[LOGIN-MFA] sign-in code entered; retrying source="
-                          ++ renderRejectedSource (mpSource prompt)
+                          ++ renderRejectedSourceForLog (mpSource prompt)
                   hFlush stdout
                   pure next
             _ -> pure (KeepMenu cleared
@@ -853,7 +853,7 @@ launchOAuthSetup provider = do
       scriptPath = executableDirectory </> oauthProviderSetupScript provider
   exists <- doesFileExist scriptPath
   if not exists
-    then pure (Left ("OAuth setup is not installed beside the viewer: "
+    then pure (Left ("Sign-in script is not installed beside the viewer: "
       <> T.pack (oauthProviderSetupScript provider)))
     else do
       -- Own console window via `start`, one shell string (see Viewer.Ellie.Providers.ellieSignInCommand);
@@ -865,8 +865,8 @@ launchOAuthSetup provider = do
         :: IO (Either IOException ExitCode)
       pure $ case launched of
         Right ExitSuccess -> Right ()
-        Right (ExitFailure code) -> Left ("OAuth setup could not be launched (cmd exit " <> T.pack (show code) <> ").")
-        Left _ -> Left "OAuth setup could not be launched."
+        Right (ExitFailure code) -> Left ("Sign-in could not be launched (cmd exit " <> T.pack (show code) <> ").")
+        Left _ -> Left "Sign-in could not be launched."
 
 currentStore :: LoginMenuModel -> Either Text LoginProfileStore
 currentStore model = case chooserStore model of
@@ -998,12 +998,12 @@ shotModel width height logo shot =
         loginProfileSchema (Just (LastUsedProfile "ellie-main")) mockProfiles
       noLegacy = Left (CredentialLegacyNotFound [])
       readyKeyring =
-        [ OAuthProviderState provider OAuthRuntimeReady True
+        [ OAuthProviderState provider OAuthRuntimeReady OAuthSignedIn
         | provider <- [minBound .. maxBound] ]
       missingKeyring =
         [ OAuthProviderState provider
             (OAuthRuntimeMissing
-              "Ellie runtime not installed (Node.js and Codex CLI required.)") False
+              "Ellie runtime not installed (Node.js and Codex CLI required.)") OAuthNotSignedIn
         | provider <- [minBound .. maxBound] ]
       emptyModel = initialLoginMenuModel width height logo
         (Right emptyProfileStore) noLegacy readyKeyring
@@ -1030,6 +1030,7 @@ shotModel width height logo shot =
       LoginShotOAuthMissing -> oauthMissingModel
       LoginShotImport -> emptyModel
       LoginShotCameraGuide -> emptyModel
+      LoginShotUpload _ -> emptyModel
       -- The two-step sign-in screen as a stored account meets it.  No grid
       -- text: the screen shows its own fallback headline.
       LoginShotMfaCode -> withLoginMfa

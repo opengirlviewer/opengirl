@@ -400,7 +400,7 @@ void HiZSystem::createDescriptors(VkImage depthImage) {
 // GPU: Build pyramid + copy to staging
 // ======================================================================
 
-void HiZSystem::recordBuildAndCopy(VkCommandBuffer cmd, VkImage depthImage, uint32_t frameIndex) {
+void HiZSystem::recordBuildAndCopy(VkCommandBuffer cmd, VkImage depthImage, uint32_t frameIndex, bool drawnFrom) {
     if (!_ctx || _mipCount == 0) return;
 
     // Deferred descriptor creation (avoids init ordering issues)
@@ -423,7 +423,8 @@ void HiZSystem::recordBuildAndCopy(VkCommandBuffer cmd, VkImage depthImage, uint
         barrier.subresourceRange.levelCount = _mipCount;
         barrier.subresourceRange.layerCount = 1;
         vkCmdPipelineBarrier(cmd,
-            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            drawnFrom ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             0, 0, nullptr, 0, nullptr, 1, &barrier);
     }
 

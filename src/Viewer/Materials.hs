@@ -21,13 +21,15 @@ module Viewer.Materials
   , linearizeTint
     -- * TE cache keys
   , teFBGlowKey, teUVKey, teColorKey
+    -- * Keeping a material's number
+  , rememberMaterial
     -- * Material cache destroy-drain (session-17 Option E)
-  , queueMatCacheDestroy
+  , queueMatCacheDestroy, queueMaterialsDestroy
   ) where
 
 import Control.Monad (unless, when)
 import Data.Bits (shiftR)
-import Data.IORef (IORef, newIORef, readIORef, writeIORef)
+import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import qualified Data.Map.Strict as Map
 import Data.Word (Word16, Word64)
 import Foreign
@@ -490,6 +492,12 @@ teColorKey te = BS.pack $ concatMap encF32
 -- Material cache destroy-drain (session-17 Option E)
 -- ================================================================
 
+-- | [POOLFULL] Keep a material's number under its key. "None" (the card's pool of materials was full) is never kept:
+-- it would stand for the part's finished material, and the part would stay invisible after there is room again.
+rememberMaterial :: Ord k => IORef (Map.Map k MaterialHandle) -> k -> MaterialHandle -> IO ()
+rememberMaterial ref key mh = when (mh /= INVALID_MATERIAL) $ modifyIORef' ref (Map.insert key mh)
+{-# INLINE rememberMaterial #-}
+
 -- | Atomically reset a MaterialHandle cache + bulk-enqueue its entries
 -- for FIF-deferred render-thread-safe destruction in the engine.
 --
@@ -503,7 +511,12 @@ queueMatCacheDestroy :: IORef (Map.Map k MaterialHandle) -> IO ()
 queueMatCacheDestroy ref = do
   old <- readIORef ref
   writeIORef ref Map.empty
-  let handles = Map.elems old :: [MaterialHandle]
+  queueMaterialsDestroy (Map.elems old)
+
+-- | The same queue for some materials: nothing may name them any more in the draws of the next frames.
+{-# INLINE queueMaterialsDestroy #-}
+queueMaterialsDestroy :: [MaterialHandle] -> IO ()
+queueMaterialsDestroy handles =
   unless (null handles) $
     withArray (map (fromIntegral :: MaterialHandle -> Word64) handles) $ \ptr ->
       rendererQueueMaterialDestroyBatch ptr (fromIntegral (length handles))

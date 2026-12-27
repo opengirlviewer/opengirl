@@ -50,13 +50,16 @@ module Viewer.BetaGate
   , Phase (..)
   , Gate (..)
   , gate
+  , gateWith
   , launchGate
+  , noteRequirement
   , effectiveExpiry
     -- * What the login menu shows
   , Progress (..)
   , MenuView (..)
   , Surface (..)
   , LineKind (..)
+  , StagedHow (..)
   , surfaceFor
   , surfaceIsModal
   , betaMenuCommands
@@ -88,6 +91,9 @@ module Viewer.BetaGate
   , StartDecision (..)
   , decideAtStart
   , maxInstallAttempts
+  , stagedHeld
+  , settleLaunch
+  , installerCommandLine
   , SignerPin (..)
   , SignerVerdict (..)
   , judgeSigner
@@ -201,6 +207,7 @@ data RawNewest = RawNewest
   , rnSize         :: !(Maybe Integer)
   , rnNotes        :: !(Maybe Text)
   , rnNotesUrl     :: !(Maybe Text)
+  , rnRequired     :: !(Maybe Bool)   -- ^ @"required": true@ (any other value or none = not required)
   } deriving (Show, Eq)
 
 data RawExtension = RawExtension
@@ -222,6 +229,7 @@ data NewestRelease = NewestRelease
   , nrSize         :: !Integer   -- ^ exact byte count of the installer
   , nrNotes        :: !Text      -- ^ one line, at most 'maxNotesBytes' UTF-8 bytes
   , nrNotesUrl     :: !(Maybe Text)
+  , nrRequired     :: !Bool      -- ^ the release is a required update (see 'gateWith')
   } deriving (Show, Eq, Generic, NFData)
 
 -- | A checked manifest, already narrowed to what concerns THIS build.
@@ -230,6 +238,9 @@ data Manifest = Manifest
   , mOldestAllowed :: !(Maybe Version)
   , mExtendUntil   :: !(Maybe Day)     -- ^ the latest @until@ of the entries naming our exact version
   , mDownloadPage  :: !Text
+  , mRequired      :: !(Maybe Version)
+    -- ^ the newest release's version when it is marked required AND newer than us: an update this build must take.
+    -- A required flag on a newest that was dropped, or that is not newer than us, requires nothing.
   } deriving (Show, Eq, Generic, NFData)
 
 maxManifestBytes, maxNotesBytes, maxExtensions :: Int
@@ -319,7 +330,10 @@ validateManifest policy ours raw = case rmSchema raw of
           Nothing -> (defaultDownloadPage, [])
           Just p | isAllowedUrl HttpsOnly p -> (p, [])
                  | otherwise -> (defaultDownloadPage, ["download_page dropped: not https"])
-    in Right ( Manifest newest oldest (if null mine then Nothing else Just (maximum mine)) page
+        required = case newest of
+          Just nr | nrRequired nr && nrVersion nr > ours -> Just (nrVersion nr)
+          _ -> Nothing
+    in Right ( Manifest newest oldest (if null mine then Nothing else Just (maximum mine)) page required
              , nNotes ++ oNotes ++ eNotes ++ pNotes )
   where
     checkNewest rn = do
@@ -339,7 +353,7 @@ validateManifest policy ours raw = case rmSchema raw of
             Just nu | isAllowedUrl HttpsOnly nu -> (Just nu, [])
                     | otherwise -> (Nothing, ["notes_url dropped: not https"])
           clipNote = [ "notes clipped to " <> T.pack (show maxNotesBytes) <> " bytes" | notes /= notesRaw ]
-      Right (NewestRelease v url sha size notes nurl, clipNote ++ uNotes)
+      Right (NewestRelease v url sha size notes nurl (rnRequired rn == Just True), clipNote ++ uNotes)
     need name = maybe (Left (name <> " missing")) Right
     checkExt re = case (reVersion re >>= parseVersion, reUntil re >>= parseDay) of
       (Just v, Just d) -> Right (v, d)
@@ -366,12 +380,16 @@ data Entitlement = BetaDates
 data UpdateOnlyReason
   = PastGrace !Day                 -- ^ the last day of grace was before today
   | BelowOldestAllowed !Version    -- ^ the manifest requires at least this version (a required update or retirement)
+  | RequiredPastGrace !Version !Day
+    -- ^ a release marked @required@ (this version, newer than us) has been known for longer than the grace days; the
+    -- day is the last one this build ran under that requirement
   deriving (Show, Eq, Generic, NFData)
 
 data Phase
   = PhaseNormal                    -- ^ more than 14 days to expiry: nothing shows
   | PhaseNotice                    -- ^ the last 14 days: one dismissible line
   | PhaseGrace                     -- ^ expired, 14 days of grace: the same line
+  | PhaseRequired !Version !Day    -- ^ a required update exists: the same quiet line until its last day (the 'Day')
   | PhaseUpdateOnly !UpdateOnlyReason
   deriving (Show, Eq, Generic, NFData)
 
@@ -392,33 +410,68 @@ effectiveExpiry bi mm =
 {-# INLINE effectiveExpiry #-}
 
 -- | Today's phase. An oldest-allowed above us is update-only whatever the date; otherwise the date decides. A clock
--- set before the build day reads as Normal (low security on purpose).
+-- set before the build day reads as Normal (low security on purpose). No required update: 'gateWith' with none.
 gate :: Entitlement -> Day -> BuildInfo -> Maybe Manifest -> Gate
-gate BetaDates today bi mm =
+gate e today bi mm = gateWith e today bi mm Nothing
+{-# INLINE gate #-}
+
+-- | 'gate' plus a REQUIRED update: the release a manifest marked @required@ ('mRequired') and the first day this
+-- build learned of it, as the state file remembers it ('usRequired', written by 'noteRequirement'). The same steps as
+-- a build's own expiry (docs/beta-gate/DESIGN.md sec 3), counted from that first day: one quiet dismissible line
+-- ('PhaseRequired') for the grace days, then update-only ('RequiredPastGrace'), at the menu AND at every launch that
+-- skips it ('launchGate'). A requirement for a version not newer than us counts for nothing. When the build's own
+-- dates are also counting down, the line shows whichever of the two stops the build first. A release NOT marked
+-- required is only offered (the download, or the "new beta" line and link).
+gateWith :: Entitlement -> Day -> BuildInfo -> Maybe Manifest -> Maybe (Version, Day) -> Gate
+gateWith BetaDates today bi mm required =
   let expiry = effectiveExpiry bi mm
       endDay = addDays graceDays expiry
       ours = biVersion bi
       newer = case mm >>= mNewest of
         Just nr | nrVersion nr > ours -> Just nr
         _ -> Nothing
+      req = case required of
+        Just (rv, since) | rv > ours -> Just (rv, addDays graceDays since)   -- the requirement's first update-only day
+        _ -> Nothing
+      dateCounting = diffDays expiry today <= noticeDays                     -- notice or grace by the build's dates
       phase = case mm >>= mOldestAllowed of
         Just ov | ours < ov -> PhaseUpdateOnly (BelowOldestAllowed ov)
         _ | today >= endDay -> PhaseUpdateOnly (PastGrace (addDays (-1) endDay))
+          | Just (rv, rEnd) <- req, today >= rEnd -> PhaseUpdateOnly (RequiredPastGrace rv (addDays (-1) rEnd))
+          | Just (rv, rEnd) <- req, not dateCounting || rEnd < endDay -> PhaseRequired rv (addDays (-1) rEnd)
           | today >= expiry -> PhaseGrace
-          | diffDays expiry today <= noticeDays -> PhaseNotice
+          | dateCounting -> PhaseNotice
           | otherwise -> PhaseNormal
   in Gate phase expiry endDay newer
-{-# INLINE gate #-}
+{-# INLINE gateWith #-}
+
+-- | Remember a valid manifest's required update in the state file, before the menu acts on it (so a launch that
+-- skips the menu is held to the same requirement, DESIGN sec 3). The first day stays the day this build FIRST learned
+-- of a requirement it has not met yet (a later, newer required release does not restart the count, and a clock read
+-- before that day does not move it earlier, which would end the grace days early); a valid manifest that requires
+-- nothing (any more) clears it, as it clears an extension.
+noteRequirement :: Version -> Day -> Manifest -> UpdateState -> UpdateState
+noteRequirement ours today m st = st { usRequired = merged }
+  where
+    open = case usRequired st of
+      Just (rv, since) | rv > ours -> Just (rv, since)
+      _ -> Nothing
+    merged = case mRequired m of
+      Nothing -> Nothing
+      Just rv -> Just $ case open of
+        Just (ov, since) -> (max ov rv, since)
+        Nothing -> (rv, today)
+{-# INLINE noteRequirement #-}
 
 -- | [ITEM42 F1] The gate for a launch that does not open the login menu (a credential file, a profile, the legacy
 -- card, @--skip-login@, a TP resume). Such a launch fetches no manifest, so it gates on the baked dates, lengthened
--- only by the extension a manifest granted to THIS exact version (remembered by the menu's worker, 'usExtended').
--- Nothing else is carried over. Same low-security tier as the clock: the state file is the user's own.
+-- only by the extension a manifest granted to THIS exact version (remembered by the menu's worker, 'usExtended'),
+-- and on a required update the menu's worker remembered ('usRequired'). Nothing else is carried over. Same low-security tier as the clock: the state file is the user's own.
 launchGate :: Day -> BuildInfo -> UpdateState -> Gate
-launchGate today bi st = gate BetaDates today bi remembered
+launchGate today bi st = gateWith BetaDates today bi remembered (usRequired st)
   where
     remembered = case usExtended st of
-      Just (ev, ed) | ev == biVersion bi -> Just (Manifest Nothing Nothing (Just ed) defaultDownloadPage)
+      Just (ev, ed) | ev == biVersion bi -> Just (Manifest Nothing Nothing (Just ed) defaultDownloadPage Nothing)
       _ -> Nothing
 {-# INLINE launchGate #-}
 
@@ -432,6 +485,8 @@ data Progress
   | ProgressFetching !Integer !Integer   -- ^ bytes so far, bytes expected
   | ProgressFailed !Text                 -- ^ this launch's download or check failed, or this version failed to install
                                          --   twice (the reason is logged)
+  | ProgressRefused !Text                -- ^ an update file was here and failed its checks (size, hash, signature,
+                                         --   signer): deleted, never started (the reason is logged)
   | ProgressStaged !Version              -- ^ a verified installer is waiting for the next start
   deriving (Show, Eq, Generic, NFData)
 
@@ -442,13 +497,24 @@ data MenuView = MenuView
   , mvJustUpdated :: !(Maybe Updated)    -- ^ this launch follows an update and the line was not shown yet
   , mvDismissed   :: !Bool               -- ^ the person closed the line this launch
   , mvPage        :: !Text               -- ^ the download page
+  , mvHeld        :: !Bool               -- ^ the staged update no longer installs by itself ('stagedHeld')
   } deriving (Show, Eq, Generic, NFData)
 
+-- | What a line says about a downloaded update.
+data StagedHow
+  = NotStaged          -- ^ none waiting (or automatic updates are off): the line links to the download page
+  | StagedNextStart    -- ^ it installs at the next start
+  | StagedHeld         -- ^ it was cancelled, or failed twice: only the person's click installs it
+  deriving (Show, Eq)
+
 data LineKind
-  = LineNotice !Day !Bool          -- ^ expires on, an update is staged
-  | LineGrace !Day !Day !Bool      -- ^ expired on, last day, an update is staged
+  = LineNotice !Day !StagedHow          -- ^ expires on
+  | LineGrace !Day !Day !StagedHow      -- ^ expired on, last day
+  | LineRequired !Version !Day !StagedHow  -- ^ the required version, this build's last day under it
+  | LineReady !Version             -- ^ a held update, no date to show: the button that installs it
   | LineUpdated !Version !Text !(Maybe Text)
   | LineNewBeta !Version
+  | LineRefused                    -- ^ an update file failed its checks and was deleted
   deriving (Show, Eq)
 
 data Surface
@@ -457,26 +523,30 @@ data Surface
   | SurfaceUpdateOnly !UpdateOnlyReason
   deriving (Show, Eq)
 
--- | One surface at a time, most urgent first: update-only (a window the chooser cannot be used behind) > grace >
--- notice > "updated to" > "new beta available". A dismissed line stays away for the rest of this launch only.
+-- | One surface at a time, most urgent first: update-only (a window the chooser cannot be used behind) > grace or
+-- required (whichever stops the build first, 'gateWith') > notice > "updated to" > "the update is ready" (a held one)
+-- > "new beta available". A dismissed line stays away for the rest of this launch only.
 -- "New beta available" shows when automatic updates are off (the opt-out keeps the notice and the link), or when
--- they are on but this launch's download or check failed.
+-- they are on but this launch's download or check failed. A file that failed its checks has its own line (12-23, Envy).
 surfaceFor :: MenuView -> Surface
 surfaceFor mv = case gPhase g of
   PhaseUpdateOnly r -> SurfaceUpdateOnly r
   _ | mvDismissed mv -> SurfaceNone
   PhaseGrace -> SurfaceLine (LineGrace (gExpiry g) (addDays (-1) (gEndDay g)) staged)
+  PhaseRequired rv lastDay -> SurfaceLine (LineRequired rv lastDay staged)
   PhaseNotice -> SurfaceLine (LineNotice (gExpiry g) staged)
   PhaseNormal -> case mvJustUpdated mv of
     Just u -> SurfaceLine (LineUpdated (upVersion u) (upNotes u) (upNotesUrl u))
-    Nothing -> case gNewer g of
-      Just nr | not (mvAutoUpdate mv) || failed -> SurfaceLine (LineNewBeta (nrVersion nr))
+    Nothing -> case (mvProgress mv, gNewer g) of
+      (ProgressStaged v, _) | staged == StagedHeld -> SurfaceLine (LineReady v)
+      (ProgressRefused _, _) -> SurfaceLine LineRefused   -- also with no newer version known (the file is gone, say so)
+      (_, Just nr) | not (mvAutoUpdate mv) || failed -> SurfaceLine (LineNewBeta (nrVersion nr))
       _ -> SurfaceNone
   where
     g = mvGate mv
-    staged = mvAutoUpdate mv && case mvProgress mv of
-      ProgressStaged _ -> True
-      _ -> False
+    staged = case mvProgress mv of
+      ProgressStaged _ | mvAutoUpdate mv -> if mvHeld mv then StagedHeld else StagedNextStart
+      _ -> NotStaged
     failed = case mvProgress mv of
       ProgressFailed _ -> True
       _ -> False
@@ -536,26 +606,46 @@ betaMenuCommands vw vh mv = case surfaceFor mv of
   where
     -- 2026-12-20: real buttons, not text links (a text link did not read as clickable).
     link label = Button idLineLink label
+    installNow = Button idGateInstall "Install update now"
+    -- What follows a line's text: the link when nothing is downloaded, the install button for a held update.
+    lineButton how = case how of
+      NotStaged -> [SameLine, link "Update here"]
+      StagedNextStart -> []
+      StagedHeld -> [SameLine, installNow]
     lineBody kind = case kind of
+      LineReady v ->
+        [ ColorText ("The update to " <> renderVersion v <> " is ready.") 0.8 0.85 0.95, SameLine, installNow ]
       LineNotice d ready ->
         [ ColorText ("This " <> stage <> " expires on " <> renderDate d <> "." <> stagedTail ready) 0.9 0.85 0.6 ]
-        ++ [ c | not ready, c <- [SameLine, link "Update here"] ]
+        ++ lineButton ready
       LineGrace d lastDay ready ->
         [ ColorText ("This " <> stage <> " expired on " <> renderDate d <> " and stops after " <> renderDate lastDay <> "."
                       <> stagedTail ready) 1.0 0.7 0.45 ]
-        ++ [ c | not ready, c <- [SameLine, link "Update here"] ]
+        ++ lineButton ready
+      LineRequired rv lastDay ready ->
+        [ ColorText ("Update " <> renderVersion rv <> " is required. This version stops after " <> renderDate lastDay <> "."
+                      <> stagedTail ready) 1.0 0.7 0.45 ]
+        ++ lineButton ready
       LineUpdated v notes nurl ->
         [ ColorText ("Updated to " <> renderVersion v <> (if T.null notes then "." else ": " <> notes)) 0.7 0.9 0.7 ]
         ++ [ c | Just _ <- [nurl], c <- [SameLine, link "What changed"] ]
       LineNewBeta v ->
         [ ColorText ("A new " <> stage <> " is available: " <> renderVersion v <> ".") 0.8 0.85 0.95, SameLine, link "Get it" ]
+      LineRefused ->
+        [ ColorText "The update did not pass its safety check and was deleted. Nothing was installed." 1.0 0.7 0.45, SameLine, link "Update here" ]
     -- The stage word comes from ONE place (Viewer.Release.releaseStage): a beta build flips that value, not this text.
     stage = releaseStage
-    stagedTail ready = if ready then " The update installs next time you start OpenGirl." else ""
+    stagedTail how = case how of
+      NotStaged -> ""
+      StagedNextStart -> " The update installs next time you start OpenGirl."
+      StagedHeld -> " The update is ready."
     heading (PastGrace _) = "This " <> stage <> " has ended."
     heading (BelowOldestAllowed _) = "This version of OpenGirl needs an update."
+    heading (RequiredPastGrace _ _) = "This version of OpenGirl needs an update."
     detail (PastGrace lastDay) = "It stopped after " <> renderDate lastDay <> ". Install the new " <> stage <> " to keep using OpenGirl."
     detail (BelowOldestAllowed v) = "Version " <> renderVersion v <> " or newer is required. Install the update to keep using OpenGirl."
+    detail (RequiredPastGrace v lastDay) = "Update " <> renderVersion v <> " is required; this version stopped after "
+                                           <> renderDate lastDay <> ". Install the update to keep using OpenGirl."
     staged = case mvProgress mv of
       ProgressStaged _ -> mvAutoUpdate mv
       _ -> False
@@ -564,10 +654,11 @@ betaMenuCommands vw vh mv = case surfaceFor mv of
         [ UIText "Downloading the update..."
         , ProgressBar (realToFrac (fromIntegral (min got total) / fromIntegral total :: Double)) "" ]
       ProgressStaged v | mvAutoUpdate mv -> [ UIText ("The update to " <> renderVersion v <> " is ready.") ]
+      ProgressRefused _ -> [ ColorText "The update did not pass its safety check and was deleted. Use the download page." 1.0 0.7 0.45 ]
       ProgressFailed _ | mvAutoUpdate mv -> [ ColorText "The automatic update did not work. Use the download page." 1.0 0.7 0.45 ]
       _ -> []
     buttons =
-      [ c | staged, c <- [Button idGateInstall "Install update now", SameLine] ]
+      [ c | staged, c <- [installNow, SameLine] ]
       ++ [ Button idGatePage "Open the download page", SameLine, Button idGateQuit "Quit" ]
     -- 2026-12-20: the page's address as text under the buttons, so a browser that never opens strands nobody.
     -- Read-only and copyable (Ctrl+C) when it fits the engine's 127-byte copy box; a longer address is shown
@@ -603,18 +694,25 @@ betaActionsFor mv = mapMaybe act
     act (ButtonClicked i) = case surface of
       SurfaceLine kind
         | i == idLineDismiss -> Just ActDismiss
+        | i == idGateInstall && lineStaged kind == StagedHeld -> Just ActInstallNow
         | i == idLineLink -> case kind of
-            LineUpdated _ _ (Just u) -> Just (ActOpenUrl u)
-            LineUpdated _ _ Nothing -> Nothing
-            LineNotice _ True -> Nothing
-            LineGrace _ _ True -> Nothing
-            _ -> Just (ActOpenUrl (mvPage mv))
+            LineUpdated _ _ nurl -> ActOpenUrl <$> nurl
+            _ | lineStaged kind == NotStaged -> Just (ActOpenUrl (mvPage mv))
+              | otherwise -> Nothing
       SurfaceUpdateOnly _
         | i == idGateInstall && staged -> Just ActInstallNow
         | i == idGatePage -> Just (ActOpenUrl (mvPage mv))
         | i == idGateQuit -> Just ActQuit
       _ -> Nothing
     act _ = Nothing
+    lineStaged kind = case kind of
+      LineNotice _ how -> how
+      LineGrace _ _ how -> how
+      LineRequired _ _ how -> how
+      LineReady _ -> StagedHeld
+      LineUpdated _ _ _ -> NotStaged
+      LineNewBeta _ -> NotStaged
+      LineRefused -> NotStaged
 {-# INLINE betaActionsFor #-}
 
 -- | One 'ActOpenUrl': open it with the given launcher and return the line to log, which says "opened" ONLY when
@@ -642,7 +740,9 @@ data Staged = Staged
   , stSize     :: !Integer
   , stNotes    :: !Text
   , stNotesUrl :: !(Maybe Text)
-  , stAttempts :: !Int       -- ^ how many starts launched this installer already
+  , stAttempts :: !Int       -- ^ how often it was launched and did not install ('settleLaunch'); at
+                             --   'maxInstallAttempts' it is held: only the person's click installs it
+  , stLaunched :: !Bool      -- ^ it was launched and how that ended has not been read yet
   } deriving (Show, Eq, Generic, NFData)
 
 -- | Written when a start finds we now run the staged version (or newer): the "updated to" line, shown once.
@@ -656,15 +756,19 @@ data Updated = Updated
 data UpdateState = UpdateState
   { usStaged  :: !(Maybe Staged)
   , usUpdated :: !(Maybe Updated)
-  , usSkipped :: !(Maybe Version)   -- ^ an installer that failed to install twice: not downloaded again
+  , usSkipped :: !(Maybe Version)   -- ^ written by 0.7.3 and older when an installer failed twice: not downloaded
+                                    --   again. This build only reads it (a failed update is held instead).
   , usExtended :: !(Maybe (Version, Day))
     -- ^ [ITEM42 F1] the last valid manifest's extension, with the version it named. The menu's worker writes it
     -- before it publishes the manifest; a launch away from the menu ('launchGate') reads it, so the menu's child
     -- is not refused what the menu allowed. Cleared when a valid manifest no longer extends that version.
+  , usRequired :: !(Maybe (Version, Day))
+    -- ^ a required update this build has not taken yet and the first day it learned of it ('noteRequirement'). The
+    -- menu and every launch that skips it count the grace days from that day ('gateWith', 'launchGate').
   } deriving (Show, Eq, Generic, NFData)
 
 emptyUpdateState :: UpdateState
-emptyUpdateState = UpdateState Nothing Nothing Nothing Nothing
+emptyUpdateState = UpdateState Nothing Nothing Nothing Nothing Nothing
 
 stagedFileName :: Version -> FilePath
 stagedFileName v = T.unpack (renderVersion v) ++ ".exe"
@@ -672,8 +776,11 @@ stagedFileName v = T.unpack (renderVersion v) ++ ".exe"
 
 -- | @key=value@ lines. Values are one line by construction (notes are clipped to their first line on the way in).
 renderUpdateState :: UpdateState -> Text
-renderUpdateState us = T.unlines (concat [staged, updated, skipped, extended])
+renderUpdateState us = T.unlines (concat [staged, updated, skipped, extended, required])
   where
+    required = case usRequired us of
+      Nothing -> []
+      Just (rv, since) -> [ "required_version=" <> renderVersion rv, "required_since=" <> T.pack (show since) ]
     extended = case usExtended us of
       Nothing -> []
       Just (ev, ed) -> [ "extended_version=" <> renderVersion ev, "extended_until=" <> T.pack (show ed) ]
@@ -684,6 +791,7 @@ renderUpdateState us = T.unlines (concat [staged, updated, skipped, extended])
                 , "staged_size=" <> T.pack (show (stSize s))
                 , "staged_notes=" <> oneLine (stNotes s)
                 , "staged_attempts=" <> T.pack (show (stAttempts s)) ]
+                ++ [ "staged_launched=1" | stLaunched s ]
                 ++ [ "staged_notes_url=" <> u | Just u <- [stNotesUrl s] ]
     updated = case usUpdated us of
       Nothing -> []
@@ -698,8 +806,12 @@ renderUpdateState us = T.unlines (concat [staged, updated, skipped, extended])
 -- | Tolerant: unknown keys are ignored, and a block with any bad field is dropped whole (the IO side then deletes
 -- the leftover file). A missing or garbled file is 'emptyUpdateState'.
 parseUpdateState :: Text -> UpdateState
-parseUpdateState txt = UpdateState staged updated skipped extended
+parseUpdateState txt = UpdateState staged updated skipped extended required
   where
+    required = do
+      rv <- get "required_version" >>= parseVersion
+      since <- get "required_since" >>= parseDay
+      Just (rv, since)
     extended = do
       ev <- get "extended_version" >>= parseVersion
       ed <- get "extended_until" >>= parseDay
@@ -714,7 +826,8 @@ parseUpdateState txt = UpdateState staged updated skipped extended
       if size > 0 && size <= maxInstallerBytes then Just () else Nothing
       attempts <- get "staged_attempts" >>= readMaybe . T.unpack
       let nurl = get "staged_notes_url" >>= \u -> if isAllowedUrl HttpsOnly u then Just u else Nothing
-      Just (Staged v sha size (clipUtf8 maxNotesBytes (maybe "" id (get "staged_notes"))) nurl (max 0 attempts))
+      Just (Staged v sha size (clipUtf8 maxNotesBytes (maybe "" id (get "staged_notes"))) nurl (max 0 attempts)
+                   (get "staged_launched" == Just "1"))
     updated = do
       v <- get "updated_version" >>= parseVersion
       let nurl = get "updated_notes_url" >>= \u -> if isAllowedUrl HttpsOnly u then Just u else Nothing
@@ -744,11 +857,50 @@ decideDownload ours auto us mnr = case mnr of
 maxInstallAttempts :: Int
 maxInstallAttempts = 2
 
+-- | An update that no longer installs by itself (cancelled, or it failed 'maxInstallAttempts' times). It stays
+-- downloaded, and the login menu keeps the button that installs it. A newer version replaces it ('decideDownload').
+stagedHeld :: UpdateState -> Bool
+stagedHeld us = maybe False (\s -> stAttempts s >= maxInstallAttempts) (usStaged us)
+{-# INLINE stagedHeld #-}
+
+-- | The installer's command line (Inno Setup): a small progress window, errors shown, no questions, and the file it
+-- leaves its one-word result in. Never read from the manifest. A Windows path cannot hold a quote.
+installerCommandLine :: FilePath -> String
+installerCommandLine resultFile = "/SILENT /NORESTART /UPDATERESULT=\"" ++ resultFile ++ "\""
+{-# INLINE installerCommandLine #-}
+
+-- | The first thing a start does with an update an earlier start launched: count how that launch ended. The viewer
+-- exits right after it starts Setup, so Setup leaves one word in a file (tools/friend_kit/opengirl_setup.iss,
+-- WriteUpdateWord). Arguments: our version, whether that Setup still runs, the file's text (Nothing = no file).
+-- The Bool: this start must not launch the installer, whatever 'decideAtStart' says.
+--
+--   * we already run the staged version: nothing to count ("done" is believed only this way)
+--   * Setup still runs: read it at a later start
+--   * @cancelled@: held at once, the person said no
+--   * @blocked@ (an OpenGirl was open or stuck, nothing was changed): not counted; this start opens normally and the
+--     next one tries again, so a Setup that is always blocked can never keep OpenGirl from opening
+--   * anything else (failed, died midway, "done" while we are still older, an unknown word, no word at all): counted.
+--     Without "no word" here, a Setup that never gets going would be launched at every start, and since each launch
+--     ends the viewer, OpenGirl could not be opened at all
+settleLaunch :: Version -> Bool -> Maybe Text -> UpdateState -> (UpdateState, Bool)
+settleLaunch ours setupRuns word us = case usStaged us of
+  Just s
+    | stLaunched s && ours < stVersion s ->
+        let settled n = us { usStaged = Just s { stAttempts = n, stLaunched = False } }
+        in if setupRuns
+             then (us, True)
+             else case T.strip <$> word of
+               Just "cancelled" -> (settled maxInstallAttempts, False)
+               Just "blocked" -> (settled (stAttempts s), True)
+               _ -> (settled (stAttempts s + 1), False)
+  _ -> (us, False)
+{-# INLINE settleLaunch #-}
+
 data StartDecision
   = StartNormally
-  | StartRunInstaller !Staged       -- ^ re-verify from disk, count the attempt, launch it, exit this process
+  | StartRunInstaller !Staged       -- ^ re-verify from disk, note the launch, launch it, exit this process
   | StartAfterUpdate !UpdateState   -- ^ we now run the staged version or newer: delete the installer, show the line
-  | StartGiveUp !UpdateState        -- ^ launched twice and we are still older: delete it, never fetch it again
+  | StartHeld !Staged               -- ^ cancelled, or failed twice: it stays downloaded, the menu opens with the button
   | StartWaitForOthers !Staged      -- ^ another OpenGirl is running (a live session, an alt): the installer waits for
                                     --   a start with none open, and this start does not count as an attempt
   deriving (Show, Eq)
@@ -762,10 +914,12 @@ decideAtStart ours auto othersRunning us = case usStaged us of
   Just s
     | ours >= stVersion s ->
         StartAfterUpdate us { usStaged = Nothing
-                            , usUpdated = Just (Updated (stVersion s) (stNotes s) (stNotesUrl s) False) }
+                            , usUpdated = Just (Updated (stVersion s) (stNotes s) (stNotesUrl s) False)
+                            , usRequired = case usRequired us of
+                                Just (rv, _) | rv <= ours -> Nothing   -- the update we now run met it
+                                other -> other }
     | not auto -> StartNormally
-    | stAttempts s >= maxInstallAttempts ->
-        StartGiveUp us { usStaged = Nothing, usSkipped = Just (stVersion s) }
+    | stagedHeld us -> StartHeld s
     | othersRunning -> StartWaitForOthers s
     | otherwise -> StartRunInstaller s
 {-# INLINE decideAtStart #-}

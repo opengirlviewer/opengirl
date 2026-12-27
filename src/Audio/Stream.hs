@@ -378,7 +378,9 @@ doRawStream engine src soundRef url stopFlag sockRef = followRedirects url 0 whe
         hFlush stdout
         let hints = defaultHints { addrSocketType = Stream }
         addrs <- getAddrInfo (Just hints) (Just host) (Just port)
+        stopped <- readIORef stopFlag   -- switched off while the name was looked up: don't connect any more
         case addrs of
+          _ | stopped -> pure ()
           [] -> error $ "[MUSIC] DNS failed: " ++ host
           (addr:_) -> bracket
             (openSocket addr)

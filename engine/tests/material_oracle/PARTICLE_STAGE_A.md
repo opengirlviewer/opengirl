@@ -15,6 +15,12 @@ Particle SSBO stride remains80B. Emitter SSBO176B (was128), generation128, patte
 admits pattern 8 ANGLE_CONE: cos(theta) uniform over the band between the two angles (ordered, each clamped to [0,pi]),
 measured from the emitter's local +Z (public LSL docs), birth at radius along the direction, the same analytic motion
 as EXPLODE. v1 stays valid with its pose words zero; patterns 4/16, OBJ_REL and the other refusals above are unchanged.
+Two limits since 2026-12-22: one source keeps at most 4,096 places (`thinWire`: fewer squares per burst, then slower bursts; an
+oversize source is thinned, no longer refused; one that ends early reserves only the bursts it makes), and over 8,192 squares in all
+every source shows the same share (`stepWireShare`, uploaded in `wireAlive`, the lot drawn per birth in particle_sim.comp), but about 16
+at least. The admission numbers above are those of a source under the limit that doesn't end. particle_sim.comp.spv must ship with the DLL:
+the engine says it in the log at the start when an older file lies there (`hasShareRule`), and once a minute while squares are left out.
+
 Emitter SSBO 176 -> 208 B (rotation 176, cone cosines 192). Controls: `particle_wire_control.cpp` (v2 admission, the
 engine-basis identity, a CPU mirror of the cone sampler, NEGCTL = the unposed axis must reject every birth) and the
 Haskell `particle-wire-selftest`.

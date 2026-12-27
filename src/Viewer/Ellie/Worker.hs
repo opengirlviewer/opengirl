@@ -31,7 +31,7 @@ launchCompletionWorker
   :: CompletionProvider
   -> Int
   -> TBQueue EllieIngress
-  -> CompletionRequest
+  -> OutboundRequest
   -> IO ()
 launchCompletionWorker provider generation queue request = do
   _ <- forkIO $ do
@@ -47,7 +47,7 @@ launchCompletionWorker provider generation queue request = do
           "completion provider threw an exception"
     !ingress <- evaluate . force $ EllieIngress
       { ingressGeneration = generation
-      , ingressRequestId = completionRequestId request
+      , ingressRequestId = completionRequestId (outboundRequest request)
       , ingressReply = reply
       }
     atomically (writeTBQueue queue ingress)

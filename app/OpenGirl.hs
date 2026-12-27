@@ -18,12 +18,13 @@ module Main where
 
 import qualified OpenGirl.Env
 import Viewer.HudVisibility (hudsHiddenRef)
+import Viewer.UiHidden (uiIsHidden)
 import Viewer.AutoRun (autoRunRef, stopAutoRun)
 import Viewer.ParcelPoll (PollWhy(..), initialParcelPoll, parcelPollAfter, parcelPollDue, ppWaitFor)
 import qualified AppTerminal
 import qualified Logq
 import Foreign
-import Foreign.C.Types (CWchar, CFloat)
+import Foreign.C.Types (CInt (..), CWchar, CFloat)
 import qualified Foreign.C.String
 import Data.Bits (shiftL, shiftR, (.&.), (.|.), xor, complement)
 import qualified Data.IntMap.Strict as IntMap
@@ -59,6 +60,7 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import qualified Viewer.ReplaySocket as NS
 import qualified Viewer.ReplayHttpClient as HC
+import Viewer.HttpErrorText (showHttpError)
 import qualified Network.HTTP.Client.TLS as TLS
 import qualified Network.HTTP.Types.Status as HT
 import Linear (V4(..), V3(..), M44, M33, Quaternion(..), (!*!), inv44, (*^), transpose)
@@ -73,10 +75,13 @@ import Data.Text (Text, pack, unpack)
 import qualified Data.Text as T
 import qualified Data.Sequence as Seq
 import Renderer.Types
+import Viewer.EEPParser (fullSunLight, limitSunLight, sunLimitFactor)   -- [SUN-LIMIT]
 import Viewer.SkyCompute (computeSkyFromSun)
 import Viewer.EEPParser
-  ( DayCycle, interpSkyAtAltitude, interpSkyAtPosAltitude )
-import Viewer.EnvironmentSettings (EnvironmentSettings, defaultEnvironmentFetchState)
+  ( newFixedSky, coverFixedSky, uncoverFixedSky
+  , DayCycle(dcWaterFrames), interpSkyAtAltitude, interpSkyAtPosAltitude
+  , interpWaterAt, interpWaterAtPos, easeWater, stepWaveClock, defaultWaterParams )
+import Viewer.EnvironmentSettings (EnvironmentReply(..), defaultEnvironmentFetchState)
 import qualified Viewer.PoolSizing as PS   -- C3: the ONE sizing authority
 import qualified Viewer.NetworkCapture as NetCap
 import qualified Viewer.NetworkReplay as NetReplay
@@ -85,6 +90,7 @@ import qualified Viewer.CaptureSeal as CS   -- [SEAL] loadedBundleSealed: the HU
 import qualified Viewer.ReplayEgressPolicy as ReplayEgress
 import qualified Viewer.CircuitHealth as CH
 import qualified Viewer.SessionDeath as SD
+import Viewer.TeleportFailurePolicy (teleportFailureText)
 -- DESCRIPTOR-RADIUS PROBE (2026-08-17). Diagnostic scaffolding, DEFAULT OFF
 -- (OPENGIRL_RADIUS_PROBE=1). Delete with its census block below once answered.
 import qualified Viewer.RadiusProbe as RP
@@ -119,6 +125,7 @@ import qualified Viewer.CamStress as CamStress
 import qualified Viewer.CamWave as CamWave
 import Viewer.Materials
 import Viewer.PrimGeom
+import Viewer.WornOff (newWornOffRefs, wornOffFrame)
 import Viewer.WndProc
 import Viewer.Oracle (writeOracleDumpV2)
 import Viewer.ILDelete (ilDeleteOn)
@@ -138,13 +145,14 @@ import Viewer.CallbackWiring
 import Viewer.ChildRegions (startChildRegions)
 import Viewer.EventQueueManager (startEventQueue, stopEventQueue, checkEventQueueHealth, newEqgHealthState)
 import Viewer.TeleportResume (writeTPResume, readTPResume, clearTPResume, resumeFromTeleport)
-import Viewer.ObjectPicking (handleLeftPick, handleDblClickIM, handleRightPick, handleHUDRightPick, handleAnnotationPick, ClickActions(..), touchWithLastHit)
+import Viewer.ObjectPicking (handleLeftPick, handleDblClickIM, handleRightPick, handleHUDRightPick, handleAnnotationPick, ClickActions(..), touchWithLastHit, logKeyOf)
 import Viewer.WorldClick (carryReleasesFocus, carryStep2)
 import qualified Viewer.AnnotationTool as Annot
 import qualified Viewer.AnnotationOracle as AOracle
 import Viewer.SessionCleanup (CleanupContext(..), sessionCleanup)
 import Viewer.HUDInteraction (handleHUDDrag, handleHUDPick)
-import Viewer.HudMove (HudMaterialKey, encodeHudPositions)
+import Viewer.HudMove (HudMaterialKey)
+import Viewer.HudPlaces (hudPlacesSave)
 import Viewer.HUDRaycast (raycastHudMeshCached)
 import Viewer.TeleportHandler
 import qualified Viewer.TeleportSplashPolicy as TpSplash
@@ -167,7 +175,7 @@ import Viewer.SceneFFI (CSceneObject, CSceneOrphan(..), CVolumeParams(..), volum
                         -- R2 (scSnap): the persistent incremental C++ snapshot
                         CSceneSnapMeta(..), cSceneSnapMetaSize, sceneSnapshotAdvance,
                         sceneSnapshotCounters, scsnapCounterNames,
-                        sceneFindByUUID, verifySceneSizes, sceneRemoveBatch,
+                        sceneFindByUUID, sceneNumberNow, verifySceneSizes, sceneRemoveBatch,
                         sceneUpdateTextureIds, sceneUpdateFaceData,
                         peekLocalID, peekPCode, peekTransformUpdate, peekSceneObjectSlim,
                         c_scene_resolve_set_attachment_joints,
@@ -179,22 +187,24 @@ import Viewer.SlimSpine (SlimSpine, peekSlimAt, slimConsumersEnabled, slimObject
 import Viewer.AssetCollect
 import Viewer.Frame.PhaseLeaf (plNow)
 import Viewer.Frame.DrawCacheBuilt (isDrawCacheBuilt, invalidateDrawCacheBuilt)
+import Viewer.Frame.SkinPair
 import Viewer.Win32
 import Viewer.UITypes
 import Viewer.UIFFI hiding (rendererImGuiWantsMouse, rendererImGuiWantsKeyboard)
 import Viewer.Login (LoginCredentials(..), LoginError(..), SimConnection(..), effectiveStartLocation, login, loginConsentRequired, loginCredentialsAfterSuccess, loginMfaPrompt, loginRefusalRetiresSecret, renderLoginFailure, saveCircuitState, clearCircuitState, logoutAbandonedSession, openUdpCircuit, sendCompleteAgentMovement)
 import Viewer.LaunchDisposition
   ( LaunchDisposition(..), LaunchError(..), LegacyCredentialAvailability(..)
-  , LoginFailureResponse(..), launchAllowsInteractiveErrors
+  , LoginFailureResponse(..), launchAllowsInteractiveErrors, launchShowsStartErrors
   , launchDispositionName, launchErrorExitStatus, launchNeedsExpiryCheck, loginConsentsFromArgs
   , loginFailureResponse
   , loginRetryExitStatus, renderLaunchError, resolveLaunchDisposition )
-import Viewer.LaunchManifest (redactLaunchManifestEnv, redactCapUrl, maskAvatarId, maskUserPath, animStateKeysLine, storeOrphanUuidField)
+import Viewer.LaunchManifest (redactLaunchManifestEnv, redactCapUrl, maskAvatarId, maskFreeText, maskUserPath, animStateKeysLine, storeOrphanUuidField)
 import Viewer.LoginProfiles
   ( CredentialError(..), CredentialFields(..), CredentialOrigin(..), RejectedLoginSource(..)
   , ResolvedCredentials(..)
   , clearLastUsedOrigin, legacyCredentialSearchPaths, loginFailureNotePath
   , loginProfileStorePath, recordSuccessfulOrigin
+  , loggingInLine, loginIdentityLines, renderCredentialErrorForLog
   , readLegacyCredentialsSearch, renderCredentialError, renderLegacySearchOrder
   , renderStoreError, resolveCredentialSource, writeLoginConsentNote
   , writeLoginFailureNote
@@ -220,7 +230,11 @@ import TransformModel (Pos(..), Rot(..), Scale(..), buildModelMatrix, childWorld
 import Viewer.PrimMesh (MeshType(..), FaceRange, selectMeshType, generateCylinder, generateSphere, generatePrism, generateTorus, boxFaces, cylinderFaces, sphereFaces, prismFaces, torusFaces)
 import Viewer.Volume (generateVolume, VolumeMesh(..), dequantizeParams, DequantizedParams(..))
 import Viewer.SculptCache (SculptCache, SculptBuffers(..), newSculptCache, requestSculpts, snapshotSculptCache, sculptCacheStats, sculptCacheKnownUuids)
-import Viewer.Skeleton (defaultEyeOffset, defaultBodySize, defaultPelvisToFoot, defaultPelvisZ, attachmentIDFromState, isHUDAttachment, attachmentPelvisOffset, skeletonBoneCount, lookupJointIndex, lookupJointWorldPos, defaultRestWorldMatricesCvScaled, defaultSkeleton, JointDef(..), cvBaseScales, cvBaseStart, attachmentJointIndices)
+import qualified Viewer.Avatar.CameraLook as AvLook
+import qualified Viewer.Avatar.Live as AvLive
+import Viewer.Avatar.SaveWiring (keptShapes, liveSave)
+import qualified Viewer.Avatar.RootLift as RL
+import Viewer.Skeleton (defaultHeadOffset, defaultPelvisZ, attachmentIDFromState, isHUDAttachment, attachmentPelvisOffset, skeletonBoneCount, lookupJointIndex, lookupJointWorldPos, defaultRestWorldMatricesCvScaled, defaultSkeleton, JointDef(..), cvBaseScales, cvBaseStart, attachmentJointIndices)
 import Viewer.MeshDecode (SkinInfo(..))
 import qualified Viewer.Skinning.PaletteEngine as PE
 import Viewer.Skinning.PaletteEngine (PaletteEngineCtx(..))
@@ -233,6 +247,7 @@ import qualified Viewer.OraclePhase as OPh
 import qualified Viewer.Frame.DrawEmit as DE
 import Viewer.Frame.DrawEmit (DrawEmitCtx, PerObjectArgs(..), PerObjectFns(..))
 import Viewer.Animesh (isAnimeshOwnerRoot, animeshOwnerLidsRef, currentAnimeshOwners, animeshWearerUUIDs)
+import qualified Viewer.Frame.TerseSettle as TSet
 import qualified Viewer.Frame.DrawLoop as DL
 import Viewer.Frame.DrawLoop
   ( MeshClassification(..), classifyMesh, isNonSentinelTexIDs
@@ -277,6 +292,7 @@ import Viewer.Frame.PerfTrace (PerfTraceCtx, PerfTraceOpenInputs(..), PerfTraceF
 import Viewer.Frame.PanelSubmit (PanelSubmitCtx(..), runPanelSubmit)
 import Viewer.Frame.UIEventDispatch (UIEventDispatchCtx(..), runUIEventDispatch)
 import Viewer.Frame.UIEventTail (UIEventTailCtx(..), runUIEventTail)
+import Viewer.Frame.HudDraws (freeHudDraws, newHudDraws)
 import Viewer.Frame.HudRender (HudRenderCtx(..), runHudRender)
 import qualified Viewer.Frame.ThreadCpuAttr as TCA
 import qualified Viewer.Frame.VisCore as VC
@@ -290,8 +306,6 @@ import Viewer.Frame.AutoTP (AutoTPCtx(..), runAutoTP)
 import Viewer.Frame.SelfCheck (SelfCheckCtx(..), runSelfCheck)
 import Viewer.Frame.SelfHoleFill (runSelfHoleFill)
 import Viewer.Frame.ViewerStateInit (ViewerStateA(..), initViewerStateA, ViewerStateB(..), initViewerStateB, applySavedGraphicsPreferences, ViewerStateC(..), initViewerStateC)
-import Viewer.Mesh.Upload (uploadMesh, UploadRequest(..))
-import Viewer.Mesh.Types (MeshModel(..), MeshLODSet(..))
 import qualified Data.Vector as V
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Internal as BSI   -- PALREHOME-TAB: exact 16-byte LLUUID rebuild (unsafeCreate)
@@ -301,10 +315,11 @@ import LLCommon.UUID (LLUUID(..), uuidToString, uuidFromString, uuidFromBytes, u
                       imgTransparent, imgInvisible, imgUseBakedEyes,
                       imgAlphaGrad, imgAlphaGrad2D, imgWhite, uuidToMeshHash)
 import LLPrimitive.TextureEntry (LLTextureEntry(..), teGetFullbright, teGetTexGen, uniformFaceEntries)
-import Viewer.Capabilities (requestCapabilities)
+import Viewer.Capabilities (capsFetchDeadlineUs, requestCapabilitiesBounded)
 import Viewer.DiskCacheCap (initDiskCap, setDiskNoticeSink)
 import Viewer.TextureCache (newTextureCache, setFallbackCap, setRefitVendorGate, setTextureCacheDistMap, pushTextureDistances, setTextureCacheSizeMap, setTextureCacheViewportH, setTextureCacheInFrustumSet, getTextureCacheInFrustumSet, requestTexturesPrio, requestBakedTextures, textureCacheStats, snapshotResolvedTextures, snapshotFailedTextures, clearTextureCache, setSelfBakedTextures, setHudPinnedTextures, setTamClassSets, uplRejectFinal)
 import Viewer.MapSharp (initMapSharpHeap)  -- MAT S3: "Sharp material maps" Auto from the heap
+import Viewer.MapTile (fetchMapTile)
 import Viewer.HudCache (HudCache, newHudCache, hudCacheTick, hudCacheClearInjected, hudCachePinnedTextures, hudCacheEnabled)
 import Viewer.HudTouchDefer (hudTouchPromoteTick)
 import Viewer.BentoMeta (BentoOps(..), bentoFullWalk, bentoIncrWalk)   -- RUNG C3
@@ -334,12 +349,15 @@ import Viewer.AnimDecode (AnimAsset(..), JointAnim(..), evalRotation)
 import qualified Viewer.AnimeshAnim as AA
 import Viewer.StrictPublish (atomicModifyIORefForced, atomicModifyIORefForced_)   -- selector-thunk sweep batch 1b/2: render-side forced publish
 import qualified Viewer.S2gPetWatch as S2gPetWatch
-import Viewer.AnimationState (AvatarAnimState(..), AnimPlayback(..), JointPose(..), emptyAnimState, updateSignaledAnims, startAnimation, tickAnimations, StandUpFinish(..), StandUpAction(..), standUpAnimKey, standUpPlayLen, standUpFinishStep, resolveJointPoses, resolveJointPosesFast, animPoseDrift, animPoseOracleEnabled, computeAnimatedWorldMatrices)
+import Viewer.AnimationState (AvatarAnimState(..), AnimPlayback(..), JointPose(..), emptyAnimState, updateSignaledAnims, startAnimation, tickAnimations, StandUpFinish(..), StandUpAction(..), standUpAnimKey, standUpPlayLen, standUpFinishStep, autoFinishStart, autoFinishStep, autoFinishLine, ownAnimsStep, tpHoverKey, tpHoverStart, tpHoverListed, tpHoverStep, resolveJointPoses, resolveJointPosesFast, animPoseDrift, animPoseOracleEnabled, computeAnimatedWorldMatrices)
+import Viewer.GUI.WorldMap (worldMapTrimTiles)
 import Viewer.GUI.PanelState
+import Viewer.GUI.MapTeleport (dropMapTeleport, dropMapTeleportMoved)
 import Viewer.GUI.Panels (renderAllPanels, processUIEvents, PanelContext(..))
 import qualified Viewer.GUI.CrashConsent as CrashConsent
 import qualified Viewer.GUI.FirstRunConsent as FirstRunConsent   -- [TPV-FIX2 item 4] first-run updates + RLV card
 import qualified Viewer.GUI.BetaPref as BetaPref     -- [BETAGATE] Preferences > Network auto-update opt-out
+import Viewer.SetHome (HomeWires(..), askHome, homeCapName, homeSelfPlace, setHomeHere)
 import qualified Viewer.Maturity as Maturity          -- [MATURITY] Preferences > Privacy content setting (Duet 139)
 import qualified Viewer.BetaUpdate as BetaUpdate     -- [BETAGATE] build expiry (every login) + auto-update (menu only)
 import Viewer.CommandSurface (mkViewerCommandSurface)
@@ -350,7 +368,7 @@ import qualified Audio.Broadcast.Client as BroadcastClient
 import qualified DjShutdownBoundary
 import Viewer.GUI.AreaSearch (newAreaSearchState, processAreaSearchEvents, AreaSearchState(..))
 import Viewer.GUI.MessageWiring
-import Viewer.GUI.EventHandlers (ViewerActions(..), handleUIEvents, handleTypingIndicators, rlvRefusedNotice, rlvGuardSit)
+import Viewer.GUI.EventHandlers (ViewerActions(..), handleUIEvents, handleTypingIndicators, rlvRefusedNotice, rlvGuardSit, openPayForClickedObject)
 import qualified Viewer.LiveScript as LS
 import qualified Viewer.Login as Login
 import Viewer.Inventory (fetchInventoryFolder, moveInventoryItems, createInventoryCategory, purgeInventoryFolder, updateInventoryItem, updateInventoryFolder, postCapability)
@@ -380,7 +398,7 @@ import Viewer.ParticlePublication (particleEnqueueEpoch, PublishedParticle(ppLoc
 import Audio.Stream ()  -- linked for audio worker process
 import Viewer.EventQueue (EQCallback(..), runEventQueue, dispatchOne)
 import Viewer.HttpThrottle (HttpThrottle, newHttpThrottle)
-import Codec.Picture (readImage, decodeImage, convertRGBA8, imageWidth, imageHeight, imageData)
+import Codec.Picture (readImage, convertRGBA8, imageWidth, imageHeight, imageData)
 import qualified Data.Vector.Storable as VS
 -- LLImage.TGA module exists but not needed here: eyelash uses baked head texture from server
 
@@ -388,7 +406,7 @@ import qualified Data.Vector.Storable as VS
 import Viewer.AvatarAttachmentCache (meshFaceDataGen, AttachmentCache, newAttachmentCache, snapshotAll, restoreCached, drainExpireQueue, snapshotMeshFaceData, selfAppearanceRestore, getAvatarAttachmentMeshIds)
 import Viewer.SelfAvatarShelter (SelfShelter(..), refreshShelter, restoreOrphans)
 import Viewer.Config (ViewerConfig, defaultConfig, loadConfigJSON, saveConfigJSON)
-import Viewer.GUI.AvatarEditor (AvatarEditorState, newAvatarEditorState, renderAvatarEditor, handleAvatarEditorEvent, aeSetFromBytes)
+import Viewer.GUI.AvatarEditor (AvatarEditorState, aeSaveView, newAvatarEditorState, saveHoldsQuit, waitForSave)
 import Viewer.GUI.BuildTools (renderBuildTools, renderLandTools)
 import Viewer.RLV (parseRLVMessage, RLVParseResult(..), processRLVMessage, rlvIsCommandChat)
 import Viewer.RLVEarly (newRLVEarlyQueue, RLVLine(..), rlvEarlyOffer, rlvEarlyDrain)
@@ -2659,7 +2677,7 @@ sendMapNameViaCap mgr capUrl agentId sessionId regionName = do
             ])
         ]
       bodyXml = serializeXML body
-  putStrLn $ "[MAP-USM] POST MapNameRequest for '" ++ regionName ++ "'"
+  putStrLn $ "[MAP-USM] POST MapNameRequest for " ++ maskFreeText regionName
   result <- try $ do
     req0 <- HC.parseRequest capUrl
     let req = req0
@@ -2674,7 +2692,7 @@ sendMapNameViaCap mgr capUrl agentId sessionId regionName = do
     HC.httpLbs req mgr
   case result :: Either SomeException (HC.Response LBS.ByteString) of
     Left e ->
-      putStrLn $ "[MAP-USM] Error: " ++ take 500 (show e)
+      putStrLn $ "[MAP-USM] Error: " ++ take 500 (showHttpError e)
     Right resp -> do
       let status = HT.statusCode (HC.responseStatus resp)
       putStrLn $ "[MAP-USM] HTTP " ++ show status
@@ -3277,19 +3295,25 @@ killOldInstance = do
         peek pidPtr
       putStrLn $ "[PID] Found old instance (PID " ++ show oldPid ++ "), sending WM_CLOSE..."
       _ <- postMessageW hwndOld 0x0010 0 0  -- WM_CLOSE
-      let waitLoop 0 = do
-            putStrLn "[PID] Old instance didn't exit in time, force killing..."
-            _ <- try (readProcess "taskkill" ["/F", "/PID", show oldPid] "")
-                   :: IO (Either SomeException String)
-            threadDelay 500000
-          waitLoop n = do
-            threadDelay 200000
-            hwndCheck <- withWideString "OpenGirlWorld" $ \cls ->
-              findWindowW cls nullPtr
-            if hwndCheck == nullPtr
-              then putStrLn "[PID] Old instance exited cleanly."
-              else waitLoop (n - 1 :: Int)
-      waitLoop 15
+      -- Steps of 0.2 s. It can still be saving a shape ('saveHoldsQuit'), and cut off there it would leave half a save. So
+      -- it has 40 s while its window answers. When the window hangs, it has 3 s.
+      let waitLoop :: Int -> Int -> IO ()
+          waitLoop waited hung
+            | waited >= 200 || hung >= 15 = do
+                putStrLn "[PID] Old instance didn't exit in time, force killing..."
+                _ <- try (readProcess "taskkill" ["/F", "/PID", show oldPid] "")
+                       :: IO (Either SomeException String)
+                threadDelay 500000
+            | otherwise = do
+                threadDelay 200000
+                hwndCheck <- withWideString "OpenGirlWorld" $ \cls ->
+                  findWindowW cls nullPtr
+                if hwndCheck == nullPtr
+                  then putStrLn "[PID] Old instance exited cleanly."
+                  else do
+                    hangs <- isHungAppWindow hwndCheck
+                    waitLoop (waited + 1) (if hangs == 0 then 0 else hung + 1)
+      waitLoop 0 0
     else do
       -- No window found — check PID file for a pre-window instance
       pidResult <- try (readFile pidFilePath) :: IO (Either SomeException String)
@@ -3335,6 +3359,7 @@ removePidFile = do
   return ()
 
 foreign import ccall unsafe "GetCurrentProcessId" c_GetCurrentProcessId :: IO Word32
+foreign import ccall unsafe "bg_direct_end_register" c_directEndRegister :: IO CInt
 
 -- | Coarse committed-RTS-heap extent for the crash address classifier.
 -- The C bridge walks GHC's megablock iterator and returns an exclusive high
@@ -3389,6 +3414,7 @@ crashHeapRefreshCadenceMicros = 1000000
 foreign import ccall "FindWindowW" findWindowW :: Ptr CWchar -> Ptr () -> IO (Ptr ())
 foreign import ccall "PostMessageW" postMessageW :: Ptr () -> Word32 -> WordPtr -> IntPtr -> IO Int32
 foreign import ccall "GetWindowThreadProcessId" getWindowThreadProcessId :: Ptr () -> Ptr Word32 -> IO Word32
+foreign import ccall "IsHungAppWindow" isHungAppWindow :: Ptr () -> IO Int32   -- 0 = the window answers
 
 -- ================================================================
 -- Login-style TP: resume state file
@@ -3408,11 +3434,7 @@ foreign import ccall "GetWindowThreadProcessId" getWindowThreadProcessId :: Ptr 
 -- ================================================================
 
 saveHudOffsets :: FilePath -> Map.Map Word8 (Float, Float) -> IO ()
-saveHudOffsets path m = do
-  -- [SMALLFILE-WRITER] 2026-11-05: queued to the writer thread (end of every HUD drag, on hs-render; and the logout /
-  -- TP-restart saves, which the final drain then covers). Same bytes: text mode, locale encoding.
-  when (not (Map.null m)) $
-    SFW.swReplace path SFW.EncLocale SFW.NoMkDir (T.pack (encodeHudPositions m))
+saveHudOffsets = hudPlacesSave
 
 -- ================================================================
 -- v2 Phase 2A.4: hover-outline verification-harness state machine.
@@ -3453,6 +3475,9 @@ main = OpenGirl.Env.adoptLegacyEnv >> (AppTerminal.observeMain mainBody)
 
 mainBody :: IO ()
 mainBody = do
+  -- [BETAGATE] before Logq, so it runs after Logq's exit flush: a viewer that has started Setup ends itself directly
+  -- instead of going through Windows' DLL shutdown (cbits/bg_installer.c). Any other exit is unchanged.
+  _ <- c_directEndRegister
   -- LOGQ R1 (2026-10-30): FIRST, before any output. fd 1 / fd 2 move onto in-process pipes that C++ threads drain to
   -- the launcher's target, so no frame thread waits on log I/O (engine/logq.cpp). Not in worker mode: a worker's
   -- stdout is the parent's handshake pipe. Opt-out OPENGIRL_LOGQ=0. Exit/crash flushing is engine-side.
@@ -3575,6 +3600,7 @@ mainBody = do
   -- below gets argv WITHOUT the --suite flags (any argv at all would make it an automated launch, not the chooser).
   -- suiteNote: the no-menu line, also shown muted on the chooser beside the release line (MENU_SPEC_r1 :22-23).
   let (suiteAsk, launchArgs) = SuiteRun.parseSuiteArgs origCwd args
+  launchEnvironment <- getEnvironment
   suiteNote <- case suiteAsk of
     Nothing -> pure T.empty
     Just (suiteRoot, suiteReserve) -> do
@@ -3583,6 +3609,8 @@ mainBody = do
         (Just root, Right menu) -> do
           putStrLn $ "[SUITE] root=" ++ maskUserPath root ++ " reserve_bottom=" ++ maybe "default" show suiteReserve
           hFlush stdout
+          -- [START-WORDS] The Suite window is a person's, like the login menu, so the menu's rule decides about the box.
+          when (launchShowsStartErrors InteractiveMenu launchArgs launchEnvironment) $ rendererAllowStartErrorBox 1
           SuiteRun.runSuite root suiteReserve menu >>= exitWith
         (_, Left why) -> do
           putStrLn $ "[SUITE] no menu (" ++ T.unpack why ++ "): " ++ T.unpack SuiteRun.suiteNoMenuLine
@@ -3595,7 +3623,6 @@ mainBody = do
   -- touch the legacy card.  An implicit legacy launch probes the shared search
   -- order before deciding between DirectLegacy, an automated refusal, and the
   -- human chooser fallback.
-  launchEnvironment <- getEnvironment
   let classify legacyAvailability =
         resolveLaunchDisposition legacyAvailability launchArgs launchEnvironment
       withoutLegacy = classify LegacyCredentialsUnavailable
@@ -3620,6 +3647,8 @@ mainBody = do
         showErrorMessage "OpenGirl - Login could not start" visibleMessage
       exitWith (ExitFailure (launchErrorExitStatus classifierError))
     Right disposition -> pure disposition
+  when (launchShowsStartErrors launchDisposition args launchEnvironment) $
+    rendererAllowStartErrorBox 1
   case launchDisposition of
     InteractiveMenu -> runPreSession exePath origCwd legacySearch suiteNote >>= exitWith
     _ -> do
@@ -3968,6 +3997,11 @@ mainBody = do
     Just "third" -> pure thirdMoonDirectRGB
     Just value   -> fail ("OPENGIRL_MOON_DIRECT_CONTROL must be stock or third, got " ++ show value)
   putStrLn $ "[MoonDirectControl] " ++ (if moonDirectControl == Just "stock" then "stock" else "third")
+  -- [SUN-LIMIT] a sky whose sun is above 1 lights things like a sun of 1 (Viewer.EEPParser, limitSunLight).
+  -- On by default; OPENGIRL_SUN_LIMIT=0 = the light as strong as the sky says.
+  sunLimitOn <- fmap (/= Just "0") (lookupEnv "OPENGIRL_SUN_LIMIT")
+  sunLimitSaidRef <- newIORef (1 :: Float)
+  putStrLn $ "[SUN-LIMIT] " ++ (if sunLimitOn then "on" else "off (OPENGIRL_SUN_LIMIT=0)")
   testCamFP        <- fmap (maybe False (== "1")) (lookupEnv "TESTCAM_FP")
   when (testCamera && (isJust testCamYawEnv || testCamFP || isJust testCamPresetEnv)) $
     putStrLn $ "[Camera] Harness override: yaw=" ++ show testCamYawEnv
@@ -4045,7 +4079,7 @@ mainBody = do
           exitWith (ExitFailure loginRetryExitStatus)
         _ -> pure ()
       putStrLn $ "[LOGIN-SOURCE] terminal-error menu=OFF reason="
-              ++ visibleMessage ++ " legacy_search="
+              ++ renderCredentialErrorForLog credentialError ++ " legacy_search="
               ++ renderLegacySearchOrder legacySearch
       hFlush stdout
       when (launchAllowsInteractiveErrors args launchEnvironment) $
@@ -4060,21 +4094,12 @@ mainBody = do
               ReplayNoCredentials -> ("Replay", "Agent")
               ResumeNoCredentials -> ("Resumed", "Agent")
               _ -> ("Direct", "Agent")
-          sourceDescription origin = case origin of
-            OriginProfile profileId -> "profile @" ++ T.unpack profileId
-            OriginLegacy path -> path
-            OriginExplicitFile path -> path
       case maybeResolvedCredentials of
         Nothing -> pure ()
         Just resolved -> do
-          let origin = rcOrigin resolved
-              source = sourceDescription origin
-          putStrLn $ "[LOGIN-SOURCE] resolved=" ++ source ++ " menu=OFF"
-          putStrLn $ "Reading credentials... (" ++ source ++ ")"
-          -- IDENTITY STAMP. Name and non-secret source only; never password,
-          -- password length, hash, label, raw store content, env, or argv.
-          putStrLn $ "[Login] account=" ++ first ++ " " ++ lastN
-                  ++ "  (from " ++ source ++ ")"
+          -- IDENTITY STAMP. Masked name and non-secret source only; never the name,
+          -- password, password length, hash, label, raw store content, env, or argv.
+          mapM_ putStrLn (loginIdentityLines resolved)
       -- START_LOC remains outside profiles and preserves the existing launch
       -- destination contract.
       rawStartLoc <- maybe "last" id <$> lookupEnv "START_LOC"
@@ -4120,7 +4145,7 @@ mainBody = do
               , lcMfaTrusted = mfaTrusted
               }) maybeResolvedCredentials
       when (isJust maybeResolvedCredentials) $
-        putStrLn $ "Logging in as " ++ first ++ " " ++ lastN ++ "..."
+        putStrLn (loggingInLine first lastN)
       splashStage StageLogin
       let capNames = [ "EventQueueGet"
                      , "GetTexture"
@@ -4155,7 +4180,8 @@ mainBody = do
                      , "CreateInventoryCategory"
                      , "PurgeInventoryDescendents"
                      , "MoveInventoryItem"
-                     , "NewFileAgentInventory"
+                     -- Not asked for: NewFileAgentInventory, where a paid upload goes to. This version looks at a model and
+                     -- checks it, it cannot upload one (test/Gate/NoUpload.hs). The version that can needs the name here.
                      , "UpdateInventoryItem"
                      , "UpdateInventoryFolder"
                      -- Server-backed outfits (lane-ALPHA 10-21 scout): the inventory write API
@@ -4174,6 +4200,8 @@ mainBody = do
                      -- content setting here (Viewer.Maturity; the Second Life Viewer asks for it too,
                      -- llviewerregion.cpp:3382).
                      , "UpdateAgentInformation"
+                     -- [SET-HOME] "Set Home Here" (Viewer.SetHome).
+                     , "HomeLocation"
                      ]
       -- Shared TLS managers — BUG-A5-008+A5-009 fix.
       -- httpMgr: high-pool burst-fetch manager (caps + USM + InterestList +
@@ -4302,7 +4330,9 @@ mainBody = do
                   -- Scheme + host (+ port) only: the path holds the cap UUID, and friends'
                   -- logs are posted to a Discord channel (Envy 11-04).
                   putStrLn $ "  SeedCap:    " ++ redactCapUrl (scSeedCap sc')
-                  c <- requestCapabilities httpMgr (scSeedCap sc') capNames
+                  -- S1-1: bounded, or a stalled seed fetch holds the login forever. Left = no caps (re-login below).
+                  c <- either (const Map.empty) id
+                         <$> requestCapabilitiesBounded capsFetchDeadlineUs httpMgr (scSeedCap sc') capNames
                   if Map.null c && attempt < 3
                     then do
                       putStrLn "[LOGIN] Caps empty - closing socket, will re-login..."
@@ -4549,7 +4579,7 @@ mainBody = do
             -- Last resort: a loop that leaves by an exception marks the circuit dead
             -- ([UDP-RECV-DEAD]) instead of leaving a silent dead circuit.
             receiveLoopLastResort udpCfg $
-              runReceiveLoop udpCfg 86400 (Just recvReadyGate)
+              runReceiveLoop udpCfg Nothing (Just recvReadyGate)   -- [NO-END] no limit: people stay for days
           recvTidRef <- newIORef recvTid0
 
           -- Wait for receiver to signal it's bound and listening
@@ -4758,11 +4788,16 @@ mainBody = do
           -- in objectsRaw at a later check counts as fp (and fpUndrawn if it is an avatar with no
           -- committed draw then). Entries retire after 900 frames.
           ghostRemovedRef <- newIORef (IntMap.empty :: IntMap.IntMap Int)
+          wornOffRefs <- newWornOffRefs   -- [WORNOFF] what comes off an avatar stops being drawn
           ghostFpRef      <- newIORef ((0, 0) :: (Int, Int))  -- (fp, fpUndrawn) cumulative
           -- [ORBIT-FOLLOW] the alt-click target the orbit focus follows (set by
           -- handleLeftPick, advanced by the render loop's camera tick). Default ON;
           -- OPENGIRL_ORBIT_FOLLOW=0 restores the static alt-click focus.
           orbitFollowRef <- newIORef (Nothing :: Maybe OrbitFollow)
+          -- [AVLOOK] What the window "My avatar" asks of the camera, and the look under way. hs-render only.
+          avatarLookAskRef <- newIORef (Nothing :: Maybe AvLive.CameraAsk)
+          avatarLookRef <- newIORef (Nothing :: Maybe AvLook.Look)
+          writeIORef AvLive.cameraHookRef (writeIORef avatarLookAskRef . Just)
           orbitFollowOn  <- (/= Just "0") <$> lookupEnv "OPENGIRL_ORBIT_FOLLOW"
           -- [CAM-CARRY] F1: the region origin (metres) of lastServerPosRef, so the one-update
           -- self step is measured in GLOBAL metres. Re-seeded with the position on every
@@ -5119,6 +5154,8 @@ mainBody = do
             case Map.lookup "UpdateAvatarAppearance" caps of
               Just url -> writeIORef (invAppearanceCapUrl invState) url
               Nothing -> pure ()
+            -- "My avatar" can save from here on; not in a replay and not after --tp-resume (no secure session id).
+            writeIORef AvLive.saveHookRef (liveSave keptShapes udpCfg invState viewerAssetCapRef (scSecureSession sc))
             -- Pre-populate inventory tree from login skeleton
             let skelEntries = [ (uuidToString (Login.ifParentId f),
                                  InvEntryFolder (Login.ifName f) (uuidToString (Login.ifFolderId f)) (Login.ifTypeDefault f))
@@ -5195,11 +5232,12 @@ mainBody = do
             -- EEP day/night cycle: parsed day cycle (Nothing = static/no cycle) +
             -- latest region day clock (regionTimeSec, secPerDay) from the time msg.
             dayCycleRef <- newIORef (Nothing :: Maybe DayCycle)
+            fixedSky <- newFixedSky  -- the region's own fixed sky, under the time buttons
             regionTimeRef <- newIORef (0.0 :: Double, 14400.0 :: Float)
             environmentSettingsRef <- newIORef $
               defaultEnvironmentFetchState "" "not-fetched"
-            regionEnvironmentRef <- newIORef (Nothing :: Maybe EnvironmentSettings)
-            parcelEnvironmentRef <- newIORef (Nothing :: Maybe EnvironmentSettings)
+            regionEnvironmentRef <- newIORef ReplyNone
+            parcelEnvironmentRef <- newIORef ReplyNone
             parcelLocalIdRef <- newIORef (Nothing :: Maybe Int)
             environmentEpochRef <- newIORef (0 :: Word64)
             parcelEpochRef <- newIORef (0 :: Word64)
@@ -5213,16 +5251,12 @@ mainBody = do
             -- Water-arc Phase 1: WaterParams + phase counter for shader animation.
             -- Defaults track FSGW "EEP Water - Sparkling Depths" reference (FSI EEP dump).
             -- EEP-applied environment overrides via CallbackWiring's parseEnvironmentSettings hook.
-            waterParamsRef <- newIORef $ WaterParams
-              20.0                        -- waterHeight (replaced per-frame from ucWaterHeight)
-              (0.05, 0.18, 0.27)          -- fogColor (deep teal — FSI Sparkling Depths)
-              1.07                        -- fogDensity
-              (0.0, 4.3, 4.4)             -- normalScale (vec3)
-              1.0 0.48                    -- fresnelScale, fresnelOffset (mirror-grazing)
-              0.0 0.04                    -- phaseTime (per-frame), blurMultiplier
-              (-1.61, 0.57) (1.14, -1.56) -- waveDir1, waveDir2
-              0.38 0.15 0.0               -- scaleAbove, scaleBelow, underwaterFogMod
-            waterPhaseRef <- newIORef (0.0 :: Float)
+            waterParamsRef <- newIORef defaultWaterParams
+            waterPhaseRef <- newIORef (0 :: Double)  -- the wave clock, see stepWaveClock
+            -- Its 30th second (tick, frame, wave time), for the [WATER-CLOCK] line.
+            waterClockMarkRef <- newIORef (0, 0 :: Int, 0 :: Double)
+            -- The water of the last frame (render thread only), to ease from.
+            waterShownRef <- newIORef (Nothing :: Maybe WaterParams)
 
             -- Global elapsed time for angular velocity (monotonic, never resets)
             angvelTimeRef <- newIORef (0.0 :: Float)
@@ -5233,7 +5267,10 @@ mainBody = do
             -- override-map size (change-detection for the render-thread poll). Drift /
             -- pendSkip = cumulative counters for the opt-in shadow oracle.
             avatarSlotFeedQueueRef <- newIORef ([] :: [LLUUID])
-            avatarSlotOvSigRef     <- newIORef (Map.empty :: Map.Map LLUUID Int)
+            avatarSlotOvSigRef     <- newIORef (Map.empty :: Map.Map LLUUID (Map.Map Int (V3 Float)))   -- the joint positions of the last feed
+            -- [ROOTLIFT] Height numbers (Viewer.Avatar.RootLift) of every avatar whose shape is in an engine slot.
+            -- Written with the slot in the drain, dropped with the slot. Render thread only.
+            avatarRootLiftRef      <- newIORef (Map.empty :: Map.Map LLUUID RL.RootLift)
             avatarSlotDriftRef     <- newIORef (0 :: Int)
             avatarSlotPendSkipRef  <- newIORef (0 :: Int)
             -- Session-cumulative demand for recording-end vacuum. Animations
@@ -5258,8 +5295,11 @@ mainBody = do
             -- One retry budget shared by every teleport request surface. The
             -- terminal callback is platform-specific here (the cross-platform
             -- TeleportHandler only sees a String -> IO () callback).
-            teleportRetry <- newTeleportRetryController (readIORef runningRef) $ \reason _attempts ->
-              splashTeleportError reason
+            -- Every new teleport and every arrival also ends a teleport that still waits for the map.
+            teleportRetry <- fmap (teleportRetryWithHooks (dropMapTeleport (gsWorldMap guiState))
+                                                          (dropMapTeleportMoved guiState)) $
+              newTeleportRetryController (readIORef runningRef) $ \reason _attempts ->
+                splashTeleportError (teleportFailureText reason)
 
             -- Wire all UDP + EQG callbacks via extracted module
             let cbCtx = CallbackContext
@@ -5288,6 +5328,7 @@ mainBody = do
                   , ccSkyParamsRef = skyParamsRef
                   , ccWaterParamsRef = waterParamsRef
                   , ccEnvParamsRef = envParamsRef
+                  , ccFixedSky = fixedSky
                   , ccSunDirTargetRef = sunDirTargetRef
                   , ccSunPhaseRef = sunPhaseRef
                   , ccEEPCapUrlRef = eepCapUrlRef
@@ -5471,6 +5512,14 @@ mainBody = do
             staleFlyFramesRef <- newIORef (0 :: Int)
             -- CROUCH-ON-GROUND: where the sim's stand-up span is (see [STANDUP] in the frame loop).
             standUpFinishRef <- newIORef SUFIdle
+            -- JUMP + LANDING: which of the sim's pre-jump / landing animations is on (see [ANIMEND] in the frame loop).
+            autoFinishRef <- newIORef autoFinishStart
+            -- ...and our other animations that will run out, an AO's above all (Viewer.AnimationState.ownAnimsStep).
+            ownAnimsRef <- newIORef Map.empty
+            -- HOVER POSE AFTER A TELEPORT: the watch over it (Viewer.AnimationState.tpHoverStep).
+            tpHoverRef <- newIORef tpHoverStart
+            -- JUMP TAP: for how long the last press of Space still counts (Viewer.Camera.jumpTapStep).
+            jumpTapRef <- newIORef jumpTapStart
 
             -- Populate groups from login group list
             wireGroupList guiState logConsoleInfo (scGroupList sc)
@@ -5802,7 +5851,7 @@ mainBody = do
             -- C4 fix (Wave A): the forkIO worker does HTTP fetch + JPEG decode
             -- ONLY and enqueues the decoded RGBA below. The GPU texture and the
             -- ImGui descriptor are created on the RENDER THREAD when
-            -- drainMapTileUploads runs each frame — calling rendererCreateTextureEx
+            -- drainMapTileUploads runs each frame — calling rendererCreateTextureUI
             -- / rendererTextureToImGuiId from a forkIO worker is the CLAUDE.md
             -- render-thread landmine (ImGui-descriptor corruption / use-after-free).
             mapTileMgr <- TLS.newTlsManager
@@ -5821,12 +5870,17 @@ mainBody = do
                   pending <- atomicModifyIORef' mapTileUploadRef (\xs -> ([], xs))
                   forM_ (reverse pending) $ \(key, payload) -> case payload of
                     Just (w, h, pix) -> do
-                      imId <- VS.unsafeWith pix $ \pixPtr -> do
-                        texH <- rendererCreateTextureEx w h (castPtr pixPtr) 4 0
-                        rendererTextureToImGuiId texH
-                      atomicModifyIORef' tileCacheRef0 (\m -> (Map.insert key (MTEReady imId) m, ()))
+                      (imId, texH) <- VS.unsafeWith pix $ \pixPtr -> do
+                        texH <- rendererCreateTextureUI w h (castPtr pixPtr)
+                        imId <- rendererTextureToImGuiId texH
+                        return (imId, texH)
+                      old <- atomicModifyIORef' tileCacheRef0 (\m -> (Map.insert key (MTEReady imId texH) m, Map.lookup key m))
+                      case old of   -- fetched twice (Reload while a fetch was on its way)
+                        Just (MTEReady _ prev) -> modifyIORef' (wmsTileRetire wms0) (prev :)
+                        _ -> return ()
                     Nothing ->
                       atomicModifyIORef' tileCacheRef0 (\m -> (Map.insert key MTEFailed m, ()))
+                  unless (null pending) $ worldMapTrimTiles wms0
             -- Owner 09-27: Profile avatar picture. Fetch the image UUID over the GetTexture cap and
             -- J2K-decode it (discard 1 level, ~256 px) OFF the render thread; renderProfile uploads the
             -- decoded pixels on the render thread. No network under replay (and none before caps).
@@ -5863,28 +5917,8 @@ mainBody = do
                     url = mapSrvUrl ++ "map-" ++ show apiZoom
                         ++ "-" ++ show gridX ++ "-" ++ show gridY ++ "-objects.jpg"
                     key = (tileX, tileY, apiZoom)    -- cache key stays index-based (matches the draw lookup)
-                result <- (try $ do
-                  req <- HC.parseRequest url
-                  resp <- HC.httpLbs req mapTileMgr
-                  let status = HT.statusCode (HC.responseStatus resp)
-                  if status < 200 || status >= 300
-                    then return Nothing
-                    else do
-                      let jpegData = LBS.toStrict (HC.responseBody resp)
-                      case decodeImage jpegData of
-                        Left _err -> return Nothing
-                        Right dynImg -> do
-                          let rgba = convertRGBA8 dynImg
-                              w = fromIntegral (imageWidth rgba) :: Word32
-                              h = fromIntegral (imageHeight rgba) :: Word32
-                          -- imageData is an immutable storable Vector and no GPU
-                          -- resource is created here, so it is safe to hand to the
-                          -- render thread for deferred upload.
-                          return (Just (w, h, imageData rgba))
-                  ) :: IO (Either SomeException (Maybe (Word32, Word32, VS.Vector Word8)))
-                let payload = case result of
-                                Right (Just decoded) -> Just decoded
-                                _                    -> Nothing
+                -- Checked and decoded on this worker, to plain values; Nothing = a failed tile (dark ground).
+                payload <- fetchMapTile mapTileMgr url
                 atomicModifyIORef' mapTileUploadRef (\xs -> ((key, payload) : xs, ()))
               return ()
             putStrLn $ "[MAP] Tile fetcher wired (render-thread upload), server: " ++ mapSrvUrl
@@ -6418,6 +6452,7 @@ mainBody = do
             circuitHealthLastSampleRef <- newIORef circuitHealthCadenceStart
             circuitHealthLastLogRef <- newIORef circuitHealthCadenceStart
             sessionDeathLastTickRef <- newIORef circuitHealthCadenceStart
+            connectionToastRef <- newIORef Nothing  -- the outage notice on screen, if any
             eqgHealthLastCheckRef <- newIORef circuitHealthCadenceStart
             -- F4-v3 (2026-05-16 bug-mesh-highlight-time-degrade-fix-v2 iter N+1):
             -- persistent hoverProtect. Sticky-debounce times out at 6 frames if
@@ -8062,9 +8097,8 @@ mainBody = do
             -- rendererSubmitDrawsWithHashes; the engine writes hash[idx] into uuidHashSSBO[transformOffset].
             hashArray <- mallocBytes (maxDraws * sizeOf (undefined :: Word32))
 
-            -- HUD draw command buffer (for screen-space HUD attachments)
-            let maxHudDraws = 512
-            hudDcArray <- mallocBytes (maxHudDraws * sizeOf (undefined :: DrawCommand))
+            -- HUD draw commands (for screen-space HUD attachments): room for 512 at first, grows
+            hudDraws <- newHudDraws 512
             -- HUD material cache: complete texture/color/UV/fullbright/glow key.
             hudMatCacheRef <- newIORef (Map.empty :: Map.Map HudMaterialKey MaterialHandle)
             -- HUD texture handle cache: UUID → TextureHandle (avoids FFI per face)
@@ -8436,6 +8470,15 @@ mainBody = do
             -- [TERSEBATCH] window stats: (Σ batched entries, Σ batch FFI calls).
             terseBatchStatRef       <- newIORef (0 :: Int, 0 :: Int)
             terseBatchOracleDriftRef <- newIORef (0 :: Int)
+            -- [TERSE-SETTLE] (lane-LIGHT 2026-12-21, Nightfall projector cones): terse-moved lids wait here,
+            -- tagged with their arrival frame, until the scene bundle that drives the frame contains the move.
+            -- The double buffer is lag-1, so a poke on the arrival frame writes the OLD pose, and the prim then
+            -- stays stale until the next draw-cache miss while its light has already turned.
+            -- Render thread only (PIN_RENDER, the poke's own node). Default ON; OPENGIRL_TERSE_SETTLE=0 opts out.
+            terseSettleOn  <- (/= Just "0") <$> lookupEnv "OPENGIRL_TERSE_SETTLE"
+            tersePendRef   <- newIORef TSet.emptyTersePending
+            putStrLn ("[TERSE-SETTLE] " ++ (if terseSettleOn then "ON (OPENGIRL_TERSE_SETTLE=0 opts out)"
+                                                             else "OFF (OPENGIRL_TERSE_SETTLE=0)"))
 
             -- drawLoop lever #2: reused pinned byte grow-buffer for the skinned-transform
             -- batch (flat AoS, 276-byte item stride). Render-thread only. Grows on demand,
@@ -8508,6 +8551,7 @@ mainBody = do
             -- reorder turns into a silent wrong-avatar bug.
             jsPubLidsBuf  <- mallocBytes (scResolveMaxAvatars * 4) :: IO (Ptr Word32)
             jsPubPtrsBuf  <- mallocBytes (scResolveMaxAvatars * 8) :: IO (Ptr (Ptr Float))
+            jsPubDzBuf    <- mallocBytes (scResolveMaxAvatars * 4) :: IO (Ptr Float)   -- [ROOTLIFT] each avatar's root lift
             jsPubReuseBuf <- mallocBytes 4                         :: IO (Ptr Word32)
             jsPubSkipBuf  <- mallocBytes 4                         :: IO (Ptr Word32)
             -- INTENT PACING (post-cost-review). Measured settled pubMs was 0.33-0.66 ms
@@ -8819,16 +8863,19 @@ mainBody = do
             seatedSelfRef <- newIORef False
             -- Ground-sit (2026-06-10 yeuph: right-click self -> Sit should sit
             -- cross-legged on the ground). AGENT_CONTROL_SIT_ON_GROUND
-            -- (0x20000) is a PERSISTENT flag: held every AgentUpdate while
-            -- True; cleared by walking or Stand Up. The sim owns the
-            -- cross-legged animation.
-            groundSitRef <- newIORef False
+            -- (0x20000) is a PERSISTENT flag: held every AgentUpdate while she
+            -- sits; what ends it stands at Viewer.UdpCircuit.GroundSit. The sim
+            -- owns the cross-legged animation. A new session starts standing.
+            groundSitForget
             -- @unsit=n refused a walk-off-seat stand on the previous frame: the
             -- notice is shown once per held walk, not every frame.
             standRefusedRef <- newIORef False
 
             -- ViewerActions: maps GUI event handlers to our actual send functions.
             -- Missing sends are no-ops for now — panels render, buttons do nothing until wired.
+            -- [A5] Our Calling Cards folder (type 2).  A friendship offer and a yes both name it: the new card goes there.
+            let callingCards = maybe nullUUID Login.ifFolderId
+                  (find ((== 2) . Login.ifTypeDefault) (scInventorySkel sc))
             let viewerActions = ViewerActions
                   { vaSendChat        = \chatType channel msg ->
                       sendChatFromViewer udpCfg msg chatType channel
@@ -8848,9 +8895,8 @@ mainBody = do
                       teleportStartRequest teleportRetry $ sendTeleportToRegion udpCfg rh x y z
                   , vaSitOnObject     = \uuid -> sendSitRequest udpCfg uuid (0,0,0)
                   , vaSendAgentSit    = sendAgentSit udpCfg
-                  , vaStandUp         = do sendStand udpCfg
-                                           writeIORef groundSitRef False
-                  , vaGroundSit       = writeIORef groundSitRef True
+                  , vaStandUp         = sendStand udpCfg
+                  , vaGroundSit       = groundSitStart
                   , vaToggleFly       = do
                       modifyIORef' flyingRef not
                       readIORef flyingRef
@@ -8861,9 +8907,10 @@ mainBody = do
                   , vaRequestProfile  = sendAvatarPropertiesRequest udpCfg
                   , vaOfferTeleport   = \targetId _myName ->
                       sendTeleportOffer udpCfg targetId ""
-                  , vaAcceptTeleportOffer = sendTeleportLureRequest udpCfg
-                  , vaOfferFriendship = \targetId myName ->
-                      sendInstantMessage udpCfg targetId targetId myName "" 38
+                  , vaAcceptTeleportOffer = \lureId -> do
+                      dropMapTeleport (gsWorldMap guiState)   -- an accepted offer is a teleport too
+                      sendTeleportLureRequest udpCfg lureId
+                  , vaOfferFriendship = sendFriendshipOffer udpCfg callingCards
                   , vaSendTyping      = \toId sessId myName dlg ->
                       sendInstantMessage udpCfg toId sessId myName "" dlg
                   , vaScriptDialogReply = \objId chan idx label ->
@@ -8886,6 +8933,7 @@ mainBody = do
                         pageStart
                   , vaRequestMapBlocks = sendMapBlockRequest udpCfg
                   , vaRemoveFriend = sendTerminateFriendship udpCfg
+                  , vaAnswerFriendship = sendFriendshipAnswer udpCfg callingCards
                   , vaActivateGroup = sendActivateGroup udpCfg
                   , vaLeaveGroup = sendLeaveGroupRequest udpCfg
                   , vaStopAllAnims = do
@@ -8919,7 +8967,24 @@ mainBody = do
                   , vaEjectUser = sendEjectUser udpCfg
                   , vaEstBan = sendFreezeUser udpCfg
                   , vaGrantFriendRights = sendGrantUserRights udpCfg
-                  , vaSetHome = sendSetStartLocation udpCfg
+                  -- [SET-HOME] the button and /sethome. The place is the avatar's, never the camera's; the direction
+                  -- is the one that is sent as her body's (sendAgentUpdate).
+                  , vaSetHome = setHomeHere HomeWires
+                      { hwPlace   = homeSelfPlace (scAgentId sc)
+                      , hwYaw     = do
+                          yaw <- atomically (readTVar (ucBodyYaw udpCfg))
+                          (_, _, _, fx, fy, _) <- atomically (readTVar (ucCameraSL udpCfg))
+                          pure (if isNaN yaw then atan2 fy fx else yaw)
+                      , hwCap     = Map.lookup homeCapName <$> readMVar capsMVar
+                      , hwAsk     = askHome httpMgr
+                      , hwMessage = sendSetStartLocation udpCfg
+                      , hwShow    = \notice line -> do
+                          guiLogInfo guiState ("[Home] " ++ T.unpack line)
+                          when notice $ do
+                            dur <- readIORef (gsToastDuration guiState)
+                            _ <- guiAddToast guiState (T.pack "Home") line [] BS.empty dur
+                            pure ()
+                      }
                   , vaFreezeUser = sendRealFreezeUser udpCfg
                   , vaReturnObject = sendReturnObject udpCfg
                   , vaCopyToClipboard = setClipboardText
@@ -8952,6 +9017,7 @@ mainBody = do
                       sendDeRezMenu udpCfg act folder lid
                   , vaDropAttachment = sendObjectDrop udpCfg
                   , vaDetachObjectByFullId = detachByObjectFullId udpCfg invState
+                  , vaObjectNumber = sceneNumberNow   -- [OBJECT-NUMBER] in the scene we are in now; 0 = not there
                   -- #5 (2026-09-12): Escape-menu Log Out. Dropping runningRef exits
                   -- the main loop into the normal sessionCleanup logout path.
                   , vaLogout = writeIORef runningRef False
@@ -9105,24 +9171,15 @@ mainBody = do
                     then forkIO (rlvRemOutfitAll udpCfg invState) >> pure ()
                     else putStrLn "[RLV] @remoutfit disabled (OPENGIRL_RLV_INV=0)"
               , rlvaWornAtts = rlvWornNow
-              , rlvaDetachItems = \items ->
-                  -- @detach:<point> / @remattach:<point|uuid> / @detachme =force:
-                  -- each item through the take-off path's lock check (a locked
-                  -- one is discarded), with its COF link removed like a user detach.
-                  -- THREAD / PIN (B1): FREE, an off-render forkIO node, the same
-                  -- pattern as rlvaDetachPath / rlvaRemOutfit. Touches: IORef reads
-                  -- (invNodes, invWornState, invRlvGate, rlvRestrictions, rlvEnabled,
-                  -- myAvatarLocalIDRef, attachItemFullIdRef); scene FFI reads
-                  -- (shared_lock + POD copy; the cToSceneObject values are this
-                  -- thread's own); silentDetach UDP sends; removeCofLink; and
-                  -- expireDetachedAttachment (atomicModifyIORef' on the bridge and the
-                  -- AttachmentCache; the C++ removal waits for the render-thread drain).
-                  -- It reads NO scene TVar snapshot. The inventory map and cache rows
-                  -- it forces are already forced off-render (rlvRemOutfitAll forkIO,
-                  -- the @getinvworn reply, the UDP kill path): no new thunk domain.
-                  if rlvInvOn
-                    then forkIO (mapM_ (takeOffWornIdAs RLVForced "E2p" udpCfg invState . T.unpack) items) >> pure ()
-                    else putStrLn "[RLV] @detach disabled (OPENGIRL_RLV_INV=0)"
+              , rlvaDetachItems = \_ ->
+                  -- @detach=force, @detach:<point>, @remattach:<point|uuid> and
+                  -- @detachme =force end here: not carried out yet. The RLV rules
+                  -- promise that a thing with "nostrip" in its name, or in the name
+                  -- of its folder, stays on, and nobody looks for that word yet: a
+                  -- mesh body would come off by surprise. When it is looked for,
+                  -- each item goes through takeOffWornIdAs RLVForced, on a thread of
+                  -- its own (a locked one stays on, the COF link goes, too).
+                  putStrLn "[RLV] forced detach: not carried out, \"nostrip\" is not supported yet"
               , rlvaRootOf = rlvRootOfPrim
               , rlvaSitTarget = rlvSitTarget
               , rlvaGetInv = rlvComputeGetInv invState
@@ -9868,9 +9925,13 @@ mainBody = do
                           putStrLn "[WARN] Circuit dead — sim disconnected"
                           SD.noteCircuitDead
                           when (SD.sessionDeathMode == SD.DeathAct) $
-                            SD.markFired "The connection to the region was lost (no data from the grid for 30 seconds)."
+                            SD.markFired SD.circuitLostText
                           writeIORef runningRef False
-                    running <- readIORef runningRef
+                    -- [AVSAVE] The person quits while "My avatar" writes a shape: the pictures go on until that is through, 35 s
+                    -- at most. A session that is dead ends at once.
+                    goesOn <- readIORef runningRef
+                    diedOf <- SD.firedReason
+                    running <- if goesOn || isJust diedOf then pure goesOn else saveHoldsQuit guiState avatarEditorState
                     when running $ do
                       tAfterPump <- queryPerformanceCounter
                       diagOn <- readIORef diagEnabledRef
@@ -9907,6 +9968,7 @@ mainBody = do
                         , tcAnimatedAvatarSetRef = animatedAvatarSetRef
                         , tcAnimCache            = animCache
                         , tcAvatarDistortionsRef = avatarDistortionsRef
+                        , tcAvatarRootLiftRef    = avatarRootLiftRef
                         , tcDrawCacheCountRef    = drawCacheCountRef
                         , tcDrawCacheSkinnedRef  = drawCacheSkinnedRef
                         , tcDrawCacheVisFPRef    = drawCacheVisFPRef
@@ -10235,7 +10297,7 @@ mainBody = do
                       flying <- readIORef flyingRef
                       runHeld <- readIORef runModeRef
                       seatedNow <- readIORef seatedSelfRef
-                      groundSitWas <- readIORef groundSitRef
+                      groundSitWas <- isGroundSitting
                       -- Auto-run (Shift+W, Viewer.AutoRun): forward at run speed with no key held.
                       -- Sitting (seat or ground) or a teleport turns it off BEFORE the flags are
                       -- built, so it can never trigger the auto-stand below.
@@ -10309,6 +10371,50 @@ mainBody = do
                              atomically $ modifyTVar' (ucControlFlags udpCfg) (.|. agentControlFinishAnim)
                              putStrLn "[STANDUP] still listed 3 s after the stop: finish-anim flag queued"
                              hFlush stdout
+                      -- JUMP + LANDING (12-22): the sim keeps our avatar in its pre-jump and landing animations until the
+                      -- viewer says that they are over; without that one press of Space froze her until Fly or a teleport.
+                      -- Rule, source and lengths: Viewer.AnimationState.autoFinishStep. PIN_RENDER, like [STANDUP].
+                      do ownAnims <- maybe Map.empty asSignaled . Map.lookup (ucAgentId udpCfg) <$> readIORef avatarAnimStateRef
+                         afSt <- readIORef autoFinishRef
+                         let (afSt', afWord) = autoFinishStep (isUp inp) flying dt (`Map.member` ownAnims) afSt
+                         writeIORef autoFinishRef $! afSt'
+                         replayAF <- NetReplay.isReplayActive
+                         unless replayAF $ do
+                           forM_ (autoFinishLine afSt afSt' afWord) $ \l -> putStrLn l >> hFlush stdout
+                           forM_ afWord $ \(anim, withFlag) -> do
+                             forM_ (uuidFromString anim) $ \animId -> sendAgentAnimation udpCfg [(animId, False)]
+                             when withFlag $ atomically $ modifyTVar' (ucControlFlags udpCfg) (.|. agentControlFinishAnim)
+                      -- OUR OTHER ANIMATIONS (12-22): the same stop for each animation of ours that doesn't loop and has run
+                      -- out. With an AO the pre-jump and the landings are the AO's own animations, and the sim waits for
+                      -- their end too. Rule and source: Viewer.AnimationState.ownAnimsStep. PIN_RENDER.
+                      do ownSt <- maybe emptyAnimState id . Map.lookup (ucAgentId udpCfg) <$> readIORef avatarAnimStateRef
+                         oaSt <- readIORef ownAnimsRef
+                         let (oaSt', oaOver) = ownAnimsStep dt ownSt oaSt
+                         writeIORef ownAnimsRef $! oaSt'
+                         replayOA <- NetReplay.isReplayActive
+                         unless (replayOA || null oaOver) $ do
+                           putStrLn ("[ANIMEND] an animation of ours is over: " ++ unwords (map (take 8) oaOver)) >> hFlush stdout
+                           sendAgentAnimation udpCfg [ (animId, False) | Just animId <- map uuidFromString oaOver ]
+                      -- HOVER POSE AFTER A TELEPORT (12-23): the region still lists it, without a source, 1 s after the loading
+                      -- screen and she doesn't fly = our stop for it. Rule: Viewer.AnimationState.tpHoverStep. PIN_RENDER.
+                      do arrivals <- readIORef tpArrivalsRef
+                         -- first the list, then the sources: the UDP thread writes them in the other order
+                         thOwn <- Map.lookup (ucAgentId udpCfg) <$> readIORef avatarAnimStateRef
+                         thSourced <- readIORef selfAnimSourcedRef
+                         thSt <- readIORef tpHoverRef
+                         let thListed = maybe False (tpHoverListed thSourced) thOwn
+                             (thSt', thStop, thLine) = tpHoverStep arrivals flying dt thListed thSt
+                         writeIORef tpHoverRef $! thSt'
+                         replayTH <- NetReplay.isReplayActive
+                         unless replayTH $ do
+                           forM_ thLine $ \l -> putStrLn ("[HOVER] " ++ l) >> hFlush stdout
+                           when thStop $ sendAgentAnimation udpCfg [ (animId, False) | Just animId <- [uuidFromString tpHoverKey] ]
+                      -- JUMP TAP (12-22): unless she flies, a press of Space counts for 0.25 s, so a quick one is in at least two
+                      -- of the ten AgentUpdates a second (Viewer.Camera.jumpTapStep). PIN_RENDER. For the flags that go
+                      -- out only: [ANIMEND] above and our own prediction further down keep the real key.
+                      tapSt <- readIORef jumpTapRef
+                      let (tapSt', upTapped) = jumpTapStep (isUp inp) flying dt tapSt
+                      writeIORef jumpTapRef $! tapSt'
                       let isRun = runHeld || autoRun
                           inpMove = if autoRun then inp { isForward = True } else inp
                           ctrlFlags1 = inputToControlFlags inpMove flying isRun
@@ -10327,8 +10433,6 @@ mainBody = do
                       when (holdSeated && not refusedBefore) $
                         rlvRefusedNotice guiState "Can't stand up: an object holds @unsit=n"
                       writeIORef standRefusedRef holdSeated
-                      -- Ground-sit: walking clears it (auto-stand semantics).
-                      when (walkBits /= 0) $ writeIORef groundSitRef False
                       let -- 2026-06-10 stand-up: AUTO-STAND when walking
                           -- forward/back while seated (AT_POS|AT_NEG = 0x3;
                           -- turning alone must NOT stand, per yeuph). Ground-
@@ -10337,19 +10441,21 @@ mainBody = do
                           -- so the stand one-shot fires on the same frame the
                           -- walk cancels the ground-sit (run-32: walking out
                           -- of cross-legged didn't stand her).
-                          groundSitNow = groundSitWas && walkBits == 0
                           autoStand = (seatedNow || groundSitWas) && walkBits /= 0
                           ctrlFlags = ctrlFlags0
                                   .|. (if autoStand then 0x00010000 else 0)
-                                  .|. (if groundSitNow then 0x00020000 else 0)
                       -- PRESERVE the pending one-shot STAND_UP bit (sendStand /
                       -- the Stand Up menu item OR it in asynchronously; the old
                       -- unconditional writeTVar clobbered it before
                       -- sendAgentUpdate could read it — standing never reached
                       -- the sim).
                       -- ...and the pending FINISH_ANIM one-shot (0x00008000, CROUCH-ON-GROUND) the same way.
-                      atomically $ modifyTVar' (ucControlFlags udpCfg) $ \old ->
-                        ctrlFlags .|. (old .&. (0x00010000 .|. agentControlFinishAnim))
+                      -- Ground-sit: walking and a seat end it, in the same step as the flags.
+                      atomically $ do
+                        groundSitFlag <- groundSitStep (walkBits /= 0) seatedNow
+                        modifyTVar' (ucControlFlags udpCfg) $ \old ->
+                          ctrlFlags .|. groundSitFlag .|. (if upTapped then agentControlUpPos else 0)
+                            .|. (old .&. (0x00010000 .|. agentControlFinishAnim))
                       -- Send SetAlwaysRun when run mode changes
                       prevRun <- readIORef prevRunRef
                       when (isRun /= prevRun) $ do
@@ -10457,7 +10563,7 @@ mainBody = do
                       drawDist0 <- readIORef (gsDrawDistance guiState)
                       (prevSlCx, prevSlCy, prevSlCz, _, _, _) <- atomically (readTVar (ucCameraSL udpCfg))
                       -- L3 slice-1 (2026-06-12): drain the terse-moved lid set ONCE per
-                      -- frame. parseTerseBlob (UDP thread) accumulates localIds whose
+                      -- frame. The writer of the C++ store (scene-buffer consumer) notes localIds whose
                       -- pos/rot changed via ImprovedTerseObjectUpdate. Engine updateTerse
                       -- bumps only _transformGen and cacheValid below checks only the
                       -- STRUCTURAL gen — so without the patch in the hit branch, cache-valid
@@ -11713,15 +11819,18 @@ mainBody = do
 
                       -- Client-side avatar prediction + camera positioning
                       cam <- readIORef cameraRef
-                      -- Compute eye height from distorted skeleton (avatar shape-aware)
+                      -- Compute eye height from distorted skeleton (avatar shape-aware).
+                      -- [ROOTLIFT] The same root rule as our drawn body; last frame's lift, this frame's comes later.
                       distMap <- readIORef avatarDistortionsRef
-                      let eyeHeightSL = case Map.lookup myAgentID distMap of
+                      rootDzCam <- Map.findWithDefault 0 myAgentID <$> readIORef (peAvatarRootDzRef peCtx)
+                      let onSeatCam = maybe False (RL.rootOnSeat . soParentID) myAvatar
+                          eyeHeightSL = RL.rootEyeZ onSeatCam rootDzCam $ case Map.lookup myAgentID distMap of
                             Just d | myAgentID /= nullUUID ->
                               let restMats = computeDistortedRest d
                                   -- mEyeLeft joint = index 11; extract Z translation (SL Z = vertical)
                                   V4 _ _ (V4 _ _ _ headZ) _ = restMats V.! 11
-                              in (-0.5) * defaultBodySize + defaultPelvisToFoot + headZ
-                            _ -> defaultEyeOffset
+                              in headZ
+                            _ -> defaultHeadOffset
                       case myAvatar of
                         Just av | not (camLocked cam) -> do
                           -- First time: initialize camera yaw + prediction from server
@@ -11784,7 +11893,7 @@ mainBody = do
                           -- movement-flag writer (auto-stand) + menu gating.
                           writeIORef seatedSelfRef (soParentID av /= 0)
                           -- ...and for the status bar's "Get up" button: on a seat or ground-sitting.
-                          groundSitNow <- readIORef groundSitRef
+                          groundSitNow <- isGroundSitting
                           writeIORef (gsSelfSeated guiState) $! (soParentID av /= 0 || groundSitNow)
 
                           -- Initialize prediction on first avatar sighting
@@ -11981,7 +12090,7 @@ mainBody = do
                           -- Viewer.Camera's ctl-arm block for why SPSControl never fired
                           -- once in 90 moving windows.
                           seatedPred <- readIORef seatedSelfRef
-                          groundSitPred <- readIORef groundSitRef
+                          groundSitPred <- isGroundSitting
                           spdTab <- readIORef ctlSpeedTabRef
                           -- Positive-control injection ([CTLARM-CTL], default off).
                           -- Feeds the ARM only; ucControlFlags is never touched, so the
@@ -12269,6 +12378,31 @@ mainBody = do
                             , camPanY = if moving then 0 else camPanY c
                             , camPanZ = if moving then 0 else camPanZ c
                             }
+                          -- [AVLOOK] "My avatar" is open: the camera looks at the body or the face from the front until
+                          -- the person walks or moves it (Viewer.Avatar.CameraLook). PIN_RENDER, two reads per frame.
+                          lookAsk <- readIORef avatarLookAskRef
+                          look <- readIORef avatarLookRef
+                          when (isJust lookAsk || isJust look) $ do
+                            camL <- readIORef cameraRef
+                            let viewL = AvLook.View
+                                  { AvLook.vwYaw = camYaw camL, AvLook.vwPitch = camPitch camL, AvLook.vwDist = camDist camL
+                                  , AvLook.vwFocus = camFocus camL, AvLook.vwPan = (camPanX camL, camPanY camL, camPanZ camL)
+                                  , AvLook.vwFirstPerson = camFirstPerson camL, AvLook.vwLocked = camLocked camL }
+                                -- On a seat our own rotation counts from the seat, so its rotation comes first. Only worked
+                                -- out in the frame of a click.
+                                heading
+                                  | soParentID av == 0 = Just bodyYaw
+                                  | otherwise = case resolveWorldTransform objectsRaw av of
+                                      Just (_, Rot (Quaternion qw (V3 qx qy qz))) -> AvLook.headingOf qx qy qz qw
+                                      Nothing -> Nothing
+                                (look', view') = AvLook.lookStep lookAsk heading engAvatarPos look viewL
+                                (panX', panY', panZ') = AvLook.vwPan view'
+                            writeIORef avatarLookAskRef Nothing
+                            writeIORef avatarLookRef $! look'
+                            when (view' /= viewL) $ writeIORef cameraRef $! camL
+                              { camYaw = AvLook.vwYaw view', camPitch = AvLook.vwPitch view', camDist = AvLook.vwDist view'
+                              , camFocus = AvLook.vwFocus view', camPanX = panX', camPanY = panY', camPanZ = panZ'
+                              , camFirstPerson = AvLook.vwFirstPerson view' }
                         _ -> do
                           -- Avatar not in scene graph yet — use AgentMovementComplete position
                           predInited <- readIORef predInitRef
@@ -12598,7 +12732,9 @@ mainBody = do
                       -- walking/turning, as before. AgentUpdate sends this same ucBodyYaw as BodyRotation, so what
                       -- other residents see is the body we draw either way.
                       faceCamStanding <- readIORef (gsFaceCameraStanding guiState)
-                      when (isMovingOrTurning || faceCamStanding) $
+                      -- Not while "My avatar" looks at the front: the body would turn its back to it.
+                      looksAtUs <- isJust <$> readIORef avatarLookRef
+                      when (isMovingOrTurning || (faceCamStanding && not looksAtUs)) $
                         atomically $ writeTVar (ucBodyYaw udpCfg) slBodyYaw
                       atomically $ writeTVar (ucCameraSL udpCfg)
                         (slCx, slCy, slCz, slFx, slFy, slFz)
@@ -12828,7 +12964,7 @@ mainBody = do
                           -- so strictness changes no semantics.
                           let !avUuidToLidJs = Map.fromList (Map.elems avIdxNow)
                           (jsN, jsSlot, jsReuse) <- PE.publishJointSnapshot peCtx avUuidToLidJs
-                            jsPubLidsBuf jsPubPtrsBuf jsPubReuseBuf scResolveMaxAvatars
+                            jsPubLidsBuf jsPubPtrsBuf jsPubDzBuf jsPubReuseBuf scResolveMaxAvatars
                           PE.jpAccFrom PE.jpTot tJp0
                           tJs1 <- getMonotonicTimeNSec
                           -- [AVIDX] the both-paths cross-check that gated this rung
@@ -13164,6 +13300,17 @@ mainBody = do
                       -- the consumed bundle's stamp/timer; 0 when no bundle drove the frame.
                       let bundleAge = maybe 0 (\rb -> frameCountForResolve - SDB.rbFrameStamp rb) mBundle
                           workerMs  = maybe 0 (\rb -> fromIntegral (SDB.rbBuildUs rb) / 1000.0 :: Double) mBundle
+                      -- [TERSE-SETTLE] the lids whose move IS in the maps this frame draws from. Arrival batches
+                      -- (not one frame per lid): a prim that moves every frame is poked every frame while the
+                      -- bundle is at most 64 frames behind.
+                      -- No bundle = the live maps drive = everything is due now.
+                      terseDue <- do
+                        pend0 <- readIORef tersePendRef
+                        case TSet.terseSettleStep terseSettleOn (fromIntegral frameCountForResolve)
+                               (fmap (fromIntegral . SDB.rbFrameStamp) mBundle) terseMoved pend0 of
+                          (dueSet, wait) -> do
+                            writeIORef tersePendRef $! wait
+                            pure dueSet
                       -- Inc-0.1 X1 staleness tripwire: a re-served (age>1) bundle means the
                       -- worker overran; the per-fold render-side fallbacks (Inc-1 palPrep etc.)
                       -- cover correctness. Count it + a rate-limited crumb (no per-frame prints).
@@ -14552,7 +14699,7 @@ mainBody = do
                                                               ++ "(cnt=" ++ show newCnt ++ ")"
                                         putStrLn $ "[HoverPick] cursor=(" ++ show mhX ++ "," ++ show mhY
                                                 ++ ") sampledHash=0x" ++ showHex sampledHash ""
-                                                ++ " chosenObj=" ++ take 8 hovUuid
+                                                ++ " chosenObj=" ++ take 8 (logKeyOf so)
                                                 ++ " visibleMatches=" ++ show (length matches)
                                                 ++ " " ++ dwellTag
                                         hFlush stdout
@@ -15870,6 +16017,7 @@ mainBody = do
                           -- prunes them + defers fresh meshes one frame).
                           writeIORef sgPopulatedRef False
                           rendererPaletteClear
+                          writeIORef avatarRootLiftRef Map.empty   -- [ROOTLIFT] that call empties the appearance slots
                           writeIORef sgPaletteIdCacheRef Map.empty
                           writeIORef (DLB.dlbSgAvatarPidRef dlbCtx) Map.empty  -- split-retained avatar pids
                           writeIORef sgLastGenRef 0  -- Phase 5: force rebuild after TP
@@ -16010,7 +16158,9 @@ mainBody = do
                           unless (null buddyUUIDs) $
                             sendUUIDNameRequest udpCfg buddyUUIDs
                           sendMoneyBalanceRequest udpCfg
+                          startBlockList udpCfg
                           writeIORef buddyNameSentRef True
+                      when (frameCount `mod` 15 == 0) $ blockListTick udpCfg >> guiAwayTick guiState
 
                       -- Request parcel info using avatar position (more reliable than camera).
                       -- SEATED (owner 11-10, sitting on his ship switched the parcel + sky):
@@ -16118,7 +16268,18 @@ mainBody = do
                         let busySd = isLoading || replayActiveLoop || tpSd
                         snapSd <- CH.circuitHealthPeekAt (ucCircuitHealth udpCfg) nowSd
                         let rxAgeSd = CH.chsLastRxAgeSec snapSd
-                        verdictSd <- SD.evaluateSessionDeath busySd rxAgeSd
+                        verdictSd <- SD.evaluateSessionDeath CH.circuitHealthEnabled busySd rxAgeSd
+                        noticeSd <- SD.connectionNotice busySd rxAgeSd
+                        forM_ noticeSd $ \change -> do
+                          putStrLn ("[CONNECTION] " ++ show change ++ " rxAge=" ++ show rxAgeSd)
+                          hFlush stdout
+                          readIORef connectionToastRef >>= mapM_ (guiDismissToast guiState)
+                          let toastSd line secs = Just <$> guiAddToast guiState (T.pack "Connection") (T.pack line) [] BS.empty secs
+                          writeIORef connectionToastRef =<< case change of
+                            -- stays until the region is back or the session ends
+                            SD.NoticeShow line -> toastSd line (realToFrac SD.circuitSilenceSec)
+                            SD.NoticeBack line -> toastSd line 8
+                            SD.NoticeClear     -> pure Nothing
                         case verdictSd of
                           Nothing  -> pure ()
                           Just why -> do
@@ -16238,12 +16399,12 @@ mainBody = do
                       -- just a graceful logout (yeuph 2026-06-21). M2 (2026-07-10):
                       -- a tap (press+release, never unsnapped) touches the hit prim.
                       handleHUDDrag hudDragRef hwnd hudPosOffsetsRef hudCacheGenRef
-                        (saveHudOffsets "hud_positions.json")
+                        (saveHudOffsets "hud_places.json")
                         (sendObjectTouchAt udpCfg)
 
                       -- === HUD PICK CHECK (before 3D pick) ===
                       -- Hidden HUDs (F9 / status-bar toggle) take no clicks: pick against nothing.
-                      hudsHiddenNow <- readIORef hudsHiddenRef
+                      hudsHiddenNow <- (||) <$> readIORef hudsHiddenRef <*> uiIsHidden
                       let hudPickable = if hudsHiddenNow then [] else hudResolved
                       handleHUDPick pickRef hudDragRef hwnd hudPosOffsetsRef objectsRaw hudPickable
                         rightPickRef dblClickPickRef (raycastHudMeshCached meshCache)
@@ -16267,12 +16428,17 @@ mainBody = do
                           -- A plain click does the object's click action (lane-VIDEO
                           -- 2026-12-13, PEAK's venue-teleport sit box): sit is the same
                           -- AgentRequestSit the menu's Sit sends, behind the same RLV
-                          -- guard; pay / buy / open / play / zoom open the menu.
+                          -- guard; pay opens our Pay window (Duet 81, the tip-jar bug);
+                          -- buy / open / play / zoom open the menu.
                           handleLeftPick
                             ClickActions
                               { caSit   = \uuid -> rlvGuardSit guiState
                                                      (sendSitRequest udpCfg uuid (0, 0, 0))
                               , caTouch = sendObjectTouchAtHit udpCfg
+                                -- Duet 81: one click on a PAY object opens our Pay window for it
+                                -- (Viewer.GUI.EventHandlers.openPayForClickedObject).
+                              , caPay   = openPayForClickedObject guiState viewerActions
+                                            (sendRequestObjectProperties udpCfg)
                               , caMenu  = \xy -> writeIORef rightPickRef (Just xy)
                               }
                             pickRef cameraRef orbitFollowRef objectsRaw hwnd cam actualCamEng focus visible
@@ -16936,6 +17102,7 @@ mainBody = do
                             let (uHi, uLo) = uuidToWord64Pair uid
                             in rendererAvatarSlotFree uHi uLo
                           modifyIORef' avatarSlotOvSigRef (`Map.restrictKeys` currentAvatarUUIDs)
+                          modifyIORef' avatarRootLiftRef (`Map.restrictKeys` currentAvatarUUIDs)   -- [ROOTLIFT] gone with the slot
                         -- OPENGIRL_GPU_SKIN_SPLIT: per-avatar restW shares this lifecycle.
                         oldRestW <- readIORef avatarRestWPaletteRef
                         let (rwKeep, rwFree) = Map.partitionWithKey
@@ -18861,7 +19028,7 @@ mainBody = do
                               (a + sSnap, b + sEx, c + sHold, max d sMax)
                             pure avsOut
                       -- [TERSE-AV] accumulate this frame's avatar-terse arrival counts.
-                      -- terseMoved is the set parseTerseBlob filled since the last drain,
+                      -- terseMoved is the set the store writer filled since the last drain,
                       -- so intersecting it with the on-screen avatar lids answers "are
                       -- avatar position updates reaching the render thread at all".
                       do let !avLids = IntSet.fromList
@@ -19389,9 +19556,11 @@ mainBody = do
                         when (avatarSlotFeedEnabled && not (null petPosChg)) $
                           atomicModifyIORefForced avatarSlotFeedQueueRef (\q -> (petPosChg ++ q, ()))
                       preStates <- readIORef avatarAnimStateRef
+                      -- Our own avatar's first: the refetch below asks for eight at a time, and in a crowd ids that never
+                      -- come could stand before the pre-jump of our AO; without that asset she would hang in the jump.
                       let neededAnimIds = nub
                             [ animIdStr
-                            | st <- Map.elems preStates
+                            | st <- maybe id (:) (Map.lookup (ucAgentId udpCfg) preStates) (Map.elems preStates)
                             , (animIdStr, _sq) <- Map.toList (asSignaled st)
                             , not (Map.member animIdStr (asPlaying st)) ]
                       assetPairs <- forM neededAnimIds $ \animIdStr ->
@@ -19641,11 +19810,27 @@ mainBody = do
                               hFlush stdout
                               writeIORef (animRegLastPrintRef animCache) registered
 
+                      -- [SLOT-REFEED] begin. An avatar that left the draw distance and came back still has its shape in
+                      -- avatarDistortionsRef, but the departure prune freed its engine slot and no new AvatarAppearance
+                      -- comes: it would stand there with default bones. Its height numbers went with the slot, so a shape
+                      -- without height numbers is the sign: queue its feed once more. PIN_RENDER.
+                      -- OPENGIRL_ROOT_LIFT=0 keeps the old picture, so it switches this off too.
+                      when (avatarSlotFeedEnabled && RL.rootLiftEnabled) $ do
+                        liftsF <- readIORef avatarRootLiftRef
+                        let noLift = [ soFullID a | a <- avatars, Map.notMember (soFullID a) liftsF ]
+                        unless (null noLift) $ do
+                          distMapF <- readIORef avatarDistortionsRef
+                          queuedF  <- readIORef avatarSlotFeedQueueRef
+                          let refeed = [ u | u <- noLift, Map.member u distMapF, u `notElem` queuedF ]
+                          unless (null refeed) $
+                            atomicModifyIORefForced avatarSlotFeedQueueRef (\q -> (refeed ++ q, ()))
+                      -- [SLOT-REFEED] end
+
                       -- S1b: drain the engine per-avatar appearance-slot feed queue.
                       -- Distortions changes enqueue from the UDP appearance callback
                       -- (pure UUID cons, drained HERE on the render thread — the FFI
                       -- feed NEVER crosses on the UDP thread, design #3). Override
-                      -- changes are picked up by a cheap size-diff poll (they appear a
+                      -- changes are picked up by a cheap compare poll (they appear a
                       -- few frames after an avatar's first-seen extraction, render-
                       -- thread-side). Each feed carries the FULL current state
                       -- (distortions + overrides read from the shared refs at drain
@@ -19654,17 +19839,16 @@ mainBody = do
                       -- ~0 win). Default-ON opt-out (OPENGIRL_AVATAR_SLOT_FEED=0).
                       when avatarSlotFeedEnabled $ do
                         ovAll <- readIORef avatarJointOverridesRef
-                        -- Producer 2 (poll, mod-16): enqueue avatars whose override-map
-                        -- size changed since last fed. avatarJointOverridesRef only
+                        -- Producer 2 (poll, mod-16): enqueue avatars whose override map
+                        -- changed since last fed. avatarJointOverridesRef only
                         -- holds avatars with meaningful (post-filter) overrides, so this
                         -- enqueues exactly those needing an override re-feed.
                         when (frameCount `mod` 16 == 0) $ do
                           oldSig <- readIORef avatarSlotOvSigRef
-                          let changed = [ uid | (uid, m) <- Map.toList ovAll
-                                              , Map.findWithDefault (-1) uid oldSig /= Map.size m ]
+                          let changed = RL.overridesToFeed ovAll oldSig
                           unless (null changed) $ do
                             atomicModifyIORefForced avatarSlotFeedQueueRef (\q -> (changed ++ q, ()))
-                            writeIORef avatarSlotOvSigRef (Map.map Map.size ovAll)
+                            writeIORef avatarSlotOvSigRef ovAll
                         -- Drain (bounded): feed the full current state for up to 4 avatars.
                         batch <- atomicModifyIORefForced avatarSlotFeedQueueRef
                                    (\q -> let (b, r) = splitAt 4 q in (r, b))
@@ -19682,6 +19866,13 @@ mainBody = do
                                   rendererAvatarSlotFeed uHi uLo distP
                                     (fromIntegral (length distFloats))
                                     ovIdxP ovPosP (fromIntegral (length ovIdx))
+                            -- [ROOTLIFT] The height numbers of the very shape and mesh joint positions that just went
+                            -- into the slot. No shape yet = default bones, with the mesh joint positions if there are any.
+                            when RL.rootLiftEnabled $
+                              modifyIORef' avatarRootLiftRef $ case Map.lookup uid distMapS of
+                                Just d  -> Map.insert uid (RL.shapeRootLift d ovMap)
+                                Nothing | Map.null ovMap -> Map.delete uid
+                                        | otherwise      -> Map.insert uid (RL.meshBonesLift ovMap)
                         -- Runtime shadow oracle (opt-in OPENGIRL_AVSLOT_ORACLE=1):
                         -- 1-in-240 frames, echo up to 4 avatars' slots and compare the
                         -- distortions to the CURRENT avatarDistortionsRef. Skip avatars
@@ -19722,6 +19913,22 @@ mainBody = do
                             ++ " driftN=" ++ show totalDrift
                             ++ " pendingSkip=" ++ show totalSkip
                           hFlush stdout
+
+                      -- [ROOTLIFT] Every avatar at its own height (Viewer.Avatar.RootLift): this frame's lift of every
+                      -- avatar, and the avatars whose lift is not last frame's. Made here, after the slot drain and
+                      -- before the pose solve, so the bones of a new shape and its height reach the screen in the same
+                      -- frame. PIN_RENDER: only this thread reads and writes the two refs, and it forces the avatars'
+                      -- fields (this thread's scene domain). Without the slot feed there are no height numbers: no lift.
+                      rootDzPrev  <- readIORef (peAvatarRootDzRef peCtx)
+                      avatarLifts <- readIORef avatarRootLiftRef
+                      let (rootDzMap, rootDzChanged)
+                            | RL.rootLiftEnabled && avatarSlotFeedEnabled =
+                                RL.stepRootDz avatarLifts rootDzPrev
+                                  [ (soFullID a, RL.rootOnSeat (soParentID a), soScaleZ a) | a <- avatars ]
+                            | otherwise = (Map.empty, Set.empty)
+                          rootDzOf uid = Map.findWithDefault 0 uid rootDzMap
+                      _ <- evaluate (Set.size rootDzChanged)
+                      writeIORef (peAvatarRootDzRef peCtx) $! rootDzMap
 
                       -- One-shot animation diagnostic (frame 200)
                       when (frameCount == 200) $ do
@@ -20356,7 +20563,7 @@ mainBody = do
                       prevMouseLook <- readIORef prevMouseLookRef
                       writeIORef prevMouseLookRef mouseLookNow
                       let mouseLookChanged = mouseLookNow /= prevMouseLook
-                      let drawCacheFireMask = foldl' (.|.) 0
+                      let drawCacheOwnMask = foldl' (.|.) 0
                             [ if textureAnimationChanged then 0x4000 else 0
                             , if uploadRebuild then 0x001 else 0
                             , if standInBreak then 0x002 else 0
@@ -20373,6 +20580,23 @@ mainBody = do
                             , if not (IntSet.null pendReadyLids) then 0x1000 else 0  -- LEG-2/2B reveal (tex ∪ mesh residency): a held avatar whose appearance texture OR part mesh just went resident forces a re-emit so its rigged draws (re)build AND computeReadyAvatars consumes the fanned root-LID dirty signal same-frame; empty off-flag (OPENGIRL_READY_TEXPEND=0) and at steady state
                             , if skMatEventOwners /= 0 then 0x2000 else 0  -- src⑩d: event-targeted material owner(s) staged for the pre-G2 bridge; default ON, OPENGIRL_SRC10D=0 opt-out
                             ] :: Word32
+                      -- TPFIX (Viewer.Frame.SkinPair has the defect and the rule; OPENGIRL_SKPAIR=0 opts out): in the
+                      -- first 1,800 frames after a teleport (tpDiag > 0), a frame that would
+                      -- hit is made a miss when the last miss lost its skinned build, or when the next frame is a post-TP clear.
+                      -- PIN_RENDER. The engine's built set is written by the body of the frame before, so join it first; an earlier
+                      -- site joins on nearly every frame anyway, and only a frame that may be forced comes here.
+                      skinPairAsked <- takeSkinPairAsk
+                      let skinPairClear = skinPairClearNext tpDiag frameCount
+                          skinPairMay h = skinPairForce skinPairOn tpDiag drawCacheOwnMask skinPairAsked skinPairClear h
+                          skinPairOn = skinPairEnabled && DLB.skinOwnFlipEnabled && DLB.loopDeleteEnabled
+                      skinPairForced <- if not (skinPairMay True) then pure False else do
+                        engineJoinSkinnedBuild
+                        -- Records of that build (retained ones included, held avatars not). Read here, before this
+                        -- frame's shadow-source build counts into the same number.
+                        holds <- (\(_, built, _, _, _) -> built /= 0) <$> engineSkinownSkipStats
+                        if holds then bumpSkinPairForced skinPairAsked else bumpSkinPairEmpty
+                        pure (skinPairMay holds)
+                      let drawCacheFireMask = if skinPairForced then drawCacheOwnMask .|. skinPairBit else drawCacheOwnMask
                           drawCacheHit = drawCacheFireMask == 0
                       -- [FBBUILD-WHY] mod-240 miss-attribution: name the ONE gate conjunct
                       -- (first-false, gate order :10003-10014) that forced each fbBuild-firing
@@ -20394,7 +20618,7 @@ mainBody = do
                                    | avatarMoving                        = (wN+1,wUp,wSi,wMl,wVf,wNd,wM31,wRs,wAv+1,wTp,wDl)
                                    | not (tpDiag <= 1500 || frameCount `mod` 5 /= 0)
                                                                          = (wN+1,wUp,wSi,wMl,wVf,wNd,wM31,wRs,wAv,wTp+1,wDl)
-                                   | otherwise                           = (wN+1,wUp,wSi,wMl,wVf,wNd,wM31,wRs,wAv,wTp,wDl+1)  -- evictDelta/cap/ready/pendReady
+                                   | otherwise                           = (wN+1,wUp,wSi,wMl,wVf,wNd,wM31,wRs,wAv,wTp,wDl+1)  -- evictDelta/cap/ready/pendReady/matEvent/texAnim/skinPair
                           writeIORef fbWhyMissRef bump
                         when (frameCount `mod` 240 == OPh.phFbBuildWhy) $ do
                           (wN,wUp,wSi,wMl,wVf,wNd,wM31,wRs,wAv,wTp,wDl)
@@ -21040,12 +21264,12 @@ mainBody = do
                       -- that re-dispatch with fresh matrices anyway (v2Delta on retained
                       -- frames; empty on cache-hit, where nothing dispatches). Returns count.
                       let pokeTerseMoved excludeSet
-                            | IntSet.null terseMoved = pure (0 :: Int)
+                            | IntSet.null terseDue = pure (0 :: Int)
                             | otherwise = do
                                 let isAvOrUnknown lidI = case Map.lookup (fromIntegral lidI) objectsRaw of
                                       Just tso -> soPCode tso == llPcodeAvatar
                                       Nothing  -> True
-                                    roots = IntSet.filter (not . isAvOrUnknown) terseMoved
+                                    roots = IntSet.filter (not . isAvOrUnknown) terseDue
                                 if IntSet.null roots then pure 0 else do
                                   -- descendant closure: parent moved ⇒ children move (world =
                                   -- parent × local, recomputed by buildObjectDraw); fixpoint.
@@ -23361,9 +23585,9 @@ mainBody = do
                                 px = if isSelf then ppx' else soPosX avatar
                                 py = if isSelf then ppy' else soPosY avatar
                                 pz = if isSelf then ppz' else soPosZ avatar
-                                renderZ = pz - 0.5 * defaultBodySize + defaultPelvisToFoot
-                                rootPos = Pos (V3 px py renderZ) :: Pos SL
                                 rootRot = if isSelf then ownBodyRot else soRot avatar
+                                rootPos = RL.avatarRootPos (RL.rootOnSeat (soParentID avatar)) (rootDzOf avUUID)
+                                            rootRot (Pos (V3 px py pz))
                                 rootScale = Scale (V3 1 1 1) :: Scale SL
                                 avRootM44 = buildModelMatrix rootPos rootRot rootScale
                                 avLID = soLocalID avatar
@@ -23429,7 +23653,9 @@ mainBody = do
                       -- stands still froze 4-5s — the SAME cache-hit gap as the object freeze
                       -- (yeuph 2026-06-12). Self excluded (stationary on cache-hit; its root
                       -- rides the retained block when actually moving). Mirrors blocks 1+2.
-                      when (drawCacheHit && sgMode && not (IntSet.null terseMoved)) $ do
+                      -- [ROOTLIFT] Plus every avatar whose lift changed this frame, self included, also when nobody
+                      -- moved: the root on screen is from an earlier frame, the bones of the new shape are not.
+                      when (drawCacheHit && sgMode && not (IntSet.null terseMoved && IntSet.null terseDue && Set.null rootDzChanged)) $ do
                         avPokedRef <- newIORef (0 :: Int)
                         allocaBytes 64 $ \mp ->
                           forM_ avatars $ \avatarRaw -> do
@@ -23438,14 +23664,16 @@ mainBody = do
                             let avatar = if seatFixEnabled then seatCorrectAvatarRoot objectsRaw avatarRaw else avatarRaw
                                 avUUID = soFullID avatar
                                 avLID  = soLocalID avatar
-                            when (avUUID /= myAgentID
-                                  && IntSet.member (fromIntegral avLID) terseMoved) $ do
-                              let px = soPosX avatar
-                                  py = soPosY avatar
-                                  pz = soPosZ avatar
-                                  renderZ = pz - 0.5 * defaultBodySize + defaultPelvisToFoot
-                                  rootPos = Pos (V3 px py renderZ) :: Pos SL
-                                  rootRot = soRot avatar
+                                isSelf = avUUID == myAgentID
+                            when ((not isSelf && IntSet.member (fromIntegral avLID) terseMoved)
+                                  || Set.member avUUID rootDzChanged) $ do
+                              let (ppx', ppy', ppz') = ownPredPos
+                                  px = if isSelf then ppx' else soPosX avatar
+                                  py = if isSelf then ppy' else soPosY avatar
+                                  pz = if isSelf then ppz' else soPosZ avatar
+                                  rootRot = if isSelf then ownBodyRot else soRot avatar
+                                  rootPos = RL.avatarRootPos (RL.rootOnSeat (soParentID avatar)) (rootDzOf avUUID)
+                                              rootRot (Pos (V3 px py pz))
                                   rootScale = Scale (V3 1 1 1) :: Scale SL
                                   avRootM44 = buildModelMatrix rootPos rootRot rootScale
                               let V4 (V4 a00 a01 a02 a03) (V4 a10 a11 a12 a13)
@@ -23462,11 +23690,18 @@ mainBody = do
                               modifyIORef' avPokedRef (+1)
                         -- SKELETON OWNER (lane-PET H1, S4): an owner whose root OR wearer
                         -- terse-moved this frame follows on the cache-hit path too (same rootM44
-                        -- as the feed). Counted in avPoked.
+                        -- as the feed). Counted in avPoked. [TERSE-SETTLE] owners are placed from
+                        -- objectsRaw (the lag-1 bundle), so they follow terseDue; the avatars above
+                        -- are re-read from the C++ store each frame (OPENGIRL_AVXF_FRESH, default on)
+                        -- and keep terseMoved. A seated one is still seat-corrected from objectsRaw.
+                        -- [ROOTLIFT] So does one whose wearer's lift changed.
                         ownersT <- currentAnimeshOwners objectsRaw
-                        let ownersTM = [ ow | ow <- ownersT
-                                            , IntSet.member (fromIntegral (soLocalID ow)) terseMoved
-                                              || IntSet.member (fromIntegral (soParentID ow)) terseMoved ]
+                        let wearerLifted ow = maybe False (\w -> Set.member (soFullID w) rootDzChanged)
+                                                          (Map.lookup (soParentID ow) objectsRaw)
+                            ownersTM = [ ow | ow <- ownersT
+                                            , IntSet.member (fromIntegral (soLocalID ow)) terseDue
+                                              || IntSet.member (fromIntegral (soParentID ow)) terseDue
+                                              || wearerLifted ow ]
                         unless (null ownersTM) $ do
                           jlT <- snapshotJointLookupFor (animeshWearerUUIDs objectsRaw ownersTM)
                           allocaBytes 64 $ \mp -> forM_ ownersTM $ \ow ->
@@ -24292,7 +24527,7 @@ mainBody = do
                                 (foldl' (\m (lid, _, _) -> Map.delete lid m) pend0 done)
                               forM_ done $ \(lid, cp, (tag, nChild, elapsed, tombed)) ->
                                 putStrLn $ "[CHILDPROBE-" ++ tag ++ "] lid=" ++ show lid
-                                        ++ " av=" ++ show (cpAvatar cp)
+                                        ++ " av=" ++ maskAvatarId (uuidToString (cpAvatar cp))
                                         ++ " arm=" ++ (if cpArm cp then "probe" else "ctl")
                                         ++ (if tag == "REPLY" then " children=" ++ show nChild else "")
                                         -- tomb distinguishes an EXPLICIT KillObject from a
@@ -24364,7 +24599,7 @@ mainBody = do
                               ((ap + length toProbe, ar, co, cr), ())
                             forM_ toProbe $ \(lid, uuid) -> do
                               putStrLn $ "[CHILDPROBE] issue lid=" ++ show lid
-                                      ++ " av=" ++ show uuid
+                                      ++ " av=" ++ maskAvatarId (uuidToString uuid)
                                       ++ " arm=probe"
                                       ++ " childless=" ++ show childlessN
                                       ++ " cands=" ++ show (length cands)
@@ -24849,6 +25084,7 @@ mainBody = do
                           , dlfMyAgentID        = myAgentID
                           , dlfOwnPredPos       = ownPredPos
                           , dlfOwnBodyRot       = ownBodyRot
+                          , dlfAvatarRootDz     = rootDzMap
                           , dlfHideUntextured   = hideUntextured
                           , dlfFailedTex        = failedTexSet
                           , dlfGateRigged       = gateRigged
@@ -26225,6 +26461,9 @@ mainBody = do
                       -- The fetcher worker now only HTTP-fetches + decodes; doing the
                       -- upload off-thread was the CLAUDE.md render-thread landmine.
                       drainMapTileUploads
+                      -- Map tiles that left the cache. The engine frees each once the GPU is done with it.
+                      oldTiles <- atomicModifyIORef' (wmsTileRetire (gsWorldMap guiState)) (\hs -> ([], hs))
+                      mapM_ rendererDestroyTexture oldTiles
                       -- Invalidate HUD secondary cache when new textures uploaded
                       -- (material handles baked into secondary may reference old textures)
                       when (gpuUploaded > 0) rendererInvalidateHudCache
@@ -26283,7 +26522,7 @@ mainBody = do
                                          3 -> interpSkyAtPosAltitude dc cameraAltitude 0.75   -- Sunset
                                          4 -> interpSkyAtPosAltitude dc cameraAltitude 0.0    -- Midnight
                                          _ -> interpSkyAtAltitude dc cameraAltitude
-                                                (realToFrac rtSec)  -- Auto: region clock
+                                                rtSec  -- Auto: region clock
                                  -- Manual Sunrise/Sunset/Midnight FORCE a canonical low/below sun
                                  -- direction (yeuph 2026-07-04): FSI's day-cycle keyframes park the
                                  -- sun fairly HIGH even at 0.25/0.75, so the elevation-driven sunset
@@ -26312,8 +26551,14 @@ mainBody = do
                              writeIORef skyParamsRef sky
                              writeIORef envParamsRef env
                            (True, Nothing) | skyPreset == 0 ->
-                             pure ()  -- static EEP region on Auto: keep the real one-shot sky
+                             -- static EEP region on Auto: keep the real one-shot sky. A time button wrote
+                             -- its own sky over it: put the region's back, once.
+                             uncoverFixedSky fixedSky $ \(ownSky, ownEnv) -> do
+                               writeIORef skyParamsRef ownSky
+                               writeIORef envParamsRef ownEnv
+                               putStrLn "[EEP-RENDER] Auto: the region's own fixed sky is on show"
                            _ -> do
+                             coverFixedSky fixedSky
                              -- non-EEP fallback, or a preset override on a static-EEP region.
                              -- NB (fable 2026-07-05): FSI serves a SINGLE-FRAME day cycle, so
                              -- presets take THIS branch there — these targets are what the
@@ -26363,12 +26608,49 @@ mainBody = do
                       -- coord system the shader's `fragWorldPos.y` is in.
                       whSL <- readIORef (ucWaterHeight udpCfg)
                       let (_, whEngineY, _) = slToEnginePos (0 :: Float, 0, whSL)
-                      modifyIORef' waterPhaseRef (+ 0.016)  -- ~60 Hz; Phase 2 will use real dt
-                      currentPhase <- readIORef waterPhaseRef
-                      baseWater <- readIORef waterParamsRef
-                      let liveWater = baseWater { wpWaterHeight = whEngineY
-                                                , wpPhaseTime   = currentPhase
-                                                }
+                      -- PIN_RENDER: waterPhaseRef has this one writer.
+                      phaseBefore <- readIORef waterPhaseRef
+                      let !wavePhase = stepWaveClock (realToFrac dtClamped) phaseBefore
+                          currentPhase = realToFrac wavePhase :: Float
+                      writeIORef waterPhaseRef wavePhase
+                      -- How fast the waves really ran, from second 30 to second 60 of their clock.
+                      when (phaseBefore < 30 && wavePhase >= 30) $ do
+                        markTick <- queryPerformanceCounter
+                        markFrame <- readIORef frameCountRef
+                        writeIORef waterClockMarkRef (markTick, markFrame, wavePhase)
+                      when (phaseBefore < 60 && wavePhase >= 60) $ do
+                        (markTick, markFrame, markPhase) <- readIORef waterClockMarkRef
+                        endTick <- queryPerformanceCounter
+                        endFrame <- readIORef frameCountRef
+                        let realSec = max 0.001 (fromIntegral (endTick - markTick) / fromIntegral freq) :: Double
+                            waveSec = wavePhase - markPhase
+                            two x = showFFloat (Just 2) (x :: Double) ""
+                        putStrLn $ "[WATER-CLOCK] wave time " ++ two waveSec ++ " s in " ++ two realSec
+                                 ++ " s of real time (" ++ two (waveSec / realSec)
+                                 ++ " a second; 0.96 = the old speed at 60 frames per second), "
+                                 ++ two (fromIntegral (endFrame - markFrame) / realSec) ++ " frames per second"
+                      -- The region's (or parcel's) own water. Where it changes over the day it
+                      -- follows the sky's clock and the time-of-day buttons.
+                      waterDay <- readIORef dayCycleRef
+                      baseWater <- case waterDay of
+                        Just dc | (_:_:_) <- dcWaterFrames dc -> do
+                          waterPreset <- readIORef (gsSkyPreset guiState)
+                          (waterSec, _) <- readIORef regionTimeRef
+                          pure $! case waterPreset of
+                            1 -> interpWaterAtPos dc 0.25
+                            2 -> interpWaterAtPos dc 0.5
+                            3 -> interpWaterAtPos dc 0.75
+                            4 -> interpWaterAtPos dc 0.0
+                            _ -> interpWaterAt dc waterSec
+                        _ -> readIORef waterParamsRef
+                      -- PIN_RENDER: waterShownRef has this one writer.
+                      waterBefore <- readIORef waterShownRef
+                      let !shownWater = maybe baseWater
+                                          (\was -> easeWater dtClamped was baseWater) waterBefore
+                          liveWater = shownWater { wpWaterHeight = whEngineY
+                                                 , wpPhaseTime   = currentPhase
+                                                 }
+                      writeIORef waterShownRef $! Just shownWater
                       alloca $ \waterPtr -> do
                         poke waterPtr liveWater
                         rendererSetWaterParams waterPtr
@@ -26397,11 +26679,24 @@ mainBody = do
                             isNight = sy' < 0
                             (lx, ly, lz) = if isNight then spMoonDirection currentSky
                                                       else (sx', sy', sz')
-                            (lr, lg, lb) = if isNight then moonDirectRGB
-                                                      else epSunColor currentEnv
+                            skySun = epSunColor currentEnv
+                            (lr, lg, lb) | isNight    = moonDirectRGB
+                                         | sunLimitOn = limitSunLight skySun
+                                         | otherwise  = skySun
                             dirLight = LightData LightDirectional
                                          (lx, ly, lz) (0, 0, 0) (lr, lg, lb) 1.0 0
                                          0 0 (-2) (0, -1, 0)
+                        -- [SUN-LIMIT] one line when a sky with another strength takes over (a day cycle glides
+                        -- through all values: only steps of more than a tenth are told).
+                        do let !turnedTo = if isNight then 1 else sunLimitFactor skySun
+                           said <- readIORef sunLimitSaidRef
+                           when (abs (turnedTo - said) > 0.1 || (turnedTo < 1) /= (said < 1)) $ do
+                             writeIORef sunLimitSaidRef turnedTo
+                             let part x = showFFloat (Just 3) (x / fullSunLight) ""
+                                 rgb (x, y, z) = "(" ++ part x ++ "," ++ part y ++ "," ++ part z ++ ")"
+                             putStrLn $ "[SUN-LIMIT] frame " ++ show frameCount ++ ": the sky's sun " ++ rgb skySun
+                                     ++ (if turnedTo >= 1 then " is not above 1, or it is night"
+                                         else " is above 1") ++ ", things get " ++ rgb (lr, lg, lb)
                         -- Indirect-lighting P0 (2026-07-05): prim point lights.
                         -- Registry (ucPrimLights: params parsed from ExtraParams
                         -- 0x10) ⋈ objectsRaw (live world position through the
@@ -26422,10 +26717,11 @@ mainBody = do
                             let av = if seatFixEnabled then seatCorrectAvatarRoot objectsRaw avRaw else avRaw
                                 isSelfL = soFullID av == myAgentID
                                 (lpx, lpy, lpz) = ownPredPos
-                                lx = if isSelfL then lpx else soPosX av
-                                ly = if isSelfL then lpy else soPosY av
-                                lz = (if isSelfL then lpz else soPosZ av) - 0.5 * defaultBodySize + defaultPelvisToFoot
-                                Rot (Quaternion lqw (V3 lqx lqy lqz)) = if isSelfL then ownBodyRot else soRot av
+                                rotL = if isSelfL then ownBodyRot else soRot av
+                                posL = if isSelfL then V3 lpx lpy lpz else V3 (soPosX av) (soPosY av) (soPosZ av)
+                                Pos (V3 lx ly lz) = RL.avatarRootPos (RL.rootOnSeat (soParentID av)) (rootDzOf (soFullID av))
+                                                      rotL (Pos posL)
+                                Rot (Quaternion lqw (V3 lqx lqy lqz)) = rotL
                             wmL <- getOrAllocWorldMatsBuf (soFullID av)
                             pure (fromIntegral (soLocalID av) :: Word32, [lx, ly, lz, lqx, lqy, lqz, lqw], wmL)
                           withArrayLen [ l | (l, _, _) <- rowsL ] $ \nL lidsL ->
@@ -26586,8 +26882,7 @@ mainBody = do
                         -- keyed off the water phase clock — no new state):
                         -- registry vs joined vs sent separates "light didn't
                         -- arrive" from "dropped by the cap" at a glance.
-                        when (floor (currentPhase / 5 :: Float)
-                                /= (floor ((currentPhase - 0.016) / 5) :: Int)) $
+                        when (floor (wavePhase / 5) /= (floor (phaseBefore / 5) :: Int)) $
                           putStrLn $ "[Lights] reg=" ++ show (Map.size primLightsMap)
                                    ++ " joined=" ++ show (length primLights)
                                    ++ " sent=" ++ show (nLights - 1)
@@ -26655,7 +26950,7 @@ mainBody = do
                             let avU = soFullID av
                                 rM  = computeAvatarRootM44 (Just (if seatFixEnabled then seatCorrectAvatarRoot objectsRaw av else av))
                                         (V4 (V4 1 0 0 0) (V4 0 1 0 0) (V4 0 0 1 0) (V4 0 0 0 1))
-                                        myAgentID ownPredPos ownBodyRot
+                                        myAgentID ownPredPos ownBodyRot (rootDzOf avU)
                                 colF (V4 (V4 a0 a1 a2 a3) (V4 b0 b1 b2 b3)
                                          (V4 c0 c1 c2 c3) (V4 d0 d1 d2 d3)) =
                                   [a0,b0,c0,d0, a1,b1,c1,d1, a2,b2,c2,d2, a3,b3,c3,d3]
@@ -26747,6 +27042,9 @@ mainBody = do
                           -- retry + genlod-latch state. FB1 re-runs carry it in their own test build.
                           -- =0 restores the inline build here, byte-identical.
                           -- Full contract: _FB1S_PREREG_2026-08-13.md.
+                          -- [L1F] (item 149) print-only: why this build is armed (the
+                          -- drawCacheFireMask bits; 0x8000 = loop-delete off, which arms every frame).
+                          engineL1NoteArmCause (drawCacheFireMask .|. (if DLB.loopDeleteEnabled then 0 else 0x8000))
                           palSeg fbBuildRef $ engineSkinnedBodySplice prevSlCx prevSlCy prevSlCz
                             drawDist (maybe 0 soLocalID myAvatar) 1.0 1
                           -- FULL-DELETE eviction-touch (red-team item B): touch EXACTLY
@@ -26847,6 +27145,8 @@ mainBody = do
                         cppAdded <- if skinnedBuildFrame
                                       then palSeg fbAddGraphRef engineBuildSkinnedDrawsAddToGraph
                                       else pure 0
+                        -- TPFIX: this miss's own build comes too late for it; ask for one more miss to put it in.
+                        putSkinPairAsk (skinPairAsksNext drawCacheFireMask sgRebuilding (fromIntegral cppAdded))
                         skinDirty <- rendererSceneSkinnedDirty
                         committedSkin <- rendererSceneCommittedSkinnedCount
                         -- Cumulative retention stats: a healthy retained lane has
@@ -26863,6 +27163,7 @@ mainBody = do
                           , addOnHit + (if cppAdded > 0 && drawCacheHit then 1 else 0) )
                         when (TPH.telDue 120 55 frameCount) $ do
                           (tot, hit, addF, addOnHit) <- readIORef g_skinRetainStatsRef
+                          skinPairSt <- readSkinPairStats
                           putStrLn $ "[SKINRETAIN] frame=" ++ show frameCount
                             ++ " cppAddedToGraph=" ++ show cppAdded
                             ++ " hsTotalSdc=" ++ show skinnedDrawCount
@@ -26873,6 +27174,9 @@ mainBody = do
                             ++ " cacheHitFrames=" ++ show hit
                             ++ " addFrames=" ++ show addF
                             ++ " addOnCacheHit=" ++ show addOnHit
+                            ++ " pairAfter=" ++ show (spsAfter skinPairSt)
+                            ++ " pairBefore=" ++ show (spsBefore skinPairSt)
+                            ++ " pairEmpty=" ++ show (spsEmpty skinPairSt)
                           hFlush stdout
                           -- fbTouch DELTA funnel + shadow heartbeat (same mod-120 cadence).
                           -- walks = full readback+touch frames, earlyOuts = signature-
@@ -27471,7 +27775,7 @@ mainBody = do
                             let avU = soFullID av
                                 rM  = computeAvatarRootM44 (Just (if seatFixEnabled then seatCorrectAvatarRoot objectsRaw av else av))
                                         (V4 (V4 1 0 0 0) (V4 0 1 0 0) (V4 0 0 1 0) (V4 0 0 0 1))
-                                        myAgentID ownPredPos ownBodyRot
+                                        myAgentID ownPredPos ownBodyRot (rootDzOf avU)
                                 col (V4 (V4 a0 a1 a2 a3) (V4 b0 b1 b2 b3)
                                         (V4 c0 c1 c2 c3) (V4 d0 d1 d2 d3)) =
                                   [a0,b0,c0,d0, a1,b1,c1,d1, a2,b2,c2,d2, a3,b3,c3,d3]
@@ -27760,10 +28064,11 @@ mainBody = do
                             let av = if seatFixEnabled then seatCorrectAvatarRoot objectsRaw avRaw else avRaw
                                 isSelfO = soFullID av == myAgentID
                                 (opx, opy, opz) = ownPredPos
-                                ax = if isSelfO then opx else soPosX av
-                                ay = if isSelfO then opy else soPosY av
-                                az = (if isSelfO then opz else soPosZ av) - 0.5 * defaultBodySize + defaultPelvisToFoot
-                                Rot (Quaternion qw (V3 qx qy qz)) = if isSelfO then ownBodyRot else soRot av
+                                rotO = if isSelfO then ownBodyRot else soRot av
+                                posO = if isSelfO then V3 opx opy opz else V3 (soPosX av) (soPosY av) (soPosZ av)
+                                Pos (V3 ax ay az) = RL.avatarRootPos (RL.rootOnSeat (soParentID av)) (rootDzOf (soFullID av))
+                                                      rotO (Pos posO)
+                                Rot (Quaternion qw (V3 qx qy qz)) = rotO
                             wmO <- getOrAllocWorldMatsBuf (soFullID av)
                             pure (fromIntegral (soLocalID av) :: Word32, [ax, ay, az, qx, qy, qz, qw], wmO)
                           lightsO <- readIORef attOracleLightsRef
@@ -28060,8 +28365,7 @@ mainBody = do
                           , hrAnimCache           = animCache
                           , hrUdpCfg              = udpCfg
                           , hrLogConsoleInfo      = logConsoleInfo
-                          , hrHudDcArray          = hudDcArray
-                          , hrMaxHudDraws         = maxHudDraws
+                          , hrHudDraws            = hudDraws
                           , hrMeshSnapshot        = meshSnapshot
                           , hrObjectsRaw          = objectsRaw
                           , hrHudResolved         = hudResolved
@@ -28159,9 +28463,9 @@ mainBody = do
                           fmap concat $ forM namedAvatars $ \(avatarRaw, nm) -> do
                             let avUUID = soFullID avatarRaw
                                 avatar = if seatFixEnabled then seatCorrectAvatarRoot objectsRaw avatarRaw else avatarRaw
-                                renderZ = soPosZ avatar - 0.5 * defaultBodySize + defaultPelvisToFoot
                                 root = buildModelMatrix
-                                  (Pos (V3 (soPosX avatar) (soPosY avatar) renderZ) :: Pos SL)
+                                  (RL.avatarRootPos (RL.rootOnSeat (soParentID avatar)) (rootDzOf avUUID) (soRot avatar)
+                                     (Pos (V3 (soPosX avatar) (soPosY avatar) (soPosZ avatar))))
                                   (soRot avatar) (Scale (V3 1 1 1) :: Scale SL)
                             (eyeL, eyeR) <- case Map.lookup avUUID eyeBuffers of
                               Just buf -> (,) <$> peekWorldMat buf 11 <*> peekWorldMat buf 10
@@ -28253,7 +28557,8 @@ mainBody = do
                           , psInvState           = invState
                           , psWinW               = winW
                           , psWinH               = winH
-                          , psNameTagCmds        = nameTagCmds ++ tpCoverCmds ++ consentCmds ++ firstRunCmds
+                          , psNameTagCmds        = nameTagCmds
+                          , psFrontCmds          = tpCoverCmds ++ consentCmds ++ firstRunCmds   -- never hidden [UIHIDDEN]
                           , psForcePoke          = tpCoverWasUp && null tpCoverCmds
                           , psPanelRawsCache     = panelRawsCacheRef
                           }
@@ -28273,6 +28578,11 @@ mainBody = do
                           , LS.lcTouch   = vaTouchObject viewerActions
                           , LS.lcStand   = vaStandUp viewerActions
                           , LS.lcLogout  = vaLogout viewerActions
+                          , LS.lcSave    = aeSaveView avatarEditorState
+                          , LS.lcGroundSit = vaGroundSit viewerActions
+                          , LS.lcCamera  = cameraRef
+                          , LS.lcGroundAt = terrainHeightAtSL terrainState
+                          , LS.lcLift    = avatarRootLiftRef
                           }
                       runUIEventDispatch UIEventDispatchCtx
                           { udGuiState          = guiState
@@ -28296,9 +28606,7 @@ mainBody = do
 
                       -- UI event tail (Phase 0F Wave 9: extracted to
                       -- Viewer.Frame.UIEventTail). Runs getLastInputText +
-                      -- processAreaSearchEvents, handleInventoryEvents, and the
-                      -- mesh-upload ButtonClicked 14020 handler (which forks an
-                      -- async uploadMesh thread).
+                      -- processAreaSearchEvents and handleInventoryEvents.
                       liveCaps <- readIORef liveCapsRef   -- [INVCAP] region-current caps, not the login snapshot
                       runUIEventTail UIEventTailCtx
                           { utAreaSearchState = areaSearchState
@@ -28394,6 +28702,9 @@ mainBody = do
                             ++ " fpCum=" ++ show fpCum ++ " fpUndrawnCum=" ++ show fpUndrCum
                             ++ " lids=" ++ show (take 8 (IntSet.toList ghostsGh))
                           hFlush stdout
+                      -- [WORNOFF] the parts of worn things that left are taken out under their wearer. Behind the last
+                      -- step that adds parts, before the frame is closed. PIN_RENDER.
+                      wornOffFrame wornOffRefs frameCount objectsRaw
                       -- Probe publication follows returned scene/material/environment
                       -- delivery calls; native independently owns GPU completion.
                       prepareReflectionFrame
@@ -29161,8 +29472,12 @@ mainBody = do
 
                       frameLoop
 
+            -- The frame loop has ended (log out, window closed, session dead): a late map answer must not teleport.
+            dropMapTeleport (gsWorldMap guiState)
+
             let cleanup = sessionCleanup CleanupContext
                   { cuMeshCache = meshCache
+                  , cuTextureCache = texCache
                   , cuTpRestartingRef = tpRestartingRef
                   , cuTpLog = tpLog
                   , cuUdpCfg = udpCfg
@@ -29171,7 +29486,7 @@ mainBody = do
                   , cuSaveHudOffsets = saveHudOffsets
                   , cuRemovePidFile = removePidFile
                   , cuDcArray = castPtr dcArray
-                  , cuHudDcArray = castPtr hudDcArray
+                  , cuFreeHudDraws = freeHudDraws hudDraws
                   , cuSdcArray = castPtr sdcArray
                   , cuBonePalettePtr = bonePalettePtr
                   , cuPerMeshPaletteCache = perMeshPaletteCache
@@ -29201,6 +29516,11 @@ mainBody = do
                   shutdownStep "crash-heap-refresh"
                     (maybe (pure ()) killThread crashHeapRefreshThread)
             let finishSession = do
+                  -- "My avatar": the unsaved changes go into their file at every end. A shape that is being saved is waited
+                  -- for, but not when a timer or a lost connection ended the session.
+                  endedBy <- SD.firedReason
+                  waitForSave avatarEditorState (isNothing endedBy) (pumpMessages runningRef)
+                  writeIORef AvLive.saveHookRef Nothing   -- a save under way stops before its next write
                   -- Join child receivers/EQ and retain close provenance before capture closes.
                   childStop <- shutdownStep "child-regions"
                                  (try stopChildRegions :: IO (Either SomeException ()))

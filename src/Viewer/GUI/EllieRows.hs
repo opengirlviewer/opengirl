@@ -6,9 +6,10 @@
 --
 -- One compact row per provider: a dot (filled lilac = the active provider, a ring otherwise),
 -- the name, the coloured status word ('Ellie.ellieProviderRowStatus') and ONE right-aligned
--- button ('Ellie.ellieProviderRowButton': Sign in / Use / none). A small Refresh closes the
--- list. The old "PROVIDER" caption, the per-row "<name>: <status>" line and the environment
--- variable line are gone. Geometry is mockup r2's at UI scale 1.5 (px v = v * s, s = the user
+-- button ('Ellie.ellieProviderRowButton': Install / Sign in / Use / none). A small Refresh closes the
+-- list, with a small Sign out beside it while the active provider's sign-in is on this PC (not in
+-- the button column: there a second click on "Use" would sign the user out). The old
+-- "PROVIDER" caption, the per-row "<name>: <status>" line and the environment variable line are gone. Geometry is mockup r2's at UI scale 1.5 (px v = v * s, s = the user
 -- scale): rows 48 apart, the word column at 176 (further right when a name is long), buttons
 -- 112 x 34 with 14 to the card's right edge.
 --
@@ -86,7 +87,7 @@ ellieProviderCard s active slots =
     (cr, cg, cb) = ellieCardColour
     paint = DrawRectFilledRounded 0 0 8000 (fromIntegral (floor cardH :: Int)) cr cg cb 0
     rowY i = top + fromIntegral (i :: Int) * pitch
-    leftCol = concat (zipWith rowLeft [0 ..] slots) ++ refresh
+    leftCol = concat (zipWith rowLeft [0 ..] slots) ++ refresh ++ signOut
     rightCol = concat (zipWith rowButton [0 ..] slots)
     rowLeft i (_, entry) =
       let y = rowY i
@@ -100,6 +101,7 @@ ellieProviderCard s active slots =
                 [ DrawCircleFilled dotX cy (px 6) 0.54 0.53 0.63
                 , DrawCircleFilled dotX cy (px 4.5) cr cg cb ]
           name
+            | Ellie.ellieEntryClosed entry = [ColorText label 0.54 0.53 0.63]   -- [ELLIE-CLOSED] greyed
             | isActive = [PushFont 0 True, ColorText label 0.94 0.94 0.96, PopFont]
             | otherwise = [ColorText label 0.85 0.85 0.88]
       in dot ++ [SetCursorPos nameX y] ++ name ++ [SetCursorPos wordX y, ColorText word wr wg wb]
@@ -111,6 +113,10 @@ ellieProviderCard s active slots =
              [ SetCursorPos 0 y
              , ColorButtonSized (fromIntegral (W.ellieProviderSignInBase + slot))
                  ("Sign in##ellie_signin_" <> key) 0.55 0.22 0.46 btnW btnH ]
+           Ellie.EllieRowInstall ->     -- the sign-in window: it installs, then signs in
+             [ SetCursorPos 0 y
+             , ColorButtonSized (fromIntegral (W.ellieProviderSignInBase + slot))
+                 ("Install##ellie_install_" <> key) 0.55 0.22 0.46 btnW btnH ]
            Ellie.EllieRowUse ->
              [ SetCursorPos 0 y
              , ColorButtonSized (fromIntegral (W.ellieProviderUseBase + slot))
@@ -122,3 +128,11 @@ ellieProviderCard s active slots =
       , ColorButtonSized (fromIntegral W.ellieProviderRefresh) "Refresh##ellie_refresh"
           0.30 0.36 0.44 (px 84) refreshH
       , PopFont ]
+    signOut
+      | or [ Ellie.epeSignedIn e && not (null (Ellie.epeSetupScript e)) | (_, e) <- slots, Ellie.epeName e == active ] =
+          [ SetCursorPos (px 108) refreshY
+          , PushFont (px 15) False
+          , ColorButtonSized (fromIntegral W.ellieProviderSignOut) "Sign out##ellie_signout"
+              0.23 0.20 0.33 (px 84) refreshH
+          , PopFont ]
+      | otherwise = []

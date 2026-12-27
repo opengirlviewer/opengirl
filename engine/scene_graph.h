@@ -233,6 +233,19 @@ public:
 
     // --- Committed draw list accessors (read after commit) ---
 
+    // [MATSWEEP] every material number the kept scene names: static parts, worn parts and the committed copies of both.
+    template <class Fn>
+    void forEachMaterial(Fn&& fn) const {
+        for (const auto& kv : _objects)
+            for (const DrawCommand& d : kv.second.draws) fn(d.material);
+        for (const auto& kv : _skinnedObjects)
+            for (const SkinnedMesh& m : kv.second.meshes) fn(m.draw.material);
+        for (const DrawCommand& d : _committedOpaque) fn(d.material);
+        for (const DrawCommand& d : _committedTransparent) fn(d.material);
+        for (const SkinnedDrawCommand& d : _committedSkinnedOpaque) fn(d.material);
+        for (const SkinnedDrawCommand& d : _committedSkinnedTransparent) fn(d.material);
+    }
+
     const std::vector<DrawCommand>& committedOpaque() const { return _committedOpaque; }
     const std::vector<DrawCommand>& committedTransparent() const { return _committedTransparent; }
     // Parallel committed hover-hash lists (1:1 with the committed opaque/transparent
@@ -341,6 +354,17 @@ public:
     // attachment-body commands (faces), excluding system eyes (attributed to
     // the avatar root) and diagnostic twins. This is not framebuffer proof.
     uint32_t committedSkinnedDrawParts(uint32_t avatarId) const;
+    // [MUDDY ORACLE v2] print-only (the census's drawnLt split; no decision reads
+    // it). Classifies this avatar's REGISTERED skinned faces by the commit loop's
+    // minimum-ready clauses, in the loop's order: out[0] ready body face (the ones
+    // committedSkinnedDrawParts counts), out[1] ready but attributed to the avatar
+    // root, out[2] ready diagnostic twin, out[3] no palette, out[4] no vertex
+    // buffer, out[5] no index buffer, out[6] indexCount 0; out[7] = distinct
+    // non-root attribution ids among the registered non-twin faces (parts with
+    // >= 1 registered face). Reads the CURRENT registry, not the last commit.
+    // paletteReady answers a paletteId > 0 (Renderer_PaletteStructurallyReady).
+    void skinnedFaceReasons(uint32_t avatarId, bool (*paletteReady)(uint32_t),
+                            uint32_t out[8]) const;
     uint32_t snapshotCommittedSkinnedBodyAvatarIds(uint32_t* out, uint32_t cap) const;
     uint32_t snapshotCommittedSkinnedAvatarIds(uint32_t* out,
                                                uint32_t cap) const;

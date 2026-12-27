@@ -1,6 +1,11 @@
 -- | Visual parameter decoding, driver cascade, and distortion accumulation.
 -- Converts the 254-byte U8 array from AvatarAppearance messages into
 -- skeleton bone distortions and collision volume morphs.
+--
+-- The byte decode and the rule for params of one sex are ported from the Second Life viewer
+-- (https://github.com/secondlife/viewer, commit 6ecec638): llmath/llquantize.h (U8_to_F32),
+-- llappearance/llpolymorph.cpp and llappearance/llpolyskeletaldistortion.cpp (apply),
+-- newview/llvoavatar.cpp (updateVisualParams). Copyright (C) 2010, Linden Research, Inc., LGPL 2.1.
 module Viewer.VisualParams
   ( AvatarDistortions(..)
   , decodeVisualParams
@@ -25,12 +30,19 @@ data AvatarDistortions = AvatarDistortions
     -- ^ Joint index → additive scale delta (add to V3 1 1 1)
   , adOffsets :: !(Vector (V3 Float))
     -- ^ Joint index → additive position offset
+  , adHoverSlider :: !Float
+    -- ^ Weight of the shape's hover slider (visual param 11001), metres, up is positive. No bone moves with it.
+  , adAppearanceHover :: !Float
+    -- ^ z of the AppearanceHover block of the same AvatarAppearance, metres. 0 from 'decodeVisualParams' (it is not
+    -- a slider); the AvatarAppearance callback fills it in.
   } deriving (Show)
 
 emptyDistortions :: AvatarDistortions
 emptyDistortions = AvatarDistortions
   (V.replicate skeletonBoneCount (V3 0 0 0))
   (V.replicate skeletonBoneCount (V3 0 0 0))
+  0
+  0
 
 -- | Intermediate Map-based accumulation (used only during decodeVisualParams)
 data MapDistortions = MapDistortions
@@ -44,8 +56,8 @@ emptyMapDistortions :: MapDistortions
 emptyMapDistortions = MapDistortions Map.empty Map.empty Map.empty Map.empty
 
 -- | Decode a VisualParam U8 array into accumulated distortions.
--- Steps: (1) decode U8→float weight per wire param, (2) apply driver cascade,
--- (3) accumulate skeleton + volume morph distortions.
+-- Steps: (1) decode U8→float weight per wire param, (2) apply driver cascade and leave out
+-- the params of the other sex, (3) accumulate skeleton + volume morph distortions.
 decodeVisualParams :: [Word8] -> AvatarDistortions
 decodeVisualParams bytes =
   let wireParams = sortOn vpId wireVisualParams
@@ -53,21 +65,49 @@ decodeVisualParams bytes =
       paired = zip wireParams (map Just bytes ++ repeat Nothing)
       -- Decode U8 → float weight
       wireWeights = [(vpd, decodeWeight vpd mu8) | (vpd, mu8) <- paired]
-      -- Resolve drivers: expand driver params into driven param weights
-      allWeights = concatMap resolveParam wireWeights
+      -- If the bytes end before the sex param, its default counts: 0, female
+      isMale = or [w > 0.5 | (vpd, w) <- wireWeights, vpId vpd == sexParamId]
+      -- Resolve drivers: expand driver params into driven param weights. The sex that counts
+      -- is the driven param's own, so the other sex's params are left out after this step.
+      allWeights = [ r | r@(vpd, _) <- concatMap resolveParam wireWeights
+                       , vpId vpd `notElem` otherSexParams isMale ]
       -- Accumulate into Map-based intermediate form
       mapDist = foldl accumulate emptyMapDistortions allWeights
+      hover = case [ w | (vpd, w) <- wireWeights, vpId vpd == hoverParamId ] of
+        (w : _) -> w
+        []      -> 0
       -- Convert Maps → Vectors indexed by joint index (O(1) lookup during rendering)
-  in toVectorDistortions mapDist
+  in toVectorDistortions hover mapDist
+
+-- | The shape's hover slider: "Hover", -2 .. 2 m, no bones.
+hoverParamId :: Int
+hoverParamId = 11001
 
 -- | Decode a U8 byte to a float weight using the param's min/max range.
--- Formula: weight = min + (u8 / 255) * (max - min)
+-- Formula: weight = u8 * (1 / 255) * (max - min) + min, and a weight closer to 0 than one byte
+-- step is 0: a slider at 0 is sent as the byte below it. The order of the arithmetic is the
+-- reference's, because a weight of exactly one step has to stay.
 decodeWeight :: VisualParamDef -> Maybe Word8 -> Float
 decodeWeight vpd Nothing  = vpDefW vpd
-decodeWeight vpd (Just u) =
-  let mn = vpMinW vpd
-      mx = vpMaxW vpd
-  in mn + (fromIntegral u / 255.0) * (mx - mn)
+decodeWeight vpd (Just u)
+  | abs w < range * perByte = 0
+  | otherwise               = w
+  where
+    perByte = 1 / 255
+    range   = vpMaxW vpd - vpMinW vpd
+    w       = fromIntegral u * perByte * range + vpMinW vpd
+
+-- | The param that says the sex: male above 0.5.
+sexParamId :: Int
+sexParamId = 80
+
+-- | The params with bones or volumes that belong to the other sex (attribute @sex@ in
+-- avatar_lad.xml, which the generated table does not carry). For an avatar they count with
+-- their default weight. That is 0 for each of them, so leaving them out is the same.
+otherSexParams :: Bool -> [Int]
+otherSexParams isMale
+  | isMale    = [107, 507, 626, 627, 648, 684, 843, 1200, 1201]
+  | otherwise = [106, 677, 685, 30879]
 
 -- | Resolve a param into (VisualParamDef, weight) pairs.
 -- Non-driver params pass through. Drivers cascade to their driven targets.
@@ -173,10 +213,10 @@ accumulate ad (vpd, w) = case vpType vpd of
     in foldl addMorph ad morphs
   _ -> ad
 
--- | Convert Map-based distortions → Vector-indexed distortions.
+-- | Convert Map-based distortions → Vector-indexed distortions; the hover slider's weight goes along as it is.
 -- Runs once per appearance change (not per frame).
-toVectorDistortions :: MapDistortions -> AvatarDistortions
-toVectorDistortions md = AvatarDistortions scales offsets
+toVectorDistortions :: Float -> MapDistortions -> AvatarDistortions
+toVectorDistortions hover md = AvatarDistortions scales offsets hover 0
   where
     zero = V3 0 0 0
     scales = V.generate skeletonBoneCount $ \i ->

@@ -54,7 +54,7 @@ import Viewer.GUI.MessageWiring (wireScriptTeleport)
 import Viewer.GUI.Panels (processUIEvents)
 import qualified Viewer.GUI.PanelSpec as PanelSpec
 import Viewer.GUI.PanelState (GUIState (..), WorldMapState (..), guiAddMapRegions, guiClearScriptTp,
-                              newGUIStateWith)
+                              mapWishPlace, newGUIStateWith)
 import qualified Viewer.GUI.WidgetIds as W
 import qualified Viewer.ScriptPrompts as SP
 import Viewer.UITypes (UICmd (..), UIEvent (..))
@@ -237,7 +237,7 @@ posUnknown t cfg sq = do
   pend <- readIORef (wmsPendingTeleport (gsWorldMap (rGs r)))
   check t ("P5 [Teleport] on an unknown region: no teleport yet, one map search, pending = the offer "
            ++ show (moves, srch, pend))
-    (null moves && srch == ["Test Region"] && pend == Just (T.pack "Test Region", 100.5, 200.25, 3000))
+    (null moves && srch == ["Test Region"] && fmap mapWishPlace pend == Just (T.pack "Test Region", 100.5, 200.25, 3000))
 
 posDismiss :: Tally -> UdpConfig -> IORef Word32 -> IO ()
 posDismiss t cfg sq = do

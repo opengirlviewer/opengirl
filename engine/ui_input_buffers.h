@@ -26,8 +26,9 @@ inline int filterBoxIndex(uint32_t widget){for(int i=0;i<kFilterBoxes;++i)if(kFi
 // 34100; #3 9302 the notice subject 9462 and the login account 60902; #4 9303 the notice body 9463; #5
 // 9304 Ellie 35000 and the login password 60904 (the login menu runs in its own process,
 // PreSession.hs:1040-1049, so the password never met the viewer's boxes). Group chat sends = 9300 + session.
+// 59944 = the name for a new shape in My avatar (Viewer.GUI.AvatarWindow.idName).
 constexpr uint32_t kSendBoxIds[]={1001,1002,9300,9301,9302,9303,9304,9305,9306,9307,9308,9309,
-                                   9462,9463,17050,34100,35000,60902,60904,60906};
+                                   9462,9463,17050,34100,35000,59944,60902,60904,60906};
 constexpr int kSendBoxes=int(sizeof(kSendBoxIds)/sizeof(kSendBoxIds[0]));
 inline int sendBoxIndex(uint32_t widget){for(int i=0;i<kSendBoxes;++i)if(kSendBoxIds[i]==widget)return i;return -1;}
 // A Persist box that reports every edit instead of Enter: On Air's fields and the live filter boxes.

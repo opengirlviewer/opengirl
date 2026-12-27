@@ -85,7 +85,7 @@
 //                                  already go — else `logs` beside the exe; created on demand.
 //                                  File is `opengirl_<pid>_hang.dmp`, matching the
 //                                  existing `opengirl_<pid>_<tag>.dmp` naming.
-//   OPENGIRL_HANGWD_DUMP=0         log-only; do not write a minidump.
+//   OPENGIRL_HANGWD_DUMP=1         also write a minidump (default 0: log only, the write can freeze the program).
 //   OPENGIRL_AUTODUMP=0            also honoured — the pre-existing opt-out for the
 //                                  pageguard auto-dump, same operator intent.
 

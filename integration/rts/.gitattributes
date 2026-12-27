@@ -1,0 +1,3 @@
+# lane B 2026-09-25: byte-exact files (a patch applied with autocrlf off, a COFF object, a bash script).
+# autocrlf=true on fleet boxes would rewrite them to CRLF on checkout and break all three.
+* -text

@@ -51,6 +51,7 @@
 #include <algorithm>
 #include <atomic>
 #include "log_mask.h"
+#include "user_paths.h"
 
 static std::atomic<uint32_t> g_validationErrorCount{0};
 
@@ -59,9 +60,9 @@ static std::atomic<uint32_t> g_validationErrorCount{0};
 // ======================================================================
 
 std::string getExeDir() {
-    char path[MAX_PATH];
-    GetModuleFileNameA(nullptr, path, MAX_PATH);
-    std::string s(path);
+    wchar_t path[MAX_PATH];
+    const DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    std::string s = bgPathFromWide(std::wstring(path, n));
     auto pos = s.find_last_of("\\/");
     return (pos != std::string::npos) ? s.substr(0, pos) : ".";
 }
@@ -127,6 +128,7 @@ uint32_t VulkanContext::findMemoryType(uint32_t typeFilter, VkMemoryPropertyFlag
         }
     }
     fprintf(stderr, "Failed to find suitable memory type.\n");
+    startfail::beforeAbort(VK_ERROR_FEATURE_NOT_PRESENT);
     abort();
 }
 
@@ -318,7 +320,7 @@ VkShaderModule VulkanContext::createShaderModule(const std::vector<uint32_t>& co
 
 std::vector<uint32_t> VulkanContext::loadShaderFile(const char* filename) {
     std::string path = getExeDir() + "/" + filename;
-    std::ifstream file(path, std::ios::ate | std::ios::binary);
+    std::ifstream file(bgWidePath(path).c_str(), std::ios::ate | std::ios::binary);
     if (!file.is_open()) {
         // Write to log file since stderr may be lost in GUI apps
 #pragma warning(suppress: 4996)
@@ -328,6 +330,7 @@ std::vector<uint32_t> VulkanContext::loadShaderFile(const char* filename) {
             fflush(errLog); fclose(errLog);
         }
         fprintf(stderr, "Failed to open shader: %s\n", bgMaskUserPath(path).c_str());
+        startfail::beforeAbort(0, filename);
         abort();
     }
     size_t fileSize = static_cast<size_t>(file.tellg());

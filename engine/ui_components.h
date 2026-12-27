@@ -3,6 +3,7 @@
 #include "ui_pick_theme.h"
 #include "ui_status_strip.h"
 #include "ui_suite_kit.h"
+#include "ui_shape_slider.h"
 #include <string>
 #include <cmath>
 #include <atomic>
@@ -13,7 +14,10 @@ namespace UiKit {
 enum Op { KitStyleBegin, KitStyleEnd, KitToolbarBegin, KitToolbarEnd, KitSearchField, KitTabsBegin, KitTabsEnd, KitTab, KitBodyBegin, KitBodyEnd, KitListBegin, KitListEnd, KitListHeading, KitDetailBegin, KitDetailEnd, KitRow, KitDetailIdentity, KitIdentityUsername, KitIdentityInitials, KitMetaLabel, KitMetaValue, KitButton, KitText, KitActionsBegin, KitFooterBegin, KitFooterEnd, KitFooterLabel, KitStatusBegin, KitStatusEnd, KitStatusText, KitStatusButton, KitStatusSeparator, KitChoiceBegin, KitChoiceItem, KitChoiceEnd, KitDisabledButton, KitHeaderMeta, KitPagerBegin, KitBroadcastBegin, KitBroadcastEnd, KitLevelMeter, KitBroadcastState, KitBroadcastBadgeBegin, KitBroadcastBadgeEnd, KitBroadcastSetupBegin, KitBroadcastSetupEnd, KitBroadcastMeta, KitBroadcastWindowSize, KitBroadcastSection, KitBroadcastPin, KitNavQuiet,
  // [SUITE] OpenSuite window (UITypes KitSuite*, same order; drawn by ui_suite_kit.h).
  KitSuiteBegin, KitSuiteEnd, KitSuitePlate, KitSuiteInk, KitSuiteInkPop, KitSuiteButton, KitSuiteTile, KitSuiteCardIcon,
- KitSuiteSwitch, KitSuiteMark, KitSuiteThemePicker, KitSuitePersona, KitSuiteCaption, KitSuiteToast, KitSuiteMore };
+ KitSuiteSwitch, KitSuiteMark, KitSuiteThemePicker, KitSuitePersona, KitSuiteCaption, KitSuiteToast, KitSuiteMore,
+ // [SHAPE] a slider row of the window "My avatar" (ui_shape_slider.h).
+ KitShapeSlider };
+static_assert(int(KitShapeSlider)==66,"append-only wire order, = UITypes KitOp");
 static_assert(int(KitSuiteBegin)==51&&int(KitSuiteMore)-int(KitSuiteBegin)+1==int(UiSuite::OpCount),
               "Suite ops: append-only wire order, = UITypes KitOp");
 inline float statusHeight=30;
@@ -76,8 +80,35 @@ inline void wrapButton(float width){
     ImGui::GetCursorPosX()>ImGui::GetCursorStartPos().x+1)ImGui::NewLine();
 }
 inline ImU32 color(ImGuiCol role){return ImGui::GetColorU32(role);}
-inline ImVec4 secondaryInk(){return ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);}
-inline ImVec4 presenceInk(){return UiPick::theme==2?ImGui::GetStyleColorVec4(ImGuiCol_Text):UiPick::TextColor(ImVec4(.4f,.7f,1,1));}
+inline void pushBare(){
+ ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize,0.f);
+ ImGui::PushStyleColor(ImGuiCol_ButtonHovered,UiPick::RowHover());ImGui::PushStyleColor(ImGuiCol_ButtonActive,UiPick::RowHover());
+}
+inline void popBare(){ImGui::PopStyleColor(2);ImGui::PopStyleVar();}
+// Have the last `lines` rows of the list that begins at cmds[0] all the height of a line of words? A button with a plate (a web
+// link) is taller. Rows further up do not matter: the list is measured from its end.
+inline bool plainRows(const UICommand_C* cmds,uint32_t count,float lines){
+ uint32_t end=0;int depth=0;
+ for(;end<count;++end){
+  if(cmds[end].type==UI_BEGIN_CHILD)++depth;else if(cmds[end].type==UI_END_CHILD&&--depth<=0)break;
+ }
+ float rows=0;
+ for(uint32_t i=end;i-->1&&rows<lines;){
+  const auto t=cmds[i].type;const bool words=t==UI_BUTTON&&cmds[i].f[0]==3;
+  if(t==UI_COLOR_BUTTON||t==UI_COLOR_BUTTON_SIZED||(t==UI_BUTTON&&!words))return false;
+  if((t==UI_TEXT||t==UI_COLOR_TEXT||words)&&cmds[i-1].type!=UI_SAME_LINE)++rows;   // the first item of a row; a wrapped one counts as one, on the safe side
+ }
+ return true;
+}
+inline ImVec4 secondaryInk(){
+ return UiLook::InkHere(ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+}
+inline ImVec4 presenceInk(){return UiPick::theme==2&&!UiPick::lookOn?ImGui::GetStyleColorVec4(ImGuiCol_Text):UiLook::InkHere(UiPick::TextColor(ImVec4(.4f,.7f,1,1)));}
+// Online full, offline a ring: two dark dots of this size look alike. A theme that keeps its look keeps its dots.
+inline void presenceDot(ImDrawList* dl,ImVec2 c,float radius,bool online){
+ const ImU32 ink=ImGui::ColorConvertFloat4ToU32(online?presenceInk():secondaryInk());const float line=radius*.36f;
+ if(online||!UiPick::lookOn)dl->AddCircleFilled(c,radius,ink);else dl->AddCircle(c,radius-line*.5f,ink,0,line);
+}
 inline ImVec4 inputEdge(){
  const auto panel=ImGui::GetStyleColorVec4(ImGuiCol_WindowBg);
  const auto well=ImGui::GetStyleColorVec4(ImGuiCol_ChildBg);
@@ -141,7 +172,8 @@ inline ImVec4 broadcastStateInk(int state){
  ImVec4 dark=state==1?ImVec4(.0f,.36f,.12f,1):state==2?ImVec4(.70f,.08f,.04f,1):ImVec4(.43f,.26f,.0f,1);
  if(state!=1&&state!=2&&state!=3)return ImGui::GetStyleColorVec4(ImGuiCol_Text);
  if(UiPick::Contrast(bright,surface)>=4.5f)return bright;
- if(UiPick::Contrast(dark,surface)>=4.5f)return dark;
+ // On a deeper surface (CottageGirl's lists) the same colour, a little darker, before it is given up for near-black.
+ for(int n=0;n<12;++n,dark.x*=.96f,dark.y*=.96f,dark.z*=.96f)if(UiPick::Contrast(dark,surface)>=4.5f)return dark;
  return broadcastInk(surface);
 }
 inline void broadcastColors(){
@@ -150,6 +182,8 @@ inline void broadcastColors(){
  const ImVec4 button=broadcastNeutral(ImGui::GetStyleColorVec4(ImGuiCol_Button));
  const ImVec4 hovered=broadcastNeutral(ImGui::GetStyleColorVec4(ImGuiCol_ButtonHovered));
  const ImVec4 pressed=broadcastNeutral(ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+ const ImVec4 picked=UiPick::lookOn?broadcastNeutral(UiPick::Hex(UiPick::P().selected)):button;   // rows and boxes hold body ink
+ const ImVec4 under=UiPick::lookOn?broadcastNeutral(UiPick::RowHover()):hovered,down=UiPick::lookOn?picked:pressed;
  const ImVec4 ink=broadcastInk(plate);
  if(UiPick::Contrast(ink,field)<4.5f)field=plate;
  ImGui::PushStyleColor(ImGuiCol_ChildBg,plate);
@@ -160,15 +194,15 @@ inline void broadcastColors(){
  ImGui::PushStyleColor(ImGuiCol_Button,button);
  ImGui::PushStyleColor(ImGuiCol_ButtonHovered,hovered);
  ImGui::PushStyleColor(ImGuiCol_ButtonActive,pressed);
- ImGui::PushStyleColor(ImGuiCol_Header,button);
- ImGui::PushStyleColor(ImGuiCol_HeaderHovered,hovered);
- ImGui::PushStyleColor(ImGuiCol_HeaderActive,pressed);
+ ImGui::PushStyleColor(ImGuiCol_Header,picked);
+ ImGui::PushStyleColor(ImGuiCol_HeaderHovered,under);
+ ImGui::PushStyleColor(ImGuiCol_HeaderActive,down);
  ImGui::PushStyleColor(ImGuiCol_SliderGrab,broadcastInk(field));
  ImGui::PushStyleColor(ImGuiCol_SliderGrabActive,broadcastInk(field));
  ImGui::PushStyleColor(ImGuiCol_CheckMark,broadcastInk(field));
  ImGui::PushStyleColor(ImGuiCol_Border,broadcastNeutral(ImGui::GetStyleColorVec4(ImGuiCol_Border)));
- ImGui::PushStyleColor(ImGuiCol_FrameBgHovered,hovered);
- ImGui::PushStyleColor(ImGuiCol_FrameBgActive,pressed);
+ ImGui::PushStyleColor(ImGuiCol_FrameBgHovered,under);
+ ImGui::PushStyleColor(ImGuiCol_FrameBgActive,down);
  ImGui::PushStyleColor(ImGuiCol_WindowBg,plate);
  // A scrollbar he can see: a faint track, and a grab >= 3:1 on it (6a measured 1.3:1).
  const auto toward=[&](float t){return ImVec4(plate.x+(ink.x-plate.x)*t,plate.y+(ink.y-plate.y)*t,plate.z+(ink.z-plate.z)*t,1);};
@@ -358,12 +392,15 @@ struct Context {
  // [SUITE] the renderer joins a Suite op's head + UI_TEXT_CONT slices into suiteBeg..suiteEnd before dispatch
  // (null = draw the command's own slot).
  UiSuite::Kit suite; const char* suiteBeg=nullptr; const char* suiteEnd=nullptr;
+ UiShape::Row shapeRow; // [SHAPE] where the last row was drawn (selftest)
  StatusLayout statusLayout; unsigned statusIndex=0; bool lastStatusVisible=true;
+ // The row as floating pieces (set by the renderer from UiLook::HasPieces; the selftests keep the plain bar).
+ bool pieces=false; UiLook::TopPlace place{}; StatusPieces plates;
  // The pre-10-25 status layout + region draw (selftest NEGCTL / before-after desk report only).
  bool legacyStatus=false;
  void planStatus(const UICommand_C* commands,uint32_t count){
   strip.legacy=legacyStatus;
-  std::array<StatusMeasure,StatusCapacity> measures{};unsigned n=0;float width=0;
+  std::array<StatusMeasure,StatusCapacity> measures{};unsigned n=0,split=0;float width=0;strip.pieces=pieces;
   for(uint32_t i=0;i<count;++i){
    const auto& c=commands[i];if(c.type==UI_SET_WINDOW_SIZE)width=c.f[0];
    if(c.type==UI_END_WINDOW)break;
@@ -396,10 +433,29 @@ struct Context {
     // with it on a narrow bar: it drops after music/IM, before alerts and the region itself.
     if(c.id==7015)m.priority=75;
     m.menu=c.id==7058;
+    if(c.id!=7015&&!split)split=n;
    }else{m.width=0;} // single-row spacing replaces decorative separators
+   if(pieces){   // the brand is on the login already; place, coordinates, money and time outlast the counts
+    if(m.group&&!split)split=n;
+    if(op==KitStatusText&&role==1)m.width=0;
+    if(op==KitStatusText&&role==6)m.priority=7;
+    if(op==KitStatusText&&role==3&&text.find("obj")!=std::string::npos)m.priority=3;
+    if(op==KitStatusButton&&c.id==7016)m.priority=3;
+   }
    measures[n++]=m;
   }
-  statusLayout=layoutStatus(width,s,measures.data(),n,legacyStatus);statusIndex=0;
+  if(pieces){place=UiLook::StatusPlace(width,s);if(!split)split=n;}
+  statusLayout=layoutStatus(pieces?place.w-28*s:width,s,measures.data(),n,legacyStatus);statusIndex=0;
+  if(pieces)plates=splitStatus(statusLayout,measures.data(),split,place.w,s,width*.5f-place.x);
+ }
+ // Between Begin and the first item of the row: its plates, and the way to the world between them.
+ void drawPieces(){
+  ImGuiWindow* w=ImGui::GetCurrentWindow();const float mid=w->Pos.y+15*s,h=place.plateH*.5f;
+  for(int i=0;i<2;++i)UiLook::Piece(w->DrawList,ImVec2(w->Pos.x+plates.lo[i],mid-h),ImVec2(w->Pos.x+plates.hi[i],mid+h));
+  const float a=plates.hi[0],b=plates.hi[1]>plates.lo[1]?plates.lo[1]:place.w;
+  // One hole per window: the wider of the two gaps.
+  if(plates.lo[0]>b-a)ImGui::SetWindowHitTestHole(w,w->Pos,ImVec2(plates.lo[0],w->Size.y));
+  else if(b>a)ImGui::SetWindowHitTestHole(w,ImVec2(w->Pos.x+a,w->Pos.y),ImVec2(b-a,w->Size.y));
  }
  bool placeStatus(){
   if(statusIndex>=statusLayout.count){lastStatusVisible=false;return false;}
@@ -442,6 +498,7 @@ struct Context {
   push(ImGuiStyleVar_FrameRounding,(UiPick::theme==0?20:UiPick::theme==2?7:8)*s);
   push(ImGuiStyleVar_ScrollbarSize,6*s);
   push(ImGuiStyleVar_ScrollbarRounding,3*s);
+  if(UiPick::lookOn)push(ImGuiStyleVar_ScrollbarPadding,1*s);   // the bar itself was two pixels wide
   push(ImGuiStyleVar_ChildBorderSize,0);
   font(body,14);
  }
@@ -529,7 +586,8 @@ struct Context {
     dl->AddRectFilled(ImVec2(at.x,at.y+9*s),ImVec2(at.x+3*s,at.y+rowH-9*s),color(ImGuiCol_TextLink),2*s);
   }else ImGui::Dummy(ImVec2(w,rowH));
   const ImVec2 center(at.x+(detail?32:32)*s,at.y+rowH*.5f);
-  const auto plate=ImGui::GetStyleColorVec4(ImGuiCol_Button);
+  // The new looks give a button the colour of the card it stands on; the disc takes the page's.
+  const auto plate=UiPick::lookOn?UiPick::Hex(UiPick::L().pageTop):ImGui::GetStyleColorVec4(ImGuiCol_Button);
   dl->AddCircleFilled(center,disc*.5f,ImGui::ColorConvertFloat4ToU32(plate));
   const float initialPx=fontPixels(bold,(detail?21:11.5f)*s);
   const ImVec2 ts=bold->CalcTextSizeA(initialPx,FLT_MAX,0,initials);
@@ -539,13 +597,12 @@ struct Context {
   const float right=at.x+w-statusW-(detail?0:24)*s;
   clipped(dl,(detail||rowSelected)?bold:body,(detail?19:14)*s,ImVec2(nameX,at.y+(detail?13:10)*s),right,color(ImGuiCol_Text),name);
   clipped(dl,body,(detail?13:12)*s,ImVec2(nameX,at.y+(detail?39:28)*s),right,ImGui::ColorConvertFloat4ToU32(secondaryInk()),user);
-  const ImU32 dot=ImGui::ColorConvertFloat4ToU32(rowOnline?presenceInk():secondaryInk());
   if(detail && rowKnown){
    dl->AddCircleFilled(ImVec2(center.x+25*s,center.y+25*s),8*s,color(ImGuiCol_WindowBg));
-   dl->AddCircleFilled(ImVec2(center.x+25*s,center.y+25*s),6.5f*s,dot);
+   presenceDot(dl,ImVec2(center.x+25*s,center.y+25*s),6.5f*s,rowOnline);
   }else if(!detail && rowKnown && statusW>=72*s){
    const float x=at.x+w-16*s-statusW;
-   dl->AddCircleFilled(ImVec2(x+4*s,center.y),4*s,dot);
+   presenceDot(dl,ImVec2(x+4*s,center.y),4*s,rowOnline);
    clipped(dl,body,13*s,ImVec2(x+16*s,center.y-7*s),at.x+w-8*s,ImGui::ColorConvertFloat4ToU32(secondaryInk()),rowOnline?"Online":"Offline");
   }
   if(!detail&&GImGui->NavId==ImGui::GetItemID())
@@ -566,17 +623,20 @@ struct Context {
   ImVec4 plate=ImGui::GetStyleColorVec4(ImGuiCol_Button);
   ImVec4 ink=ImGui::GetStyleColorVec4(ImGuiCol_Text);
   if(role==0){
-   plate=UiPick::theme==2?ImGui::GetStyleColorVec4(ImGuiCol_Button):UiPick::Hex(UiPick::P().button);
-   ink=UiPick::theme==2?ink:UiPick::Ink(plate);
-  }else if(role==1)ink=UiPick::theme==2?ink:UiPick::Ink(plate);
+   plate=UiPick::theme==2&&!UiPick::lookOn?ImGui::GetStyleColorVec4(ImGuiCol_Button):UiPick::Hex(UiPick::P().button);
+   ink=UiPick::theme==2&&!UiPick::lookOn?ink:UiPick::Ink(plate);
+  }else if(role==1)ink=UiPick::theme==2&&!UiPick::lookOn?ink:UiPick::Ink(plate);
   else if(role==2)ink=ImGui::GetStyleColorVec4(ImGuiCol_TextLink);
   else ink=UiPick::TextColor(ImVec4(1,.2f,.2f,1));
-  if(plain)plate.w=0;
+  if(plain){plate.w=0;ink=UiLook::InkHere(ink);}   // words without a plate stand on the window itself
   ImGui::PushStyleColor(ImGuiCol_Button,plate);
   ImGui::PushStyleColor(ImGuiCol_Text,ink);
   ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,ImVec2(plain?2*s:(w>0&&w<40*s?4*s:12*s),6*s));
   if(role==0)font(bold,14);
+  const bool bare=plain&&UiPick::lookOn;   // words without a plate: no box around them, a light fill under the mouse
+  if(bare)pushBare();
   ImGui::PushID(int(c.id));const bool hit=ImGui::Button(c.text,ImVec2(w,h*s));ImGui::PopID();
+  if(bare)popBare();
   if(role==0)ImGui::PopFont();
   ImGui::PopStyleVar();ImGui::PopStyleColor(2);return hit;
  }
@@ -620,6 +680,17 @@ struct Context {
     const char* tb=suiteBeg?suiteBeg:c.text;
     const char* te=suiteBeg?suiteEnd:UiSuite::SlotEnd(c.text,sizeof(c.text));
     suite.dispatch(int(op)-int(KitSuiteBegin),c,tb,te,body,bold,out,n,cap);
+    break;}
+   case KitShapeSlider:{
+    if(int(c.f[3])&UiShape::Hold){ // a button that tells when it is held and when no longer
+     UICommand_C look=c;look.f[1]=1;look.f[3]=32;button(look,bold);
+     const bool held=ImGui::IsItemActive();
+     if(held!=(c.f[1]>.5f)&&n<cap){event(EVT_SLIDER_CHANGED);out[n-1].f[0]=held?1.f:0.f;}
+     break;
+    }
+    const char* tb=suiteBeg?suiteBeg:c.text;
+    const char* te=suiteBeg?suiteEnd:UiSuite::SlotEnd(c.text,sizeof(c.text));
+    shapeRow=UiShape::row(c,tb,te,s,{body,bold,emScale(body),emScale(bold)},out,n,cap);
     break;}
    case KitBroadcastBegin:{
     begin(c.f[1],body);
@@ -840,7 +911,7 @@ struct Context {
     const ImVec4 badgePlate=ImGui::GetStyleColorVec4(ImGuiCol_Button);
     ImGui::PushStyleColor(ImGuiCol_Button,selected&&UiPick::theme==0?ImGui::GetStyleColorVec4(ImGuiCol_Header):ImVec4(0,0,0,0));
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,ImVec2(14*s,4*s));
-    ImGui::PushID(int(c.id));bool hit=ImGui::Button("##tab",ImVec2(width,height));ImGui::PopID();
+    if(UiPick::lookOn)pushBare();ImGui::PushID(int(c.id));bool hit=ImGui::Button("##tab",ImVec2(width,height));ImGui::PopID();if(UiPick::lookOn)popBare();
     const ImVec2 lo=ImGui::GetItemRectMin(),hi=ImGui::GetItemRectMax();auto* dl=ImGui::GetWindowDrawList();
     dl->AddText(labelFont,namePx,ImVec2(lo.x+14*s,lo.y+(height-namePx)*.5f),color(ImGuiCol_Text),label.c_str());
     if(!count.empty()){
@@ -907,6 +978,9 @@ struct Context {
    case KitChoiceEnd:if(choiceOpen)ImGui::EndCombo();ImGui::PopID();choiceOpen=false;break;
    case KitText:
     if(c.f[1]>.5f){font(body,13);ImGui::PushStyleColor(ImGuiCol_Text,secondaryInk());}
+    // f2 = the height of the button beside it: the line is that high, with or without the button, and the words sit in its middle.
+    if(c.f[2]>.5f){ImGuiWindow*line=ImGui::GetCurrentWindow();const float high=c.f[2]*s;line->DC.CurrLineSize.y=ImMax(line->DC.CurrLineSize.y,high);
+     line->DC.CurrLineTextBaseOffset=ImMax(line->DC.CurrLineTextBaseOffset,(high-ImGui::GetTextLineHeight())*.5f);}
     ImGui::TextWrapped("%s",c.text);
     if(c.f[1]>.5f){ImGui::PopStyleColor();ImGui::PopFont();}break;
    case KitActionsBegin:
@@ -928,8 +1002,12 @@ struct Context {
     break;
    }
    case KitPagerBegin:{
-    const float w=ImGui::CalcTextSize(c.text).x+76*s;
-    ImGui::SameLine(ImMax(0.f,ImGui::GetWindowWidth()-w-ImGui::GetCurrentWindow()->WindowPadding.x));
+    // The two 28-unit buttons after the words, from the right edge of what the window can show: that edge moves with a
+    // scroll bar, the window's width does not. Placed from the width, ">" went to a second line once a bar was there, and
+    // that second line kept the bar.
+    const float w=ImGui::CalcTextSize(c.text).x+ImMax(80*s,56*s+2*ImGui::GetStyle().ItemSpacing.x)+2;
+    const ImGuiWindow* at=ImGui::GetCurrentWindow();
+    ImGui::SameLine(ImMax(0.f,at->ContentRegionRect.Max.x-at->Pos.x+at->Scroll.x-w));
     ImGui::AlignTextToFramePadding();ImGui::TextUnformatted(c.text);break;
    }
    // f[2]=1 opts into the comp strip; zero preserves frozen P1 wire behavior.

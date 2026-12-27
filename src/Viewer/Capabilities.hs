@@ -4,18 +4,25 @@
 -- LLSD XML map response to extract individual capability URLs.
 module Viewer.Capabilities
   ( requestCapabilities
+  , requestCapabilitiesBounded
+  , capsFetchDeadlineUs
+  , capsTeleportDeadlineUs
   , requestCapabilitiesOnce
   ) where
 
-import Control.Concurrent (threadDelay)
-import Control.Exception (SomeException, try, evaluate)
+import Control.Concurrent (forkFinally, forkIO, killThread, threadDelay)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar, tryTakeMVar)
+import Control.Exception (SomeAsyncException(..), SomeException, evaluate, fromException, throwIO, try)
 import Control.DeepSeq (force)
 import qualified Data.Map.Strict as Map
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as LBS
 import qualified Viewer.ReplayHttpClient as HC
+import Viewer.HttpErrorText (showHttpError)
 import qualified Network.HTTP.Types.Status as HT
+import GHC.Clock (getMonotonicTimeNSec)
 import System.IO (hFlush, stdout)
+import System.Timeout (timeout)
 
 import LLCommon.LLSD
 import LLCommon.LLSDSerialize (deserialize)
@@ -56,8 +63,10 @@ requestCapabilities mgr seedCap names = do
         -- EnvironmentSettings + all other caps for replay-mode EEP.
         httpLbsCaptured req mgr
       case result :: Either SomeException (HC.Response LBS.ByteString) of
+        -- A kill is not a failed try: an abandoned fetch must end here, not sleep and POST again.
+        Left e | Just (SomeAsyncException _) <- fromException e -> throwIO e
         Left e -> do
-          putStrLn $ "[Caps] HTTP error: " ++ show e ++ " (retrying in " ++ show delaySec ++ "s)"
+          putStrLn $ "[Caps] HTTP error: " ++ showHttpError e ++ " (retrying in " ++ show delaySec ++ "s)"
           hFlush stdout
           if attemptsLeft > 1 then threadDelay (delaySec * 1000000) else pure ()   -- F0a: no sleep after the last try
           go mgr body (min 16 (delaySec * 2)) (attemptsLeft - 1)
@@ -111,6 +120,58 @@ requestCapabilities mgr seedCap names = do
                     hFlush stdout
                     pure caps
 
+-- | The whole seed fetch (all tries, headers and body) may hold its caller this long: 45 s.
+capsFetchDeadlineUs :: Int
+capsFetchDeadlineUs = 45 * 1000000
+
+-- | The same limit inside a teleport, where the wait still stops the picture: 20 s. It cuts the last two of the
+-- five tries (they start at 21 s and 37 s when the sim answers 404 at once); the EQG health worker carries on
+-- from the banked seed, every 2 s and off the render thread.
+capsTeleportDeadlineUs :: Int
+capsTeleportDeadlineUs = 20 * 1000000
+
+-- | 'requestCapabilities' with a bound on the caller's wait (audit S1-1: a sim that stalled this fetch froze
+-- the render thread inside a teleport). Left = the reason there are no caps; Right = the map, already in
+-- normal form ('requestCapabilities' gives an empty one when its tries run out).
+--
+-- Why a worker, and not a timeout around the fetch: a Windows socket read is a blocking foreign call, and an
+-- exception thrown at the reading thread lands only when the read returns. That defeats System.Timeout there,
+-- http-client's own responseTimeout included. 'takeMVar' is interruptible, so THIS wait does end.
+-- (tpcaps-stall-selftest, on Windows.)
+--
+-- PIN_SOLE_FORCER(domain = this one call's response body, its LLSD parse and the caps map): the worker is the
+-- sole forcer. The inputs are forced here before the fork, the result is forced on the worker before it is
+-- handed over, and each call has its own box, so an abandoned worker shares no thunk with a later call.
+-- The caller keeps its own class (PIN_RENDER on the teleport path) and forces nothing of the domain while it
+-- waits. The killer is FREE (ThreadId in, nothing out).
+{-# INLINE requestCapabilitiesBounded #-}
+requestCapabilitiesBounded :: Int -> HC.Manager -> String -> [String]
+                           -> IO (Either String (Map.Map String String))
+requestCapabilitiesBounded deadlineUs mgr seedCap0 names0 = do
+  (seedCap, names) <- evaluate (force (seedCap0, names0))
+  box <- newEmptyMVar
+  -- forkFinally: the box is ALWAYS filled, so the caller never waits on a box nobody holds.
+  worker <- forkFinally (requestCapabilities mgr seedCap names >>= evaluate . force) (putMVar box)
+  waited <- timeout deadlineUs (takeMVar box)
+  -- An answer that landed in the same instant as the deadline still counts.
+  answer <- maybe (tryTakeMVar box) (pure . Just) waited
+  case answer of
+    Just (Right caps) -> pure (Right caps)
+    Just (Left ex)    -> pure (Left ("seed fetch threw: " ++ take 100 (show ex)))
+    Nothing -> do
+      let why = "seed fetch exceeded " ++ show (deadlineUs `div` 1000000) ++ " s; abandoned"
+      putStrLn ("[Caps] " ++ why)
+      hFlush stdout
+      -- Never kill from here: killThread blocks its caller until the exception lands ([TPFIX] 2026-11-08,
+      -- TeleportHandler Phase 1), which is the very wait this function bounds.
+      t0 <- getMonotonicTimeNSec
+      _ <- forkIO $ do
+        killThread worker
+        t1 <- getMonotonicTimeNSec
+        putStrLn ("[Caps] abandoned seed fetch: kill delivered ms=" ++ show ((t1 - t0) `div` 1000000))
+        hFlush stdout
+      pure (Left why)
+
 -- | ONE seed-cap POST, no retry and no sleep (safe for a worker that owns its
 -- own cadence). Left = human-readable failure (HTTP status or exception);
 -- Right = parsed caps. 30 s response timeout as in 'requestCapabilities'.
@@ -133,7 +194,7 @@ requestCapabilitiesOnce mgr seedCap names = do
               }
     httpLbsCaptured req mgr
   case result :: Either SomeException (HC.Response LBS.ByteString) of
-    Left e -> pure (Left ("HTTP error: " ++ take 100 (show e)))
+    Left e -> pure (Left ("HTTP error: " ++ take 100 (showHttpError e)))
     Right resp -> do
       let status = HT.statusCode (HC.responseStatus resp)
       if status < 200 || status >= 300

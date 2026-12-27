@@ -56,6 +56,11 @@ data ProcessOutcome = ProcessExited !ExitCode | ProcessTimedOut
 mkCliOAuthCompletionProvider
   :: EllieProviderConfig
   -> IO (Either ProviderError CompletionProvider)
+-- [ELLIE-CLOSED] the one place every CLI provider is built: a closed one stops here, before
+-- any file is looked at, so an older sign-in on this computer is not used either.
+mkCliOAuthCompletionProvider config@EllieCliOAuthConfig{}
+  | Just why <- providerKindClosed (epcProvider config) =
+      pure (Left (ProviderUnavailable (ellieClosedLine why)))
 mkCliOAuthCompletionProvider config@EllieCliOAuthConfig{} = do
   nodePath <- findExecutable (epcNodeExecutable config)
   bridgePresent <- doesFileExist (epcBridgeScript config)
@@ -63,30 +68,36 @@ mkCliOAuthCompletionProvider config@EllieCliOAuthConfig{} = do
     (epcAuthHome config </> providerCredentialFile (epcProvider config))
   case (nodePath, bridgePresent, authPresent) of
     (Nothing, _, _) -> pure . Left . ProviderUnavailable $
-      "Node.js is unavailable; Ellie OAuth made zero provider attempts"
+      providerKindLabel (epcProvider config)
+        <> " needs Node.js, which is not on this PC yet. Press Install in Ellie's window."
     (_, False, _) -> pure . Left . ProviderUnavailable $
-      "Ellie OAuth bridge is missing; zero provider attempts"
-    (_, _, False) -> pure . Left . ProviderUnavailable $
-      "Ellie is not signed in to " <> providerKindName (epcProvider config)
-        <> "; run its Sign in button; zero provider attempts"
+      "A file Ellie needs is missing from the OpenGirl folder. Install OpenGirl again to put it back."
+    (_, _, False) -> pure . Left $ ProviderUnavailable notSignedInLine
     (Just nodeExecutable, True, True) -> do
       directoryResult <- try (createDirectoryIfMissing True (epcSandboxRoot config))
         :: IO (Either SomeException ())
       pure $ case directoryResult of
         Left _ -> Left (ProviderUnavailable
-          "Ellie OAuth sandbox is unavailable; zero provider attempts")
+          "OpenGirl could not make the folder Ellie works in, so nothing was sent.")
         Right () -> Right . CompletionProvider $
           completeCliOAuth nodeExecutable config
 mkCliOAuthCompletionProvider _ = pure . Left . ProviderUnavailable $
-  "Ellie OAuth received the wrong provider config; zero provider attempts"
+  ellieSettingsFileLine
+
+notSignedInLine :: Text
+notSignedInLine = "Ellie is not signed in. In her window press Sign in, then Refresh."
 
 completeCliOAuth
   :: FilePath
   -> EllieProviderConfig
-  -> CompletionRequest
+  -> OutboundRequest
   -> IO (Either ProviderError CompletionReply)
-completeCliOAuth nodeExecutable config request =
-  case buildCliBridgeRequest config request of
+completeCliOAuth nodeExecutable config request = do
+  -- signed out since the provider was built: say so, start nothing
+  signedIn <- doesFileExist
+    (epcAuthHome config </> providerCredentialFile (epcProvider config))
+  case buildCliBridgeRequest config (outboundRequest request) of
+    _ | not signedIn -> pure (Left (ProviderAuth notSignedInLine))
     Left err -> pure (Left err)
     Right requestBytes -> do
       result <- runBridgeProcess
@@ -98,7 +109,7 @@ completeCliOAuth nodeExecutable config request =
       case result of
         Left err -> pure (Left err)
         Right bytes -> do
-          let decoded = decodeCliBridgeResponse bytes
+          let decoded = decodeCliBridgeResponse (epcProvider config) bytes
           case decoded of
             Left _ -> mapM_ (\line -> putStrLn line >> hFlush stdout)
                         (bridgeDiagLine (epcProvider config) bytes)
@@ -130,18 +141,18 @@ buildCliBridgeRequest config@EllieCliOAuthConfig{} request = do
     , "output_schema" .= ellieReplySchema
     ]
 buildCliBridgeRequest _ _ = Left (ProviderMalformed
-  "Ellie OAuth request used the wrong provider config")
+  "Ellie's request used the wrong provider config")
 
-decodeCliBridgeResponse :: BS.ByteString -> Either ProviderError CompletionReply
-decodeCliBridgeResponse bytes = do
+decodeCliBridgeResponse :: EllieProviderKind -> BS.ByteString -> Either ProviderError CompletionReply
+decodeCliBridgeResponse kind bytes = do
   value <- case Aeson.eitherDecodeStrict' bytes of
-    Left _ -> Left (ProviderMalformed "Ellie OAuth bridge response is not JSON")
+    Left _ -> Left (ProviderMalformed "Ellie's bridge response is not JSON")
     Right parsed -> Right (parsed :: Value)
   case parseEither parseBridgeResult value of
-    Left _ -> Left (ProviderMalformed "Ellie OAuth bridge response failed strict validation")
+    Left _ -> Left (ProviderMalformed "Ellie's bridge response failed strict validation")
     Right (Right envelope) ->
       decodeEllieReplyEnvelope (BL.toStrict (Aeson.encode envelope))
-    Right (Left (code, diag)) -> Left (bridgeError code diag)
+    Right (Left (code, diag)) -> Left (bridgeError kind code diag)
 
 parseBridgeResult :: Value -> Parser (Either (Text, Maybe Value) Value)
 parseBridgeResult = withObject "CliOAuthBridgeResponse" $ \response -> do
@@ -164,30 +175,42 @@ parseBridgeResult = withObject "CliOAuthBridgeResponse" $ \response -> do
 -- | One owner-facing line per bridge failure class. [ELLIE-CLASS] every line that
 -- has the bridge's diag carries its numbers (exit code, API status, terminal
 -- reason), so the next failure names itself on screen, not only in the log.
-bridgeError :: Text -> Maybe Value -> ProviderError
-bridgeError code diag = case code of
+bridgeError :: EllieProviderKind -> Text -> Maybe Value -> ProviderError
+bridgeError kind code diag = case code of
   "timeout" -> ProviderTimeout
   "limit" -> ProviderLimitExceeded
-  "malformed" -> ProviderMalformed "Ellie OAuth completion was malformed"
-  "policy" -> ProviderMalformed "Ellie OAuth completion attempted a forbidden tool"
-  "unavailable" -> ProviderUnavailable "Ellie OAuth provider is unavailable"
+  "malformed" -> ProviderMalformed "Ellie's completion was malformed"
+  "policy" -> ProviderMalformed "Ellie's completion attempted a forbidden tool"
+  "unavailable" -> ProviderUnavailable $ named
+    (who <> " did not start on this PC. Press Refresh in Ellie's window: it shows what is missing")
   -- [ELLIE-AUTH] the two causes the generic line used to hide.
   "auth" -> ProviderAuth $ named
-    "Ellie's sign-in has expired or is missing: open Ellie Controls, press Sign in, then Refresh"
+    "My sign-in has run out. Press Sign in in my window, then Refresh when the browser is done."
   "cli_version" -> ProviderUnavailable $ named
     "the Claude Code CLI is too old for Ellie: update Claude Code, then press Refresh"
   -- [ELLIE-CLASS] the four it still hid (paper C61DFEB6, Envy GO 2026-12-07).
   "quota" -> ProviderFailed EllieFailQuota $ named
-    "Claude's usage limit for Ellie's account is reached: try again later"
+    (who <> "'s usage limit for your account is reached: try again later")
   "model" -> ProviderFailed EllieFailModel $ named
-    "Ellie's Claude model is not available to this account"
+    ("Ellie's " <> who <> " model is not available to your account")
+  -- [ELLIE-MODEL-AUTO] the Codex bridge's three. The file is read again only at the next
+  -- start (Refresh rebuilds the list, not the provider); Codex itself starts anew per question.
+  "codex_model" -> ProviderFailed EllieFailModel $ named
+    "ChatGPT does not offer the model written in ellie-providers.json: write \"auto\" there instead, then start OpenGirl again"
+  "codex_update" -> ProviderFailed EllieFailModel $ named
+    "the Codex program on this computer is too old for ChatGPT's model: update it the way you installed it (with npm: npm install -g @openai/codex@latest), then ask again"
+  "codex_plan" -> ProviderFailed EllieFailModel $ named
+    "ChatGPT offers no model for Ellie on this account: your ChatGPT plan may not include Codex, or Codex is too old. Update it the way you installed it (with npm: npm install -g @openai/codex@latest), then ask again"
   "busy" -> ProviderFailed EllieFailBusy $ named
-    "Claude is busy or failing right now: try again in a minute"
+    (who <> " is busy or failing right now: try again in a minute")
   "network" -> ProviderFailed EllieFailNetwork $ named
-    "Ellie could not reach Claude: check the network, then try again"
-  _ -> ProviderTransport (named "Ellie OAuth provider failed")
+    ("Ellie could not reach " <> who <> ": check the network, then try again")
+  _ -> ProviderTransport (named ("Ellie got no answer from " <> who <> ". Try again in a minute."))
   where
     named line = line <> bridgeDiagSuffix diag
+    who = case kind of
+      OpenAIResponses -> "OpenAI"
+      _ -> providerKindLabel kind   -- [ELLIE-NAMES] as in her window
 
 -- | [ELLIE-CLASS] The diag numbers as a readable tail, e.g. " (exit 1, status 429,
 -- api_error)". Each field is re-filtered to [A-Za-z0-9_] and 40 characters, as
@@ -294,7 +317,7 @@ runBridgeProcessWith nodeExecutable bridgeScript bridgeArgs timeoutMs maxBytes r
     }
   case processResult of
     Left (_ :: SomeException) -> pure (Left (ProviderUnavailable
-      "Ellie OAuth bridge could not start"))
+      "Node.js did not start on this PC, so nothing was sent. Press Refresh in my window, then ask me again."))
     Right (Just inputHandle, Just outputHandle, Just errorHandle, processHandle) -> do
       hSetBinaryMode inputHandle True
       outputVar <- newEmptyMVar
@@ -309,7 +332,7 @@ runBridgeProcessWith nodeExecutable bridgeScript bridgeArgs timeoutMs maxBytes r
           stopProcess processHandle
           putStrLn ("[ELLIE-BRIDGE-WRITE] exception=" ++
             displayException exceptionValue)
-          pure (Left (ProviderTransport "Ellie OAuth bridge input write failed"))
+          pure (Left (ProviderTransport "Ellie's bridge input write failed"))
         Right () -> do
           closeResult <- try (hClose inputHandle) :: IO (Either SomeException ())
           case closeResult of
@@ -317,7 +340,7 @@ runBridgeProcessWith nodeExecutable bridgeScript bridgeArgs timeoutMs maxBytes r
               stopProcess processHandle
               putStrLn ("[ELLIE-BRIDGE-CLOSE] exception=" ++
                 displayException exceptionValue)
-              pure (Left (ProviderTransport "Ellie OAuth bridge input close failed"))
+              pure (Left (ProviderTransport "Ellie's bridge input close failed"))
             Right () -> do
               outcomeVar <- newEmptyMVar
               waiter <- forkIO $ waitForProcess processHandle >>= putMVar outcomeVar . ProcessExited
@@ -340,9 +363,9 @@ runBridgeProcessWith nodeExecutable bridgeScript bridgeArgs timeoutMs maxBytes r
                     else case exitCode of
                       ExitSuccess -> pure (Right output)
                       ExitFailure _ -> pure (Left (ProviderTransport
-                        "Ellie OAuth bridge exited unsuccessfully"))
+                        "Ellie's bridge exited unsuccessfully"))
     Right _ -> pure (Left (ProviderTransport
-      "Ellie OAuth bridge did not provide private pipes"))
+      "Ellie's bridge did not provide private pipes"))
 
 readHandle :: Handle -> IO BS.ByteString
 readHandle handle = do

@@ -27,6 +27,7 @@
 module Main (main) where
 
 import qualified OpenGirl.Env
+import Data.Bits (testBit)
 import Data.Word (Word8, Word32)
 import System.Exit (exitFailure, exitSuccess)
 import Test.QuickCheck
@@ -327,9 +328,16 @@ prop_dispatchCases = once $ conjoin
   , c "prim 0 with its own handler beats root SIT" (clickDispatch 0 0x80 (Just (CLICK_ACTION_SIT, 0)) == ActTouch)
   , c "prim 0 + root DISABLED = nothing"          (clickDispatch 0 0 (Just (CLICK_ACTION_DISABLED, 0x80)) == ActNone)
   , c "PEAK box: SIT, SCRIPTED, no handler = sit" (clickDispatch CLICK_ACTION_SIT 0x10000050 Nothing == ActSit)
-  , c "buy/pay/open/play/open media/zoom = menu"
+  , c "buy/open/play/open media/zoom = menu"
       (all (\a -> clickDispatch a 0 Nothing == ActMenu)
-           [CLICK_ACTION_BUY, CLICK_ACTION_PAY, CLICK_ACTION_OPEN, CLICK_ACTION_PLAY, CLICK_ACTION_OPEN_MEDIA, CLICK_ACTION_ZOOM])
+           [CLICK_ACTION_BUY, CLICK_ACTION_OPEN, CLICK_ACTION_PLAY, CLICK_ACTION_OPEN_MEDIA, CLICK_ACTION_ZOOM])
+    -- Duet 81 (tip jar): PAY opens our Pay window, never the menu, with or without a script handler
+  , c "pay = Pay window"                          (clickDispatch CLICK_ACTION_PAY 0 Nothing == ActPay)
+  , c "pay + touch handler = still the Pay window" (clickDispatch CLICK_ACTION_PAY 0x80 Nothing == ActPay)
+  , c "prim 0 + root PAY = Pay window"            (clickDispatch 0 0 (Just (CLICK_ACTION_PAY, 0x10000000)) == ActPay)
+  , c "prim 0 with its own touch handler beats root PAY" (clickDispatch 0 0x80 (Just (CLICK_ACTION_PAY, 0)) == ActTouch)
+  , c "a PAY prim pays itself; an inheriting child pays the root"
+      (payTargetIsPrim CLICK_ACTION_PAY && not (payTargetIsPrim 0))
   , c "disabled / ignore = nothing, even with a handler"
       (all (\a -> clickDispatch a 0x80 Nothing == ActNone) [CLICK_ACTION_DISABLED, CLICK_ACTION_IGNORE])
   ]
@@ -516,6 +524,14 @@ hisDblClicksOrbit rule = once $
           | (w, ln, _, _, _, act, _) <- hisOrbitRows ]
   .&&. property (\a -> rule (clickDispatch a 0x80 Nothing))   -- any touch-scripted prim, any action
 
+-- | Duet 81: every PAY click (own action, or a child inheriting a root's PAY with no handler of its own) opens the
+-- Pay window, whatever the flags. Parameterised so the pre-81 table is the negative control.
+payOpensPay :: (Word8 -> Word32 -> Maybe (Word8, Word32) -> ClickAct) -> Property
+payOpensPay dispatch = property $ \fl rfl ->
+  dispatch CLICK_ACTION_PAY fl Nothing === ActPay
+  .&&. dispatch CLICK_ACTION_PAY fl (Just (0, rfl)) === ActPay
+  .&&. (if testBit fl 7 then property True else dispatch 0 fl (Just (CLICK_ACTION_PAY, rfl)) === ActPay)
+
 -- ---------------------------------------------------------------------------------------------------------------
 
 main :: IO ()
@@ -561,6 +577,7 @@ main = do
     , run "f.NEG5-region-crossing-keeps-the-focus" (carryRegionCross carryStep2)
     , run "g.his-orbit-log-rows-dispatch-as-logged" prop_hisRowsDispatchAsLogged
     , run "g.POS-touch-box-sit-attachment-dblclick-orbits" (hisDblClicksOrbit shippedOrbitRule)
+    , run "h.POS-pay-opens-the-pay-window" (payOpensPay clickDispatch)
     ]
   -- NEGATIVE CONTROLS: the pre-fix pixel-only rule must FAIL, or the properties do not discriminate
   negs <- sequence
@@ -575,6 +592,8 @@ main = do
     , mustFail "f.NEGCTRL-local-only-step-fails-NEG5" (carryRegionCross (\_ a _ b -> d2 a b))
       -- the dropped F2 IS his orbit complaint
     , mustFail "g.NEGCTRL-dropped-F2-fails-his-orbit-log" (hisDblClicksOrbit droppedF2OrbitRule)
+      -- Duet 81: the old table (PAY -> menu) IS the tip-jar bug
+    , mustFail "h.NEGCTRL-pay-as-menu-fails" (payOpensPay clickDispatchPayAsMenu)
     ]
   if and rs && and negs
     then putStrLn "CLICKACTION_SELFTEST PASS (a) invisible actionable box in front wins, behind loses, PEAK fixture -> SIT; pixel-only rule fails both (a2) real board on SLIM rows: 15/15 footprint clicks of his log pick the box, box removed keeps the pixel, no-store-read rule fails (b) ray-box (c) dispatch + LSL numbering (d) Volume face/ST (e) depth inverse (f) F1: his 2,975 m carry frees the focus, vehicle ride / user motion / no focus / region crossing keep it (g) his orbit log: touch box / couch sit / scripted attachment double-clicks orbit (16/16 rows dispatch as logged), the dropped F2 fails them" >> exitSuccess

@@ -664,6 +664,21 @@ uint32_t mesh_decode_operator_version() { return kBandCacheOperator; }
 uint32_t mesh_decode_tangent_convention() {
     return meshTangentWSign() < 0.0f ? 0x554E5247u /* "GRNU" green-up */ : 0x444E5247u /* "GRND" old sign */;
 }
+/* [WORNNRM] worn normals + tangents go through the bind shape as the positions do (see bindShapeDirs). DEFAULT ON;
+ * OPENGIRL_WORN_NORMALS=0 = the raw copy (the before arm of a picture pair, the test's NEG arm). MeshDecode.hs
+ * wornNormalsBound reads the same variable. */
+static bool wornNormalsBound() {
+    static const bool on = []() {
+        const char* v = og_getenv("OPENGIRL_WORN_NORMALS");
+        return !(v && v[0] == '0' && v[1] == '\0');
+    }();
+    return on;
+}
+/* a field of the ladder key for the day worn meshes join that cache (ladder_pool.cpp keyOf, kRiggedClass). The band key hashes
+ * its input vertices, normals and tangents among them: it needs no field and no new operator number. */
+uint32_t mesh_decode_worn_normal_convention() {
+    return wornNormalsBound() ? 0x31424E57u /* "WNB1" bound */ : 0x30424E57u /* "WNB0" raw copy */;
+}
 static std::atomic<uint64_t> g_bandCacheBytes{ 0 };
 static std::atomic<uint64_t> g_bandCacheHits{ 0 };
 static std::atomic<uint64_t> g_bandCacheMiss{ 0 };
@@ -1150,7 +1165,10 @@ struct Submesh {
 // Decode one submesh map -> Submesh, or false (= None: NoGeometry / missing required /
 // empty). Ports MeshDecode.hs decodeSubmesh (:426-508) + computeTangents (:515-590),
 // non-rigged subset (no Weights/skin).
-bool decodeSubmesh(const LLSD& sm, Submesh& out, bool wantWeights) {
+// vertBudget: vertices this submesh may still add to its LOD. A submesh that would decode with more
+// returns false BEFORE allocating and sets *overBudget (decodeLOD then refuses the LOD, which the merge
+// guard would refuse anyway).
+bool decodeSubmesh(const LLSD& sm, Submesh& out, bool wantWeights, size_t vertBudget, bool* overBudget) {
     if (sm.t != LLSD::Map) return false;
     // NoGeometry == true -> None
     const LLSD* ng = mapGet(sm, "NoGeometry");
@@ -1162,6 +1180,10 @@ bool decodeSubmesh(const LLSD& sm, Submesh& out, bool wantWeights) {
 
     const size_t numVerts = posB->size() / 6;             // U16x3
     if (numVerts == 0) return false;
+    if (numVerts > vertBudget && (triB->size() / 2) / 3 > 0) {   // would decode: refuse before the allocations
+        if (overBudget) *overBudget = true;
+        return false;
+    }
 
     // domains
     const V3 pMinDef{ -0.5f, -0.5f, -0.5f }, pMaxDef{ 0.5f, 0.5f, 0.5f };
@@ -1227,11 +1249,27 @@ bool decodeSubmesh(const LLSD& sm, Submesh& out, bool wantWeights) {
     if (triIdx == 0) return false;
     out.idx.resize(triIdx);
     for (size_t k = 0; k < triIdx; ++k) out.idx[k] = u16le(triB->data(), k * 2);
+    // Drop triangles that name a vertex past this face's own. A valid asset has none, so this changes
+    // nothing for it.
+    {
+        size_t keep = 0;
+        for (size_t t = 0; t + 2 < triIdx; t += 3) {
+            const uint16_t a = out.idx[t], b = out.idx[t + 1], c = out.idx[t + 2];
+            if (a < numVerts && b < numVerts && c < numVerts) {
+                out.idx[keep] = a; out.idx[keep + 1] = b; out.idx[keep + 2] = c;
+                keep += 3;
+            }
+        }
+        if (keep != triIdx) {
+            out.idx.resize(keep);
+            if (keep == 0) return false;   // nothing drawable: the caller keeps an empty slot, as for NoGeometry
+        }
+    }
 
     // --- tangents (MeshDecode.hs:515-590) ---
     std::vector<V3> tanAcc(numVerts, V3{ 0, 0, 0 });
     std::vector<V3> bitAcc(numVerts, V3{ 0, 0, 0 });
-    const size_t numTris = triIdx / 3;
+    const size_t numTris = out.idx.size() / 3;
     for (size_t tr = 0; tr < numTris; ++tr) {
         uint16_t i0 = out.idx[tr * 3 + 0], i1 = out.idx[tr * 3 + 1], i2 = out.idx[tr * 3 + 2];
         if (i0 >= numVerts || i1 >= numVerts || i2 >= numVerts) continue;  // skip bad tri
@@ -1275,7 +1313,11 @@ bool decodeSubmesh(const LLSD& sm, Submesh& out, bool wantWeights) {
 
 // Decode one LOD block (decompressed bytes) -> list of non-rigged submeshes.
 // Returns false on inflate/parse failure or all-submeshes-empty.
-bool decodeLOD(const uint8_t* comp, size_t compLen, std::vector<Submesh>& out, bool wantWeights) {
+// Also false, with *overBudget set, as soon as the decoded vertices pass MAX_MERGED_VERTS * kMeshMaxRuns:
+// the merge guard refuses any LOD that large (runs of <= 65,536, at most kMeshMaxRuns of them), so this
+// only stops the decode before it allocates for vertices that would be thrown away.
+bool decodeLOD(const uint8_t* comp, size_t compLen, std::vector<Submesh>& out, bool wantWeights,
+               bool* overBudget = nullptr) {
     int decLen = 0;
     char* dec = stbi_zlib_decode_malloc_capped((const char*)comp, (int)compLen, MAX_DECOMP_BYTES, &decLen);
     if (!dec) return false;
@@ -1285,11 +1327,19 @@ bool decodeLOD(const uint8_t* comp, size_t compLen, std::vector<Submesh>& out, b
     bool ok = r.ok && arr.t == LLSD::Arr;
     bool anyGeometry = false;
     if (ok) {
+        const size_t vertBudget = (size_t)MAX_MERGED_VERTS * kMeshMaxRuns;
+        size_t vertsSoFar = 0;
         for (const LLSD& sm : arr.a) {
             Submesh s;
-            if (decodeSubmesh(sm, s, wantWeights)) {
+            bool over = false;
+            if (decodeSubmesh(sm, s, wantWeights, vertBudget - vertsSoFar, &over)) {
                 anyGeometry = true;
+                vertsSoFar += s.verts.size();
                 out.push_back(std::move(s));
+            } else if (over) {
+                if (overBudget) *overBudget = true;
+                std::free(dec);
+                return false;
             } else {
                 /* SLOT PRESERVATION (2026-06-10, attack-plan §3.3): a NoGeometry/
                  * failed submesh previously VANISHED from the list, shifting every
@@ -1427,6 +1477,67 @@ inline void applyBSMpos(const float* f, float px, float py, float pz,
     oz = f[2]*px + f[6]*py + f[10]*pz + f[14];
 }
 
+// [WORNNRM] (lane-LOOK 2026-12-22) The bind shape on a worn vertex's DIRECTIONS. A mesh file stores worn vertices in a
+// squashed and sometimes turned box; the bind shape M brings the positions back. The normal and the tangent used to be
+// copied raw, so every worn mesh was lit as if it still stood in that box (39 deg off by vertex count over the 4991 worn
+// meshes of one club; a hair with a quarter turn in its M 77 deg).
+//   normal'  = inverse transpose of M3 * normal (Linden: llface.cpp:1565-1577 + 2066 at 6ecec638), taken as
+//              sign(det) * cofactor(M3) * normal: the same direction, no division by det
+//   tangent' = M3 * tangent, squared against normal'; a mirrored M (det < 0) turns w round; the winding is the file's own
+// Kept bit for bit: M3 = a positive multiple of the identity (no direction changes); a flat M3 (an axis of size 0) or one
+// that is not finite (no inverse exists); a vertex whose normal has no length.
+// Twin: MeshDecode.hs bindShapeDirs / turnDirs, the same operations in the same order. Test: worn-normals-selftest (this
+// loader) + worn-normals-hs-selftest (the Haskell one) on the same files. OPENGIRL_WORN_NORMALS=0 = the raw copy.
+struct BindShapeDirs {
+    bool  turn = false;      // false: normal and tangent stay as they are
+    float n[9] = {};         // rows of sign(det) * cofactor(M3), largest element 1
+    float t[9] = {};         // rows of M3, largest element 1
+    float w = 1.0f;          // sign(det)
+};
+inline BindShapeDirs bindShapeDirs(const float* f) {
+    BindShapeDirs d;
+    if (!wornNormalsBound()) return d;
+    // the rows of M3 as applyBSMpos uses them: x' = m[0..2].p, y' = m[3..5].p, z' = m[6..8].p
+    const double m[9] = { f[0], f[4], f[8],  f[1], f[5], f[9],  f[2], f[6], f[10] };
+    if (m[1] == 0.0 && m[2] == 0.0 && m[3] == 0.0 && m[5] == 0.0 && m[6] == 0.0 && m[7] == 0.0
+        && m[0] == m[4] && m[4] == m[8] && m[0] > 0.0) return d;
+    const double c[9] = {
+        m[4]*m[8] - m[5]*m[7], m[5]*m[6] - m[3]*m[8], m[3]*m[7] - m[4]*m[6],     // row y x row z
+        m[7]*m[2] - m[8]*m[1], m[8]*m[0] - m[6]*m[2], m[6]*m[1] - m[7]*m[0],     // row z x row x
+        m[1]*m[5] - m[2]*m[4], m[2]*m[3] - m[0]*m[5], m[0]*m[4] - m[1]*m[3] };   // row x x row y
+    const double det = m[0]*c[0] + m[1]*c[1] + m[2]*c[2];
+    const double box = std::sqrt((m[0]*m[0] + m[1]*m[1] + m[2]*m[2]) * (m[3]*m[3] + m[4]*m[4] + m[5]*m[5])
+                                 * (m[6]*m[6] + m[7]*m[7] + m[8]*m[8]));
+    if (!(std::fabs(det) > 1.0e-6 * box)) return d;     // flat, or not a number
+    double cMax = 0.0, mMax = 0.0;
+    for (int k = 0; k < 9; ++k) { cMax = std::max(cMax, std::fabs(c[k])); mMax = std::max(mMax, std::fabs(m[k])); }
+    const double s = det < 0.0 ? -1.0 : 1.0;
+    for (int k = 0; k < 9; ++k) { d.n[k] = (float)(s * c[k] / cMax); d.t[k] = (float)(m[k] / mMax); }
+    d.w = det < 0.0 ? -1.0f : 1.0f;
+    d.turn = true;
+    return d;
+}
+inline void turnDirs(const BindShapeDirs& d, SkinnedPBRVertex& v) {
+    if (!d.turn) return;
+    const float nx = v.normal[0], ny = v.normal[1], nz = v.normal[2];
+    const float ax = d.n[0]*nx + d.n[1]*ny + d.n[2]*nz;
+    const float ay = d.n[3]*nx + d.n[4]*ny + d.n[5]*nz;
+    const float az = d.n[6]*nx + d.n[7]*ny + d.n[8]*nz;
+    const float ln = std::sqrt(ax*ax + ay*ay + az*az);
+    if (!(ln > 1.0e-10f)) return;
+    const float hx = ax / ln, hy = ay / ln, hz = az / ln;
+    const float tx = v.tangent[0], ty = v.tangent[1], tz = v.tangent[2];
+    const float bx = d.t[0]*tx + d.t[1]*ty + d.t[2]*tz;
+    const float by = d.t[3]*tx + d.t[4]*ty + d.t[5]*tz;
+    const float bz = d.t[6]*tx + d.t[7]*ty + d.t[8]*tz;
+    const float hb = hx*bx + hy*by + hz*bz;
+    const float ox = bx - hx*hb, oy = by - hy*hb, oz = bz - hz*hb;
+    const float lt = std::sqrt(ox*ox + oy*oy + oz*oz);
+    v.normal[0] = hx; v.normal[1] = hy; v.normal[2] = hz;
+    if (lt > 1.0e-10f) { v.tangent[0] = ox / lt; v.tangent[1] = oy / lt; v.tangent[2] = oz / lt; }
+    v.tangent[3] = d.w * v.tangent[3];
+}
+
 } // namespace
 
 // ============================================================================
@@ -1533,10 +1644,10 @@ bool decode_asset_to_cpu(const unsigned char* asset, unsigned int len,
 
     // merge a decoded submesh list into `m`. Returns false on the merge guard
     // (empty / >65536 verts). Byte-identical to the pre-refactor inline merge:
-    //   RIGGED (84B): BSM baked into POSITION only; joints remapped to skeleton
+    //   RIGGED (84B): BSM baked into position, normal and tangent; joints remapped to skeleton
     //   space + widened u8->u32 (default joints STILL remap through remapTable[0],
-    //   not raw 0); weights copied; per-submesh vertex offset; winding reversed
-    //   iff det3x3(BSM)<0. NON-RIGGED (52B): plain concat.
+    //   not raw 0); weights copied; per-submesh vertex offset; winding = the
+    //   file's own [WORNNRM]. NON-RIGGED (52B): plain concat.
     // [SPLIT65536 lane-OP 10-19, design A] the RUN CUT. Walk the faces in their order; a face opens a new run when it would
     // push the current run past 65,536 vertices. A face never splits (its indices are u16 face-local), faces are never
     // reordered and the vertex arrays stay the plain concatenation, so a run is a contiguous span of faces and of vertices.
@@ -1570,7 +1681,11 @@ bool decode_asset_to_cpu(const unsigned char* asset, unsigned int len,
             remapTable.reserve(skin.jointNames.size());
             for (const std::string& nm : skin.jointNames) remapTable.push_back(buildJointRemap(nm));
 
-            const bool reverseWind = (bsmDet3x3(skin.bsm) < 0.0f);
+            // A mirrored bind shape does NOT turn the triangles round: the file's own winding is right in the worn frame (Linden
+            // draws it as it is; the outside is in front on 27 of the 28 mirrored meshes of one club, all rings of a right hand,
+            // measured by the body's volume). The reversal drew those inside out; it lives on in the before arm only.
+            const bool reverseWind = !wornNormalsBound() && (bsmDet3x3(skin.bsm) < 0.0f);
+            const BindShapeDirs dirs = bindShapeDirs(skin.bsm);     // [WORNNRM]
 
             m.rigVerts.reserve(totalVerts);
             m.idx.reserve(totalIdx);
@@ -1591,6 +1706,7 @@ bool decode_asset_to_cpu(const unsigned char* asset, unsigned int len,
                     sv.texCoord[0] = pv.texCoord[0]; sv.texCoord[1] = pv.texCoord[1];
                     sv.tangent[0] = pv.tangent[0]; sv.tangent[1] = pv.tangent[1];
                     sv.tangent[2] = pv.tangent[2]; sv.tangent[3] = pv.tangent[3];
+                    turnDirs(dirs, sv);                              // [WORNNRM]
                     sv.color[0] = 255; sv.color[1] = 255; sv.color[2] = 255; sv.color[3] = 255;
                     const BoneWeight bw = useW ? s.weights[v] : defaultBoneWeight();
                     for (int k = 0; k < 4; ++k) {
@@ -1699,7 +1815,11 @@ bool decode_asset_to_cpu(const unsigned char* asset, unsigned int len,
             const uint8_t* lodP = nullptr; size_t lodL = 0;
             if (!lodBytes(nm, lodP, lodL)) continue;
             std::vector<Submesh> submeshes;
-            if (!decodeLOD(lodP, lodL, submeshes, /*wantWeights*/ isRigged)) continue;
+            bool overBudget = false;
+            if (!decodeLOD(lodP, lodL, submeshes, /*wantWeights*/ isRigged, &overBudget)) {
+                if (overBudget) lastStage = 13;   // the merge guard's verdict, reached before the allocations
+                continue;
+            }
             if (submeshes.empty()) continue;
             CpuMesh tmp;
             if (mergeInto(submeshes, tmp)) {

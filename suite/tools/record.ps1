@@ -78,7 +78,7 @@ if ($Venue -notmatch '^[A-Za-z0-9-]{1,32}$') { Write-Output 'Please use one word
 $cap = Join-Path $capDir ($Venue + '_' + (Get-Date -Format 'yyyyMMdd_HHmm') + '.nrpcap')
 $ans = Confirm-AtPc ("OpenGirl is about to open on this screen with its recorder on (venue: " + $Venue + ").`n`n" +
   "You log in yourself, and the session is recorded on this PC (chat, IMs and names filtered out; textures and meshes sealed to this Windows user).`n`n" +
-  "This recording holds your session's access links: share it only after you log out.`n`n" +
+  "It also shows where you were, can hold IDs of people and groups, and holds your session's access links: share it only after you log out, and only with someone you trust.`n`n" +
   "Press Yes only if you are at this PC and you asked for this recording.")
 if ($ans -ne 6) { Write-Output '[record] Not started: nobody confirmed at the PC (the box on its screen was answered No, or not answered in 2 minutes).'; Stop-Here 5 }
 

@@ -646,10 +646,10 @@ void reportStall(uint64_t frame, double stallSec, long thresholdSec) {
     // opt-out for the pageguard auto-dump, used by the overnight crash loops to avoid a
     // multi-GB file per event. An operator who set it meant "no giant dumps from this
     // process", and it would be obnoxious to make them learn a second variable.
-    if (envInt("OPENGIRL_HANGWD_DUMP", 1) != 0 && envInt("OPENGIRL_AUTODUMP", 1) != 0) {
+    if (envInt("OPENGIRL_HANGWD_DUMP", 0) != 0 && envInt("OPENGIRL_AUTODUMP", 1) != 0) {
         writeDump("hang", true);
     } else {
-        rawLog("[HANGWD] dump suppressed (OPENGIRL_HANGWD_DUMP=0 or OPENGIRL_AUTODUMP=0)\n");
+        rawLog("[HANGWD] no dump file (OPENGIRL_HANGWD_DUMP=1 asks for one)\n");
     }
 
     rawLogf("[HANGWD] The process is deliberately LEFT RUNNING — it is the evidence. "
@@ -766,7 +766,7 @@ void startWatchdog() {
         }
         const long armFrames = envInt("OPENGIRL_HANGWD_ARM_FRAMES", 300);
         rawLogf("[HANGWD] armed — threshold=%lds, arming after %ld frames, dump=%s",
-                sec, armFrames, envInt("OPENGIRL_HANGWD_DUMP", 1) ? "on" : "off");
+                sec, armFrames, envInt("OPENGIRL_HANGWD_DUMP", 0) ? "on" : "off");
         g_thread = std::thread(monitorLoop, sec, armFrames);
     });
     g_started.store(true, std::memory_order_relaxed);

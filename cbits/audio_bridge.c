@@ -176,6 +176,14 @@ void ma_sound_set_looping_bridge(ma_sound* pSound, int looping) {
     ma_sound_set_looping(pSound, looping ? MA_TRUE : MA_FALSE);
 }
 
+/* Length in seconds, 0 when the decoder can't tell. */
+float ma_sound_seconds_bridge(ma_sound* pSound) {
+    float seconds = 0.0f;
+    if (!pSound || audio_is_shutdown()) return 0.0f;
+    if (ma_sound_get_length_in_seconds(pSound, &seconds) != MA_SUCCESS) return 0.0f;
+    return seconds;
+}
+
 int ma_sound_start_bridge(ma_sound* pSound) {
     if (!pSound || audio_is_shutdown()) return -1;
     return (int)ma_sound_start(pSound);

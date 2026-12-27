@@ -2401,6 +2401,16 @@ void mesh_resolved_mask_impl(const uint8_t* uuids, uint32_t n, uint8_t* out) {
         out[i] = g_mesh_by_uuid.count(toMeshUUID(uuids + static_cast<size_t>(i) * 16)) ? 1u : 0u;
 }
 
+/* [MUDDY P v3 DROP] see mesh_cache.h: per-uuid handle reads, ONE g_live_mesh_mutex hold, no counter bump. */
+void mesh_peek_batch_impl(const uint8_t* uuids, uint32_t n, MeshBuffersC_S** out) {
+    if (!uuids || !out || n == 0u) return;
+    std::lock_guard<std::mutex> lock(g_live_mesh_mutex);
+    for (uint32_t i = 0; i < n; ++i) {
+        const auto it = g_mesh_by_uuid.find(toMeshUUID(uuids + static_cast<size_t>(i) * 16));
+        out[i] = it == g_mesh_by_uuid.end() ? nullptr : it->second;
+    }
+}
+
 /* DEMOTE-PICK PING-PONG GRACE (2026-07-30, bumpsite6 arc) — default-ON, opt-OUT.
  *
  * THE LOOP THIS BREAKS (measured, `_arm4_joint_soak2` vs `_arm4_joint_soak`, matched
@@ -2756,6 +2766,14 @@ uint32_t mesh_snapshot_dropped_impl(uint8_t* outBuf, uint32_t maxOut) {
         }
     }
     return static_cast<uint32_t>(g_mesh_dropped.size());
+}
+
+/* [MUDDY P v3 DROP] see mesh_cache.h: per-uuid membership of the set above, ONE g_mesh_claim_mutex hold. */
+void mesh_dropped_mask_impl(const uint8_t* uuids, uint32_t n, uint8_t* out) {
+    if (!uuids || !out || n == 0u) return;
+    std::lock_guard<std::mutex> clk(g_mesh_claim_mutex);
+    for (uint32_t i = 0; i < n; ++i)
+        out[i] = g_mesh_dropped.count(toMeshUUID(uuids + static_cast<size_t>(i) * 16)) ? 1u : 0u;
 }
 
 void mesh_clear_dropped_impl(void) {

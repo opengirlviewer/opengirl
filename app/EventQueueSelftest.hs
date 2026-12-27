@@ -98,6 +98,7 @@ noCallbacks = EQCallback
   , eqOnGenericMessage = \_ -> pure ()
   , eqOnChatterBoxInvitation = \_ _ _ _ _ -> pure ()
   , eqOnChatterBoxSessionStart = \_ _ -> pure ()
+  , eqOnChatterBoxSessionEvent = \_ _ _ _ -> pure ()
   , eqOnChatterBoxAgentListUpdate = \_ _ -> pure ()
   , eqOnCrossedRegion = \_ _ _ _ _ -> pure ()
   , eqOnObjectAnimation = \_ _ -> pure ()

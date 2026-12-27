@@ -35,6 +35,13 @@ inline uint64_t idle_floor(uint64_t cap, uint64_t chunk, bool index, bool indexF
 inline uint64_t idle_live_headroom(uint64_t chunk, bool index, bool indexFloorOn) {
     return (index && indexFloorOn) ? 2 * chunk : 512 * MiB;
 }
+/* [F4 lane-GUI 12-20, Muddy's] true = carving one more chunk (the carvedN+1-th this tick) keeps the index pool's net
+ * resident at or above its initial commit. Off = always true (0.7.3 behaviour). */
+inline bool index_keeps_initial(uint64_t residentNet, uint32_t carvedN, uint64_t chunk, uint64_t initialCap, bool on) {
+    if (!on) return true;
+    const uint64_t take = static_cast<uint64_t>(carvedN + 1u) * chunk;
+    return residentNet >= take && residentNet - take >= initialCap;
+}
 /* [ATLAS-1b(b) lane M 10-03, Envy 08:3x] the unbind HOLD. loading = the first `grace` x 2 frames of a session, `grace`
  * frames after the last arrival quiesce, or assets in flight. hold = rule on, loading, and NOT over budget (over budget
  * releases exactly as before). */

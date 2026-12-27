@@ -445,6 +445,7 @@ data RLVBatchStep
   | RLVStepDetach !Text               -- ^ an object's link is deleted + it is detached (item id)
   | RLVStepRemoveClothing !RLVLayer   -- ^ a clothing link is deleted
   | RLVStepRemoveBodyPart !RLVLayer   -- ^ a body-part link is deleted (a slot fill)
+  | RLVStepGesture                    -- ^ the link of a gesture comes or goes: no lock speaks of gestures
   deriving (Show, Eq)
 
 -- | Which steps of a batch may run: (keep flags for the adds, keep flags for
@@ -467,6 +468,7 @@ rlvGateBatch gate label adds dels = do
       RLVStepAddBodyPart ly    -> do
         a <- rlvGateOutfit gate RLVUser label True ly
         if a then rlvGateOutfit gate RLVUser label False ly else pure False
+      RLVStepGesture           -> pure True
       RLVStepDetach item       -> rlvGateDetach gate RLVUser label item
       RLVStepRemoveClothing ly -> rlvGateOutfit gate RLVUser label False ly
       RLVStepRemoveBodyPart ly -> rlvGateOutfit gate RLVUser label False ly

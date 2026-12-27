@@ -13,11 +13,14 @@
 //
 // Build (BoxName or any box with clang):  clang++ -std=c++17 -O1 -I engine engine/tests/atlas_va_policy_test.cpp -o atlas_va_policy_test.exe
 #include "atlas_va_policy.h"
+#include "tex_band_policy.h"   // [AVDEMAND] F2 section at the end of main
 #include "vram_governor.h"
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 static void require(bool b, const char* why) { if (!b) throw std::runtime_error(why); }
 
@@ -225,6 +228,64 @@ int main() {
             (unsigned long long)(pkt.v.initial / MB), (unsigned long long)(pkt.v.committed / MB), (unsigned long long)(fix.v.committed / MB),
             pressure(pkt.v) > pressure(pkt.i) ? pressure(pkt.v) : pressure(pkt.i), (unsigned long long)(pkt.occupiedMax / MB),
             (unsigned long long)(static_cast<uint64_t>(double(budget) * vramGovTargetPct()) / MB));
+
+        // ---- [AVDEMAND] F2 (Muddy's fix, lane-GUI 2026-12-20): engine/tex_band_policy.h -------------------------------
+        {
+            using namespace texband;
+            require(bandOf(48.0f * 48.0f) == kB1Far && bandOf(47.9f * 47.9f) == kB2Medium, "F2: the 48 m edge");
+            require(bandOf(24.0f * 24.0f) == kB2Medium && bandOf(23.9f * 23.9f) == kB3MedClose, "F2: the 24 m edge");
+            require(bandOf(8.0f * 8.0f) == kB3MedClose && bandOf(7.99f * 7.99f) == kNever, "F2: the 8 m edge");
+            require(bandOf(1.0e12f) == kNever && bandOf(std::nanf("")) == kNever && bandOf(-1.0f) == kNever,
+                    "F2: a texture with no distance key must be NEVER, not FAR");
+            require(canDrop(kB1Far, 128, 8) && !canDrop(kB1Far, 64, 7) && !canDrop(kB1Far, 96, 7), "F2: the B1 floor (64)");
+            require(canDrop(kB2Medium, 512, 10) && !canDrop(kB2Medium, 256, 9), "F2: the B2 floor (256)");
+            require(canDrop(kB3MedClose, 1024, 11) && !canDrop(kB3MedClose, 512, 10), "F2: the B3 floor (512)");
+            require(!canDrop(kB1Far, 4096, 1), "F2: a single-mip texture dropped");
+            require(!canDrop(kB0, 4096, 13) && !canDrop(kNever, 4096, 13) && !canDrop(kExhausted, 4096, 13),
+                    "F2: the banded stage dropped in B0 / NEVER / exhausted");
+            require(nextBand(kB0) == kB1Far && nextBand(kB1Far) == kB2Medium && nextBand(kB2Medium) == kB3MedClose &&
+                    nextBand(kB3MedClose) == kExhausted && nextBand(kExhausted) == kExhausted, "F2: the band order");
+            require(avDemandNow(1, 1) && !avDemandNow(0, 5) && !avDemandNow(3, 0), "F2: the trigger needs BOTH halves");
+            Latch l; bool armE = false, relE = false;
+            latchStep(l, true, armE, relE);  require(l.armed && armE && !relE, "F2: the latch did not arm");
+            latchStep(l, false, armE, relE); latchStep(l, false, armE, relE);
+            require(l.armed && !relE, "F2: the latch released before 3 readings");
+            latchStep(l, true, armE, relE);  require(l.armed && !armE && l.falseRun == 0, "F2: a demand reading did not reset the run");
+            latchStep(l, false, armE, relE); latchStep(l, false, armE, relE); latchStep(l, false, armE, relE);
+            require(!l.armed && relE, "F2: the latch did not release after 3 readings");
+            require(aimMB(5000.0f, 4800.0f) == 264.0f && aimMB(4000.0f, 4800.0f) == 64.0f && aimMB(4000.0f, 0.0f) == 64.0f,
+                    "F2: the aim");
+
+            // One simulated episode, avDemand true on every reading, no op cap / cooling: the drops must come strictly in
+            // band order, never below a floor, and never touch NEVER (< 8 m, or no distance key).
+            struct T { float dsq; uint32_t dim, mips; };
+            auto episode = [](Band (*bo)(float), std::vector<T>& ts, std::vector<uint8_t>& order) {
+                BandState s;
+                for (int reading = 0; reading < 32 && s.band != kExhausted; ++reading) {
+                    uint32_t left = 0;
+                    if (s.band >= kB1Far && s.band <= kB3MedClose) {
+                        for (auto& t : ts) if (bo(t.dsq) == s.band && canDrop(s.band, t.dim, t.mips)) { t.dim >>= 1; --t.mips; order.push_back(s.band); }
+                        for (auto& t : ts) if (bo(t.dsq) == s.band && canDrop(s.band, t.dim, t.mips)) ++left;
+                    }
+                    afterReading(s, left);
+                }
+                return s.band;
+            };
+            auto scene = [] { return std::vector<T>{{5.0f * 5.0f, 2048, 12}, {1.0e12f, 2048, 12}, {16.0f * 16.0f, 2048, 12},
+                                                    {30.0f * 30.0f, 1024, 11}, {100.0f * 100.0f, 1024, 11}}; };
+            std::vector<T> ts = scene(); std::vector<uint8_t> order;
+            require(episode(&bandOf, ts, order) == kExhausted, "F2 sim: the bands never ran out");
+            for (size_t k = 1; k < order.size(); ++k) require(order[k - 1] <= order[k], "F2 sim: a band shed out of order");
+            require(order.size() == 6 && order.front() == kB1Far && order.back() == kB3MedClose, "F2 sim: unexpected drop sequence");
+            require(ts[0].dim == 2048 && ts[1].dim == 2048, "F2 sim: NEVER (< 8 m / no distance key) was dropped");
+            require(ts[2].dim >= 512 && ts[3].dim >= 256 && ts[4].dim >= 64, "F2 sim: a texture went below its band floor");
+            // Planted NEG: a bandOf that files a no-key texture as FAR must be caught by the same NEVER check.
+            std::vector<T> tn = scene(); std::vector<uint8_t> on;
+            episode(+[](float d) -> Band { return d >= kNoDistSq ? kB1Far : bandOf(d); }, tn, on);
+            require(tn[1].dim != 2048, "F2 NEG: the broken bandOf did not touch the no-key texture (the NEVER check is blind)");
+            std::printf("AVDEMAND F2 PASS: edges 8/24/48 m, floors 64/256/512, no key = NEVER, latch 3, %zu drops in band order;"
+                        " NEG (no key as FAR) caught\n", order.size());
+        }
         std::puts("ATLAS-VA-POLICY TEST PASS");
         return 0;
     } catch (const std::exception& e) {

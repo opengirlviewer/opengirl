@@ -31,19 +31,22 @@ int main(int argc,char** argv){
  std::mt19937 rng(3461);std::vector<Item> items;std::vector<UIEvent_C> events;unsigned renderOrdinal=0;bool retainedFailureObserved=false;
  // Region capture (lane-ALPHA 10-25): the region item's box + what it draws, the clock text to force,
  // and the pre-10-25 layout/draw switch (NEGCTL + before/after report).
+ // themeNow >= 0: this theme instead of a random one. moneyDigits > 0: a balance of that many digits, whatever `digits` is
+ // (a new look gives the balance the room its own length needs, so its slot may only change with the balance).
+ int themeNow=-1;unsigned moneyDigits=0;
  std::string clockOverride;bool legacyRender=false;ImRect regionBox;bool regionSeen=false;std::string regionName;
  unsigned regionDraws=0,regionNatural=0,regionShortenable=0,negInkOnly=0,negAdvanceExact=0;
  std::vector<std::string> report;
  auto render=[&](float width,float scale,unsigned digits,bool maxCase){
   ++renderOrdinal;auto commands=base;items.clear();events.clear();io.DisplaySize=ImVec2(width,2160);regionSeen=false;report.clear();
-  ImGui::GetStyle()=ImGuiStyle();UiPick::Apply(int(rng()%3));ImGui::GetStyle().ScaleAllSizes(1.5f*scale);ImGui::GetStyle().FontScaleMain=scale;
+  ImGui::GetStyle()=ImGuiStyle();UiPick::Apply(themeNow<0?int(rng()%3):themeNow);ImGui::GetStyle().ScaleAllSizes(1.5f*scale);ImGui::GetStyle().FontScaleMain=scale;
   for(auto& c:commands){
    if(c.type==UI_SET_WINDOW_SIZE){c.f[0]=width;c.f[1]=30*scale;}
    if(c.type==UI_SET_WINDOW_POS){c.f[0]=0;c.f[1]=35*scale;}
    if(c.type==UI_COMPONENT&&int(c.f[0])==UiKit::KitStatusBegin)c.f[1]=scale;
    if(c.type==UI_COMPONENT&&int(c.f[0])==UiKit::KitStatusText&&(int(c.f[1])==3||int(c.f[1])==4)){
     std::string text=c.text;auto tab=text.find('\t');check(tab!=std::string::npos,"numeric fixture has units");
-    std::string number(maxCase?19:digits,'9');text=int(c.f[1])==3?number+text.substr(tab):text.substr(0,tab+1)+number;
+    std::string number(int(c.f[1])==4&&moneyDigits?moneyDigits:maxCase?19:digits,'9');text=int(c.f[1])==3?number+text.substr(tab):text.substr(0,tab+1)+number;
     std::snprintf(c.text,sizeof(c.text),"%s",text.c_str());
    }
    if(c.type==UI_COMPONENT&&int(c.f[0])==UiKit::KitStatusButton&&(c.id==7059||c.id==7023))c.f[3]=maxCase?999999:float(rng()%10000);
@@ -172,11 +175,15 @@ int main(int argc,char** argv){
  }
  check(retainedFailureObserved,"recorded BoxName glyph failure case remains covered");
  // Width/height and live digit changes cannot change visible slot positions.
+ // One theme at a time from here on: a player's theme doesn't change between two frames, and the looks set their words differently.
+ for(themeNow=0;themeNow<3;++themeNow){
+ moneyDigits=UiPick::lookWanted&&UiPick::lookHas[themeNow]?5:0;
  render(3840,1,1,false);auto small=items;render(3840,1,9,true);
  check(items.size()==small.size(),"digits never change admission");
  for(size_t i=0;i<items.size();++i)check(items[i].box.Min.x==small[i].box.Min.x&&items[i].box.Max.x==small[i].box.Max.x,"numeric/badge slots are stable");
  // Actual synthetic input: music right-click emits right event only; left-click
  // still emits the original mute action. Both are the real production control.
+ io.AddMousePosEvent(-1,-1);
  auto music=[&](){for(auto& i:items)if(i.id==7012)return i.box.GetCenter();check(false,"music visible");return ImVec2();};
  io.AddMousePosEvent(music().x,music().y);render(3840,1,1,false);
  io.AddMouseButtonEvent(ImGuiMouseButton_Right,true);render(3840,1,1,false);
@@ -185,6 +192,7 @@ int main(int argc,char** argv){
  io.AddMouseButtonEvent(ImGuiMouseButton_Left,true);render(3840,1,1,false);
  io.AddMouseButtonEvent(ImGuiMouseButton_Left,false);render(3840,1,1,false);
  check(events.size()==1&&events[0].id==7012&&events[0].type==EVT_BUTTON_CLICKED,"actual MUSIC left click retained");
+ }
  check(!UiFrost::schedule(0,true)&&!UiFrost::schedule(10,false)&&UiFrost::schedule(5,true)&&UiFrost::clampPercent(NAN)==0,"frost scheduler policy");
  check(UiFrost::clampPercent(25)==20&&UiFrost::clampPercent(-3)==0&&UiFrost::clampPercent(7.4f)==7&&UiFrost::clampPercent(10.5f)==11
        &&UiFrost::kDefaultPercent==10,"frost 0..20 integer policy, default 10");
@@ -192,14 +200,15 @@ int main(int argc,char** argv){
  // box must not move with live text: every clock minute x metric digit counts 1..10, at the live-leg
  // window (client 1136 px) and two fullscreen widths, at UI scale 1 and 1.25.
  unsigned l4=0;
- for(float w:{1136.f,1920.f,2560.f})for(float sc:{1.f,1.25f}){
+ for(themeNow=0;themeNow<3;++themeNow)for(float w:{1136.f,1920.f,2560.f})for(float sc:{1.f,1.25f}){
+  moneyDigits=UiPick::lookWanted&&UiPick::lookHas[themeNow]?5:0;
   clockOverride.clear();render(w,sc,1,false);check(regionSeen,"L4 region visible");const ImRect ref=regionBox;
   for(unsigned m=0;m<1440;++m){
    char t[16];std::snprintf(t,sizeof t,"%02u:%02u SLT",m/60,m%60);clockOverride=t;render(w,sc,1+m%10,false);
    check(regionSeen&&regionBox.Min.x==ref.Min.x&&regionBox.Max.x==ref.Max.x,"L4 region box moved with the clock or metric digits");++l4;
   }
  }
- clockOverride.clear();
+ clockOverride.clear();themeNow=-1;moneyDigits=0;
  // Whether this font's digits are tabular: if they are, a live-measured clock could not move the bar
  // either, so the clock reserve is belt-and-braces here (reported, not failed).
  float dmin=FLT_MAX,dmax=0;

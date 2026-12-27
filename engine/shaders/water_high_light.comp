@@ -1,0 +1,38 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Sunlight on the sea floor, fresh each frame. Step 0: every point of the short waves bends its share of the light and adds it where it lands, for four
+// depths at once. Step 1: the sums become the picture floorLight: 1 = the light under a still sea, r g b a = the four depths.
+#include "water_high.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, set = 1, binding = 35) buffer LightSum { uint sum[]; } rays;   // 4 pictures of 256 x 256, emptied before step 0
+layout(set = 1, binding = 36, rgba16f) writeonly uniform image2D lightOut;
+layout(push_constant) uniform PC { int part; } pc;
+#ifndef BEND
+#define BEND vec4(1.5, 3.8, 6.0, 7.0)   // how far down the light has gone (m); more than the true depth: a calm sea draws too faint a net
+#endif
+const vec4 LOD = vec4(1.0, 2.0, 2.0, 3.0);   // deeper = softer waves = wider meshes
+// the slope of the waves without their finest detail, smooth in its own slope too (cubic B-spline): a kink there would draw a grid into the light
+vec2 softSlope(vec2 uv, float lod) {
+  float n = 256.0*exp2(-lod); vec2 p = uv*n - 0.5, i = floor(p), f = p - i, g = 1.0 - f;
+  vec2 w0 = g*g*g/6.0, w3 = f*f*f/6.0, w1 = (4.0 - 6.0*f*f + 3.0*f*f*f)/6.0, a = w0 + w1, b = 1.0 - a, ta = (i - 0.5 + w1/a)/n, tb = (i + 1.5 + w3/b)/n;
+  return a.y*(a.x*textureLod(shortWaves, ta, lod).yz + b.x*textureLod(shortWaves, vec2(tb.x, ta.y), lod).yz)
+       + b.y*(a.x*textureLod(shortWaves, vec2(ta.x, tb.y), lod).yz + b.x*textureLod(shortWaves, tb, lod).yz);
+}
+void main() {
+  ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+  if (pc.part == 0) {
+    vec2 uv = (vec2(at) + 0.5)/256.0;
+    for (int k = 0; k < 4; ++k) {
+      vec2 to = (uv + tileUV(0.25*BEND[k]*unrot(softSlope(uv, LOD[k]), 2)*nw.amp.xy, 2))*256.0, lo = floor(to), f = to - lo; ivec2 i = ivec2(lo);
+      vec2 w[3] = vec2[3](0.5*(1.0 - f)*(1.0 - f), 0.75 - (f - 0.5)*(f - 0.5), 0.5*f*f);   // a soft spot three points wide, or the rays' own raster shows
+      for (int c = 0; c < 9; ++c) { ivec2 d = ivec2(c % 3, c / 3), j = (i + d - 1) & 255; atomicAdd(rays.sum[k*65536 + j.y*256 + j.x], uint(w[d.x].x*w[d.y].y*1024.0 + 0.5)); }
+    }
+  } else {
+    vec4 o = vec4(0.0);
+    for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x) {
+      ivec2 j = (at + ivec2(x, y)) & 255; float w = float((2 - abs(x))*(2 - abs(y)))/16384.0; int b = j.y*256 + j.x;
+      o += w*vec4(rays.sum[b], rays.sum[65536 + b], rays.sum[131072 + b], rays.sum[196608 + b]);
+    }
+    imageStore(lightOut, at, o);
+  }
+}

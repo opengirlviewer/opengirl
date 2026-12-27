@@ -25,6 +25,7 @@ module Audio.Engine
   , Sound
   , loadSound
   , freeSound
+  , soundSeconds
   , startSound
   , stopSound
   , setSoundPosition
@@ -88,6 +89,9 @@ foreign import ccall "ma_sound_init_file"
 
 foreign import ccall "ma_sound_free"
   c_sound_free :: Sound -> IO ()
+
+foreign import ccall "ma_sound_seconds_bridge"
+  c_sound_seconds :: Sound -> IO CFloat
 
 foreign import ccall "ma_sound_start_bridge"
   c_sound_start :: Sound -> IO CInt
@@ -209,6 +213,13 @@ loadSound engine path =
 {-# INLINE freeSound #-}
 freeSound :: Sound -> IO ()
 freeSound = c_sound_free
+
+-- | Length of a loaded sound in seconds, 0 when the decoder can't tell.
+{-# INLINE soundSeconds #-}
+soundSeconds :: Sound -> IO Float
+soundSeconds snd = do
+  CFloat s <- c_sound_seconds snd
+  return s
 
 -- | Start playback of a loaded sound.
 {-# INLINE startSound #-}

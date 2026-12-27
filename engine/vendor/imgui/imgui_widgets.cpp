@@ -797,13 +797,52 @@ bool ImGui::ButtonEx(const char* label, const ImVec2& size_arg, ImGuiButtonFlags
     bool pressed = ButtonBehavior(bb, id, &hovered, &held, flags);
 
     // Render
+    // OpenGirl: a greyed button is SOLID (UiPick::GreyedButton), not the live one faded: same rectangle, readable words.
+    // One without a plate (a text button) keeps none and takes the quiet ink.
+    const bool greyed = (g.CurrentItemFlags & ImGuiItemFlags_Disabled) != 0 && g.DisabledStackSize > 0;
+    const float greyed_alpha_backup = g.Style.Alpha;
+    float label_shift = 0.0f;   // OpenGirl: the words of a raised button stand in the middle of its face
+    if (greyed)
+    {
+        const UiPick::Greyed look = UiPick::GreyedButton();
+        const bool plate = style.Colors[ImGuiCol_Button].w > 0.0f;
+        g.Style.Alpha = g.DisabledAlphaBackup;
+        if (plate)
+        {
+            window->DrawList->AddRectFilled(bb.Min, bb.Max, GetColorU32(look.plate), style.FrameRounding);
+            window->DrawList->AddRect(bb.Min, bb.Max, GetColorU32(look.edge), style.FrameRounding, 0, 1.0f);
+        }
+        // Words made invisible by the caller, who draws them himself (UiLook::RowButton), stay invisible.
+        const ImVec4 ink = style.Colors[ImGuiCol_Text];
+        PushStyleColor(ImGuiCol_Text, ink.w <= 0.0f ? ink : plate ? look.ink : style.Colors[ImGuiCol_TextDisabled]);
+    }
+    else
+    {
     const ImU32 col = GetColorU32((held && hovered) ? ImGuiCol_ButtonActive : hovered ? ImGuiCol_ButtonHovered : ImGuiCol_Button);
     RenderNavCursor(bb, id);
-    RenderFrame(bb.Min, bb.Max, col, true, style.FrameRounding);
+    if (UiLook::IsRaised(col))
+    {
+        UiLook::Raised(window->DrawList, bb.Min, bb.Max, col, UiLook::RaisedRound(bb.GetHeight()), UiLook::LipHeight(bb.GetHeight()), hovered, held && hovered);
+        label_shift = UiLook::LabelShift(bb.GetHeight(), held && hovered);
+        UiLook::BigMark(window->DrawList, bb.Min + ImVec2(0.0f, label_shift), bb.Max + ImVec2(0.0f, label_shift), label_size.x);
+    }
+    else
+    {
+        if (!UiLook::BareInStrip(col))   // OpenGirl: a plain tab lies on its strip without a plate
+            RenderFrame(bb.Min, bb.Max, col, !UiPick::lookOn, style.FrameRounding);
+        if (UiPick::lookOn && style.FrameBorderSize > 0.0f && !UiLook::inStrip)
+            window->DrawList->AddRect(bb.Min, bb.Max, GetColorU32(ImGuiCol_Border), style.FrameRounding, 0, style.FrameBorderSize);
+    }
+    }
 
     if (g.LogEnabled)
         LogSetNextTextDecoration("[", "]");
-    RenderTextClipped(bb.Min + style.FramePadding, bb.Max - style.FramePadding, label, NULL, &label_size, style.ButtonTextAlign, &bb);
+    RenderTextClipped(bb.Min + style.FramePadding + ImVec2(0.0f, label_shift), bb.Max - style.FramePadding + ImVec2(0.0f, label_shift), label, NULL, &label_size, style.ButtonTextAlign, &bb);
+    if (greyed)
+    {
+        PopStyleColor();
+        g.Style.Alpha = greyed_alpha_backup;
+    }
 
     // Automatically close popups
     //if (pressed && !(flags & ImGuiButtonFlags_DontClosePopups) && (window->Flags & ImGuiWindowFlags_Popup))
@@ -917,7 +956,8 @@ bool ImGui::CloseButton(ImGuiID id, const ImVec2& pos)
     if (hovered)
         window->DrawList->AddRectFilled(bb.Min, bb.Max, bg_col);
     RenderNavCursor(bb, id, ImGuiNavRenderCursorFlags_Compact);
-    const ImU32 cross_col = GetColorU32(ImGuiCol_Text);
+    // OpenGirl: under the mouse the X stands on the hover plate, so its ink is picked for that plate.
+    const ImU32 cross_col = GetColorU32(UiPick::MarkInk(GetStyleColorVec4(ImGuiCol_Text), hovered, GetStyleColorVec4(held ? ImGuiCol_ButtonActive : ImGuiCol_ButtonHovered)));
     const ImVec2 cross_center = bb.GetCenter() - ImVec2(0.5f, 0.5f);
     const float cross_extent = g.FontSize * 0.5f * 0.7071f - 1.0f;
     const float cross_thickness = 1.0f; // FIXME-DPI
@@ -1270,7 +1310,7 @@ bool ImGui::Checkbox(const char* label, bool* v)
     if (is_visible)
     {
         RenderNavCursor(total_bb, id);
-        RenderFrame(check_bb.Min, check_bb.Max, GetColorU32((held && hovered) ? ImGuiCol_FrameBgActive : hovered ? ImGuiCol_FrameBgHovered : ImGuiCol_FrameBg), true, style.FrameRounding);
+        RenderFrame(check_bb.Min, check_bb.Max, GetColorU32((held && hovered) ? ImGuiCol_FrameBgActive : hovered ? ImGuiCol_FrameBgHovered : ImGuiCol_FrameBg), true, UiPick::lookOn ? ImMin(style.FrameRounding, square_sz * 0.25f) : style.FrameRounding);   // OpenGirl: a tick box is never round
         ImU32 check_col = GetColorU32(ImGuiCol_CheckMark);
         if (mixed_value)
         {
@@ -10782,7 +10822,7 @@ void    ImGui::SetTabItemClosed(const char* label)
 ImVec2 ImGui::TabItemCalcSize(const char* label, bool has_close_button_or_unsaved_marker)
 {
     ImGuiContext& g = *GImGui;
-    ImVec2 label_size = CalcTextSize(label, NULL, true);
+    ImVec2 label_size = CalcTextSize(label, UiLook::TitleEnd(label), true);   // OpenGirl: a docked window's tab, as its title
     ImVec2 size = ImVec2(label_size.x + g.Style.FramePadding.x, label_size.y + g.Style.FramePadding.y * 2.0f);
     if (has_close_button_or_unsaved_marker)
         size.x += g.Style.FramePadding.x + (g.Style.ItemInnerSpacing.x + g.FontSize); // We use Y intentionally to fit the close button circle.
@@ -10806,6 +10846,11 @@ void ImGui::TabItemBackground(ImDrawList* draw_list, const ImRect& bb, ImGuiTabI
     const float rounding = ImMax(0.0f, ImMin((flags & ImGuiTabItemFlags_Button) ? g.Style.FrameRounding : g.Style.TabRounding, width * 0.5f - 1.0f));
     const float y1 = bb.Min.y + 1.0f;
     const float y2 = bb.Max.y - g.Style.TabBarBorderSize;
+    if (UiLook::IsRaised(col))   // OpenGirl: the picked tab looks like every other picked button
+    {
+        UiLook::Raised(draw_list, ImVec2(bb.Min.x, y1), ImVec2(bb.Max.x, y2), col, rounding, 0.0f, false, false);
+        return;
+    }
     draw_list->PathLineTo(ImVec2(bb.Min.x, y2));
     draw_list->PathArcToFast(ImVec2(bb.Min.x + rounding, y1 + rounding), rounding, 6, 9);
     draw_list->PathArcToFast(ImVec2(bb.Max.x - rounding, y1 + rounding), rounding, 9, 12);
@@ -10826,7 +10871,8 @@ void ImGui::TabItemBackground(ImDrawList* draw_list, const ImRect& bb, ImGuiTabI
 void ImGui::TabItemLabelAndCloseButton(ImDrawList* draw_list, const ImRect& bb, ImGuiTabItemFlags flags, ImVec2 frame_padding, const char* label, ImGuiID tab_id, ImGuiID close_button_id, bool is_contents_visible, bool* out_just_closed, bool* out_text_clipped)
 {
     ImGuiContext& g = *GImGui;
-    ImVec2 label_size = CalcTextSize(label, NULL, true);
+    const char* label_end = UiLook::TitleEnd(label);   // OpenGirl
+    ImVec2 label_size = CalcTextSize(label, label_end, true);
 
     if (out_just_closed)
         *out_just_closed = false;
@@ -10911,7 +10957,7 @@ void ImGui::TabItemLabelAndCloseButton(ImDrawList* draw_list, const ImRect& bb, 
         }
     }
     LogSetNextTextDecoration("/", "\\");
-    RenderTextEllipsis(draw_list, text_ellipsis_clip_bb.Min, text_ellipsis_clip_bb.Max, ellipsis_max_x, label, NULL, &label_size);
+    RenderTextEllipsis(draw_list, text_ellipsis_clip_bb.Min, text_ellipsis_clip_bb.Max, ellipsis_max_x, label, label_end, &label_size);
 
 #if 0
     if (!is_contents_visible)

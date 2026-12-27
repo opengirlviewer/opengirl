@@ -76,6 +76,7 @@ void DeferredRenderer::init(VulkanContext* ctx, ResourceManager* resources,
         if ((props.optimalTilingFeatures & needed) != needed) {
             fprintf(stderr, "[POSFMT] REFUSE unsupported RGBA32F features=%u needed=%u\n",
                     unsigned(props.optimalTilingFeatures), unsigned(needed));
+            startfail::beforeAbort(VK_ERROR_FORMAT_NOT_SUPPORTED);
             throw std::runtime_error("RGBA32F position format unsupported");
         }
     }
@@ -628,25 +629,30 @@ void DeferredRenderer::initLightingRenderPass() {
 // diagnostic readback; production pipelines get 0, so the driver compiles the
 // diagnostic out entirely. Constant 34 = ATM_HOISTED ([ATM-HOIST], default ON):
 // the frame-uniform atmosphere terms come from SceneUBO.frameAtm instead of three
-// per-fragment atmSunTau calls; opt-out OPENGIRL_ATM_HOIST=0 restores them.
+// per-fragment atmSunTau calls; opt-out OPENGIRL_ATM_HOIST=0 restores them. Constant
+// 35 = RIGGED ([PBR-FACE-SIDE], forward.frag + gbuffer.frag): true in the rigged pipelines,
+// whose front face is counter-clockwise as in Second Life, so gl_FrontFacing tells the back of
+// a PBR face there. The reflection pipelines are counter-clockwise, too, and leave it false.
 namespace {
 struct LitFragSpecialization {
     rp977::SelectorSpecialization probe;
-    uint32_t data[4];
-    VkSpecializationMapEntry entries[4];
+    uint32_t data[5];
+    VkSpecializationMapEntry entries[5];
     VkSpecializationInfo info;
-    LitFragSpecialization() {
+    explicit LitFragSpecialization(bool rigged = false) {
         const char* d = og_getenv("OPENGIRL_LIGHT_DIAG");
         const char* atm = og_getenv("OPENGIRL_ATM_HOIST");
         data[0] = probe.data[0];
         data[1] = probe.data[1];
         data[2] = (d && std::strcmp(d, "incident") == 0) ? 1u : 0u;
         data[3] = (atm && std::strcmp(atm, "0") == 0) ? 0u : 1u;
+        data[4] = rigged ? 1u : 0u;
         entries[0] = {31, 0, sizeof(uint32_t)};
         entries[1] = {32, sizeof(uint32_t), sizeof(uint32_t)};
         entries[2] = {33, 2 * sizeof(uint32_t), sizeof(uint32_t)};
         entries[3] = {34, 3 * sizeof(uint32_t), sizeof(uint32_t)};
-        info = {4, entries, sizeof(data), data};
+        entries[4] = {35, 4 * sizeof(uint32_t), sizeof(uint32_t)};
+        info = {5, entries, sizeof(data), data};
     }
     LitFragSpecialization(const LitFragSpecialization&) = delete;
     LitFragSpecialization& operator=(const LitFragSpecialization&) = delete;
@@ -1058,6 +1064,11 @@ void DeferredRenderer::initSkinnedGBufferPipeline() {
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
     stages[1].module = fragMod;
     stages[1].pName = "main";
+    // [PBR-FACE-SIDE] constant 35 = RIGGED, see LitFragSpecialization (the merged variant below has no such constant).
+    const uint32_t riggedSpec = 1;
+    const VkSpecializationMapEntry riggedEntry = {35, 0, sizeof(riggedSpec)};
+    const VkSpecializationInfo riggedSpecInfo = {1, &riggedEntry, sizeof(riggedSpec), &riggedSpec};
+    stages[1].pSpecializationInfo = &riggedSpecInfo;
 
     // VQUANT: the one skinned vertex-input description (skin_vertex_gpu_input.h).
     VkVertexInputBindingDescription binding = {};
@@ -1181,7 +1192,7 @@ void DeferredRenderer::initSkinnedGBufferPipeline() {
 }
 
 void DeferredRenderer::initSkinnedForwardPipeline() {
-    LitFragSpecialization litSpec;
+    LitFragSpecialization litSpec(true);
     auto vertCode = _ctx->loadShaderFile(skinnedVertSpv("skinned_pbr").c_str());
     auto fragCode = _ctx->loadShaderFile("shaders/forward.frag.spv");
     VkShaderModule vertMod = _ctx->createShaderModule(vertCode);

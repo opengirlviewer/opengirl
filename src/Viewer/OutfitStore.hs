@@ -21,6 +21,12 @@ module Viewer.OutfitStore
   , saveResultFolder
   , savePlan
   , outfitLinkTargets
+    -- what Wear does with the links of an outfit
+  , OutfitLink(..)
+  , outfitLinks
+  , OutfitWear(..)
+  , outfitWear
+  , leftOutLine
   , saveOutfitToServer
   , aisCreateCategory
   , aisRenameCategory
@@ -43,15 +49,16 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import qualified Data.Vector as V
 import Control.Monad (forM_)
+import Data.List (intercalate)
 import Data.Maybe (listToMaybe)
 import System.IO (hFlush, stdout)
 
 import LLCommon.UUID (LLUUID, uuidToString, uuidFromString, generateUUID)
 import LLCommon.LLSD
-import Viewer.Inventory (InventoryItem(..), fetchInventoryFolderR)
+import Viewer.Inventory (InventoryItem(..), fetchSettledFolderR)
 import Viewer.InventoryModel (InvEntry(..))
-import Viewer.CofWriter (withCofWrite, aisAddLinks, aisReplaceLinks, llsdRequest, aisUrl, ok2xx, idsUnder,
-                         BatchTarget(..), TreeRec, resolveBatchIds)
+import Viewer.CofWriter (withCofWrite, aisAddLinks, aisReplaceLinks, aisNameOutfit, llsdRequest, aisUrl, ok2xx, idsUnder,
+                         BatchTarget(..), BatchKind(..), NewLink(..), TreeRec(..), ItemAnswer(..), batchKind, resolveBatchIds)
 
 ofLog :: String -> IO ()
 ofLog s = putStrLn ("[OUTFIT] " ++ s) >> hFlush stdout
@@ -66,24 +73,26 @@ short = take 8 . uuidToString
 -- Pure planning
 
 -- | What an outfit Save writes, from ONE fresh checked read of the COF: one
--- (target, inv type, name) per item the COF links (asset type 24 records whose
--- parent is the COF), each target once. The target's own inlined record names
--- it when the reply carries it. Folder links (25) are never saved. Left = the
+-- link per item the COF links (asset type 24 records whose parent is the COF),
+-- each target once. The target's own inlined record names it when the reply
+-- carries it; the description is the one of the link: it holds the item's place
+-- among the clothing layers. Folder links (25) are never saved. Left = the
 -- read failed, or the COF lists nothing worn: nothing may be written (an outfit
 -- saved from a failed read would be an empty outfit).
-savePlan :: LLUUID -> Either String [InventoryItem] -> Either String [(LLUUID, Int, String)]
+savePlan :: LLUUID -> Either String [InventoryItem] -> Either String [NewLink]
 savePlan cofId fresh = do
   items <- either (\w -> Left ("the COF could not be read: " ++ w)) Right fresh
   let byId = Map.fromList [ (uuidToString (iiItemId it), it) | it <- items, iiType it /= 24, iiType it /= 25 ]
       links = [ l | l <- items, iiType l == 24, iiParentId l == cofId ]
       one l = case Map.lookup (uuidToString (iiAssetId l)) byId of
-        Just t  -> (iiAssetId l, iiInvType t, iiName t)
-        Nothing -> (iiAssetId l, iiInvType l, iiName l)
+        Just t  -> NewLink (iiAssetId l) (iiInvType t) (iiName t) (iiDesc l)
+        Nothing -> NewLink (iiAssetId l) (iiInvType l) (iiName l) (iiDesc l)
       dedupe = go Set.empty
         where go _ [] = []
-              go seen (x@(t, _, _) : xs)
-                | Set.member (uuidToString t) seen = go seen xs
-                | otherwise = x : go (Set.insert (uuidToString t) seen) xs
+              go seen (x : xs)
+                | Set.member key seen = go seen xs
+                | otherwise = x : go (Set.insert key seen) xs
+                where key = uuidToString (nlTarget x)
       targets = dedupe (map one links)
   if null targets then Left "the COF lists nothing you are wearing" else Right targets
 
@@ -94,6 +103,82 @@ outfitLinkTargets :: LLUUID -> [InventoryItem] -> ([LLUUID], [LLUUID])
 outfitLinkTargets fid items =
   ( [ iiAssetId l | l <- items, iiType l == 24, iiParentId l == fid ]
   , [ iiItemId l | l <- items, iiType l == 25, iiParentId l == fid ] )
+
+-- | What one entry of an outfit's folder stands for.
+data OutfitLink
+  = LinkWears BatchTarget      -- ^ clothing, an object, a body part or a gesture
+  | LinkOther String           -- ^ an item nobody wears, a picture of the outfit for example: its name
+  | LinkUnknown LLUUID String String  -- ^ the reply has no item for this link: the id it points at, the link's own
+                                      --   name and its description
+  deriving (Eq, Show)
+
+-- | The entries of an outfit from a fresh read of its folder, in the order of the reply, each item once. The reply
+-- brings the item of every link that has one (all 98 links in the replies of our recordings, 12-22), so a link without
+-- one is most likely dead; but only the server can say so ('outfitWear'). An item that lies in the folder itself counts
+-- like a link to it, and folder links count for nothing, both as in Linden's viewer.
+outfitLinks :: LLUUID -> [InventoryItem] -> [OutfitLink]
+outfitLinks fid items = go Set.empty [ it | it <- items, iiParentId it == fid, iiType it /= 25 ]
+  where
+    brought = Map.fromList [ (uuidToString (iiItemId it), it) | it <- items, iiType it /= 24, iiType it /= 25 ]
+    go _ [] = []
+    go seen (it : rest)
+      | Set.member key seen = go seen rest
+      | otherwise = here : go (Set.insert key seen) rest
+      where
+        target = if iiType it == 24 then iiAssetId it else iiItemId it
+        key = uuidToString target
+        here = case Map.lookup key brought of
+          Just item -> outfitItem target (iiType item) (iiInvType item) (iiName item) (iiDesc it)
+          Nothing   -> LinkUnknown target (iiName it) (iiDesc it)
+
+-- | @desc@ is the description of the link, not of the item.
+outfitItem :: LLUUID -> Int -> Int -> String -> String -> OutfitLink
+outfitItem target assetType invType name desc
+  | assetType == 21 = LinkWears (BatchTarget target BkGesture invType name desc)
+  | Just kind <- batchKind assetType invType = LinkWears (BatchTarget target kind invType name desc)
+  | otherwise = LinkOther name
+
+-- | What a Wear (or Add) of an outfit does.
+data OutfitWear = OutfitWear
+  { owTargets :: [BatchTarget]   -- ^ goes to the batch
+  , owGone    :: [String]        -- ^ the names of the links whose items do not exist any more
+  , owOther   :: [String]        -- ^ the names of the items nobody wears
+  } deriving (Eq, Show)
+
+-- | The outfit's links and what the server said about the unknown ones, or why nothing may be changed: Wear takes off
+-- what the outfit lacks, so a link that nobody could look up stops it, and so does an outfit with nothing to put on.
+-- A link whose item is gone stops nothing (Envy, 12-22): it is left out by name. Left is the end of the "[Outfit] Not
+-- loaded" line.
+outfitWear :: [OutfitLink] -> [(LLUUID, ItemAnswer)] -> Either String OutfitWear
+outfitWear links answers
+  | null links = Left "the outfit has no items; nothing changed"
+  | (name : _) <- [ n | (n, Nothing) <- settled ] =
+      Left ("the server didn't say whether \"" ++ name ++ "\" is still in your inventory. Nothing changed; try again.")
+  | not (any wearable targets) =
+      Left (if length gone == length links then "none of its items is in your inventory any more; nothing changed"
+                                           else "there is nothing in it to wear; nothing changed")
+  | otherwise = Right (OutfitWear targets gone [ n | (_, Just (LinkOther n)) <- settled ])
+  where
+    -- An unknown link becomes what the server said it is; it stays unknown when its item is gone.
+    settled = map settle links
+    settle l = case l of
+      LinkWears t   -> (btName t, Just l)
+      LinkOther n   -> (n, Just l)
+      LinkUnknown i n d -> (,) n $ case lookup i answers of
+        Just (ItemThere r) -> Just (outfitItem i (trAssetType r) (trInvType r) (trName r) d)
+        Just ItemGone      -> Just l
+        _                  -> Nothing
+    targets = [ t | (_, Just (LinkWears t)) <- settled ]
+    gone = [ n | (_, Just (LinkUnknown _ n _)) <- settled ]
+    wearable t = btKind t /= BkGesture
+
+-- | What the "[Outfit]" line says about the links whose items are gone. Empty when there are none.
+leftOutLine :: [String] -> String
+leftOutLine names = case names of
+  []  -> ""
+  [n] -> "; left out, because it is no longer in your inventory: " ++ n
+  _   -> "; left out, because they are no longer in your inventory: " ++ intercalate ", " (take 5 names)
+         ++ (if length names > 5 then " and " ++ show (length names - 5) ++ " more" else "")
 
 -- | A folder our writes must never rename, move or delete: any folder with a
 -- system type. -1 is an ordinary folder; 47 is an outfit (user data).
@@ -306,16 +391,21 @@ pickSaveTarget target rows = case target of
   where
     into fid = maybe (Left "its folder id is bad") (Right . SaveInto) (uuidFromString fid)
 
--- | Save what is worn now as a server outfit. One fresh checked COF read (under
--- the COF write lock, so no wear batch is half done), then one create + one
--- links POST (new) or one links PUT (update), then one fresh read of the outfit
--- folder: the result says what the SERVER holds.
-saveOutfitToServer :: String -> String -> LLUUID -> LLUUID -> LLUUID -> SaveTo -> IO SaveResult
-saveOutfitToServer fetchCap ais agentId cofId myOutfits to = do
-  plan <- withCofWrite $ do
-    r <- fetchInventoryFolderR fetchCap agentId cofId agentId True
-    pure (savePlan cofId (fmap snd r))
-  case plan of
+-- | Save what is worn now as a server outfit. One fresh checked COF read, then
+-- one create + one links POST (new) or one links PUT (update), then the COF gets
+-- its link to this outfit ('aisNameOutfit' takes @isOutfit@ and @label@, the
+-- outfit's name), then one fresh read of the outfit folder: the result says what
+-- the SERVER holds. All of it under the COF write lock: no wear batch is half
+-- done, and a Wear of another outfit clicked meanwhile comes after this one, so
+-- the COF names the outfit that was put on last. The link raises the COF's
+-- version, but no rebake is asked for: what is worn is the same. Linden's viewer
+-- asks for one, because an earlier request of its own can still be on the way
+-- with the old number (LGPL source, commit 7cf7086a, llappearancemgr.cpp:4146-4153);
+-- ours holds the lock until its answer is here.
+saveOutfitToServer :: String -> String -> LLUUID -> LLUUID -> LLUUID -> (LLUUID -> Bool) -> String -> SaveTo -> IO SaveResult
+saveOutfitToServer fetchCap ais agentId cofId myOutfits isOutfit label to = withCofWrite $ do
+  worn <- fmap snd <$> fetchSettledFolderR fetchCap agentId cofId
+  case savePlan cofId worn of
     Left why -> ofLog ("save refused: " ++ why ++ " (nothing written)") >> pure (SaveRefused why)
     Right targets -> do
       written <- case to of
@@ -328,8 +418,9 @@ saveOutfitToServer fetchCap ais agentId cofId myOutfits to = do
       case written of
         Left err -> ofLog ("save FAILED: " ++ err) >> pure (SaveFailed err)
         Right fid -> do
-          back <- fetchInventoryFolderR fetchCap agentId fid agentId True
-          let want = Set.fromList [ uuidToString t | (t, _, _) <- targets ]
+          aisNameOutfit ais fetchCap agentId cofId isOutfit fid (Just label) (either (const []) id worn)
+          back <- fetchSettledFolderR fetchCap agentId fid
+          let want = Set.fromList (map (uuidToString . nlTarget) targets)
           case back of
             Left why -> do
               ofLog ("save " ++ short fid ++ ": written, read-back failed: " ++ why)

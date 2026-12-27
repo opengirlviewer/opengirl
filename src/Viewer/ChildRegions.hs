@@ -191,6 +191,13 @@ startChildRegions _homeHTTP cfg home=do
 liveManagerRef :: IORef (Maybe Manager)
 liveManagerRef = unsafePerformIO (newIORef Nothing)
 
+-- [SEED404] C3: the sim of the last teleport or crossing (written by retireDestChild before anything else, whether or
+-- not a child to it is found). Every child event queue asks it right before its done=true. A failed teleport leaves
+-- the failed destination here: a child to it then goes without a release and the sim times the queue out.
+{-# NOINLINE rootDestRef #-}
+rootDestRef :: IORef (Maybe Endpoint)
+rootDestRef = unsafePerformIO (newIORef Nothing)
+
 -- [SEED404] C2 v2b: process-wide live counts of child workers and child EQ threads (+1 when the thread starts,
 -- -1 in its finally). Printed on every TP's retire / no-child line, so a worker that outlives its home shows as
 -- workers > running (running = children of the current map whose worker has not ended).
@@ -254,6 +261,7 @@ retireDestChild simIp simPort = do
   Just(Manager _ _ _ _ ref _ _ _ _ _ _ _)->case endpointFromDotted simIp simPort of
    Nothing->putStrLn "[ChildRegion] TP destination endpoint not dotted IPv4; nothing retired"
    Just ep->do
+    writeIORef rootDestRef (Just ep)   -- [SEED404] C3: before the lookup, for children of homes already dropped
     xs<-M.toList <$> readIORef ref
     let counts=do
          w<-readIORef workersLiveRef
@@ -551,7 +559,7 @@ worker manager@(Manager scene cfg homeRef _ _ camera _ http _ _ _ _) (Child leas
           forM_ ms $ \url->do
            finished<-newEmptyMVar
            -- (C2 v2b: started masked so the eqThreads +1 always pairs with the -1 in its finally.)
-           tid<-mask_ $ forkIOWithUnmask $ \unmask->(bumpLive eqLiveRef 1>>unmask((runChildEQ http region url live (readIORef retired) (\name body->do
+           tid<-mask_ $ forkIOWithUnmask $ \unmask->(bumpLive eqLiveRef 1>>unmask((runChildEQ http region url live (releaseForbidden <$> readIORef retired <*> readIORef rootDestRef <*> pure (Endpoint ip port)) (\name body->do
                     let envelope=LLSDMap(M.fromList[("message",LLSDString name),("body",body)])
                     record home lease "eqg"(serializeBinary envelope)
                     kinds<-readIORef eqKinds

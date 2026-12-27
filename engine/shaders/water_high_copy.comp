@@ -1,0 +1,10 @@
+#version 450
+// The finished picture behind the water, sky included, in full size; prepare() makes its smaller, softer copies from it.
+// A shader and not a plain copy, because Standard's picture isn't made for copying and Standard must stay as it is.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 1, binding = 33) uniform sampler2D finished;
+layout(set = 1, binding = 34, rgba16f) writeonly uniform image2D copyOut;
+void main() {
+  ivec2 at = ivec2(gl_GlobalInvocationID.xy); if (any(greaterThanEqual(at, imageSize(copyOut)))) return;
+  imageStore(copyOut, at, texelFetch(finished, at, 0));
+}

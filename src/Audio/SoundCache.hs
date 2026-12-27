@@ -47,6 +47,7 @@ import System.Directory (doesFileExist, createDirectoryIfMissing)
 import System.FilePath ((</>))
 import System.Environment (lookupEnv)
 import GHC.Clock (getMonotonicTime)
+import qualified Data.ByteString.Lazy as BL
 import qualified Data.Map.Strict as Map
 import qualified Viewer.ReplayHttpClient as HC
 import qualified Network.HTTP.Client.TLS as TLS
@@ -59,6 +60,7 @@ import Audio.WorkerClient (AudioWorker, workerPlaySfx, workerLoopStart, workerLo
 import Audio.AttachedSoundQueue (enableAttachedSoundQueue, drainAttachedOneShots)
 import qualified Viewer.SafeFile as SF   -- [SAFEFILE] fetchSound's disk write off unsafe calls
 import Audio.SoundFetchRetry (SoundTry(..), retrySoundFetch)
+import Audio.SoundFile (maxSoundBytes, soundProblem)
 
 -- | Cache entry states.
 data SoundEntry
@@ -364,7 +366,7 @@ fetchSound sc capUrl soundId = do
   bodyRef <- newIORef Nothing
   -- Duet 138: the sound_id GET runs through retrySoundFetch (Audio.SoundFetchRetry).
   let oneTry _ = do
-        r <- tryHttp (withHttpSlot (scThrottle sc) $ HC.httpLbs req (scManager sc))
+        r <- tryHttp (getSound sc req)
         case r of
           Left e -> case e of
             HC.HttpExceptionRequest _ _ -> pure (SoundTransport (show e))
@@ -380,21 +382,37 @@ fetchSound sc capUrl soundId = do
     SoundHttp st -> pure st
   if status == 200
     then do
-      let path = diskPath sc soundId
       body <- maybe (fail "SoundCache.fetchSound: 200 with no body") pure =<< readIORef bodyRef
-      -- [DISKCAP] NOT gated by the free-disk guard on purpose: this file IS the playback medium (the
-      -- worker plays SEReady's path), so a refused write would silence the sound, for a KB-class file.
-      SF.writeLazy "SoundCache.fetchSound" path body
+      keepSound sc soundId body
     else do
       -- Try alternative URL format
       let url2 = capUrl ++ "/?asset_id=" ++ uuidToString soundId
       req2 <- HC.parseRequest url2
-      resp2 <- withHttpSlot (scThrottle sc) $ HC.httpLbs req2 (scManager sc)
+      resp2 <- getSound sc req2
       let status2 = HT.statusCode (HC.responseStatus resp2)
       if status2 == 200
-        then SF.writeLazy "SoundCache.fetchSound" (diskPath sc soundId) (HC.responseBody resp2)
+        then keepSound sc soundId (HC.responseBody resp2)
         else error $ "[SND] Download failed: HTTP " ++ show status ++ "/" ++ show status2
                       ++ " for " ++ uuidToString soundId
+
+-- | One GET. The body is read to one byte past the size limit at most, so 'soundProblem' sees that it is too large.
+getSound :: SoundCache -> HC.Request -> IO (HC.Response BL.ByteString)
+getSound sc req = withHttpSlot (scThrottle sc) fetch req (scManager sc)
+  where
+    -- The manager it is handed, not 'scManager': that one tells the stall watch about every read.
+    fetch rq mgr = HC.withResponse rq mgr $ \resp -> do
+      body <- HC.brReadSome (HC.responseBody resp) (maxSoundBytes + 1)
+      pure (body <$ resp)
+
+-- | Write a downloaded body to the cache if it is a sound; otherwise the download counts as failed.
+keepSound :: SoundCache -> LLUUID -> BL.ByteString -> IO ()
+keepSound sc soundId body = case soundProblem (BL.toStrict body) of
+  Just why -> do
+    putStrLn ("[SND] " ++ take 8 (uuidToString soundId) ++ " not kept: " ++ why)
+    ioError (userError ("[SND] not kept: " ++ why ++ ", " ++ uuidToString soundId))
+  -- [DISKCAP] NOT gated by the free-disk guard on purpose: this file IS the playback medium (the
+  -- worker plays SEReady's path), so a refused write would silence the sound, for a KB-class file.
+  Nothing -> SF.writeLazy "SoundCache.fetchSound" (diskPath sc soundId) body
 
 -- | 'try' for http-client's own exceptions only; anything else still escapes.
 tryHttp :: IO a -> IO (Either HC.HttpException a)

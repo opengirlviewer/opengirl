@@ -102,19 +102,26 @@ function decodePacket(rawPacket) {
     packet = packet.subarray(0, ackStart);
   }
   if ((flags & FLAG_ZEROCODED) !== 0) packet = zeroDecode(packet);
+  // Byte 5 (plain) counts extra-header bytes AFTER the message number, inside the
+  // zero-coded part: skipped after the number, before the payload.
+  const extra = packet[5];
+  const after = (width) => {
+    need(packet, PACKET_HEADER_BYTES + width, extra, "extra header");
+    return packet.subarray(PACKET_HEADER_BYTES + width + extra);
+  };
   need(packet, PACKET_HEADER_BYTES, 1, "message id");
   const high = packet[PACKET_HEADER_BYTES];
   if (high !== 0xff) {
-    return { opcode: `High${high}`, payload: packet.subarray(PACKET_HEADER_BYTES + 1) };
+    return { opcode: `High${high}`, payload: after(1) };
   }
   need(packet, PACKET_HEADER_BYTES, 2, "medium message id");
   const medium = packet[PACKET_HEADER_BYTES + 1];
   if (medium !== 0xff) {
-    return { opcode: `Medium${medium}`, payload: packet.subarray(PACKET_HEADER_BYTES + 2) };
+    return { opcode: `Medium${medium}`, payload: after(2) };
   }
   need(packet, PACKET_HEADER_BYTES, 4, "low message id");
   const low = packet.readUInt16BE(PACKET_HEADER_BYTES + 2);
-  return { opcode: `Low${low}`, payload: packet.subarray(PACKET_HEADER_BYTES + 4) };
+  return { opcode: `Low${low}`, payload: after(4) };
 }
 
 class CaptureReader {

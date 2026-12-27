@@ -1,3 +1,4 @@
+#include "j2c_decode.h"
 #include "opengirl_env.h"  /* [NAME-SCRUB] og_getenv: OPENGIRL_* settings, pre-rename names still read */
 #include "legacy_specular_contract.h"
 #include "texture_atlas_material.h"
@@ -11,6 +12,7 @@ void engine_avatar_wait_clouds(const uint8_t* uuids, uint32_t count);
 #include "vb_manager.h"
 #include "vk_engine.h"
 #include "vk_context.h"
+#include "ui_pictures.h"
 #include "s2g_prod.h"    // S2g-ES.3a echo lifecycle hooks (EchoClear / EchoClearPalette)
 #include "ladder_pool.h"  // [R2] ladder pool shutdown
 #include "ladder_gpu.h"   // [lane M GI2] close the builder-GPU lane before the device goes
@@ -178,6 +180,7 @@ void Renderer_Init(const RendererConfig& config) {
         return;
     }
     g_texturePipelineClosed.store(false, std::memory_order_release);   // a new session gets a fresh manager
+    ::j2c::reopen();                                                   // and may decode again
     gEngine = new VulkanEngine();
     gEngine->init(config);
 }
@@ -281,10 +284,35 @@ TextureHandle Renderer_CreateTextureUI(uint32_t width, uint32_t height, const vo
     return gEngine->createTexture(width, height, rgbaPixels, VK_FORMAT_R8G8B8A8_UNORM);
 }
 
+static UiPictures g_uiPictures;   // PIN_RENDER
+
 void Renderer_DestroyTexture(TextureHandle handle, bool gpuIdle) {
     if (!gEngine) return;
     callerMutationBarrier();
+    // A UI picture is not drawn from here on, and freeUiPictures() frees it. After the barrier the record stamp is that
+    // of the frame being built, the last one whose draw list can hold the picture.
+    if (g_uiPictures.retire(handle, g_gpuRecordStamp.load(std::memory_order_acquire))) return;
     gEngine->destroyTexture(handle, gpuIdle);
+}
+
+// Once per frame: up to 20 destroyed UI pictures the GPU has finished with, without a device wait.
+static void freeUiPictures() {
+    if (!g_uiPictures.waiting()) return;
+    static uint32_t s_freed = 0, s_frames = 0;
+    static double s_slowestMs = 0.0;
+    const double t0 = mcpNowMs();
+    const uint32_t n = g_uiPictures.freeFinished(g_gpuCompletedStamp.load(std::memory_order_acquire), 20,
+                                                 [](TextureHandle h) { gEngine->destroyTexture(h, true); });
+    if (n == 0) return;
+    s_freed += n;
+    ++s_frames;
+    s_slowestMs = std::max(s_slowestMs, mcpNowMs() - t0);
+    if (g_uiPictures.waiting()) return;
+    printf("[UITEX] freed %u pictures in %u frames, slowest frame %.2f ms, %zu pictures left\n",
+           s_freed, s_frames, s_slowestMs, g_uiPictures.live());
+    fflush(stdout);
+    s_freed = s_frames = 0;
+    s_slowestMs = 0.0;
 }
 
 // P6a: Extended texture creation (1-4 component input, optional Y-flip)
@@ -334,6 +362,7 @@ void Renderer_CreateTextureDemandBatch(const TextureExBatchItem* items,uint32_t 
         rmItems[i].bc7Blocks        = items[i].bc7Blocks;        // TAM T2 cache hit
         rmItems[i].bc7BlockBytes    = items[i].bc7BlockBytes;
         rmItems[i].bc7MipLevels     = items[i].bc7MipLevels;
+        rmItems[i].allSizes         = items[i].allSizes;
         rmItems[i].bakeUuid         = items[i].bakeUuid;         // TAM T2 write tee
         rmItems[i].bakeDiscardLevel = items[i].bakeDiscardLevel;
     }
@@ -432,8 +461,44 @@ void Renderer_NoteEarliestJoinCandidate(const char* site) {
     if (gEngine) gEngine->noteEarliestJoinCandidate(site);
 }
 
+#ifdef BG_DEV_TOOLS
+// [DEVTOOLS] OPENGIRL_WATER_TOUR="1500:q2+2400:s1000x700+2600:s0x0+2900:q1": from frame N on, draw that water (q1 Standard, q2 High) or give
+// the window that size (s0x0 = the one it had), the way a click or a drag does it, for replays nobody sits at. Dev flavor only.
+static void waterTour() {
+    struct Step { unsigned long long at; char what; unsigned a, b; };
+    static const std::vector<Step> steps = [] {
+        std::vector<Step> v;
+        const char* e = std::getenv("OPENGIRL_WATER_TOUR");
+        for (const char* p = e; p && *p;) {
+            Step s{0, 0, 0, 0};
+            if (std::sscanf(p, "%llu:%c%ux%u", &s.at, &s.what, &s.a, &s.b) < 3 || (s.what != 'q' && s.what != 's')) {
+                std::fprintf(stdout, "[WATER-TOUR] can't read \"%s\": no tour\n", p);
+                return std::vector<Step>{};
+            }
+            v.push_back(s);
+            p = std::strchr(p, '+');
+            if (p) ++p;
+        }
+        return v;
+    }();
+    static unsigned long long frame = 0;
+    static size_t next = 0;
+    ++frame;
+    for (; next < steps.size() && frame >= steps[next].at; ++next) {
+        const Step& s = steps[next];
+        if (s.what == 'q') Renderer_SetWaterQuality(s.a);
+        else gEngine->devResizeWindow(s.a, s.b);
+        std::fprintf(stdout, "[WATER-TOUR] frame %llu: %c%u %u, water drawn: %u\n", frame, s.what, s.a, s.b, Renderer_GetWaterQuality());
+        std::fflush(stdout);
+    }
+}
+#endif
+
 void Renderer_BeginFrame() {
     if (!gEngine) return;
+#ifdef BG_DEV_TOOLS
+    waterTour();
+#endif
     gEngine->beginFrame();
 }
 
@@ -525,6 +590,17 @@ void Renderer_SetShadowQuality(uint32_t sizeTexels) {
     if (!gEngine) return;
     callerMutationBarrier();
     gEngine->setShadowQuality(sizeTexels);
+}
+
+// Same barrier, same reason: it idles the device and makes or destroys what the frame thread records against.
+void Renderer_SetWaterQuality(uint32_t quality) {
+    if (!gEngine) return;
+    callerMutationBarrier();
+    gEngine->setWaterQuality(quality);
+}
+
+uint32_t Renderer_GetWaterQuality(void) {
+    return gEngine && gEngine->waterHighOn() ? 2u : 1u;
 }
 
 // [SHADOWS-OFF] (2026-11-18): one bool store read by the engine frame thread, so it takes the same caller
@@ -691,6 +767,17 @@ void Renderer_SetTerrainOrigin(float x, float y, float z) {
     if (!gEngine) return;
     callerMutationBarrier();
     gEngine->terrain().setTerrainOrigin(x, y, z);
+}
+
+// [SL-GROUND] No callerMutationBarrier here, unlike the older setters above: the call only fills TerrainSystem's
+// pending slot under that slot's own lock, and hs-render takes it in applyPending. Nothing a running engine body reads.
+void Renderer_SetTerrainGroundMix(const float start[4], const float range[4], uint32_t globalX, uint32_t globalY) {
+    if (!gEngine) return;
+    slground::Region region;
+    for (int i = 0; i < 4; i++) { region.start[i] = start[i]; region.range[i] = range[i]; }
+    region.globalX = globalX;
+    region.globalY = globalY;
+    gEngine->terrain().setGroundMix(region);
 }
 
 void Renderer_UpdateTerrainLOD(const float cameraPos[3]) {
@@ -1085,6 +1172,12 @@ void Renderer_PinTexture(TextureHandle handle) {
     getTextureManager().pinTextureByHandle(handle);
 }
 
+void Renderer_PinWaterTexture(const uint8_t uuid[16], bool on) {
+    TexUUID id;
+    memcpy(id.data, uuid, 16);
+    getTextureManager().pinWaterTexture(id, on);
+}
+
 // [HUDPIN] Post the HUD texture pin group (applied on the render thread at the next processQueue).
 void Renderer_SetHudPinnedTextures(const uint8_t* uuids, uint32_t count) {
     if (count > 0 && uuids == nullptr) return;
@@ -1345,6 +1438,7 @@ uint32_t Renderer_ProcessTextureQueue(uint32_t maxCount) {
 
     // Process deferred destroys first
     getTextureManager().processDeferredDestroys(frameNumber);
+    if (gEngine) freeUiPictures();
 
     // RE-FIT downgrade pass (Increment 2): drain a tiny batch of downgrade uploads now
     // that the deferred-destroy backlog is at its frame minimum. No-op unless the
@@ -1364,6 +1458,7 @@ void Renderer_TextureClearAll() {
     callerMutationBarrier();
     rtPhaseSet("tp:clear");
     Renderer_AtlasQuiesce();   // ROUND 3: no atlas shrink/recommit for ~600 frames after a clear
+    if (gEngine) gEngine->noteTeleportForInvBindPool();   // [INVBIND-REFILL] a good moment to empty it when half full
     /* Session-43 Phase 1b a1 + Session-35 ImagePool fix combined.
      * a1 [TAM-A1] log SURROUNDS the ImagePool sync-drain (per Phase 1a spec §2
      * a1 row): pendingDemotes/Promotes at entry + drain dur_us captures the
@@ -1663,12 +1758,16 @@ uint64_t Renderer_ResolveTextureView(TextureHandle handle) {
 uint64_t Renderer_TextureToImGuiId(TextureHandle handle) {
     if (!gEngine || handle == INVALID_TEXTURE) return 0;
     callerMutationBarrier();
+    if (!gEngine->getResources().resolveTextureView(handle, VK_NULL_HANDLE)) return 0;
+    g_uiPictures.add(handle);
+    return handle;   // UI_DRAW_IMAGE turns it into a descriptor set (ui_pictures.h)
+}
+
+uint64_t Renderer_UiPictureSet(uint64_t id) {
+    if (!gEngine) return 0;
     auto& rm = gEngine->getResources();
-    VkImageView view = rm.resolveTextureView(handle, VK_NULL_HANDLE);
-    if (!view) return 0;
-    VkDescriptorSet ds = ImGui_ImplVulkan_AddTexture(
-        rm.defaultSampler(), view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    return (uint64_t)ds;
+    return (uint64_t)g_uiPictures.setFor(id, rm.resolveTextureView(id, VK_NULL_HANDLE), rm.defaultSampler(),
+                                         g_gpuRecordStamp.load(std::memory_order_acquire));
 }
 
 // ======================================================================
@@ -1707,11 +1806,12 @@ void Renderer_CleanupSingletons() {
     //
     // RETIRE, DO NOT DELETE (2026-09-30, lane D; post-shutdown AV BoxName 09:01 leg yO1r rc=11 at
     // sl-engine-dll+0x1f7e54 = m_pendingUploads.find after the destructor ran). The J2C pool is joined above, but the
-    // Haskell texture workers are not: they call in through safe FFI, and once j2c::submit refuses they decode INLINE
-    // and reach queueUploadEx on their own threads, holding the bare reference the lock-free fast path of
+    // Haskell texture workers are not: they call in through safe FFI, and one that was decoding INLINE when the pool was
+    // stopped (none starts after that, j2c::stopped()) reaches queueUploadEx on its own thread, holding the bare reference the lock-free fast path of
     // getTextureManager() gave them. So the manager stays alive, inert: retire() drops every later upload and frees
     // the pending maps, and getTextureManager() returns this husk until the next Renderer_Init. It owns no GPU
     // objects (the ResourceManager pointer is severed first), so leaking the husk costs a few empty maps.
+    g_uiPictures.clear();
     g_texturePipelineClosed.store(true, std::memory_order_release);
     if (TextureManager* tm = g_textureManager.load(std::memory_order_acquire)) {
         tm->setResourceManager(nullptr);
@@ -2443,6 +2543,25 @@ int renderer_scene_certv_probe(uint32_t objectId, const float cwc[3], const floa
     return gEngine->sceneGraph().certvProbe(objectId, cwc, swc, buf, cap);
 }
 
+void Renderer_ForEachDrawnMaterial(void (*fn)(void* ctx, MaterialHandle m), void* ctx) {
+    if (gEngine && fn) gEngine->forEachDrawnMaterial(fn, ctx);
+}
+
+uint32_t Renderer_CountDeadDrawnMaterials(uint32_t* looked, MaterialHandle* firstDead) {
+    struct Count { ResourceManager* rm; uint32_t looked, dead; MaterialHandle first; };
+    Count c{ gEngine ? &gEngine->getResources() : nullptr, 0, 0, INVALID_MATERIAL };
+    if (gEngine) gEngine->forEachDrawnMaterial([](void* p, MaterialHandle m) {
+        Count& n = *static_cast<Count*>(p);
+        if (m == INVALID_MATERIAL) return;   // shadow-only and depth-only draws carry none
+        ++n.looked;
+        if (n.rm->getMaterial(m)) return;
+        if (!n.dead++) n.first = m;
+    }, &c);
+    if (looked) *looked = c.looked;
+    if (firstDead) *firstDead = c.first;
+    return c.dead;
+}
+
 uint32_t Renderer_SceneCensusCommitted(int transparent, const DrawCommand** outCmds,
                                        const uint32_t** outLids) {
     *outCmds = nullptr; *outLids = nullptr;
@@ -2943,6 +3062,21 @@ uint32_t Renderer_GetDescriptorSetMax() {
     return gEngine->getResources().getDescriptorSetMax();
 }
 
+bool Renderer_TakeMaterialRoomAgain() {
+    if (!gEngine) return false;
+    return gEngine->getResources().takeMaterialRoomAgain();
+}
+
+void Renderer_MaterialPoolCounts(uint64_t out[4]) {
+    out[0] = out[1] = out[2] = out[3] = 0;
+    if (!gEngine) return;
+    const ResourceManager& r = gEngine->getResources();
+    out[0] = r.getMaterialCount();
+    out[1] = r.getDescriptorSetCount();
+    out[2] = r.getMaterialUniformPlaces();
+    out[3] = r.getMaterialRefusedTotal();
+}
+
 bool Renderer_IsDescriptorPoolNearFull() {
     if (!gEngine) return false;
     return gEngine->getResources().isDescriptorPoolNearFull();
@@ -3126,3 +3260,4 @@ void Renderer_RequestNumericMaterialRoles(const MaterialParams& p) {
 int32_t Renderer_TextureRoleUpgradeDiscard(const uint8_t uuid[16],int32_t r,bool down) {return getTextureManager().roleUpgradeDiscard(uuid,r,down);}
 
 void Renderer_DemandNumericTexture(const uint8_t uuid[16]) {getTextureManager().demandNumericRole(uuid);}
+void Renderer_DemandWaveTexture(const uint8_t uuid[16]) {getTextureManager().demandNumericRole(uuid, true);}

@@ -17,7 +17,8 @@ public:
 
     // Record GPU work: build pyramid from depth, copy mips to staging.
     // Call after G-buffer pass, inside a compute-capable command buffer.
-    void recordBuildAndCopy(VkCommandBuffer cmd, VkImage depthImage, uint32_t frameIndex);
+    // drawnFrom: shaders of the frame before read the pyramid while they drew (the High water does): wait for them before it is thrown away.
+    void recordBuildAndCopy(VkCommandBuffer cmd, VkImage depthImage, uint32_t frameIndex, bool drawnFrom = false);
 
     // Mark staging buffer readable after fence wait (call in prepareFrame).
     void markStagingReadable(uint32_t frameIndex);
@@ -225,6 +226,10 @@ private:
     uint32_t      _pyramidWidth = 0;
     uint32_t      _pyramidHeight = 0;
     VkImageView*  _mipViews = nullptr;  // one per mip level
+public:
+    // The exact full-size depth (R32F, reversed, stays in VK_IMAGE_LAYOUT_GENERAL); the High water reads it.
+    VkImageView mip0View() const { return _mipViews ? _mipViews[0] : VK_NULL_HANDLE; }
+private:
     VkSampler     _sampler = VK_NULL_HANDLE;
 
     // Compute pipeline

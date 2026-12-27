@@ -12,6 +12,7 @@ import qualified Data.ByteString.Char8 as BSC
 import qualified Data.ByteString.Lazy as BL
 import Data.Foldable (toList)
 import Data.IORef
+import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -27,6 +28,8 @@ import Viewer.CommandSurface
 import Viewer.Ellie
 import Viewer.Ellie.CliOAuth
 import Viewer.Ellie.Config
+import Viewer.Ellie.Notice (ellieNoticeKey)
+import Viewer.Ellie.Outbound (sealOutbound)
 import Viewer.Ellie.Types
 import qualified Viewer.GUI.PanelSpec as PanelSpec
 import Viewer.GUI.Panels (ellieTextCommands, ellieResultCommands)
@@ -95,6 +98,7 @@ newConversationHarness = do
         (pure ())
         (pure False)
         (const (pure ()))
+        (\_ _ -> pure ())
   pure ConversationHarness
     { chState = guiState
     , chSurface = surface
@@ -166,7 +170,7 @@ runAcceptance = do
         , envelopeResponse "query" "Let me check the parcel music."
             (Just "parcel.music") []
         , envelopeResponse "say"
-            "Parcel music is playing from https://gate.example/music right now."
+            "Parcel music is playing from https://gate.example right now."
             Nothing []
         , envelopeResponse "decline"
             "Pittsburgh? What sim is that in?"
@@ -289,13 +293,13 @@ inputDispatchSuite = do
   buttonResult <- readIORef (ellieResult state)
   assertGate "Send button did not submit Ellie input"
     (buttonResult ==
-      "Parcel music is playing from https://gate.example/music right now.")
+      "Parcel music is playing from https://gate.example right now.")
 
   transientHarness <- newConversationHarness
   let transientState = gsEllie (chState transientHarness)
   installCompletionProvider transientState
     (CompletionProvider (const (pure (Left ProviderTimeout))))
-  submitEllieText transientState "hello"
+  submitEllieText (chSurface transientHarness) transientState "hello"
   waitOffFrame "ellie-transient" (chSurface transientHarness) transientState
   transientStatus <- readIORef (ellieStatus transientState)
   transientProvider <- readIORef (ellieProviderOverride transientState)
@@ -348,7 +352,8 @@ liveOAuthTransportGate = do
     Left err -> throwIO (AcceptanceFailure
       ("live OAuth request construction failed: " ++ show err))
   putStrLn ("ELLIE_LIVE_OAUTH_REQUEST bytes=" ++ show (BS.length requestBytes))
-  reply <- complete provider request
+  let (_, _, sealed) = sealOutbound emptyAvatarHandles [] request
+  reply <- complete provider sealed
   case reply of
     Right value -> putStrLn ("ELLIE_LIVE_OAUTH_TRANSPORT PASS reply=" ++ show value)
     Left err -> throwIO (AcceptanceFailure
@@ -362,9 +367,18 @@ runAgentConversation
 runAgentConversation label maybeProvider harness = do
   let state = gsEllie (chState harness)
       surface = chSurface harness
+      goButton what place before = do
+        place1 <- readIORef (elliePendingPlace state)
+        waiting <- readIORef (elliePending state)
+        held <- readIORef (chIntents harness)
+        assertGate (what ++ " did not wait for the Go button")
+          (waiting /= Nothing && place1 == place && held == before)
+        processEllieEvents surface state [ButtonClicked (fromIntegral WidgetIds.ellieConfirm)]
+        after <- readIORef (elliePending state)
+        assertGate (what ++ " kept its Go button after the click") (after == Nothing)
   forM_ maybeProvider (installCompletionProvider state)
 
-  timedSubmit label state "who is nearby"
+  timedSubmit label surface state "who is nearby"
   waitOffFrame label surface state
   nearbyAnswer <- readIORef (ellieResult state)
   nearbyHandles <- readIORef (ellieAvatarHandles state)
@@ -374,16 +388,16 @@ runAgentConversation label maybeProvider harness = do
   queryIntents <- readIORef (chIntents harness)
   assertGate (label ++ " state query emitted action") (null queryIntents)
 
-  timedSubmit label state "where's the music"
+  timedSubmit label surface state "where's the music"
   waitOffFrame label surface state
   musicAnswer <- readIORef (ellieResult state)
   assertGate (label ++ " music-state answer mismatch")
     (musicAnswer ==
-      "Parcel music is playing from https://gate.example/music right now.")
+      "Parcel music is playing from https://gate.example right now.")
   musicIntents <- readIORef (chIntents harness)
   assertGate (label ++ " music-state query emitted action") (null musicIntents)
 
-  timedSubmit label state "weather in pittsburgh"
+  timedSubmit label surface state "weather in pittsburgh"
   waitOffFrame label surface state
   linesAfterRefusal <- toList <$> readIORef (ellieLines state)
   assertGate (label ++ " outside fiction was not treated as an unknown sim")
@@ -396,27 +410,25 @@ runAgentConversation label maybeProvider harness = do
   refusalIntents <- readIORef (chIntents harness)
   assertGate (label ++ " refusal emitted action") (null refusalIntents)
 
-  timedSubmit label state "take me to gate home"
+  timedSubmit label surface state "take me to gate home"
   waitOffFrame label surface state
-  landmarkPreview <- readIORef (elliePending state)
-  assertGate (label ++ " landmark incorrectly requested confirmation")
-    (landmarkPreview == Nothing)
+  -- the lookups above are still in the chat, and the chat goes with the request: so this
+  -- teleport waits for the Go button, which names the real place
+  goButton (label ++ " landmark") "Gate Home (region not known yet)" queryIntents
   afterLandmark <- readIORef (chIntents harness)
   landmarkAck <- readIORef (ellieResult state)
-  assertGate (label ++ " landmark did not execute immediately")
+  assertGate (label ++ " landmark did not execute on the click")
     (afterLandmark == [LandmarkIntent "Gate Home" "gate-lm-home-asset"])
   assertGate (label ++ " landmark leaked a template placeholder")
     (not ("tp landmark name" `T.isInfixOf` T.toCaseFold landmarkAck)
       && not ("[name]" `T.isInfixOf` T.toCaseFold landmarkAck))
 
-  timedSubmit label state "take us to gate region"
+  timedSubmit label surface state "take us to gate region"
   waitOffFrame label surface state
-  regionPreview <- readIORef (elliePending state)
-  assertGate (label ++ " region incorrectly requested confirmation")
-    (regionPreview == Nothing)
+  goButton (label ++ " region") "Gate Region" afterLandmark
   afterRegion <- readIORef (chIntents harness)
   regionAck <- readIORef (ellieResult state)
-  assertGate (label ++ " region did not execute immediately")
+  assertGate (label ++ " region did not execute on the click")
     (afterRegion ==
       [ LandmarkIntent "Gate Home" "gate-lm-home-asset"
       , RegionIntent "Gate Region" 128 128 30
@@ -443,7 +455,8 @@ boundedQueryBatchSuite = do
   harness <- newConversationHarness
   requestsRef <- newIORef []
   let state = gsEllie (chState harness)
-      provider = CompletionProvider $ \request -> do
+      provider = CompletionProvider $ \sealed -> do
+        let request = outboundRequest sealed
         modifyIORef' requestsRef (<> [request])
         let resultCount = length
               [ ()
@@ -457,7 +470,7 @@ boundedQueryBatchSuite = do
           _ -> ReplyText Neutral
             "Gate Region is the saved place I can check for tonight."
   installCompletionProvider state provider
-  timedSubmit "bounded-query-batch" state "what's happening tonight"
+  timedSubmit "bounded-query-batch" (chSurface harness) state "what's happening tonight"
   waitOffFrame "bounded-query-batch" (chSurface harness) state
   calls <- readIORef (ellieCalls state)
   requests <- readIORef requestsRef
@@ -482,7 +495,7 @@ boundedQueryBatchSuite = do
         ReplyQuery Proposal "Let me check one more in-world thing."
           (Just (ProposedQuery "nearby.avatars" []))
   installCompletionProvider limitState loopingProvider
-  timedSubmit "bounded-query-limit" limitState "keep checking forever"
+  timedSubmit "bounded-query-limit" (chSurface limitHarness) limitState "keep checking forever"
   waitOffFrame "bounded-query-limit" (chSurface limitHarness) limitState
   limitCalls <- readIORef (ellieCalls limitState)
   limitStatus <- readIORef (ellieStatus limitState)
@@ -490,12 +503,12 @@ boundedQueryBatchSuite = do
   assertGate "bounded query valve did not stop at eight queries" (limitCalls == 9)
   assertGate "bounded query valve did not fail closed"
     (limitStatus == EllieTurnFailed
-      && "8-query limit" `T.isInfixOf` limitResult)
+      && "looked things up 8 times" `T.isInfixOf` limitResult)
 
-timedSubmit :: String -> EllieState -> Text -> IO ()
-timedSubmit label state ownerText = do
+timedSubmit :: String -> CommandSurface -> EllieState -> Text -> IO ()
+timedSubmit label surface state ownerText = do
   start <- getMonotonicTimeNSec
-  submitEllieText state ownerText
+  submitEllieText surface state ownerText
   finish <- getMonotonicTimeNSec
   assertGate (label ++ " provider blocked owner submission")
     (finish - start < 50000000)
@@ -540,6 +553,9 @@ withPrimedLoopbackProvider :: Text -> EllieState -> IO a -> IO a
 withPrimedLoopbackProvider endpoint state action =
   bracket acquire release $ \_ -> do
     initializeEllieProvider state
+    -- the notice has its own test (ellie-privacy-selftest NOTICE); here its OK is given
+    notice <- readIORef (ellieNoticeFor state)
+    writeIORef (ellieNoticeOk state) (Set.fromList (map ellieNoticeKey (maybe [] pure notice)))
     installed <- readIORef (ellieProviderOverride state)
     status <- readIORef (ellieStatus state)
     assertGate "configured startup did not install provider"

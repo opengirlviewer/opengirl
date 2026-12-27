@@ -1,8 +1,11 @@
 # OpenGirl Viewer, and OpenSuite
 
-OpenGirl is a Second Life viewer written in Haskell, with a C++ Vulkan engine. This repository holds the viewer **and**
-the tools we use to build it: a network recorder with a privacy filter, an offline replay bench, capture readers, and
-the QC gates (the checks every change must pass). They are built for fast iteration with AI coding agents.
+OpenGirl is a Second Life viewer written in Haskell, with a C++ Vulkan engine. It also uses open source libraries, and
+some code, data and rules from Linden Lab's open source viewer. Its third-party notices list the ones we know of.
+
+This repository holds the viewer **and** the tools we use to build it: a network recorder with a privacy filter, an
+offline replay bench, capture readers, and the QC gates (the checks every change must pass). They are built for fast
+iteration with AI coding agents.
 
 **To play OpenGirl, get the normal player build from opengirlviewer.com.** The OpenGirl in the Suite, and anything built with
 the cabal flag `dev-tools`, is a development build: dev use only, not for everyday play.
@@ -27,6 +30,8 @@ The first full build is about an hour of waiting on a 6-core laptop, and needs a
 
 Then open **Command Prompt** (cmd.exe) and run these lines in order:
 
+Type these one at a time. Don't paste the whole block: anything typed while the viewer is open gets lost.
+
 ```
 git clone https://github.com/opengirlviewer/opengirl.git
 cd opengirl
@@ -34,6 +39,7 @@ cabal update
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\clone_setup.ps1
 "C:\Program Files\Git\bin\bash.exe" ./build_engine.sh
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\fetch_runtime_dlls.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\fetch_rts.ps1
 run.bat
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\qc_local.ps1
 ```
@@ -42,12 +48,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\qc_local.ps1
 3. `build_engine.sh`: the Vulkan engine, once per clone and after any `engine\` change. Git installed somewhere else?
    Use the `bin\bash.exe` in your Git folder.
 4. `fetch_runtime_dlls.ps1`: once per clone; the runtime DLLs from the pinned release, sha256-checked.
-5. `run.bat`: builds the viewer and launches it. It waits for you (for a key after a failed build, for the viewer
+5. `fetch_rts.ps1`: once per clone; our fixed copy of GHC's runtime. Without it the build silently links the stock one,
+   which can freeze. `run.bat` prints which one you have: `[rts] OURS` or `[rts] STOCK`.
+6. `run.bat`: builds the viewer and launches it. It waits for you (for a key after a failed build, for the viewer
    window to close after a good one), so it is for a person at the keyboard; agents build as `AGENTS.md` section 2 says.
-6. `qc_local.ps1`: the full QC gate; exit 0 = PASS.
-
-Known issue: builds from source currently use GHC's stock runtime, which can freeze and slowly use more
-memory. The release downloads have the fix. A fix for source builds is coming.
+7. `qc_local.ps1`: the full QC gate; exit 0 = PASS. If this step stops with `m31 gate: FAIL`, type `chcp 65001` in the same
+   window and run it again. That happens on PCs whose console isn't set to UTF-8 or US English. If it still fails, it's a
+   real failure.
 
 Stuck? See `TROUBLESHOOTING.md`.
 

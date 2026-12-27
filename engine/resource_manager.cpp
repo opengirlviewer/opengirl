@@ -69,6 +69,10 @@ static bool atlasEnvOn(const char* name) { const char* e=og_getenv(name); return
 static bool atlasReleaseBurstOn()   { static const bool on=atlasEnvOn("OPENGIRL_ATLAS_RELEASE_BURST"); return on; }
 static bool atlasCompactOnShedOn()  { static const bool on=atlasEnvOn("OPENGIRL_ATLAS_COMPACT_ON_SHED"); return on; }
 static bool atlasIndexFloorOn()     { static const bool on=atlasEnvOn("OPENGIRL_ATLAS_INDEX_FLOOR"); return on; }
+/* [F4 lane-GUI 12-20, Muddy's] Index is never carved below its initial commit (idle or shed), and a quarantined-chunk
+ * recommit uses the governor's texture floor as headroom on every card. Both default ON; "0" opts out. */
+static bool atlasIndexKeepInitialOn()   { static const bool on=atlasEnvOn("OPENGIRL_ATLAS_INDEX_KEEP_INITIAL"); return on; }
+static bool atlasRecommitGovFloorOn()   { static const bool on=atlasEnvOn("OPENGIRL_ATLAS_RECOMMIT_GOVFLOOR"); return on; }
 static bool atlasRecommitOnFullOn() { static const bool on=atlasEnvOn("OPENGIRL_ATLAS_RECOMMIT_ON_FULL"); return on; }
 /* [ATLAS-P2c lane M 10-03, Envy 08:2x] the release burst needs the dedicated sparse queue + semaphore (card 1b): more
  * unbinds per tick on the GRAPHICS queue are ruled out (owner-box present-stall train on the release cycle). Until that
@@ -935,10 +939,11 @@ void ResourceManager::initDescriptorSetLayouts() {
 
         // M46 parcel EEP: binding 12 is a fixed celestial texture pair:
         // [0] moon (bundled fallback/custom EEP), [1] custom EEP sun.
+        // [2] a region's own wave picture (water.frag, water_high.vert + .frag).
         bindings[12].binding = 12;
         bindings[12].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        bindings[12].descriptorCount = 2;
-        bindings[12].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        bindings[12].descriptorCount = 3;
+        bindings[12].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
 
         // [SKMERGE-XMAT] — Binding 13: per-draw material-table index SSBO
         // (vertex-stage, gl_InstanceIndex channel, exact uuidHash clone).
@@ -1277,7 +1282,8 @@ static void createStagedSSBO(VulkanContext* ctx, VkDeviceSize size,
             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, devBuf, devMem);
         // [SSBO-ZERO] The DEVICE buffer is what the shaders read; the memset at the end of this function
         // reaches only the host staging mirror. Vulkan leaves newly bound memory undefined, so define it once
-        // here: a row no upload has reached yet then reads 0 on every run and every driver, which is what the
+        // here: a row no upload has reached yet then reads 0 on every run and every driver (in the invBind pool only
+        // until it is first emptied; a frame that never reached the card empties it again), which is what the
         // callers' comments already assume ("binding 10/11 stay zero-init", "memset-0 is correct"). A zero
         // palette row collapses its vertices to a point: nothing rasterised. Init-time only: one single-time
         // submit per buffer, no per-frame cost, no layout or usage change (TRANSFER_DST is already set).
@@ -1616,7 +1622,8 @@ void ResourceManager::initInvBindSSBO() {
     /* Split-ON makes binding 10 a PER-VERTEX shader read — staged device-local
      * like the joint SSBO (host-visible here re-creates the PCIe stall).
      * 2026-07-02 PERSISTENT POOL: under split, ONE pool + ONE staging mirror
-     * (invBind content is immutable per mesh — entries upload once, append-only;
+     * (invBind content is immutable per mesh — entries upload once, append-only until
+     * VulkanEngine::emptyInvBindPoolIfDue empties it after waiting for the frames in flight;
      * every FIF descriptor points at the same pool). The FIF arenas remain only
      * for legacy-off (tiny struct-sized allocation, binding never read). */
     VkDeviceSize size = invBindSSBOSize();
@@ -1680,11 +1687,14 @@ void ResourceManager::initDescriptorPool() {
     sizes[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
     sizes[0].descriptorCount = 4 * FRAMES_IN_FLIGHT + MAX_MATERIALS * FRAMES_IN_FLIGHT;  // scene UBOs + 2× material UBOs
     sizes[1].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    // [SKMERGE-XMAT]: + binding-15 texture array (XMAT_TEX_ARRAY_SIZE image
-    // descriptors per _sceneDescSetLayout set; 2 set-types (scene + HUD) × FIF).
-    sizes[1].descriptorCount = 4 * FRAMES_IN_FLIGHT + MAX_MATERIALS * FRAMES_IN_FLIGHT * 9 + 6 + 3  // lighting inputs +3 IBL
-                             + XMAT_TEX_ARRAY_SIZE * 2 * FRAMES_IN_FLIGHT + 64 * FRAMES_IN_FLIGHT
-                             + 2 * FRAMES_IN_FLIGHT; // far shadow binding 29 on scene and HUD
+    // [POOLFULL] The sets that are made once (scene + HUD for every frame slot, one lighting set) are counted from the
+    // scene layout itself. This sum was written out by hand and had been 13 too small since the two probe arrays of 16
+    // joined the scene layout: the last material never fitted. A driver that counts exactly (AMD) then said "full" one
+    // material BEFORE the guard in createMaterial, and the viewer closed (BoxName, 2026-07-27, 131070/131072).
+    constexpr uint32_t LIGHTING_SET_SAMPLERS = 6;   // DeferredRenderer::initLightingPipeline, set 1
+    sizes[1].descriptorCount = MAX_MATERIALS * FRAMES_IN_FLIGHT * 9 + LIGHTING_SET_SAMPLERS
+                             + layoutDescriptorCount(_sceneDescriptorBindings.data(), _sceneDescriptorBindings.size(),
+                                                     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) * 2 * FRAMES_IN_FLIGHT;
     // P3: light SSBO + P4: transform SSBO + P5b: joint SSBO + joint offset SSBO — each double-buffered
     // P-HUD: ×2 for HUD descriptor sets (same layout, different UBO)
     // v2 Phase 2A.2: +uuidHashSSBO → 5 SSBOs × 2 sets (scene + HUD) = 10 per frame.
@@ -2358,6 +2368,9 @@ void ResourceManager::growAtlasIfNeeded(uint64_t frame) {
             VkDeviceSize budget=0,occupied=0;
             readBudget(a,budget,occupied);
             const VkDeviceSize headroom=texHeadroomMB?texHeadroomMB*MB:std::max<VkDeviceSize>(512*MB,budget/4);
+            /* [F4] STEP A only (the append below keeps `headroom`): an explicit env / the small-card rule still wins. */
+            const VkDeviceSize recommitHeadroom=atlaspolicy::recommitHeadroomBytes(texHeadroomMB,budget,
+                static_cast<uint64_t>(vramGovTexFloorMB()),atlasRecommitGovFloorOn());
             const char* why="ok";
             // [ATLAS-SHRINK] STEP A: a quarantined chunk is capacity we already own the
             // address range for -- recommit it (LIFO) before appending anything new.
@@ -2373,7 +2386,7 @@ void ResourceManager::growAtlasIfNeeded(uint64_t frame) {
                     // ROUND 3: SUBMIT the bind now, hand the range back on a later tick
                     // once poll() reports it resident. Never a fence wait on this lane.
                     const VkDeviceSize delta=q.hi-q.lo;
-                    if (!atlasBindWithinBudget(budget,occupied,delta,headroom,&why)) {
+                    if (!atlasBindWithinBudget(budget,occupied,delta,recommitHeadroom,&why)) {
                         // [GOV-YARDSTICK] with a chunk in quarantine a recommit is this pool's only way to grow
                         // (no append may run), so its refusal counts like a refused append.
                         g_atlasGrowRefusedCum[which?1:0].fetch_add(1,std::memory_order_relaxed);
@@ -2667,7 +2680,8 @@ void ResourceManager::shrinkAtlasIfNeeded(uint64_t frame) {
             const uint64_t minFree=atlas_release::idle_floor(cap,chunk,which==1,atlasIndexFloorOn());   /* [ATLAS-P2] index floor */
             const bool pressureOk=effCap && effUsed*10<effCap*6;
             const VkDeviceSize res=a.sparse.resident();
-            const bool floorOk=res>=chunk && (res-chunk)>=liveB+atlas_release::idle_live_headroom(chunk,which==1,atlasIndexFloorOn());
+            const bool floorOk=res>=chunk && (res-chunk)>=liveB+atlas_release::idle_live_headroom(chunk,which==1,atlasIndexFloorOn())
+                && (which!=1 || atlas_release::index_keeps_initial(res,0,chunk,a.initialCapacity,atlasIndexKeepInitialOn()));   /* [F4] */
             const bool rateOk=frame-a.shrinkLastIdleCarveFrame>=IDLE_CARVE_INTERVAL_FRAMES;
             idle=freeB>=minFree+chunk && pressureOk && floorOk && rateOk;
         }
@@ -2729,6 +2743,9 @@ void ResourceManager::shrinkAtlasIfNeeded(uint64_t frame) {
                 bool taken=false;
                 for (const auto& q:a.quarantine) if (q.chunk==i) { taken=true; break; }
                 if (taken) { ++quarantined; continue; }
+                if (which==1 && !atlas_release::index_keeps_initial(residentNet,carvedN,chunk,a.initialCapacity,atlasIndexKeepInitialOn())) {
+                    if (!carvedN) reason="index_initial_floor"; break;   /* [F4] */
+                }
                 if (burst && !atlas_release::carve_keeps_floor(residentNet,carvedN,chunk,effUsed,hminB)) { if (!carvedN) reason="shed_floor"; break; }
                 if (burst && carvedN && !atlas_release::carve_within_75(effUsed,effCap,chunk,carvedN,keepB)) break;
                 if (atlasQuarantineChunk(a,static_cast<uint32_t>(i),frame)) {
@@ -3526,8 +3543,7 @@ void ResourceManager::initHostAtlasBuffers() {
      * and double-checked-locked, so the later suballoc paths degrade to one
      * relaxed atomic load. */
     if (hostAtlasPrewarmMode() == HOST_ATLAS_PREWARM_INIT) {
-        hostAtlasEnsureMaterialized(_hostVertexAtlas);
-        hostAtlasEnsureMaterialized(_hostIndexAtlas);
+        hostAtlasEnsureBothOrNone(_hostVertexAtlas, _hostIndexAtlas);
     }
 }
 
@@ -7640,7 +7656,7 @@ std::vector<TextureHandle> ResourceManager::createTextureBatch(
         // Before, every item was priced (and encoded) as a pair, even colour-only ones.
         const uint32_t encodeChains = 1u + (((!numOnly && item.dataCompanion) || item.bakeUuid) ? 1u : 0u);
         const VkDeviceSize pairBlocks=tam::colorBlockBytesForMipChain(item.width,item.height,candidateMips)*encodeChains;
-        const bool encodePair=!preEncoded && _bc7Encoder && item.width>=4 && item.height>=4 &&
+        const bool encodePair=!preEncoded && !item.allSizes && _bc7Encoder && item.width>=4 && item.height>=4 &&
             pairBlocks<=BC7_BLOCK_BUFFER_BYTES;
         if(encodePair && encodeBytes+pairBlocks>BC7_BLOCK_BUFFER_BYTES)break;
         TextureHandle handle = _texturePool.allocate();
@@ -8491,6 +8507,7 @@ std::vector<TextureHandle> ResourceManager::createTextureExBatch(
         batchItems[i].roleUUID         = item.roleUUID;
         batchItems[i].dataCompanion    = item.dataCompanion;
         batchItems[i].numericOnly      = item.numericOnly;
+        batchItems[i].allSizes         = item.allSizes;
         batchItems[i].bakeUuid         = item.bakeUuid;
         batchItems[i].bakeDiscardLevel = item.bakeDiscardLevel;
 
@@ -9931,25 +9948,75 @@ bool ResourceManager::pendingMaterialReady1176(const MaterialParams& p) const {
     }
     return true;
 }
+// [POOLFULL] The pool of materials has no room: the caller gets "none", the part is not drawn, and it asks again when
+// there is room. ONE line when it begins; the next one only after a tenth of those materials was freed in between.
+void ResourceManager::noteMaterialRefused(VkResult answer) {
+    ++_materialRefusedTotal;
+    _materialRefusedAtCount = _descriptorSetAllocCount;
+    if (_poolFullSaidAt != 0) return;
+    _poolFullSaidAt = std::max(1u, _descriptorSetAllocCount);
+    _materialRefusedAtLine = _materialRefusedTotal - 1;
+    fprintf(stderr, "[POOLFULL] no room for another material (%u of %u used, driver said %d): new parts stay invisible "
+                    "until some are freed. This line comes once per filling.\n",
+            _descriptorSetAllocCount, _descriptorSetMax, (int)answer);
+}
+
 MaterialHandle ResourceManager::createMaterial(const MaterialParams& params, float legacyFaceSign) {
     Renderer_RequestNumericMaterialRoles(params);
     if(missingNumericCompanion1176(params))return INVALID_MATERIAL;
 
     // P8b-3: Descriptor pool exhaustion guard
-    if (_descriptorSetAllocCount >= _descriptorSetMax) {
-        fprintf(stderr, "P8b-3: Descriptor pool FULL (%u/%u) — cannot create material\n",
-                _descriptorSetAllocCount, _descriptorSetMax);
+    if (isDescriptorPoolFull()) {
+        noteMaterialRefused(VK_SUCCESS);   // our own count, the driver was not asked
         return INVALID_MATERIAL;
     }
-    if (_descriptorSetAllocCount >= (_descriptorSetMax * 9 / 10)) {
-        fprintf(stderr, "P8b-3: Descriptor pool 90%% full (%u/%u)\n",
-                _descriptorSetAllocCount, _descriptorSetMax);
+    const bool nearFull = isDescriptorPoolNearFull();
+    if (nearFull && !_poolNearSaid)
+        fprintf(stderr, "P8b-3: Descriptor pool 90%% full (%u/%u)\n", _descriptorSetAllocCount, _descriptorSetMax);
+    _poolNearSaid = nearFull;
+    // 90 % of the count at the refusal, not of our maximum: a driver that says "full" early would bring both lines each time.
+    if (_descriptorSetAllocCount < _poolFullSaidAt * 9 / 10) {
+        fprintf(stderr, "[POOLFULL] room again (%u of %u used); %llu requests were refused meanwhile.\n",
+                _descriptorSetAllocCount, _descriptorSetMax,
+                (unsigned long long)(_materialRefusedTotal - _materialRefusedAtLine));
+        _poolFullSaidAt = 0;
     }
+
+    // [POOLFULL] ALL per-frame descriptor sets come FIRST. If the driver says the pool is full, nothing has been taken
+    // yet that would have to be given back: no slot (each free of a slot wears its 16-bit use count), no place in the
+    // uniform buffers (they are only handed out forward), no count. The guard above should make this answer impossible;
+    // a driver may still give it early (a pool cut into pieces).
+    // FIF-arm audit 2026-07-30: the brace-initializer here listed the layout exactly
+    // TWICE while descriptorSetCount is FRAMES_IN_FLIGHT. At clock=3 layouts[2] was
+    // value-initialized to VK_NULL_HANDLE and handed to vkAllocateDescriptorSets as a
+    // real layout — invalid handle, on every single material creation. A literal-2 grep
+    // would never have found it: the 2 is the initializer's LENGTH, not a token.
+    VkDescriptorSetLayout layouts[FRAMES_IN_FLIGHT];
+    for (int f = 0; f < FRAMES_IN_FLIGHT; f++) layouts[f] = _materialDescSetLayout;
+    VkDescriptorSet sets[FRAMES_IN_FLIGHT] = {};
+    VkDescriptorSetAllocateInfo ai = {};
+    ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    ai.descriptorPool = _descriptorPool;
+    ai.descriptorSetCount = FRAMES_IN_FLIGHT;
+    ai.pSetLayouts = layouts;
+#ifdef JOINT_NATIVE_RECORDER
+    const VkResult vkAllocateMaterialSets = jr::materialAllocateSets(_ctx->device, &ai, sets, _materialPool.peekNext());
+#else
+    const VkResult vkAllocateMaterialSets = vkAllocateDescriptorSets(_ctx->device, &ai, sets);
+#endif
+    if (descriptorPoolSaysFull(vkAllocateMaterialSets)) {
+        noteMaterialRefused(vkAllocateMaterialSets);
+        return INVALID_MATERIAL;
+    }
+    VK_CHECK(vkAllocateMaterialSets);
 
     MaterialHandle handle = _materialPool.allocate();
     auto* mat = _materialPool.get(handle);
-    if (!mat) return INVALID_MATERIAL;
-
+    if (!mat) {
+        vkFreeDescriptorSets(_ctx->device, _descriptorPool, FRAMES_IN_FLIGHT, sets);
+        return INVALID_MATERIAL;
+    }
+    for (int f = 0; f < FRAMES_IN_FLIGHT; f++) mat->descriptorSet[f] = sets[f];
 
 #ifdef JOINT_NATIVE_RECORDER
     mat->jointHandle=handle;
@@ -9984,26 +10051,6 @@ MaterialHandle ResourceManager::createMaterial(const MaterialParams& params, flo
     packMaterialGpuRecord(*mat, params, ubo);   // [LEGACY-FACE-SIGN] pack site 1 of 4
     for (int f = 0; f < FRAMES_IN_FLIGHT; f++)
         memcpy(mat->uboMapped[f], &ubo, sizeof(ubo));
-
-    // Allocate ALL per-frame descriptor sets.
-    // FIF-arm audit 2026-07-30: the brace-initializer here listed the layout exactly
-    // TWICE while descriptorSetCount is FRAMES_IN_FLIGHT. At clock=3 layouts[2] was
-    // value-initialized to VK_NULL_HANDLE and handed to vkAllocateDescriptorSets as a
-    // real layout — invalid handle, on every single material creation. A literal-2 grep
-    // would never have found it: the 2 is the initializer's LENGTH, not a token.
-    VkDescriptorSetLayout layouts[FRAMES_IN_FLIGHT];
-    for (int f = 0; f < FRAMES_IN_FLIGHT; f++) layouts[f] = _materialDescSetLayout;
-    VkDescriptorSetAllocateInfo ai = {};
-    ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-    ai.descriptorPool = _descriptorPool;
-    ai.descriptorSetCount = FRAMES_IN_FLIGHT;
-    ai.pSetLayouts = layouts;
-#ifdef JOINT_NATIVE_RECORDER
-    VK_CHECK(jr::materialAllocateSets(_ctx->device, &ai, mat->descriptorSet, handle));
-#else
-    VK_CHECK(vkAllocateDescriptorSets(_ctx->device, &ai, mat->descriptorSet));
-#endif
-
 
     // Write descriptors for BOTH frames
     for (int f = 0; f < FRAMES_IN_FLIGHT; f++)

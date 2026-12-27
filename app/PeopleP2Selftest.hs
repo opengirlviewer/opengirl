@@ -215,6 +215,22 @@ main=do
       paid<-readIORef(GS.gsPayDialog gs)
       check "Pay opens exact UUID dialog with no amount or payment" (maybe False (\d->GS.pdTargetUUID d==uuid(uid 101)&&T.null(GS.pdAmount d)) paid)
       check "Block changes only the selected UUID mute state" . Set.member(T.unpack(uid 101)) =<< readIORef(GS.gsMuted gs)
+      -- The account's own block list joins the mutes: this PC's file keeps only what was muted here, an unmute made
+      -- before the list came holds, and every change made here goes to the grid.
+      told<-newIORef([]::[(Bool,String,T.Text)])
+      writeIORef(GS.gsMuteToGrid gs)(\on who name->modifyIORef' told (++[(on,who,name)]))
+      let person=T.unpack . uid
+          mutedNow n=Set.member(person n)<$>readIORef(GS.gsMuted gs)
+      GS.guiUnmuteAvatar gs (person 202)
+      GS.guiAddAccountBlocks gs [(person 202,"Freed Here"),(person 203,"Grid Name")]
+      blocked<-mapM mutedNow [101,202,203]
+      check "the account's blocks join the mutes; an unmute made here first holds" (blocked==[True,False,True])
+      (own,_)<-readIORef(GS.gsMutedHere gs)
+      check "the account's blocks do not enter this PC's file" (own==Set.fromList[person 101])
+      GS.guiUnmuteAvatar gs (person 203)
+      check "an account block can be lifted here" . not =<< mutedNow 203
+      check "every change made here is told to the grid, with the list's name" . (==[(False,person 202,""),(False,person 203,"Grid Name")]) =<< readIORef told
+      check "Unmute's button carries the slot, past row 100 too" (map (W.unmuteButtonAt . W.unmuteButton)[0,100,5000]==map Just[0,100,5000])
       dispatch[fromIntegral(rowID(uid 100)selectedProduct)]
       _<-atomicModifyIORef'(pssModel product)(preparePeopleView facts)
       dispatch[actionID FriendPerson selectedProduct,actionID TeleportPerson selectedProduct,actionID OpenPersonPay selectedProduct]

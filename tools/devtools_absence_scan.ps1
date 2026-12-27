@@ -148,7 +148,7 @@ $Markers = @(
   @{ M = '[MeshUV]';                     C = 'GONE'; S = 'hs';     W = 'A7 deleted (MeshCache)' },
   @{ M = 'OPENGIRL_MESH_UV_DUMP';        C = 'GONE'; S = 'both';   W = 'A7 / B6 deleted (MeshCache, mesh_decode)' },
   # REC marker is 'penGirlDev', NOT 'OpenGirlDev': GHC -O2 peels the first Char off a string literal stored in a strict
-  # String field (LoginCreds.lcChannel is !String), so the exe holds 'O' : "penGirlDev" and never the whole word (the
+  # String field (LoginCredentials.lcChannel is !String, src/Viewer/Login.hs:92), so the exe holds 'O' : "penGirlDev" and never the whole word (the
   # login URL beside it is stored as "ttps://login.agni..." the same way). Witness: capture pin 624f16f3 (12-20) has
   # "penGirlDev" and zero "OpenGirlDev". 'penGirlDev' matches both the peeled and the unpeeled form.
   @{ M = 'penGirlDev';                   C = 'REC';  S = 'hs';     W = 'record-build login channel OpenGirlDev, first char peeled by GHC (OpenGirl.hs [REC-CHANNEL], capture flavor only)' }

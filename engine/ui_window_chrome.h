@@ -29,6 +29,7 @@
 
 #include "imgui.h"
 #include "imgui_internal.h"
+#include "ui_pick_theme.h"
 #include <unordered_map>
 
 namespace UiChrome {
@@ -82,10 +83,12 @@ inline bool button(ImGuiWindow* w, const char* idStr, const ImRect& bb, Icon ico
     if (!ImGui::ItemAdd(bb, id)) return false;
     bool hovered = false, held = false;
     const bool pressed = ImGui::ButtonBehavior(bb, id, &hovered, &held);
+    const ImGuiCol plate = held ? ImGuiCol_ButtonActive : ImGuiCol_ButtonHovered;
     if (hovered)
-        w->DrawList->AddRectFilled(bb.Min, bb.Max,
-            ImGui::GetColorU32(held ? ImGuiCol_ButtonActive : ImGuiCol_ButtonHovered));
-    drawIcon(w->DrawList, bb, icon, ImGui::GetColorU32(ImGuiCol_Text));
+        w->DrawList->AddRectFilled(bb.Min, bb.Max, ImGui::GetColorU32(plate));
+    // The title's own ink, as the X beside them has: the page ink on Cottage's red bar was 2.1:1.
+    drawIcon(w->DrawList, bb, icon,
+        ImGui::GetColorU32(UiPick::MarkInk(UiPick::TitleInk(), hovered, ImGui::GetStyleColorVec4(plate))));
     return pressed;
 }
 
@@ -114,7 +117,7 @@ inline void titleButtons(ImGuiWindowFlags flags, bool hasClose, float titleFontS
     const float gap = g.Style.ItemInnerSpacing.x;
     float right = tb.Max.x - titlePad.x;                 // ImGui's X sits at [right - sz, right]
     if (hasClose) right -= sz + gap;
-    const float y = tb.Min.y + titlePad.y;
+    const float y = tb.Min.y + titlePad.y - UiLook::TitleLift(w->Collapsed);
     ImRect bbMax, bbMin;
     if (canMax) { bbMax = ImRect(right - sz, y, right, y + sz); right -= sz + gap; }
     if (canMin) { bbMin = ImRect(right - sz, y, right, y + sz); right -= sz + gap; }
@@ -132,12 +135,14 @@ inline void titleButtons(ImGuiWindowFlags flags, bool hasClose, float titleFontS
 
     ImGui::PushClipRect(tb.Min, tb.Max, false);
     // A long title running under the buttons: cover it with the title-bar colour from the first button on.
-    const float textEnd = tb.Min.x + titlePad.x + titleTextW;
+    const float textEnd = tb.Min.x + titlePad.x + titleTextW
+        + (UiPick::lookOn ? UiLook::MarkWidth(tb.GetWidth(), tb.GetHeight()) + gap : 0.0f);
     if (textEnd > right + gap) {
         const bool focused = g.NavWindow && g.NavWindow->RootWindowDockTree == w->RootWindowDockTree;
         const ImGuiCol bg = w->Collapsed ? ImGuiCol_TitleBgCollapsed : focused ? ImGuiCol_TitleBgActive : ImGuiCol_TitleBg;
-        w->DrawList->AddRectFilled(ImVec2(right + gap * 0.5f, tb.Min.y + 1.0f), ImVec2(tb.Max.x - titlePad.x - (hasClose ? sz + gap : 0.0f), tb.Max.y - 1.0f),
-                                   ImGui::GetColorU32(bg));
+        const ImVec2 lo(right + gap * 0.5f, tb.Min.y + 1.0f), hi(tb.Max.x - titlePad.x - (hasClose ? sz + gap : 0.0f), tb.Max.y - 1.0f);
+        if (UiPick::lookOn) UiLook::TitleCover(w->DrawList, lo, hi, w->Collapsed);
+        else w->DrawList->AddRectFilled(lo, hi, ImGui::GetColorU32(bg));
     }
     const ImGuiNavLayer navBackup = w->DC.NavLayerCurrent;
     const ImGuiItemFlags itemBackup = g.CurrentItemFlags;

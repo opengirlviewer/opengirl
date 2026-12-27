@@ -59,6 +59,8 @@ module Viewer.SafeFile
   , announce
     -- * Lookups (2026-11-11): an existence check that does not hold the capability
   , doesFileExist
+  , zeroTail
+  , intactOrEmpty
     -- * Writes (the mode-selected forms; the String is the call site, named in the sharing-violation line)
   , writeStrict
   , writeLazy
@@ -66,12 +68,14 @@ module Viewer.SafeFile
   , writeText
   , appendText
   , renameReplace
+  , logPath
   , remove
   , removeIfExists
   , createDirectoryIfMissing
     -- * Reads (Envy [130957] 2026-11-06): a cache read that fails to open is a disk MISS
   , missOnIOError
   , readMissCount
+  , cutFileCount
     -- * test seam (safe-file-selftest): both modes, explicitly
   , writeStrictM
   , writeLazyM
@@ -97,6 +101,11 @@ module Viewer.SafeFile
     -- * [CFG-STAT] lane-HPSCENE 2026-12-13: a file's last-write time without holding the capability (config watch)
   , getModificationTime
   , getModificationTimeM
+    -- * [UPLOAD] 2026-12-22: last-write time and size in one call (the upload window follows the file of a creator)
+  , getTimeAndSize
+    -- * [UPLOAD] 2026-12-22: a whole file of a creator, up to a limit
+  , Capped(..)
+  , readAtMost
     -- * [HUDCACHE-RD] H2: safe whole-file read + directory listing
   , ReadFail(..)
   , ReadFileFn
@@ -132,7 +141,7 @@ import qualified GHC.Foreign as GF
 import GHC.IO.Encoding (getLocaleEncoding)
 import qualified System.Directory as D
 import System.Environment (lookupEnv)
-import System.FilePath (dropTrailingPathSeparator, takeDirectory, (</>))
+import System.FilePath (dropExtension, dropTrailingPathSeparator, takeDirectory, takeExtension, takeFileName, (</>))
 import System.IO (IOMode(..), TextEncoding, hFlush, hSetEncoding, stdout, withFile)
 import System.IO.Error
   ( IOErrorType, alreadyExistsErrorType, doesNotExistErrorType, fullErrorType
@@ -444,6 +453,24 @@ getModificationTimeM New p =
         hi <- peekByteOff buf 24 :: IO Word32
         pure (Just (fileTimeToUTC ((fromIntegral hi `shiftL` 32) .|. fromIntegral lo)))
 
+-- | [UPLOAD] 2026-12-22. When a file was written last and how many bytes it has, from one SAFE GetFileAttributesExW.
+-- 'Nothing' = there is no such file, it cannot be reached, or it is a folder. The upload window asks this once a second
+-- about the file of a creator, which can lie on a network drive that is asleep. Same two differences as
+-- 'getModificationTimeM' New; a model whose path has 260 characters or more
+-- cannot be opened (Windows refuses it), and the window says so.
+getTimeAndSize :: FilePath -> IO (Maybe (UTCTime, Integer))
+getTimeAndSize p = case safeFileMode of
+  Old -> either (\(_ :: IOException) -> Nothing) Just <$> try ((,) <$> D.getModificationTime p <*> D.getFileSize p)
+  New -> allocaBytes 36 $ \buf -> do
+    ok <- withCWString p $ \cp -> c_GetFileAttributesExW cp 0 buf
+    if ok == 0 then pure Nothing else do
+      let word32At at = peekByteOff buf at :: IO Word32
+          both hi lo  = (\h l -> (fromIntegral h `shiftL` 32) .|. fromIntegral l) <$> word32At hi <*> word32At lo :: IO Word64
+      attributes <- word32At 0
+      written    <- both 24 20
+      bytes      <- both 28 32
+      pure (if attributes .&. attrDirectory /= 0 then Nothing else Just (fileTimeToUTC written, toInteger bytes))
+
 -- | FILETIME (100 ns since 1601-01-01) -> UTCTime, the same conversion directory's getAccessTime applies on
 -- Windows. Moved here from Viewer.DiskCacheCap (its fast walk uses it too), so there is one copy.
 fileTimeToUTC :: Word64 -> UTCTime
@@ -560,6 +587,48 @@ readToEnd rd h = do
   where
     readChunk = 65536 :: Int
 
+-- | What 'readAtMost' found.
+data Capped = CappedWhole !BS.ByteString | CappedTooLong !Integer
+
+-- | [UPLOAD] 2026-12-22. A whole file, unless it is longer than @most@ bytes: its size is asked before any memory is taken, and
+-- not one byte more than this size is read. For files that belong to somebody's work and can lie anywhere:
+--
+-- * every call is SAFE, so a drive that is asleep holds only this thread;
+-- * the file is shared for reading, writing AND deleting, so the program that saves it again meanwhile (Blender, or one that
+--   writes a new file and gives it the old name) never fails because of us;
+-- * a file that has grown since is cut at the old size, one that has shrunk gives what is there. The upload window looks at the
+--   time and the size again afterwards and reads it once more;
+-- * a folder, a file that is not there and a path of more than 260 characters are 'ReadAbsent'.
+readAtMost :: Int -> FilePath -> IO (Either ReadFail Capped)
+readAtMost most p = case safeFileMode of
+  Old -> either (\e -> Left (if isDoesNotExistError e then ReadAbsent else ReadFailed (show e))) Right <$> try (do
+    size <- D.getFileSize p
+    if size > toInteger most then pure (CappedTooLong size) else CappedWhole . BS.take most <$> BS.readFile p)
+  New -> getTimeAndSize p >>= \found -> case found of
+    Nothing -> pure (Left ReadAbsent)
+    Just (_, size)
+      | size > toInteger most -> pure (Right (CappedTooLong size))
+      | otherwise -> bracket (tryOpen genericRead (shareRead .|. shareWrite .|. shareDelete) openExisting p)
+                             (either (const (pure ())) (void . c_CloseHandle))
+                             (either (pure . Left . failText "CreateFileW") (readUpTo (fromInteger size)))
+
+-- | So many bytes, or fewer when the file ends before. One buffer for all of it, filled in steps, so that a thread that is told
+-- to stop does so between two of them.
+readUpTo :: Int -> Ptr () -> IO (Either ReadFail Capped)
+readUpTo size h = do
+  errRef <- newIORef Nothing
+  bytes <- alloca $ \pn -> BSI.createAndTrim size $ \buf ->
+    let go at
+          | at >= size = pure at
+          | otherwise  = do
+              ok <- c_ReadFile h (buf `plusPtr` at) (fromIntegral (min step (size - at))) pn nullPtr
+              if ok == 0
+                then do { e <- c_GetLastError; writeIORef errRef (Just e); pure 0 }
+                else peek pn >>= \n -> if n == 0 then pure at else go (at + fromIntegral n)
+    in go 0
+  maybe (Right (CappedWhole bytes)) (Left . failText "ReadFile") <$> readIORef errRef
+  where step = 4194304 :: Int
+
 -- | As 'D.listDirectory' (every name but @.@ and @..@, in the order FindNextFile gives them, as the old call's), but
 -- Nothing where the old call threw: a missing directory, a file, an unreadable one. Mode: 'safeFileMode'.
 listDir :: FilePath -> IO (Maybe [FilePath])
@@ -639,6 +708,16 @@ tryOpen access share disposition p = do
   h <- withCWString p $ \w -> c_CreateFileW w access share nullPtr disposition attrNormal nullPtr
   if ptrToIntPtr h == -1 then Left <$> c_GetLastError else pure (Right h)
 
+-- | A path as the log file may show it (people send us that file). A chat log or export has the person's or group's
+-- name in its file name: @im_Jane Doe_2026-12-21.log@ prints as @im_(name).log@. Every other path is unchanged.
+logPath :: FilePath -> FilePath
+logPath p = case [ pre | pre <- ["im_", "chat_"], take (length pre) file == pre, named (dropExtension (drop (length pre) file)) ] of
+  pre : _ -> take (length p - length file) p ++ pre ++ "(name)" ++ takeExtension file
+  []      -> p
+  where
+    file = takeFileName p
+    named s = s /= "history" && any (`notElem` ("0123456789-" :: String)) s   -- im_history.txt, chat_2026-12-21.log
+
 -- | Call sites a sharing violation was logged for: one line per site per process.
 sharingLogged :: IORef [String]
 sharingLogged = unsafePerformIO (newIORef [])
@@ -648,7 +727,7 @@ noteSharing :: String -> String -> FilePath -> Maybe Word32 -> IO ()
 noteSharing site fn p retryErr = do
   first <- atomicModifyIORef' sharingLogged (\ss -> if site `elem` ss then (ss, False) else (site : ss, True))
   when first $ do
-    putStrLn ("[SAFEFILE] sharing violation (Win32 32) at " ++ site ++ " (" ++ fn ++ " " ++ p
+    putStrLn ("[SAFEFILE] sharing violation (Win32 32) at " ++ site ++ " (" ++ fn ++ " " ++ logPath p
               ++ "): another handle holds the file; retried sharing read+write+delete, no stricter than the old"
               ++ " call: " ++ maybe "OK, written" (\e -> "FAILED Win32 " ++ show e ++ ", the write throws") retryErr
               ++ " (logged once per site)")
@@ -745,3 +824,37 @@ errType e
   | e == errSharingViolation || e == 33          = permissionErrorType     -- sharing / lock violation -> EACCES
   | e == 112 || e == 39                          = fullErrorType           -- disk full / handle disk full
   | otherwise                                    = userErrorType
+
+-- | The last bytes of a cache file are all zero: the PC lost power before Windows had written the data. The file then has
+-- its full length, and what was not written reads as zeros. A mesh from the server never ends like that: of the 28,319 in
+-- our recordings and one cache none ends in more than one zero. Some tiny textures do: they are filled up with zeros
+-- behind their end mark (FF D9, which can't occur inside the picture data), and are whole.
+{-# INLINE zeroTail #-}
+zeroTail :: BS.ByteString -> Bool
+zeroTail d = BS.all (== 0) (BS.takeEnd 64 d) && not (endMark `BS.isSuffixOf` BS.dropWhileEnd (== 0) d)
+  where endMark = BS.pack [0xFF, 0xD9]
+
+-- | The bytes of a cache file, or none when it lost its end ('zeroTail'): then it counts as no file and is fetched again.
+-- Logged like 'missOnIOError': the first 20 in a process, then every 100th. A file that is broken in this way on the
+-- server too (1 of the 24,429 textures in our recordings) is never a hit and is downloaded each time it is read from the
+-- disk. That is harmless; if one ever loops, the log shows the same path again and again.
+-- Here and not in Viewer.MeshCache: mesh-hit-selftest links that module's two readers without the engine.
+intactOrEmpty :: String -> FilePath -> BS.ByteString -> IO BS.ByteString
+intactOrEmpty site p d
+  | BS.null d || not (zeroTail d) = pure d   -- no bytes = no file: a miss, but nothing is damaged
+  | otherwise = do
+      n <- atomicModifyIORef' cutFiles (\k -> (k + 1, k + 1))
+      when (n <= 20 || n `mod` 100 == 0) $ do
+        putStrLn ("[SAFEFILE] cache file lost its end at " ++ site ++ " (" ++ p ++ "): the last of its "
+                  ++ show (BS.length d) ++ " bytes are zeros -> disk miss, re-fetch (#" ++ show n
+                  ++ (if n == 20 then "; from here every 100th" else "") ++ ")")
+        hFlush stdout
+      pure BS.empty
+
+cutFiles :: IORef Int
+cutFiles = unsafePerformIO (newIORef 0)
+{-# NOINLINE cutFiles #-}
+
+-- | How many cache files 'intactOrEmpty' refused in this process (mesh-hit-selftest).
+cutFileCount :: IO Int
+cutFileCount = readIORef cutFiles

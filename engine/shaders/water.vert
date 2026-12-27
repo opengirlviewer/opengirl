@@ -1,9 +1,9 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 
 // Water vertex shader — water-arc Phase 2: Gerstner wave displacement.
 // Sums 4 trochoidal waves on the mesh-local xz plane and emits world
-// position + analytic normal + per-vertex foam-factor (peak crest signal
-// used by Phase 4 shoreline foam).
+// position. (Wave tilt and whitecaps are worked out per pixel in water.frag.)
 
 layout(set = 0, binding = 0) uniform SceneUBO {
     mat4 view;
@@ -40,10 +40,13 @@ layout(location = 3) in vec4 inTangent;
 layout(location = 0) out vec3 fragWorldPos;
 layout(location = 1) out vec2 fragTexCoord;
 layout(location = 2) out vec4 fragClipPos;
-layout(location = 3) out vec3 fragWorldNormal;
-layout(location = 4) out float fragFoamFactor;
+layout(location = 17) flat out vec3 wSunTransRel;   // sunlight left after the air, for water.frag
+layout(location = 18) flat out vec3 wAmbTrans;
+layout(location = 5) flat out vec3 skyBlue[8];   // clear-sky curve for the mirror, see water.vert
+layout(location = 13) flat out vec3 skyHaze[4];
 
-const float PI = 3.14159265359;
+#define SKY_STEPS 12
+#include "sky_atmosphere.glsl"
 
 // Safe normalize for 2D direction (defaults to +X if length is zero).
 vec2 safeNormalize2(vec2 v) {
@@ -66,20 +69,13 @@ float wnoise(vec2 p) {
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
-// One Gerstner wave contribution to (dx, dy, dz). Also accumulates
-// partial derivatives so the caller can build an analytic normal.
+// One Gerstner wave contribution to (dx, dy, dz). The tilt of the surface is worked out per pixel, see waveTilt in water.frag.
 //
 // formula (Tessendorf-style trochoidal):
 //   x_offset = Q * A * D.x * cos(phase)
 //   z_offset = Q * A * D.y * cos(phase)
 //   y_offset =     A       * sin(phase)
 // where phase = dot(D, P0.xz) * w + speed * t
-struct WaveContrib {
-    vec3 disp;        // (dx, dy, dz) added to P0
-    vec3 dPdx_acc;    // partial derivative wrt mesh-local x
-    vec3 dPdz_acc;    // partial derivative wrt mesh-local z
-    float foam;       // crest-foam signal (≥ 0)
-};
 
 // Rotate a 2D direction by angle a (radians).
 vec2 rot2(vec2 v, float a) {
@@ -87,28 +83,93 @@ vec2 rot2(vec2 v, float a) {
     return vec2(c * v.x - s * v.y, s * v.x + c * v.y);
 }
 
-WaveContrib gerstner(vec2 D, float w, float A, float Q, float speed, vec2 P0, float t, float ph0) {
+vec3 gerstner(vec2 D, float w, float A, float Q, float speed, vec2 P0, float t, float ph0) {
     float phase = dot(D, P0) * w + speed * t + ph0;
     float c = cos(phase);
     float s = sin(phase);
-    WaveContrib o;
-    o.disp = vec3(Q * A * D.x * c,
-                  A * s,
-                  Q * A * D.y * c);
-    // d(disp)/d(P0.x):
-    //   d(x_off)/dx = -Q*A*D.x*D.x * w * s
-    //   d(y_off)/dx =     A * D.x * w * c
-    //   d(z_off)/dx = -Q*A*D.y*D.x * w * s
-    float WA = w * A;
-    o.dPdx_acc = vec3(-Q * WA * D.x * D.x * s,
-                       WA * D.x * c,
-                      -Q * WA * D.y * D.x * s);
-    o.dPdz_acc = vec3(-Q * WA * D.x * D.y * s,
-                       WA * D.y * c,
-                      -Q * WA * D.y * D.y * s);
-    // Foam signal: peaks when crest is at maximum (sin ≈ 1).
-    o.foam = max(s, 0.0) * A;
-    return o;
+    return vec3(Q * A * D.x * c, A * s, Q * A * D.y * c);
+}
+
+// The wave clock starts over every WAVE_DAY seconds (same length as in src/Viewer/EEPParser.hs): a number that grows for days gets too coarse for smooth
+// waves. Over its last WAVE_TURN seconds the sea turns into the one after the start-over, so nothing jumps.
+const float WAVE_DAY = 16384.0, WAVE_TURN = 12.0;
+
+// Where the eight wave trains put the mesh corner p at wave time t.
+vec3 seaAt(vec3 p, vec2 P0xz, vec2 D0, vec2 D1, float spd1, float spd2, float phJit, float t) {
+    // Speeds x1.33 (yeuph 2026-07-05: "waves moving like one third faster").
+    vec3 w0 = gerstner(rot2(D0, -0.54), 2.0*PI/7.0,  0.045,  0.60, 0.56 * spd1, P0xz, t,  1.7 + phJit);
+    // REAL CUSPS (yeuph 2026-07-05, approved): a Gerstner sea cusps when local
+    // steepness sum(Q*k*A) approaches 1. The old table totaled 0.23 — incapable
+    // of cusping anywhere. Now ~0.74, concentrated in the MICRO trains (high k
+    // buys curvature with centimeters of height), so sharp cycloid cusps form
+    // wherever phases stack and their facets catch the light geometrically.
+    // Sea height barely changes; w0 swell stays smooth.
+    vec3 w1 = gerstner(rot2(D0,  0.31), 2.0*PI/4.5,  0.028, 0.92, 0.88 * spd1, P0xz, t,  4.2 - phJit);
+    vec3 w2 = gerstner(rot2(D1,  0.12), 2.0*PI/3.0,  0.020, 0.95, 1.20 * spd2, P0xz, t,  0.6 + phJit);
+    vec3 w3 = gerstner(rot2(D1, -0.40), 2.0*PI/2.0,  0.014, 0.95, 1.53 * spd2, P0xz, t,  3.1 - phJit);
+    vec3 w4 = gerstner(rot2(D0,  0.66), 2.0*PI/1.4,  0.018, 0.95, 1.93 * spd1, P0xz, t,  5.5 + phJit);
+    vec3 w5 = gerstner(rot2(D1, -0.21), 2.0*PI/0.9,  0.016, 0.95, 2.39 * spd2, P0xz, t,  2.4 - phJit);
+    vec3 w6 = gerstner(rot2(D0,  0.09), 2.0*PI/0.55, 0.016, 0.95, 2.79 * spd1, P0xz, t,  0.9 - phJit);
+    vec3 w7 = gerstner(rot2(D1,  0.47), 2.0*PI/0.35, 0.014, 0.95, 3.19 * spd2, P0xz, t,  4.8 + phJit);
+    return p + w0 + w1 + w2 + w3 + w4 + w5 + w6 + w7;
+}
+
+const vec2 SKY_RAY[10] = vec2[10](vec2(0.1, -1.0), vec2(0.1, 0.0), vec2(0.1, 1.0), vec2(0.4, -1.0), vec2(0.4, 0.0), vec2(0.4, 1.0), vec2(0.7, -1.0), vec2(0.7, 0.0), vec2(0.7, 1.0), vec2(1.0, 0.0));   // x = sqrt(sin(height above the horizon)), cos(compass angle to the sun)
+const float SKY_FIT_BLUE[80] = float[80](   // least squares: ten rays -> the curve's eight numbers, one row each
+    0.13754, 1.45332, 0.13754, -0.41261, -0.47109, -0.41261, 0.41261, -0.08447, 0.41261, -0.17284,
+    -1.52372, -5.47109, -1.52372, 4.57115, 6.96881, 4.57115, -4.57115, -0.85770, -4.57115, 2.40741,
+    3.44379, 6.07537, 3.44379, -10.33138, -12.67057, -10.33138, 10.33138, 7.11501, 10.33138, -7.40741,
+    -2.05761, -2.05761, -2.05761, 6.17284, 6.17284, 6.17284, -6.17284, -6.17284, -6.17284, 6.17284,
+    -0.65789, 0.00000, 0.65789, 0.02924, -0.00000, -0.02924, 0.24854, 0.00000, -0.24854, -0.00000,
+    1.31579, -0.00000, -1.31579, -1.16959, 0.00000, 1.16959, -1.60819, -0.00000, 1.60819, 0.00000,
+    0.65789, -1.31579, 0.65789, -0.02924, 0.05848, -0.02924, -0.24854, 0.49708, -0.24854, 0.00000,
+    -1.31579, 2.63158, -1.31579, 1.16959, -2.33918, 1.16959, 1.60819, -3.21637, 1.60819, -0.00000);
+const float SKY_FIT_HAZE[40] = float[40](
+    0.44949, 0.44949, 0.44949, -0.05219, -0.05219, -0.05219, -0.13300, -0.13300, -0.13300, 0.20707,
+    -1.41414, -1.41414, -1.41414, 1.09428, 1.09428, 1.09428, 0.94276, 0.94276, 0.94276, -1.86869,
+    1.01010, 1.01010, 1.01010, -1.17845, -1.17845, -1.17845, -0.67340, -0.67340, -0.67340, 2.52525,
+    -0.35714, 0.00000, 0.35714, -0.23810, 0.00000, 0.23810, -0.11905, 0.00000, 0.11905, -0.00000);
+
+// == Sunlight through the air (mirror of lighting.frag, see there). Constants MUST match sky.frag. ==
+const float ATM_R_PLANET = 6371.0;
+const float ATM_H_R      = 8.0;
+const float ATM_H_M      = 1.2;
+const float ATM_CAM_ALT  = 0.03;
+
+float atmSlantColumn(float r, float h, float cosChi, float H) {
+    float X = r / H;
+    float c = sqrt(X * 1.5707963);
+    if (cosChi >= 0.0) {
+        return H * exp(-h / H) * c / ((c - 1.0) * cosChi + 1.0);
+    } else {
+        float sinChi = sqrt(max(1.0 - cosChi * cosChi, 0.0));
+        float h0 = r * sinChi - ATM_R_PLANET;
+        float x0 = (r * sinChi) / H;
+        float c0 = sqrt(x0 * 1.5707963);
+        float upward = H * exp(-h / H) * c / ((c - 1.0) * (-cosChi) + 1.0);
+        return 2.0 * c0 * H * exp(-max(h0, 0.0) / H) - upward;
+    }
+}
+
+float atmOzoneColAbove(float h) {
+    if (h <= 10.0) return 15.0;
+    if (h <= 25.0) { float d = h - 10.0; return 15.0 - d * d / 30.0; }
+    if (h <= 40.0) { float d = 40.0 - h; return d * d / 30.0; }
+    return 0.0;
+}
+
+vec3 atmSunTau(float hKm, float cosChi) {
+    float r = ATM_R_PLANET + hKm;
+    float sinChi2 = max(1.0 - cosChi * cosChi, 0.0);
+    if (cosChi < 0.0 && r * r * sinChi2 < ATM_R_PLANET * ATM_R_PLANET)
+        return vec3(1e9);
+    vec3  rBeta    = vec3(5.802e-3, 13.558e-3, 33.1e-3) * (0.5 + scene.skyParam4.xyz * 2.0);
+    float mBetaExt = 21.0e-3 * (0.05 + 0.45 * scene.skyParam4.w) * 1.11;
+    float densGain = clamp(scene.skyParam7.w * (1.0 / 0.00018), 0.5, 2.0);
+    float airR = atmSlantColumn(r, hKm, cosChi, ATM_H_R) * densGain;
+    float airM = atmSlantColumn(r, hKm, cosChi, ATM_H_M) * densGain;
+    float airO = atmOzoneColAbove(hKm) * airR / max(ATM_H_R * exp(-hKm / ATM_H_R) * densGain, 1e-6);
+    return rBeta * airR + vec3(mBetaExt) * airM + vec3(0.650e-3, 1.881e-3, 0.085e-3) * airO;
 }
 
 void main() {
@@ -145,46 +206,44 @@ void main() {
     // yeuph 2026-07-05 round 2: waves still too large — DOUBLED the trains
     // (6 -> 8), amplitudes cut ~45% (sum ~0.11), wavelengths shortened. The
     // smallest bands alias on the 16 m grid, which reads as fine chop.
+    // (2026-12-21: true for the heights below. The tilt they give the surface is worked out per pixel in water.frag, where no train aliases.)
     float phJit = (wnoise(P0xz * 0.035) - 0.5) * 3.0;
-    // Speeds x1.33 (yeuph 2026-07-05: "waves moving like one third faster").
-    WaveContrib w0 = gerstner(rot2(D0, -0.54), 2.0*PI/7.0,  0.045,  0.60, 0.56 * spd1, P0xz, t,  1.7 + phJit);
-    // REAL CUSPS (yeuph 2026-07-05, approved): a Gerstner sea cusps when local
-    // steepness sum(Q*k*A) approaches 1. The old table totaled 0.23 — incapable
-    // of cusping anywhere. Now ~0.74, concentrated in the MICRO trains (high k
-    // buys curvature with centimeters of height), so sharp cycloid cusps form
-    // wherever phases stack and their facets catch the light geometrically.
-    // Sea height barely changes; w0 swell stays smooth.
-    WaveContrib w1 = gerstner(rot2(D0,  0.31), 2.0*PI/4.5,  0.028, 0.92, 0.88 * spd1, P0xz, t,  4.2 - phJit);
-    WaveContrib w2 = gerstner(rot2(D1,  0.12), 2.0*PI/3.0,  0.020, 0.95, 1.20 * spd2, P0xz, t,  0.6 + phJit);
-    WaveContrib w3 = gerstner(rot2(D1, -0.40), 2.0*PI/2.0,  0.014, 0.95, 1.53 * spd2, P0xz, t,  3.1 - phJit);
-    WaveContrib w4 = gerstner(rot2(D0,  0.66), 2.0*PI/1.4,  0.018, 0.95, 1.93 * spd1, P0xz, t,  5.5 + phJit);
-    WaveContrib w5 = gerstner(rot2(D1, -0.21), 2.0*PI/0.9,  0.016, 0.95, 2.39 * spd2, P0xz, t,  2.4 - phJit);
-    WaveContrib w6 = gerstner(rot2(D0,  0.09), 2.0*PI/0.55, 0.016, 0.95, 2.79 * spd1, P0xz, t,  0.9 - phJit);
-    WaveContrib w7 = gerstner(rot2(D1,  0.47), 2.0*PI/0.35, 0.014, 0.95, 3.19 * spd2, P0xz, t,  4.8 + phJit);
+    vec3 displacedWorld = seaAt(worldP0.xyz, P0xz, D0, D1, spd1, spd2, phJit, t);
+    float turn = smoothstep(WAVE_DAY - WAVE_TURN, WAVE_DAY, scene.waterParam2.z);
+    if (turn > 0.0) displacedWorld = mix(displacedWorld, seaAt(worldP0.xyz, P0xz, D0, D1, spd1, spd2, phJit, t - 0.25 * WAVE_DAY), turn);
 
-    vec3 dispSum = w0.disp + w1.disp + w2.disp + w3.disp + w4.disp + w5.disp + w6.disp + w7.disp;
-    vec3 dPdx    = vec3(1.0, 0.0, 0.0) + w0.dPdx_acc + w1.dPdx_acc + w2.dPdx_acc + w3.dPdx_acc
-                                       + w4.dPdx_acc + w5.dPdx_acc + w6.dPdx_acc + w7.dPdx_acc;
-    vec3 dPdz    = vec3(0.0, 0.0, 1.0) + w0.dPdz_acc + w1.dPdz_acc + w2.dPdz_acc + w3.dPdz_acc
-                                       + w4.dPdz_acc + w5.dPdz_acc + w6.dPdz_acc + w7.dPdz_acc;
-
-    vec3 displacedWorld = worldP0.xyz + dispSum;
-    vec3 normal = normalize(cross(dPdz, dPdx));
-
-    // Foam factor — combined crest signal, normalised so a fully crested
-    // surface gives ~1.0. Consumed by the crest-foam term in water.frag.
-    // Scale bumped 4->7 to compensate for the lower wave amplitudes above, so
-    // foam still registers on sharp crests (water.frag then keeps it small).
-    // Foam gain CUT (9 -> 4.5) so only genuinely coincident crests register —
-    // whitecaps as sparse decoration, not smears (yeuph 2026-07-05 round 2);
-    // water.frag then thresholds + noise-breaks what remains.
-    fragFoamFactor = clamp((w0.foam + w1.foam + w2.foam + w3.foam
-                          + w4.foam + w5.foam + w6.foam + w7.foam) * 4.5, 0.0, 1.0);
+    displacedWorld = mix(displacedWorld, worldP0.xyz, scene.lightDir.w);   // the region's own wave picture lies on a flat sheet, see water.frag
 
     fragWorldPos    = displacedWorld;
-    fragWorldNormal = normal;
     fragTexCoord    = inTexCoord;
     vec4 clipPos    = scene.proj * scene.view * vec4(displacedWorld, 1.0);
     fragClipPos     = clipPos;
     gl_Position     = clipPos;
+
+    float atmSunY = normalize(scene.skyParam0.xyz).y;
+    wSunTransRel = exp(-max(atmSunTau(ATM_CAM_ALT, atmSunY) - atmSunTau(ATM_CAM_ALT, 1.0), vec3(0.0)));
+    wAmbTrans    = exp(-atmSunTau(25.0, atmSunY));
+
+    // Clear sky for the mirror: ten rays through sky.frag's own atmosphere (toward the sun, square to it, away from it, at three heights, and straight up),
+    // boiled down to a short curve in log colour that water.frag reads at the height and direction each wave mirrors. The result is the same for every corner,
+    // so it goes down flat, and only corners whose cell can be on screen work it out (a corner feeds the two triangles 16 m toward +x and +z of it).
+    for (int i = 0; i < 8; i++) skyBlue[i] = vec3(0.0);
+    for (int i = 0; i < 4; i++) skyHaze[i] = vec3(0.0);
+    vec4 cell = scene.proj * scene.view * vec4(worldP0.x + 8.0, worldP0.y, worldP0.z + 8.0, 1.0); const float CELL_R = 12.5;
+    if (cell.w > -CELL_R && abs(cell.x) < cell.w + CELL_R * sqrt(1.0 + scene.proj[0][0] * scene.proj[0][0])
+                         && abs(cell.y) < cell.w + CELL_R * sqrt(1.0 + scene.proj[1][1] * scene.proj[1][1])) {
+        // the region's sky numbers -> scattering, exactly as in atmosphere()
+        vec3 rBeta = RAYLEIGH_BETA_NEW * (0.5 + scene.skyParam4.xyz * 2.0); float mBetaScat = MIE_BETA_KM * (0.05 + 0.45 * scene.skyParam4.w);
+        float densGain = clamp(scene.skyParam7.w * (1.0 / 0.00018), 0.0, 2.0);
+        vec3 skySun = normalize(scene.skyParam0.xyz); vec2 toSun = normalize(skySun.xz + vec2(1e-5, 0.0));
+        for (int r = 0; r < 10; r++) {
+            float s = SKY_RAY[r].x * SKY_RAY[r].x, c = SKY_RAY[r].y; vec2 az = (c * toSun + sqrt(1.0 - c * c) * vec2(-toSun.y, toSun.x)) * sqrt(1.0 - s * s);
+            vec3 dir = vec3(az.x, s, az.y), air, haze, bounce; float mu = dot(dir, skySun);
+            skyMarch(dir, skySun, rBeta, mBetaScat * 1.11, densGain, air, haze, bounce);
+            air *= rBeta * (3.0 / (16.0 * PI) * SUN_E); haze *= mBetaScat * SUN_E; bounce *= rBeta * (rBeta / max(rBeta.r, max(rBeta.g, rBeta.b))) * (0.6 / (4.0 * PI) * SUN_E);
+            vec3 lnBlue = log(max(air + bounce / (1.0 + mu * mu), vec3(1e-6))), lnHaze = log(max(haze, vec3(1e-6)));
+            for (int i = 0; i < 8; i++) skyBlue[i] += SKY_FIT_BLUE[i * 10 + r] * lnBlue;
+            for (int i = 0; i < 4; i++) skyHaze[i] += SKY_FIT_HAZE[i * 10 + r] * lnHaze;
+        }
+    }
 }

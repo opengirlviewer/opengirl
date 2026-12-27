@@ -1,0 +1,11 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Half-size picture for the mirror: distance along the view, below zero for what lies under the water, far away where there is nothing.
+#include "water_high.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 1, binding = 32, r32f) writeonly uniform image2D standOut;
+void main() {
+  ivec2 at = ivec2(gl_GlobalInvocationID.xy); if (any(greaterThanEqual(at, imageSize(standOut)))) return;
+  vec4 s = posAt((vec2(at*2) + 0.5)/vec2(textureSize(sceneDepth, 0)));
+  imageStore(standOut, at, vec4(s.w > 0.5 ? -dot(nw.viewZ, vec4(s.xyz, 1.0))*(s.y > nw.wind.z - 0.03 ? 1.0 : -1.0) : 1e6));
+}

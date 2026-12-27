@@ -552,10 +552,10 @@ forceV3 (V3 !_ !_ !_) = pure ()
 forceQuat :: Quaternion Float -> IO ()
 forceQuat (Quaternion !_ v) = forceV3 v
 
--- | Force every element of an 'AvatarDistortions' (both vectors, spine + elems).
+-- | Force every element of an 'AvatarDistortions' (both vectors, spine + elems; the two hover fields are strict).
 {-# INLINE forceDistortions #-}
 forceDistortions :: AvatarDistortions -> IO ()
-forceDistortions (AvatarDistortions scales offsets) = do
+forceDistortions (AvatarDistortions scales offsets _ _) = do
   V.mapM_ forceV3 scales
   V.mapM_ forceV3 offsets
 

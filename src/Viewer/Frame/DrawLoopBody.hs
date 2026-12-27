@@ -157,6 +157,8 @@ module Viewer.Frame.DrawLoopBody
   , runDrawLoopBody
     -- * DLBSPLIT 2026-08-17: the 20 level-2 leaves of dlbLoopMs + counters + worst leaf
   , takeDlbSplit
+    -- * Which way the normals of a prim face point (read by prim-side-selftest)
+  , legacyFaceSign
   , dlSplitLeafName
   , dsMarkBeforeCall
   , dsNow
@@ -235,7 +237,7 @@ import GHC.Float (castFloatToWord32)
 import Viewer.Frame.DrawCacheBuilt (markDrawCacheBuilt)
 import Data.Int (Int64)
 import Data.IORef
-import Viewer.Frame.AvatarClosure (avatarClosureEnabled)
+import Viewer.Frame.AvatarClosure (avatarClosureEnabled, readyPipeClosureEnabled, readyPreUsable)
 import Data.Word (Word8, Word16, Word32, Word64)
 import Control.Monad (when, unless, forM, forM_, foldM, void)
 import Control.Exception (try, evaluate, SomeException)
@@ -266,7 +268,7 @@ import Renderer.Types
   , defaultDrawCommand, defaultSkinnedDrawCommand
   , defaultMaterialParams
   , BufferHandle, MaterialHandle, TextureHandle, PBRVertex(..), pvPos
-  , pattern INVALID_TEXTURE
+  , pattern INVALID_TEXTURE, pattern INVALID_MATERIAL
   )
 import Renderer.FFI
   ( rendererLookupTexture, rendererGetTextureState, rendererCreateMaterial
@@ -285,6 +287,7 @@ import Renderer.FFI
   , engineAvatarSkinStateCount -- STEP-7 7a validation counter
   , engineRiggedSetDecisions   -- STEP-7 7b shadow: rigged decision upsert
   , engineSkinInputBegin      -- A2 Stage-b PRODUCTION flip: begin a per-frame skin-input cycle
+  , rendererGetEngineFrameCount -- [MUDDY P v4 D1 clock] engF= on [CLOUD-KEEP-V4H] / [ARRIVAL-GAP] (print-only)
   )
 import Viewer.Win32 (queryPerformanceCounter)
 
@@ -310,7 +313,7 @@ import LLPrimitive.TreeSpecies (treeSpecies, grassSpecies, TreeSpecies(..), Gras
 import Viewer.Foliage (generateTreeMesh, generateGrassMesh)
 import Viewer.PrimMesh (MeshType(..), FaceRange, selectMeshType)
 import Viewer.Volume
-  ( generateVolume, VolumeMesh(..), dequantizeParams, DequantizedParams(..)
+  ( generatePrim, VolumeMesh(..), dequantizeParams, DequantizedParams(..)
   )
 import Viewer.Frame.LampProbe (lampProbeGen)
 import Viewer.SculptCache (SculptBuffers(..))
@@ -340,6 +343,7 @@ import Viewer.Materials
   , teUVKey, teColorKey, teFBGlowKey
   , createVertexBuffer, createIndexBuffer
   , createPrimBuffers   -- [PRIMTAN-CPP]
+  , rememberMaterial
   )
 import qualified Viewer.Skinning.PaletteEngine as PE
 import Viewer.Skinning.PaletteEngine
@@ -368,7 +372,9 @@ import Viewer.Frame.DrawLoop
   , staticFaceInvisible, staticLayerForFace
   , skinnedFaceInvisible, meshHeadLayerSingle, meshHeadLayerForFace
   )
-import Viewer.CloudParticleTest (cloudPlaceholderEnabled, cloudDrawnEnabled, syncCloudPlaceholders, recordCloudLoadState)
+import Viewer.CloudParticleTest (cloudPlaceholderEnabled, cloudDrawnEnabled, syncCloudPlaceholders, recordCloudLoadState,
+                                 cloudUntilLoadedEnabled, readCloudKeepAvatarIds,   -- [MUDDY P v2]
+                                 filterHeldPresent)                                 -- [MUDDY P v5]
 -- S3 (OPENGIRL_READY_PIPE): the worker-precomputed Phase-A grouping type. No cycle —
 -- SceneDoubleBuffer's closure does not import DrawLoopBody.
 import Viewer.SceneDoubleBuffer (ReadyGroupPre(..))
@@ -442,6 +448,78 @@ volGenHash vs is =
 {-# NOINLINE volGenSpentNsRef #-}
 volGenSpentNsRef :: IORef Word64
 volGenSpentNsRef = unsafePerformIO (newIORef 0)
+
+-- [MUDDY P v3] cumulative per-frame witnesses of the cloud block (print-only, [CLOUD-KEEP-V3]); render thread only.
+{-# NOINLINE keepOvrFramesRef #-}
+keepOvrFramesRef :: IORef Int
+keepOvrFramesRef = unsafePerformIO (newIORef 0)
+
+{-# NOINLINE keptNoCloudFramesRef #-}
+keptNoCloudFramesRef :: IORef Int
+keptNoCloudFramesRef = unsafePerformIO (newIORef 0)
+
+{-# NOINLINE keptNoCloudMaxRef #-}
+keptNoCloudMaxRef :: IORef Int
+keptNoCloudMaxRef = unsafePerformIO (newIORef 0)
+
+-- [MUDDY P v4 WITNESS] (Envy 12-21 prereg-DELTA conditions 1, 4 + ask (c)). PRINT-ONLY: no decision reads any of these.
+-- PIN_RENDER: read and written only in the dlCloud leaf, on hs-render. No new sole-forcer domain: they hold Ints and lid
+-- sets built from fields that leaf already forces (soLocalID; SceneObject fields strict, SceneTypes.hs:54).
+--   H1 keptNotInAvatars = kept lids (the read set) that are not in dlfAvatars (no cloud is possible for them this frame).
+{-# NOINLINE kniaFramesRef #-}
+kniaFramesRef :: IORef Int
+kniaFramesRef = unsafePerformIO (newIORef 0)
+
+{-# NOINLINE kniaMaxRef #-}
+kniaMaxRef :: IORef Int
+kniaMaxRef = unsafePerformIO (newIORef 0)
+
+-- | H1: lid -> first frame of its current keptNotInAvatars run (one [CLOUD-KEEP-KNIA] row when the run opens, one when
+-- it closes).
+{-# NOINLINE kniaSinceRef #-}
+kniaSinceRef :: IORef (IntMap.IntMap Int)
+kniaSinceRef = unsafePerformIO (newIORef IntMap.empty)
+
+-- | H2: lid -> first frame of its current run in the keep-set read (keptSinceF).
+{-# NOINLINE keptSinceRef #-}
+keptSinceRef :: IORef (IntMap.IntMap Int)
+keptSinceRef = unsafePerformIO (newIORef IntMap.empty)
+
+-- | H3 ARRIVAL GAP (REPORT): one pending arrival = a lid in dlfAvatars (same self filter as `held`) with no cloud and no
+-- draw yet. Frames are dlfFrameCount; -1 = not yet.
+data ArrivalRec = ArrivalRec
+  { arId    :: !LLUUID   -- soFullID (printed masked)
+  , arF0    :: !Int      -- first frame in dlfAvatars
+  , arT0    :: !Word64   -- getMonotonicTimeNSec at f0
+  , arObj   :: !Bool     -- in dlfObjectsRaw at f0
+  , arKeepF :: !Int      -- first frame in the keep-set read
+  , arLdF   :: !Int      -- first frame with a loadedMap entry
+  , arSeenF :: !Int      -- [D1] first seen: the open frame of the lid's KNIA run that closes at f0 (kept before it was
+                         -- in dlfAvatars), else f0. Arrival window (Envy 12-21) = [seenF, f0); preFrames = f0 - seenF.
+  }
+
+{-# NOINLINE arrivalPendRef #-}
+arrivalPendRef :: IORef (IntMap.IntMap ArrivalRec)
+arrivalPendRef = unsafePerformIO (newIORef IntMap.empty)
+
+-- | H3: lids already reported, while they stay in dlfAvatars (a lid that leaves and comes back is a new arrival).
+{-# NOINLINE arrivalDoneRef #-}
+arrivalDoneRef :: IORef IntSet.IntSet
+arrivalDoneRef = unsafePerformIO (newIORef IntSet.empty)
+
+-- | H3 counts: (reported via cloud or draw, left dlfAvatars before either, of the reported: initial).
+{-# NOINLINE arrivalStatsRef #-}
+arrivalStatsRef :: IORef (Int, Int, Int)
+arrivalStatsRef = unsafePerformIO (newIORef (0, 0, 0))
+
+-- | [MUDDY P v4] part 1 (Envy 12-21 GO): a KEPT avatar holds its cloud from the frame it is in the keep-set read, even
+-- with no loadedMap entry yet (the v3 P5 class: a new arrival kept by the census before the 8-frame fold has its entry).
+-- Default ON; OPENGIRL_CLOUD_KEEP_NOENTRY=0 is the opt-out (the v4 MOCK arm = the fix off).
+{-# NOINLINE cloudKeepNoEntryEnabled #-}
+cloudKeepNoEntryEnabled :: Bool
+cloudKeepNoEntryEnabled = unsafePerformIO $ do
+  v <- lookupEnv "OPENGIRL_CLOUD_KEEP_NOENTRY"
+  pure (v /= Just "0")
 
 {-# NOINLINE volGenBudgetNs #-}
 volGenBudgetNs :: Word64
@@ -2401,6 +2479,15 @@ readyPipeShadowEnabled = unsafePerformIO $ do
   v <- lookupEnv "OPENGIRL_READY_PIPE_SHADOW"
   pure $! case v of { Just "1" -> True; Just "true" -> True; _ -> False }
 
+-- | [READY-PIPE-CLOSURE] NEGCTL for the shadow oracle (item 88; OPENGIRL_READY_PIPE_SHADOW_NEGCTL=1,
+-- default OFF, diagnostic only). Drops the smallest worker root before the comparison so
+-- a working oracle must print rootMism > 0. Delete with the shadow oracle after the leg.
+{-# NOINLINE readyPipeShadowNegctl #-}
+readyPipeShadowNegctl :: Bool
+readyPipeShadowNegctl = unsafePerformIO $ do
+  v <- lookupEnv "OPENGIRL_READY_PIPE_SHADOW_NEGCTL"
+  pure $! v == Just "1"
+
 -- | (frames, rootMism, sigMism, partMism) accumulator for the READY-PIPE-SHADOW oracle.
 {-# NOINLINE g_readyPipeShadowRef #-}
 g_readyPipeShadowRef :: IORef (Int, Int, Int, Int)
@@ -3803,6 +3890,8 @@ data DrawLoopFrameInputs = DrawLoopFrameInputs
   , dlfMyAgentID          :: !LLUUID
   , dlfOwnPredPos         :: !(Float, Float, Float)
   , dlfOwnBodyRot         :: !(Rot SL)
+    -- [ROOTLIFT] This frame's root lift per avatar, metres ('Viewer.Avatar.RootLift'); absent = 0.
+  , dlfAvatarRootDz       :: !(Map LLUUID Float)
 
     -- == Step 2 (don't-show-untextured gate, env OPENGIRL_HIDE_UNTEXTURED).
     -- When dlfHideUntextured, skip EMITTING a draw for an object until EVERY real
@@ -4295,31 +4384,197 @@ runDrawLoopBody dlbCtx@DrawLoopBodyCtx{..} dlfInp@DrawLoopFrameInputs{..} = do
       else do
         (drawnIds, _) <- rendererSceneSnapshotCommittedSkinnedBodyAvatarIds
         pure (IntSet.fromList (map fromIntegral drawnIds))
+    -- [MUDDY P v2] avatars in the census's CLOUD-KEEP set (still owing body geometry or an own bake; see
+    -- readCloudKeepAvatarIds) keep their cloud even with a body part committed (owner: the cloud stays until they
+    -- load). Only meaningful when CLOUD_DRAWN retires clouds at all.
+    -- [MUDDY P v3] (Envy 12-20 decision 2; contract: a cloud until all owed geometry + own bakes' first mip) the APPLIED
+    -- set now also overrides loadedMap == Just True (hole 1, `cloudHeld` below). The census's 180 s no-progress timeout
+    -- (avatar_wait.cpp kKeepTimeoutMs) still drops a stuck avatar from the set, so a dead asset cannot pin a cloud. The set
+    -- is READ whenever CLOUD_DRAWN is on, also with CLOUD_UNTIL_LOADED=0 (MOCK-K), only so the per-frame witness below can
+    -- show what an unapplied set leaves uncovered; [CLOUD-RETIRE] keeps printing the APPLIED set.
+    cloudKeepRead <- if cloudDrawnEnabled
+      then readCloudKeepAvatarIds
+      else pure IntSet.empty
+    let keepApplied = cloudDrawnEnabled && cloudUntilLoadedEnabled
+        cloudKeep = if keepApplied then cloudKeepRead else IntSet.empty
     when (dlfFrameCount `mod` 120 == 0) $
       forM_ [ av | av <- dlfAvatars
                  , IntSet.member (fromIntegral (soLocalID av)) cloudDrawn
                  , Map.lookup (soLocalID av) loadedMap == Just False ] $ \av ->
         putStrLn $ "[CLOUD-RETIRE] f=" ++ show dlfFrameCount
-                ++ " uuid=" ++ uuidToString (soFullID av)
+                ++ " uuid=" ++ maskAvatarId (uuidToString (soFullID av))
                 ++ " lid=" ++ show (soLocalID av)
                 ++ " parent=" ++ show (soParentID av)
                 ++ " committed_body=1 audit_complete=0"
+                -- [MUDDY P v2] 1 = NOT retired: the census keeps this avatar (geometry / own bake owed), so its cloud stays
+                ++ " cloudKeep=" ++ (if IntSet.member (fromIntegral (soLocalID av)) cloudKeep then "1" else "0")
     let (ppx, ppy, ppz) = dlfOwnPredPos
         -- Positions are SL world coords (Z-up); the engine particle system renders in
         -- engine space (Y-up), same as the camera — so convert with slToEnginePos, the
         -- exact swap the avatar draw path uses. Without it the clouds land ~1800m below
         -- the scene and never appear.
+        cloudHeld av =
+          let lid  = fromIntegral (soLocalID av)
+              ld   = Map.lookup (soLocalID av) loadedMap
+              kept = IntSet.member lid cloudKeep
+          in (ld == Just False && (IntSet.notMember lid cloudDrawn || kept))   -- [MUDDY P v2]
+             || (ld == Just True && kept)                                      -- [MUDDY P v3] hole 1 closed
+             -- [MUDDY P v4] part 1: kept with NO loadedMap entry. Position = this dlfAvatars row (`held` below), as for every
+             -- cloud. The read set is store-filtered (engine part 2, avatar_wait.cpp), so a departed kept lid is not held.
+             -- PIN_RENDER (this leaf, hs-render); no new forcing (SceneObject fields strict, SceneTypes.hs:54).
+             || (ld == Nothing && kept && cloudKeepNoEntryEnabled)
+        selfOk av = dlfSelfBlockZero || soFullID av /= dlfMyAgentID
+        heldRows = [ av | av <- dlfAvatars
+                        , dlfSelfBlockZero || soFullID av /= dlfMyAgentID
+                        , cloudHeld av ]
+    -- [MUDDY P v5 KILLFILTER] (Envy 12-21; cause note 9d30743d) a server kill beats EVERY cloud path. dlfAvatars keeps a
+    -- killed avatar's swept row until the next collect sweep (OpenGirl.hs `Nothing -> goAv (av:accRev)`), and clause 1 of
+    -- cloudHeld (loadedMap Just False, not drawn) needs no keep set, so v4's keep-read guard could not stop that cloud
+    -- (POS4: 8 ghost frames). Every non-self held row is now checked against the engine store by uuid + lid; a row whose
+    -- avatar is gone loses its cloud this frame. Self is never filtered. The engine witnesses each drop and checks it
+    -- (avatar_wait.cpp engine_cloud_held_filter); OPENGIRL_CLOUD_KILL_FILTER=0 keeps every row (the MOCK arm).
+    -- PIN_RENDER (this leaf, hs-render): one FFI crossing; the mask is forced inside filterHeldPresent; no new forcing of
+    -- SceneObject fields (strict, SceneTypes.hs:42-43).
+    presentMask <- filterHeldPresent [ (soFullID av, soLocalID av) | av <- heldRows, soFullID av /= dlfMyAgentID ]
+    let keepPresent _ [] = []
+        keepPresent ms (av:rest)
+          | soFullID av == dlfMyAgentID = av : keepPresent ms rest
+          | otherwise = case ms of
+              (m:ms') -> if m then av : keepPresent ms' rest else keepPresent ms' rest
+              []      -> av : keepPresent [] rest          -- not reached: one mask entry per non-self row
         held = [ (soFullID av, slToEnginePos (px, py, pz))
-               | av <- dlfAvatars
+               | av <- keepPresent presentMask heldRows
                , let isSelf = soFullID av == dlfMyAgentID
-               , dlfSelfBlockZero || not isSelf
-               , Map.lookup (soLocalID av) loadedMap == Just False
-               , IntSet.notMember (fromIntegral (soLocalID av)) cloudDrawn
                , let px = if isSelf then ppx else soPosX av
                      py = if isSelf then ppy else soPosY av
                      pz = if isSelf then ppz else soPosZ av
                ]
     syncCloudPlaceholders held
+    -- [MUDDY P v3] per-frame witnesses, print-only (no decision reads them), the same self filter as `held`.
+    -- PIN_RENDER: inside the cloud block on hs-render; the three refs are touched nowhere else.
+    --   keepOverridden = avatars held only by the v3 override (applied set, loadedMap == Just True); frames > 0 = hole 1
+    --                    was real in v2 and v3 closes it; 0 = report
+    --   keptNoCloud    = avatars in the READ set with no cloud this frame = the v3 per-frame P5 (MOCK-K: read, not
+    --                    applied, so the mock must show it); noEntry = the kept ones with no loadedMap entry at all
+    let keptNoCloudIds = [ soLocalID av | av <- dlfAvatars, selfOk av
+                                        , IntSet.member (fromIntegral (soLocalID av)) cloudKeepRead
+                                        , not (cloudHeld av) ]
+        !ovrNow = length [ () | av <- dlfAvatars, selfOk av
+                              , IntSet.member (fromIntegral (soLocalID av)) cloudKeep
+                              , Map.lookup (soLocalID av) loadedMap == Just True ]
+        !kncNow = length keptNoCloudIds
+        !kncNoEntry = length [ () | lid <- keptNoCloudIds, Map.notMember lid loadedMap ]
+    when (ovrNow > 0) $ modifyIORef' keepOvrFramesRef (+ 1)
+    when (kncNow > 0) $ modifyIORef' keptNoCloudFramesRef (+ 1)
+    modifyIORef' keptNoCloudMaxRef (max kncNow)
+    when (dlfFrameCount `mod` 120 == 0) $ do
+      ovrF <- readIORef keepOvrFramesRef
+      kncF <- readIORef keptNoCloudFramesRef
+      kncMax <- readIORef keptNoCloudMaxRef
+      putStrLn $ "[CLOUD-KEEP-V3] f=" ++ show dlfFrameCount
+              ++ " keepRead=" ++ show (IntSet.size cloudKeepRead)
+              ++ " applied=" ++ (if keepApplied then "1" else "0")
+              ++ " keepOverriddenNow=" ++ show ovrNow ++ " keepOverriddenFrames=" ++ show ovrF
+              ++ " keptNoCloudNow=" ++ show kncNow ++ " keptNoCloudFrames=" ++ show kncF
+              ++ " keptNoCloudMax=" ++ show kncMax ++ " noEntry=" ++ show kncNoEntry
+              ++ " lids=" ++ show (take 4 keptNoCloudIds)
+    -- [MUDDY P v4 WITNESS] H1 / H2 / H3 (refs at kniaFramesRef), print-only; the same self filter as `held` (selfOk).
+    -- PIN_RENDER (this leaf, hs-render); reads only soLocalID / soFullID (strict fields) and the map spines this leaf
+    -- already reads (loadedMap; dlfObjectsRaw by Map.member = spine only, as the lookups after this leaf do).
+    tArr <- getMonotonicTimeNSec
+    -- [D1 clock] the engine's frame counter now (existing FFI, renderer_get_engine_frame_count = a relaxed atomic load):
+    -- printed beside f= (dlfFrameCount) on [CLOUD-KEEP-V4H] and [ARRIVAL-GAP]; the engine's [CLOUD-KEEP-V4] pairs its
+    -- own f= (g_bdFrame) with the same counter (engFC=), so the reader maps the two frame clocks without assuming one.
+    engF <- rendererGetEngineFrameCount
+    let fNow     = dlfFrameCount
+        allAvSet = IntSet.fromList [ fromIntegral (soLocalID av) | av <- dlfAvatars ]
+        kniaSet  = cloudKeepRead `IntSet.difference` allAvSet
+        !kniaNow = IntSet.size kniaSet
+        inObj :: Int -> Bool
+        inObj l  = Map.member (fromIntegral l) dlfObjectsRaw
+        ldChar :: Int -> Char
+        ldChar l = case Map.lookup (fromIntegral l) loadedMap of
+                     Nothing    -> 'N'
+                     Just False -> 'F'
+                     Just True  -> 'T'
+        b01 :: Bool -> String
+        b01 b    = if b then "1" else "0"
+        csv :: [String] -> String
+        csv xs   = drop 1 (concatMap (',' :) xs)
+    keptSince0 <- readIORef keptSinceRef
+    let keptSince1 = IntMap.union (IntMap.restrictKeys keptSince0 cloudKeepRead)
+                                  (IntMap.fromSet (const fNow) cloudKeepRead)
+        sinceOf l  = IntMap.findWithDefault fNow l keptSince1
+    writeIORef keptSinceRef $! keptSince1
+    -- H1 keptNotInAvatars: frames > 0 + max on [CLOUD-KEEP-V4H]; one [CLOUD-KEEP-KNIA] row per run open / close.
+    when (kniaNow > 0) $ modifyIORef' kniaFramesRef (+ 1)
+    modifyIORef' kniaMaxRef (max kniaNow)
+    kniaSince0 <- readIORef kniaSinceRef
+    forM_ (IntSet.toList (kniaSet `IntSet.difference` IntMap.keysSet kniaSince0)) $ \l ->
+      putStrLn $ "[CLOUD-KEEP-KNIA] f=" ++ show fNow ++ " lid=" ++ show l ++ " open=1 inObjRaw=" ++ b01 (inObj l)
+              ++ " ld=" ++ [ldChar l] ++ " keptSinceF=" ++ show (sinceOf l)
+    forM_ (IntMap.toList (IntMap.withoutKeys kniaSince0 kniaSet)) $ \(l, k0) ->
+      putStrLn $ "[CLOUD-KEEP-KNIA] f=" ++ show fNow ++ " lid=" ++ show l ++ " open=0 sinceF=" ++ show k0
+              ++ " frames=" ++ show (fNow - k0)
+              ++ " how=" ++ (if IntSet.member l allAvSet then "avatars" else "unkept")
+    writeIORef kniaSinceRef $! IntMap.union (IntMap.restrictKeys kniaSince0 kniaSet) (IntMap.fromSet (const fNow) kniaSet)
+    -- H2 (ask (c)): every frame with keptNoCloud > 0 (the MOCK arm; 0 by construction with part 1 on), each lid as
+    -- lid:ld(N/F/T):inObjRaw:inAvatars:keptSinceF, the kept lids not in dlfAvatars (inAvatars=0) appended.
+    when (kncNow > 0) $
+      putStrLn $ "[CLOUD-KEEP-LIDS] f=" ++ show fNow ++ " knc=" ++ show kncNow ++ " knia=" ++ show kniaNow
+              ++ " lids=" ++ csv ([ show l ++ ":" ++ [ldChar l] ++ ":" ++ b01 (inObj l) ++ ":1:" ++ show (sinceOf l)
+                                  | l <- map fromIntegral keptNoCloudIds ]
+                               ++ [ show l ++ ":" ++ [ldChar l] ++ ":" ++ b01 (inObj l) ++ ":0:" ++ show (sinceOf l)
+                                  | l <- IntSet.toList kniaSet ])
+    -- H3 ARRIVAL GAP (cond 4, REPORT): per new arrival (a lid entering dlfAvatars, self filter as `held`), the frames and
+    -- ms from f0 to its first cloud (held) or first draw (cloudDrawn), whichever is first; one [ARRIVAL-GAP] row then.
+    -- An arrival that leaves dlfAvatars first prints via=gone. initial = f0 < 120 (before the first census). The
+    -- distribution is the reader's job.
+    pend0 <- readIORef arrivalPendRef
+    done0 <- readIORef arrivalDoneRef
+    let arrRows  = [ av | av <- dlfAvatars, selfOk av ]
+        arrSet   = IntSet.fromList [ fromIntegral (soLocalID av) | av <- arrRows ]
+        heldSet  = IntSet.fromList [ fromIntegral (soLocalID av) | av <- arrRows, cloudHeld av ]
+        done1    = done0 `IntSet.intersection` arrSet
+        newArr   = IntMap.fromList [ (l, ArrivalRec (soFullID av) fNow tArr (inObj l) (-1) (-1)
+                                           (IntMap.findWithDefault fNow l kniaSince0))
+                                   | av <- arrRows, let l = fromIntegral (soLocalID av)
+                                   , not (IntSet.member l done1), not (IntMap.member l pend0) ]
+        pendUpd l r = r { arKeepF = if arKeepF r < 0 && IntSet.member l cloudKeepRead then fNow else arKeepF r
+                        , arLdF   = if arLdF r < 0 && Map.member (fromIntegral l) loadedMap then fNow else arLdF r }
+        pend1    = IntMap.mapWithKey pendUpd (IntMap.union pend0 newArr)
+        goneArr  = IntMap.withoutKeys pend1 arrSet
+        (finArr, stillArr) = IntMap.partitionWithKey
+                               (\l _ -> IntSet.member l heldSet || IntSet.member l cloudDrawn)
+                               (IntMap.restrictKeys pend1 arrSet)
+        arrLine l r via =
+          "[ARRIVAL-GAP] f=" ++ show fNow ++ " uuid=" ++ maskAvatarId (uuidToString (arId r)) ++ " lid=" ++ show l
+            ++ " f0=" ++ show (arF0 r) ++ " via=" ++ via ++ " frames=" ++ show (fNow - arF0 r)
+            ++ " ms=" ++ show ((tArr - arT0 r) `div` 1000000)
+            ++ " initial=" ++ b01 (arF0 r < 120) ++ " inObjRawF0=" ++ b01 (arObj r)
+            ++ " keepF=" ++ show (arKeepF r) ++ " ldF=" ++ show (arLdF r)
+            ++ " seenF=" ++ show (arSeenF r) ++ " preFrames=" ++ show (arF0 r - arSeenF r) ++ " engF=" ++ show engF
+    forM_ (IntMap.toList finArr) $ \(l, r) ->
+      putStrLn $ arrLine l r (case (IntSet.member l heldSet, IntSet.member l cloudDrawn) of
+                                (True, True) -> "both"
+                                (True, _)    -> "cloud"
+                                _            -> "draw")
+    forM_ (IntMap.toList goneArr) $ \(l, r) -> putStrLn (arrLine l r "gone")
+    writeIORef arrivalPendRef $! stillArr
+    writeIORef arrivalDoneRef $! IntSet.union done1 (IntMap.keysSet finArr)
+    let !finN  = IntMap.size finArr
+        !goneN = IntMap.size goneArr
+        !initN = IntMap.size (IntMap.filter (\r -> arF0 r < 120) finArr)
+    modifyIORef' arrivalStatsRef (\(!a, !g, !i) -> let !a' = a + finN; !g' = g + goneN; !i' = i + initN in (a', g', i'))
+    when (dlfFrameCount `mod` 120 == 0) $ do
+      kF <- readIORef kniaFramesRef
+      kM <- readIORef kniaMaxRef
+      (aN, aG, aI) <- readIORef arrivalStatsRef
+      putStrLn $ "[CLOUD-KEEP-V4H] f=" ++ show fNow ++ " engF=" ++ show engF ++ " noEntryFix=" ++ b01 cloudKeepNoEntryEnabled
+              ++ " keptNotInAvatarsNow=" ++ show kniaNow ++ " keptNotInAvatarsFrames=" ++ show kF
+              ++ " keptNotInAvatarsMax=" ++ show kM ++ " kniaLids=" ++ csv (map show (IntSet.toList kniaSet))
+              ++ " arrivals=" ++ show aN ++ " arrivalsGone=" ++ show aG ++ " arrivalsInitial=" ++ show aI
+              ++ " arrivalsPending=" ++ show (IntMap.size stillArr)
     -- Presentation loading count, with the same self filter. The strict asset
     -- audit remains independently reported by AVATAR-CLOSURE and AVWAIT.
     let !cloudN  = length held
@@ -5105,7 +5360,7 @@ runDrawLoopBody dlbCtx@DrawLoopBodyCtx{..} dlfInp@DrawLoopFrameInputs{..} = do
               -- unused in Blend mode. Paired with the engine RGB-dilation so bilinear
               -- edges sample leaf colour, not black.
               m <- createTexturedMaterialWithColorA texH (1,1,1,1) Nothing AlphaModeBlend 0.0
-              modifyIORef' foliageMatRef (Map.insert texH m)
+              rememberMaterial foliageMatRef texH m
               pure m
         let poArgs = PerObjectArgs
               { poObjLID         = objLID
@@ -5122,7 +5377,8 @@ runDrawLoopBody dlbCtx@DrawLoopBodyCtx{..} dlfInp@DrawLoopFrameInputs{..} = do
               , poGetMaterialForFace = const (pure mat)
               , poPokeDrawCrash      = dlbPokeDrawCrash
               }
-        DE.emitSingleDraw dlfDrawEmitCtx poArgs poFns vb ib ic
+        -- [POOLFULL] no material (the pool is full): not drawn, asked again in the next frame, as without its texture.
+        when (mat /= INVALID_MATERIAL) $ DE.emitSingleDraw dlfDrawEmitCtx poArgs poFns vb ib ic
 
     -- == RIGLEAN rigged stub (draw-loop rung 1, _RIGLEAN_DESIGN_2026-09-04.md §1.3):
     -- the rigged arm of dispatchPrim WITHOUT the hydrate and WITHOUT the prologue.
@@ -5403,7 +5659,7 @@ runDrawLoopBody dlbCtx@DrawLoopBodyCtx{..} dlfInp@DrawLoopFrameInputs{..} = do
                                     (True, True)   -> createTexturedMaterialWithColorUV texH faceColor (maybe undefined id te)
                                     (True, False)  -> createTexturedMaterialWithUV texH (maybe undefined id te)
                                     (False, _)     -> createTexturedMaterialWithColor texH faceColor te
-                            modifyIORef' dlfUvMatRef (Map.insert varKey mh)
+                            rememberMaterial dlfUvMatRef varKey mh
                             pure mh
                   else do
                     let uuidKey' = uuidKey
@@ -5428,28 +5684,28 @@ runDrawLoopBody dlbCtx@DrawLoopBodyCtx{..} dlfInp@DrawLoopFrameInputs{..} = do
                           else if alphaMask
                             then do
                               mh <- createTexturedMaterialWith texH faceColor Nothing True
-                              modifyIORef' dlfUuidMatRef (Map.insert uuidKey' mh)
+                              rememberMaterial dlfUuidMatRef uuidKey' mh
                               pure mh
                           else if faceIsAlphaMode
                             then do
                               -- Soft world-foliage alpha: own UUID-keyed entry,
                               -- NOT inserted into the texH-shared opaque cache.
                               mh <- createTexturedMaterialWithColorA texH faceColor te faceAlphaMode faceAlphaCutoff
-                              modifyIORef' dlfUuidMatRef (Map.insert uuidKey' mh)
+                              rememberMaterial dlfUuidMatRef uuidKey' mh
                               pure mh
                             else do
                               mc <- readIORef dlfMatRef
                               case Map.lookup texH mc of
                                 Just mh -> do
-                                  modifyIORef' dlfUuidMatRef (Map.insert uuidKey' mh)
+                                  rememberMaterial dlfUuidMatRef uuidKey' mh
                                   pure mh
                                 Nothing -> do
                                   when wasBakedResolved $ do
                                     putStrLn $ "[MatBind] BAKED OK texH=" ++ show texH ++ " uuid=" ++ take 8 (uuidToString texUUID) ++ " frame=" ++ show dlfFrameCount
                                     hFlush stdout
                                   mh <- createTexturedMaterialWithColor texH faceColor te
-                                  modifyIORef' dlfMatRef (Map.insert texH mh)
-                                  modifyIORef' dlfUuidMatRef (Map.insert uuidKey' mh)
+                                  rememberMaterial dlfMatRef texH mh
+                                  rememberMaterial dlfUuidMatRef uuidKey' mh
                                   pure mh
               else do
                 let fb = maybe False teGetFullbright te
@@ -5577,6 +5833,7 @@ runDrawLoopBody dlbCtx@DrawLoopBodyCtx{..} dlfInp@DrawLoopFrameInputs{..} = do
           -- (ownerRootM44), so no owner branch is spent here.
           avatarRootM44 = computeAvatarRootM44
             maybeAvatar ownRootM44 dlfMyAgentID dlfOwnPredPos dlfOwnBodyRot
+            (maybe 0 (\av -> Map.findWithDefault 0 (soFullID av) dlfAvatarRootDz) maybeAvatar)
           resolveBakedTex = resolveBakedTexFromAvatar maybeAvatar
 
       -- Step 2 (don't-show-untextured gate, env OPENGIRL_HIDE_UNTEXTURED): skip
@@ -6438,9 +6695,7 @@ ensureVolumeCached DrawLoopBodyCtx{..} objLID vp = do
           modifyIORef' dlbVolPendingRef (IntSet.delete (fromIntegral objLID))
         tVg0 <- getMonotonicTimeNSec
         result <- try $ do
-          let pathT  = vpPathCurve vp .&. 0x7F
-              detail = if pathT == 0x20 || pathT == 0x30 then 3 else 1
-              mesh   = generateVolume vp detail
+          let mesh   = generatePrim vp
               vs = vmVertices mesh
               is = vmIndices mesh
               fr = vmFaceRanges mesh
@@ -6556,7 +6811,9 @@ legacyFaceSignCells =
 
 -- | s of face @k@ (its position in vmFaceRanges) of one generated prim, from 'legacyFaceSignCells'.
 -- The caller guarantees the face's index range is in bounds (the centroid guard). The cap test walks
--- the face's indices only when every other key field already matches a cell.
+-- the face's indices only when every other key field already matches a cell. A flexible prim (path 0x80) is
+-- built like the straight prim of the same shape, so it has the straight prim's signs. Without them the inner
+-- sides of a flexible panel are drawn, seen through its transparent thin sides.
 legacyFaceSign :: Integral w => VolumeParams -> (Int, Int) -> V.Vector w -> Int -> (Int, Int) -> Float
 legacyFaceSign vp (capLo, capHi) idxV k (fStart, fCount) =
   case [ s | (_, cPath, cProf, cPcut, cTcut, cHollow, cCap, cFaces, s) <- legacyFaceSignCells
@@ -6565,7 +6822,7 @@ legacyFaceSign vp (capLo, capHi) idxV k (fStart, fCount) =
     (s : _) -> s
     []      -> 0
   where
-    path   = fromIntegral (vpPathCurve vp .&. 0x7F) :: Int
+    path   = if vpPathCurve vp == 0x80 then 0x10 else fromIntegral (vpPathCurve vp .&. 0x7F) :: Int
     prof   = fromIntegral (vpProfileCurve vp) :: Int
     pcut   = vpProfileBegin vp /= 0 || vpProfileEnd vp /= 0
     tcut   = vpPathBegin vp /= 0 || vpPathEnd vp /= 0
@@ -7067,7 +7324,12 @@ computeReadyAvatars DrawLoopBodyCtx{..} DrawLoopFrameInputs{..} = do
             -- grouping ('dlfReadyGroupsPre' = Just) AND the flag is on, use it instead of
             -- the local fold below. 'Nothing' bundle / flag-off => 'groupedLocal' (byte-
             -- identical legacy path). The frame-fresh dirty bit is ALWAYS derived here.
-            mPre = if readyPipeEnabled && not avatarClosureEnabled then dlfReadyGroupsPre else Nothing
+            -- [READY-PIPE-CLOSURE] (item 88): under the avatar closure the worker now
+            -- groups the same population as 'readinessObjects' (the bundle's objRaw),
+            -- so its pre-groups are usable again. OPENGIRL_READY_PIPE_CLOSURE=0 restores
+            -- the old veto (local fold over every object, on this thread).
+            readyPipeLive = readyPreUsable readyPipeEnabled avatarClosureEnabled readyPipeClosureEnabled
+            mPre = if readyPipeLive then dlfReadyGroupsPre else Nothing
             groupedList =
               [ ( soLocalID av
                 , ReadyGroup av [(so, mid)]
@@ -7130,10 +7392,14 @@ computeReadyAvatars DrawLoopBodyCtx{..} DrawLoopFrameInputs{..} = do
         -- frame that carries worker pre-groups, force a FRESH local grouping over the same
         -- visible set and compare keys / per-root sig / part-LID sets. Byte-identical
         -- grouping => rootMism=sigMism=partMism=0. Costs the local fold only when armed.
-        when (readyPipeShadowEnabled && not avatarClosureEnabled) $ case dlfReadyGroupsPre of
+        -- [READY-PIPE-CLOSURE] NEGCTL (OPENGIRL_READY_PIPE_SHADOW_NEGCTL=1, with the
+        -- shadow armed): drop the smallest worker root before comparing, so
+        -- rootMism must come out > 0. Proves the oracle can see a missing root.
+        when (readyPipeShadowEnabled && readyPreUsable True avatarClosureEnabled readyPipeClosureEnabled) $ case dlfReadyGroupsPre of
           Nothing     -> pure ()
-          Just preMap -> do
-            let localKeys = Map.keysSet groupedLocal
+          Just preMap0 -> do
+            let preMap = if readyPipeShadowNegctl then Map.deleteMin preMap0 else preMap0
+                localKeys = Map.keysSet groupedLocal
                 preKeys   = Map.keysSet preMap
                 rootMism  = Set.size (Set.difference localKeys preKeys)
                           + Set.size (Set.difference preKeys localKeys)

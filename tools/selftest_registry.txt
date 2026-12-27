@@ -1,4 +1,4 @@
-# tools/selftest_registry.txt - the selftests EVERY BoxName build (dev + user) builds AND RUNS: remote_build_BoxName.ps1 step 8c.
+# tools/selftest_registry.txt - the selftests EVERY BoxName build (dev + user + capture) builds AND RUNS: remote_build_BoxName.ps1 step 8c.
 # The list travels with the sha: a branch that adds a line enrolls its selftest in its own builds.
 # One line per selftest; fields split by ' | ' (space, bar, space; a regex may use a bare | inside):
 #   cabal target | PASS-line regex | NEG arg | NEG source file | NEG FAIL-line regex      (the last three optional, together)
@@ -25,10 +25,13 @@ import-selftest | ^IMPORT SELFTEST: PASS$
 safe-read-selftest | ^safe-read-selftest: PASS \(16 checks\)$
 # proof: the QC of the enrolling commit (AFTER_WED row 42, branch devtools-betagate-registry-r1): rc 0, the PASS line below,
 #   and before it one "PINGUARD PASS G<n> ..." line per gate G1-G5. No network, no engine, < 1 s. Its NEG checks (G3, G5,
-#   P2, HP3 ...) are planted inside every run (a NEG that does not hold = FAIL): no NEG arg.
-beta-gate-selftest | ^BETA-GATE SELFTEST PASS \([0-9]+ checks\)$
-# proof: OWED (lane-DEVTOOLS 2026-12-13, SEAL gate (b)): this branch's first BoxName pin must print the PASS line with NEG=FIRED;
-#   its build.log cite replaces this line before the land ask. Vectors: RFC 8452 Appendix C.2, file sha8 58a52cbb (verbatim, awk).
+#   P2, HP3 ...) are planted inside every run (a NEG that does not hold = FAIL).
+# NEG proof: devtools-beta154n2-nb-9a380aa2 BoxName dev build 2026-12-21 14:35:02 (exe D70A5509 dll 6AB6BED1, sha 9a380aa2a):
+#   build.log:3257 "BETA-GATE SELFTEST PASS (5625 checks)" rc 0; :3266 "NEG=FIRED (--neg-gate-never-closes=[...] ...)" :3267
+#   rc=1, the first NEG of this selftest. --negative-control plants three broken rules and each must fail EXACTLY its checks: a date gate that never closes (G3-G8 E3 E10 E12 L6), a URL policy that allows every
+#   URL (the 12 "U" cases that must refuse), a signer judge that accepts everyone (P2-P5, 16 x P6, R1-R4): rc 1 +
+#   "NEG=FIRED (...)". Any other outcome prints "NEG=WRONG (...)" with rc 2 (no NEG=FIRED line: step 8c DID-NOT-FIRE).
+beta-gate-selftest | ^BETA-GATE SELFTEST PASS \([0-9]+ checks\)$ | --negative-control | app\BetaGateSelftest.hs | ^NEG=FIRED \(
 # proof: devtools-nb-user-f97e54a5 BoxName build 2026-12-13 17:32:06 (exe 58689D30 dll 8442332B), rc 0, first compile of this
 #   selftest: selftests line seal-gcmsiv-selftest=PASS,NEG=FIRED(rc 1) (remote_build -Status read 2026-12-13 18:12).
 #   Vectors: RFC 8452 Appendix C.2 (2 cases), file sha8 58a52cbb (verbatim, awk).
@@ -50,7 +53,37 @@ capture-seal-selftest | ^CAPTURE-SEAL-SELFTEST PASS [0-9]+/[0-9]+$ | --neg-wrong
 #   BoxName = FAIL. (Superseded: lanegui-nb-e8969965, PASS 72/72, before the HUD-cache gate; lanegui-nb-6ef6559a, PASS
 #   50/50, before the r3 sweep guard + marker owner tests.)
 replay-seal-selftest | ^REPLAY-SEAL-SELFTEST PASS [0-9]+/[0-9]+$ | --neg-wrong-result | app\ReplaySealSelftest.hs | ^REPLAY-SEAL-SELFTEST FAIL
-# proof: OWED (lane-DEVTOOLS 2026-12-20, Envy: RELEASE_GATE_1227 row T2): this commit's dev pin AND one official-flavour
-#   pin must each print their mode's PASS line with NEG=FIRED(rc 1); their build.log cites replace this line before the land ask.
+# proof: devtools-ogsreg-nb-user-5f5180dd BoxName build 2026-12-20 22:48:58 (exe 1B2C9AC3 dll 45D702A1), rc 0, user flavour
+#   (branch devtools-ogsreg-t2-1220 @ 5f5180ddf): build.log:4865 "[OUTBOUND] PASS: this build names no server of ours and
+#   plans no call to one", :4866 rc=0; NEG :4883 "NEG=FIRED (6 endpoint checks failed on planted endpoints, as they must)",
+#   :4884 rc=1; pin_manifest selftests outbound-gate-selftest=PASS,NEG=FIRED(rc 1).
+#   Official pin: devtools-official-gateproof-nb-user-5f5180dd BoxName build 2026-12-20 23:03:15 (exe 86FB1655 dll F779489B),
+#   rc 0, same sha, -OfficialSha8 8116e8ee -ReleaseTag v0.7.3-alpha (fired before the pin prerequisites; a re-proof today
+#   needs -RelinkBundle too, else REFUSE exit 2, nothing queued): build.log:18 endpoints generated (releaseBuild=True),
+#   :3339 selftest built with --flags=-dev-tools +official, :3447 "[OUTBOUND] PASS (official): release endpoints armed;
+#   armed + yes fetches the manifest", :3448 rc=0; NEG :3465 "NEG=FIRED (6 endpoint checks failed on planted endpoints, as
+#   they must)", :3466 rc=1; remote_build -Status selftests outbound-gate-selftest=PASS,NEG=FIRED(rc 1), 0 FAIL.
 #   The mode comes from -f official (BG_OFFICIAL), never from the endpoint values, so a user pin can only pass the source line.
 outbound-gate-selftest | ^\[OUTBOUND\] PASS(: this build names no server of ours and plans no call to one| \(official\): release endpoints armed; armed \+ yes fetches the manifest)$ | --negative-control | app\OutboundGateSelftest.hs | ^NEG=FIRED \(
+# proof: devtools-beta154n2-nb-9a380aa2 (same build): build.log:3868 "BETA-UPDATE SELFTEST PASS (105 checks) verified=2
+#   refused=10 guard-installer-requests=0 WITNESS=FIRED" rc 0; :3906 NEG=FIRED (the four modes below) :3907 rc=1.
+#   Before any pin: Linux GHC 9.4.7 + network 3.1.4 +
+#   cryptonite 0.30 (crypton's API) only: rc 0, "BETA-UPDATE SELFTEST PASS (104 checks) verified=2 refused=10
+#   guard-installer-requests=0 WITNESS=FIRED" (20 of 20 runs, +RTS -N2); --negative-control rc 1, "NEG=FIRED
+#   (--mock-accept-all=["R2","R3","R6","R7"] --neg-no-pin-guard=["G1","G2","G4","G5"] --neg-manifest-redirects=["G3"]
+#   --neg-required-ignored=["Q3","Q4","Q7","Q8"])". A loopback mock server on 127.0.0.1 (no outside network); nothing recorded.
+beta-update-selftest | ^BETA-UPDATE SELFTEST PASS \([0-9]+ checks\) verified=[1-9][0-9]* refused=[1-9][0-9]* guard-installer-requests=0 WITNESS=FIRED$ | --negative-control | app\BetaUpdateSelftest.hs | ^NEG=FIRED \(
+# proof: qcfull-nb-1f95857b BoxName QC 2026-12-21 18:26 (build.log 6152bc16): rc 0, 0 s, "[packet-header-selftest] PASS 32 ok, 0 failed",
+#   NEG=FIRED (--neg-old: rc 1, "FAIL 20 ok, 12 failed", build.log:5602). Pure (crafted datagrams + the recorder filter), no
+#   network, no engine. All arms + the vector check: sh tools/packet_header_selftest.sh.
+packet-header-selftest | ^\[packet-header-selftest\] PASS [0-9]+ ok, 0 failed$ | --neg-old | app\PacketHeaderSelftest.hs | ^\[packet-header-selftest\] FAIL
+# proof: same QC run, rc 0, 1 s: "EXTRA-HEADER-LIVE-SELFTEST: 11 PASS, 0 FAIL", WITNESS FIRED (build.log:5642-5643);
+#   NEG=FIRED (--mock-sender-no-offset: rc 1, "6 PASS, 6 FAIL", build.log:5661). The real handlePacket on 127.0.0.1, plus
+#   the child-region and replay decoders.
+extra-header-live-selftest | ^EXTRA-HEADER-LIVE-SELFTEST: [0-9]+ PASS, 0 FAIL$ | --mock-sender-no-offset | app\ExtraHeaderLiveSelftest.hs | ^EXTRA-HEADER-LIVE-SELFTEST: [0-9]+ PASS, [1-9][0-9]* FAIL$
+#
+# NOT a line here (not a cabal target: step 8c would report it MISSING and fail every pin): tools/pin_prereq_selftest.py,
+#   the selftest of the release pin prerequisite check (tools/pin_prereq_check.py + tools/release_pin_prereqs.txt; Python 3
+#   stdlib, no build). tools/remote_build.ps1 runs it before every prerequisite check of an official request or pin and
+#   fails that request or pin unless it prints "PIN-PREREQ-SELFTEST PASS ..." with rc 0 (its NEGs, three broken-checker
+#   mocks and the witness run inside every run). By hand: python3 -I tools/pin_prereq_selftest.py

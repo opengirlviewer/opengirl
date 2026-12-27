@@ -13,6 +13,7 @@ module Viewer.Ellie
   , drainEllieIngress
   , confirmEllieProposal
   , rejectEllieProposal
+  , acceptEllieNotice
   , processEllieEvents
   , waitEllieIdle
   , providerQueryRows
@@ -20,8 +21,9 @@ module Viewer.Ellie
 
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.STM (atomically, tryReadTBQueue)
+import Control.DeepSeq (force)
 import Control.Exception (evaluate)
-import Control.Monad (unless, when)
+import Control.Monad (forM_, unless, when)
 import qualified Data.Aeson as Aeson
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
@@ -29,16 +31,21 @@ import Data.Char (isAlphaNum)
 import Data.Foldable (toList)
 import Data.IORef
 import Data.List (mapAccumL)
+import Data.Maybe (isJust)
 import qualified Data.Sequence as Seq
+import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import System.Environment (lookupEnv)
 
 import Viewer.CommandSurface
+import Viewer.Ellie.Config (ellieNoticeFileFor, loadEllieNoticeOk, saveEllieNoticeOk)
+import Viewer.Ellie.Notice (EllieHeld(..), ellieNoticeKey, ellieNoticeOwed)
+import Viewer.Ellie.Outbound (KnownAvatar(..), SealReport(..), sealOutbound)
 import Viewer.Ellie.Providers
   ( buildActiveEllieProvider, ellieProviderConfigPath, kickEllieAuthProbe, noteEllieTurnAuth
-  , refreshEllieProviderMenu )
+  , refreshEllieProviderMenu, windowOffers )
 import Viewer.Ellie.Types
 import Viewer.Ellie.Worker (launchCompletionWorker)
 import qualified Viewer.GUI.WidgetIds as WidgetIds
@@ -56,22 +63,25 @@ initializeEllieRegistrySnapshot state = do
     !_ <- evaluate (BS.length describeProviderRegistryJSON)
     writeIORef (ellieRegistrySnapshot state) describeProviderRegistryJSON
 
+-- | A provider that sends to no company (the offline scripted one, a test's), so no notice
+-- is owed. A company's goes through 'Viewer.Ellie.Providers.installCompanyProvider'.
 installCompletionProvider :: EllieState -> CompletionProvider -> IO ()
 installCompletionProvider state provider = do
+  writeIORef (ellieNoticeFor state) Nothing
   writeIORef (ellieProviderOverride state) (Just provider)
   writeIORef (ellieProviderInitError state) Nothing
   writeIORef (ellieStatus state) EllieProviderReady
 
 scriptedCompletionProvider :: CompletionProvider
-scriptedCompletionProvider = CompletionProvider $ \request ->
-  pure . Right $
+scriptedCompletionProvider = CompletionProvider $ \sealed ->
+  let request = outboundRequest sealed in pure . Right $
     case latestQueryResult (completionHistory request) of
       Just resultJSON
         -- [TPV-2e] nearby rows reach a provider as handles; the panel shows the name.
         | "\"avatar 1\"" `T.isInfixOf` resultJSON -> ReplyText Neutral
             "avatar 1 is nearby with us right now."
-        | "https://gate.example/music" `T.isInfixOf` resultJSON -> ReplyText Neutral
-            "Parcel music is playing from https://gate.example/music right now."
+        | "https://gate.example\"" `T.isInfixOf` resultJSON -> ReplyText Neutral
+            "Parcel music is playing from https://gate.example right now."
         | otherwise -> ReplyText Neutral
             "I checked the viewer state, but there is nothing matching that question right now."
       Nothing -> case T.toCaseFold (T.strip (completionOwnerText request)) of
@@ -109,10 +119,20 @@ scriptedCompletionProvider = CompletionProvider $ \request ->
       CompletionQueryResult -> Just (completionMessageText message)
       _ -> found
 
+-- | A line of this turn: it counts as strangers' text when the turn read any.
 appendLine :: EllieState -> EllieSpeaker -> ReplySemantic -> Text -> IO ()
 appendLine state speaker semantic message = do
+  foreignText <- readIORef (ellieTurnForeign state)
+  appendLineWith foreignText state speaker semantic message
+
+-- | A line made from viewer data (a landmark's own name), whatever the turn read.
+appendForeignLine :: EllieState -> EllieSpeaker -> ReplySemantic -> Text -> IO ()
+appendForeignLine = appendLineWith True
+
+appendLineWith :: Bool -> EllieState -> EllieSpeaker -> ReplySemantic -> Text -> IO ()
+appendLineWith foreignText state speaker semantic message = do
   modifyIORef' (ellieLines state) $ \lines0 ->
-    let lines1 = lines0 Seq.|> EllieLine speaker semantic message
+    let lines1 = lines0 Seq.|> EllieLine speaker semantic message foreignText
     in if Seq.length lines1 > 128 then Seq.drop 1 lines1 else lines1
   writeIORef (ellieScrollBottom state) True
 
@@ -122,15 +142,12 @@ setFailure state message = do
   writeIORef (ellieResult state) message
   appendLine state EllieSpeaker ActionFailed message
 
-providerErrorMessage :: ProviderError -> Text
-providerErrorMessage providerError = case providerError of
-  ProviderUnavailable reason -> reason
-  ProviderTimeout -> "completion provider timed out"
-  ProviderTransport reason -> "completion transport failed: " <> reason
-  ProviderMalformed reason -> "completion response was rejected: " <> reason
-  ProviderLimitExceeded -> "completion provider limit exceeded"
-  ProviderAuth reason -> reason
-  ProviderFailed _ reason -> reason
+-- | She proposed something that is not hers to do: the viewer has no such command, or keeps it from
+-- her. A look-up proposed as a command (or the other way round) is only a slip.
+cannotDoThat :: Text -> Text
+cannotDoThat name
+  | isJust (lookupProviderCommandDoc name) || isJust (lookupProviderQueryDoc name) = mixedUp name
+  | otherwise = ellieCannotLine <> " (" <> T.take 40 name <> ")"
 
 configuredProvider :: EllieState -> IO (Either ProviderError CompletionProvider)
 configuredProvider state = do
@@ -157,7 +174,7 @@ initializeEllieProvider state = do
     Left err -> do
       writeIORef (ellieProviderInitError state) (Just err)
       writeIORef (ellieStatus state) EllieProviderUnavailable
-      writeIORef (ellieResult state) (providerErrorMessage err)
+      writeIORef (ellieResult state) (ellieProviderErrorLine err)
     Right _ -> do
       writeIORef (ellieProviderInitError state) Nothing
       writeIORef (ellieStatus state) EllieProviderReady
@@ -179,28 +196,29 @@ submissionProvider state = do
           scripted <- lookupEnv "OPENGIRL_ELLIE_SCRIPTED_PROVIDER"
           if scripted == Just "1"
             then pure (Right scriptedCompletionProvider)
-            else do
-              configPath <- ellieProviderConfigPath
-              pure . Left . ProviderUnavailable $ T.pack
-                ("Ellie has no usable provider from " ++ configPath
-                  ++ "; pick one in Ellie Controls; zero provider attempts")
+            else pure . Left . ProviderUnavailable $
+              "I'm not connected yet, so nothing was sent. Press Providers at the top of my window and pick who answers."
 
-submitEllieText :: EllieState -> Text -> IO ()
-submitEllieText state rawText = do
+submitEllieText :: CommandSurface -> EllieState -> Text -> IO ()
+submitEllieText surface state rawText = do
   let ownerText = T.strip rawText
   unless (T.null ownerText) $ do
-    calls <- readIORef (ellieCalls state)
     busy <- readIORef (ellieInFlight state)
-    if calls >= ellieSessionCap state
-      then setFailure state "Ellie per-session completion cap reached"
-      else if busy
+    waiting <- if busy then pure False else holdForNotice state ownerText
+    -- No limit per session: a turn starts only with the user's own question, and one turn
+    -- stops at eight look-ups.
+    if busy
         then do
           writeIORef (ellieStatus state) EllieProviderWorking
-          writeIORef (ellieResult state) "Ellie already has one request in flight"
-        else do
+          writeIORef (ellieResult state) ellieBusyLine
+        else unless waiting $ do
           writeIORef (ellieTurnQueryCount state) 0
           writeIORef (ellieTurnQueryResults state) []
           writeIORef (elliePending state) Nothing
+          writeIORef (elliePendingPlace state) ""
+          writeIORef (ellieTurnForeign state) False
+          writeIORef (ellieTurnLeftOut state) 0
+          writeIORef (ellieTurnUnread state) 0
           generation <- atomicModifyIORef' (ellieGeneration state) $ \current ->
             let next = current + 1 in (next, next)
           appendLine state OwnerSpeaker Neutral ownerText
@@ -214,7 +232,7 @@ submitEllieText state rawText = do
               requestNumber <- atomicModifyIORef' (ellieNextRequest state)
                 (\n -> (n + 1, n))
               registryJSON <- readIORef (ellieRegistrySnapshot state)
-              transcript <- completionTranscript state
+              transcript <- completionTranscript surface state ownerText
               let !request = CompletionRequest
                     { completionRequestId = RequestId requestNumber
                     , completionConversation = ConversationId generation
@@ -226,11 +244,59 @@ submitEllieText state rawText = do
               modifyIORef' (ellieCalls state) (+ 1)
               writeIORef (ellieInFlight state) True
               writeIORef (ellieStatus state) EllieProviderWorking
+              sealed <- sealRequest surface state request
               launchCompletionWorker provider generation
-                (ellieIngressQueue state) request
+                (ellieIngressQueue state) sealed
 
-completionTranscript :: EllieState -> IO [CompletionMessage]
-completionTranscript state = do
+-- | True = the installed provider's company has no OK yet ('Viewer.Ellie.Notice'): the
+-- question is kept, the panel shows the notice, and nothing is sent or added to the chat.
+holdForNotice :: EllieState -> Text -> IO Bool
+holdForNotice state question = do
+  owed <- ellieNoticeOwed <$> readIORef (ellieNoticeOk state) <*> readIORef (ellieNoticeFor state)
+  writeIORef (ellieHeld state) (EllieHeld question <$> owed)
+  case owed of
+    Nothing -> pure False
+    Just _ -> do
+      writeIORef (elliePending state) Nothing
+      writeIORef (elliePendingPlace state) ""
+      writeIORef (ellieStatus state) EllieConfirmationRequired
+      writeIORef (ellieResult state) ""
+      writeIORef (ellieScrollBottom state) True
+      pure True
+
+-- | The notice's OK button, and the only place an OK is given. It counts for the company
+-- the button named; then the kept question goes the normal way, through the rule again.
+acceptEllieNotice :: CommandSurface -> EllieState -> IO ()
+acceptEllieNotice surface state = do
+  held <- atomicModifyIORef' (ellieHeld state) (\value -> (Nothing, value))
+  forM_ held $ \(EllieHeld question notice) -> do
+    installed <- readIORef (ellieNoticeFor state)
+    when (installed == Just notice) $ do
+      modifyIORef' (ellieNoticeOk state) (Set.insert (ellieNoticeKey notice))
+      file <- ellieNoticeFileFor <$> ellieProviderConfigPath
+      saved <- loadEllieNoticeOk file      -- with the built-in list they do not count, but they stay
+      readIORef (ellieNoticeOk state) >>= saveEllieNoticeOk file . Set.union saved
+    submitEllieText surface state question
+
+-- | The last step before a request leaves ('Viewer.Ellie.Outbound'). PIN_RENDER: reads the
+-- known names and forces the sealed request here, so the worker forces nothing of ours.
+sealRequest :: CommandSurface -> EllieState -> CompletionRequest -> IO OutboundRequest
+sealRequest surface state request = do
+  known <- map (\(uuid, name, self, close) -> KnownAvatar uuid name self close) <$> knownAvatars surface
+  handles0 <- readIORef (ellieAvatarHandles state)
+  let (!handles1, report, sealed0) = sealOutbound handles0 known request
+  !sealed <- evaluate (force sealed0)
+  !typed <- evaluate (force (srTypedNames report))
+  writeIORef (ellieAvatarHandles state) handles1
+  writeIORef (ellieTurnTyped state) typed
+  modifyIORef' (ellieTurnLeftOut state) (+ srRowsLeftOut report)
+  pure sealed
+
+-- | The earlier chat of a new turn. "Take me home" needs none of it, so lines that may
+-- repeat strangers' text stay out of that request and it needs no click.
+completionTranscript :: CommandSurface -> EllieState -> Text -> IO [CompletionMessage]
+completionTranscript surface state ownerText = do
+  tells <- tellsHiddenPlace surface
   lines0 <- toList <$> readIORef (ellieLines state)
   -- submitEllieText appends the current owner turn before provider/config
   -- validation so loud failures remain visible. The dedicated owner_text field
@@ -239,19 +305,22 @@ completionTranscript state = do
         [] -> []
         (_current : rest) -> reverse rest
       bounded = drop (max 0 (length prior - 24)) prior
-  pure (map toMessage bounded)
+      sent = filter (\line -> not (tells line || plainHomeOrder ownerText && ellieLineForeign line)) bounded
+  writeIORef (ellieTurnForeign state) (any ellieLineForeign sent)
+  pure (map lineToCompletionMessage sent)
+
+-- | While a worn item hides the location, her lines that may tell it stay here: those with one
+-- of its names, and all that may repeat looked-up text (they can tell the place in other words).
+tellsHiddenPlace :: CommandSurface -> IO (EllieLine -> Bool)
+tellsHiddenPlace surface = maybe (const False) tells <$> hiddenPlaces surface
   where
-    toMessage line = CompletionMessage
-      { completionMessageRole = case ellieLineSpeaker line of
-          OwnerSpeaker -> CompletionOwner
-          EllieSpeaker -> CompletionEllie
-      , completionMessageText = ellieLineText line
-      }
+    tells names line = ellieLineSpeaker line == EllieSpeaker
+      && (ellieLineForeign line || any (`T.isInfixOf` T.toCaseFold (ellieLineText line)) names)
 
 deliverProviderError :: EllieState -> ProviderError -> IO ()
 deliverProviderError state providerError = do
-  let message = providerErrorMessage providerError
-  putStrLn ("[ELLIE] " ++ T.unpack message)
+  let message = ellieProviderErrorLine providerError
+  putStrLn ("[ELLIE] no answer: " ++ T.unpack (ellieProviderErrorDetail providerError))
   writeIORef (ellieTurnQueryCount state) 0
   writeIORef (ellieTurnQueryResults state) []
   writeIORef (ellieStatus state) $ case providerError of
@@ -260,11 +329,17 @@ deliverProviderError state providerError = do
   writeIORef (ellieResult state) message
   -- [ELLIE-LOOK] the status light names the failure class (amber = try again soon).
   writeIORef (ellieTurnFault state) (Just (ellieTurnFaultLight providerError))
-  appendLine state EllieSpeaker ActionFailed message
+  -- Nobody to ask yet: the offer under the question says what is missing and has the button. A
+  -- second line above it said "press Sign in" while that button read "Install".
+  offered <- windowOffers state
+  case providerError of
+    ProviderUnavailable{} | offered -> writeIORef (ellieScrollBottom state) True
+    _ -> appendLine state EllieSpeaker ActionFailed message
   -- [ELLIE-AUTH] an "auth" result re-probes, so the status stops saying signed in.
   -- [K] It first marks the active provider Rejected itself: `auth status` is local
   -- and can still say logged in while the API refuses the sign-in.
   case providerError of
+    ProviderFailed EllieFailKey _ -> noteEllieTurnAuth state True   -- its row says "API key refused"
     ProviderAuth{} -> do
       noteEllieTurnAuth state True
       kickEllieAuthProbe state
@@ -279,7 +354,7 @@ drainEllieIngress surface state = do
       writeIORef (ellieInFlight state) False
       generation <- readIORef (ellieGeneration state)
       if ingressGeneration ingress /= generation
-        then setFailure state "stale Ellie completion discarded"
+        then setFailure state "An old answer came in late, so I left it out. Please ask me again."
         else case ingressReply ingress of
           Left err -> deliverProviderError state err
           Right reply -> do
@@ -365,42 +440,60 @@ handleCompletionReply _ state (ReplyText semantic message) = do
   writeIORef (ellieStatus state) EllieProviderReady
   writeIORef (ellieResult state) message
   appendLine state EllieSpeaker semantic message
+  leftOut <- readIORef (ellieTurnLeftOut state)
+  when (leftOut > 0) $ appendLine state EllieSpeaker Neutral
+    "I left something out, because it may show another resident's name."
+  -- not left to the model: "you have none" is wrong while folders are still coming in
+  unread <- readIORef (ellieTurnUnread state)
+  when (unread > 0) $ appendLine state EllieSpeaker Neutral
+    "Your inventory is still loading, so there may be more than I could see."
 handleCompletionReply surface state (ReplyCommand semantic message maybeProposal) = do
   writeIORef (ellieTurnQueryCount state) 0
   writeIORef (ellieTurnQueryResults state) []
   appendLine state EllieSpeaker semantic message
   case maybeProposal of
-    Nothing -> setFailure state "provider command reply omitted its proposal"
-    Just proposal -> case lookupProviderCommandDoc (proposedName proposal) of
+    Nothing -> setFailure state "I lost my thread there. Please ask me again."
+    Just received -> case lookupProviderCommandDoc (proposedName received) of
       Nothing -> setFailure state
-        ("provider command is unknown, stubbed, or quarantined: " <> proposedName proposal)
+        (cannotDoThat (proposedName received))
       Just policy -> do
-        let args = map proposedArgToCmdArg (proposedArgs proposal)
-        case commandDocConfirm policy of
-          NoConfirm -> runProposal surface state proposal
-          _ -> do
-            writeIORef (elliePending state) (Just proposal)
-            writeIORef (ellieStatus state) EllieConfirmationRequired
-            writeIORef (ellieResult state)
-              ("Preview: " <> proposedName proposal <> formatArgs args)
-            appendLine state EllieSpeaker NeedsConfirmation
-              ("Preview: " <> proposedName proposal <> formatArgs args)
+        restore <- argumentNames state
+        let proposal = received { proposedArgs = map restore (proposedArgs received) }
+            args = map proposedArgToCmdArg (proposedArgs proposal)
+        -- A teleport runs at once only when the owner named this very place in this
+        -- message and the request held no text strangers wrote; else a Go button.
+        planned <- planTeleport surface (proposedName proposal) args
+        foreignText <- readIORef (ellieTurnForeign state)
+        ownerText <- latestOwnerQuestion state
+        case (planned, commandDocConfirm policy) of
+          (Just (Left failed), _) -> reportCommandResult state proposal failed
+          (Just (Right plan), _)
+            | not foreignText && teleportNamedByOwner ownerText plan ->
+                runProposal surface state proposal
+            | otherwise -> holdProposal state proposal (tplPlace plan)
+                ("Go to " <> tplPlace plan <> "?")
+          (Nothing, NoConfirm) -> runProposal surface state proposal
+          (Nothing, ConfirmUnlessNamed) | proposedName proposal == "ui.search" ->
+            maybe (runProposal surface state proposal) (holdProposal state proposal "") (searchQuestion ownerText args)
+          (Nothing, _) -> holdProposal state proposal ""
+            ("Preview: " <> proposedName proposal <> formatArgs args)
 handleCompletionReply surface state (ReplyQuery semantic message maybeQuery) = do
   appendLine state EllieSpeaker semantic message
   case maybeQuery of
-    Nothing -> setFailure state "provider query reply omitted its proposal"
+    Nothing -> setFailure state "I lost my thread there. Please ask me again."
     Just query -> do
       queryCount <- readIORef (ellieTurnQueryCount state)
       if queryCount >= maxQueriesPerOwnerTurn
         then setFailure state
-          ("Ellie reached the " <> T.pack (show maxQueriesPerOwnerTurn)
-            <> "-query limit for one owner turn")
+          ("I looked things up " <> T.pack (show maxQueriesPerOwnerTurn)
+            <> " times and still have no answer, so I stopped. Try asking for one thing at a time.")
         else case lookupProviderQueryDoc (proposedQueryName query) of
           Nothing -> setFailure state
-            ("provider query is unknown or unavailable: " <> proposedQueryName query)
+            (cannotDoThat (proposedQueryName query))
           Just _ -> do
+            restore <- argumentNames state
             result <- runQuery surface (proposedQueryName query)
-              (map proposedArgToCmdArg (proposedQueryArgs query))
+              (map (proposedArgToCmdArg . restore) (proposedQueryArgs query))
             case result of
               QueryRows rows -> do
                 -- [TPV-2e] the rows as they may leave: no avatar name / UUID
@@ -408,23 +501,48 @@ handleCompletionReply surface state (ReplyQuery semantic message maybeQuery) = d
                 let (handles1, providerRows) =
                       providerQueryRows handles0 (proposedQueryName query) rows
                 writeIORef (ellieAvatarHandles state) handles1
-                launchQueryFollowup state providerRows
+                modifyIORef' (ellieTurnLeftOut state) (+ (length rows - length providerRows))
+                forM_ [ n | row <- rows, CmdInt key n <- row, key == inventoryUnreadKey ] $
+                  modifyIORef' (ellieTurnUnread state) . max
+                launchQueryFollowup surface state providerRows
+              QueryWithheld said -> handleCompletionReply surface state (ReplyText Neutral said)
               QueryInvalidArgs detail -> setFailure state detail
-              QueryNotFound name -> setFailure state ("query not found: " <> name)
-              QueryNotImplemented name -> setFailure state ("query unavailable: " <> name)
+              QueryNotFound name -> setFailure state (cannotDoThat name)
+              QueryNotImplemented name -> setFailure state (cannotDoThat name)
 
-launchQueryFollowup :: EllieState -> [[CmdArg]] -> IO ()
-launchQueryFollowup state rows = do
-  calls <- readIORef (ellieCalls state)
-  if calls >= ellieSessionCap state
-    then setFailure state "Ellie per-session completion cap reached before query answer"
-    else do
+-- | Hold a command until the owner presses its button. @place@ = a teleport's real
+-- destination ("" = not a teleport).
+holdProposal :: EllieState -> ProposedCommand -> Text -> Text -> IO ()
+holdProposal state proposal place question = do
+  writeIORef (elliePending state) (Just proposal)
+  writeIORef (elliePendingPlace state) place
+  writeIORef (ellieStatus state) EllieConfirmationRequired
+  writeIORef (ellieResult state) question
+  appendForeignLine state EllieSpeaker NeedsConfirmation question
+
+-- | A handle in an argument becomes the name again before the viewer uses it: the words
+-- the owner typed this turn, else the avatar's name.
+argumentNames :: EllieState -> IO (ProposedArg -> ProposedArg)
+argumentNames state = do
+  handles <- withTypedNames <$> readIORef (ellieTurnTyped state) <*> readIORef (ellieAvatarHandles state)
+  pure $ \arg -> case arg of
+    ProposedText name value -> ProposedText name (displayWithAvatarNames handles value)
+    _ -> arg
+
+launchQueryFollowup :: CommandSurface -> EllieState -> [[CmdArg]] -> IO ()
+launchQueryFollowup surface state rows = do
+  -- the user may have switched to another company while she was looking this up
+  waiting <- latestOwnerQuestion state >>= holdForNotice state
+  -- The question now waits with the notice; the OK asks it again from the start. So the turn
+  -- cut short leaves the chat, else the question would stand there twice.
+  when waiting $ modifyIORef' (ellieLines state) dropLatestTurn
+  unless waiting $ do
       providerResult <- submissionProvider state
       case providerResult of
         Left err -> deliverProviderError state err
         Right provider -> do
           ownerQuestion <- latestOwnerQuestion state
-          history0 <- completionFollowupTranscript state
+          history0 <- completionFollowupTranscript surface state
           requestNumber <- atomicModifyIORef' (ellieNextRequest state) (\n -> (n + 1, n))
           generation <- readIORef (ellieGeneration state)
           registryJSON <- readIORef (ellieRegistrySnapshot state)
@@ -444,7 +562,16 @@ launchQueryFollowup state rows = do
           modifyIORef' (ellieCalls state) (+ 1)
           writeIORef (ellieInFlight state) True
           writeIORef (ellieStatus state) EllieProviderAnswering
-          launchCompletionWorker provider generation (ellieIngressQueue state) request
+          -- item, landmark and parcel text is written by other residents
+          writeIORef (ellieTurnForeign state) True
+          sealed <- sealRequest surface state request
+          launchCompletionWorker provider generation (ellieIngressQueue state) sealed
+
+-- | The chat without the newest question and everything after it.
+dropLatestTurn :: Seq.Seq EllieLine -> Seq.Seq EllieLine
+dropLatestTurn lines0 = case Seq.findIndexR ((== OwnerSpeaker) . ellieLineSpeaker) lines0 of
+  Just newest -> Seq.take newest lines0
+  Nothing -> lines0
 
 latestOwnerQuestion :: EllieState -> IO Text
 latestOwnerQuestion state = do
@@ -454,9 +581,10 @@ latestOwnerQuestion state = do
     question : _ -> question
     [] -> "Answer from the latest viewer query result."
 
-completionFollowupTranscript :: EllieState -> IO [CompletionMessage]
-completionFollowupTranscript state = do
-  lines0 <- toList <$> readIORef (ellieLines state)
+completionFollowupTranscript :: CommandSurface -> EllieState -> IO [CompletionMessage]
+completionFollowupTranscript surface state = do
+  tells <- tellsHiddenPlace surface
+  lines0 <- filter (not . tells) . toList <$> readIORef (ellieLines state)
   let withoutCurrentOwner = reverse (dropLatestOwner (reverse lines0))
       bounded = drop (max 0 (length withoutCurrentOwner - 24)) withoutCurrentOwner
   pure (map lineToCompletionMessage bounded)
@@ -482,17 +610,27 @@ maxQueriesPerOwnerTurn = 8
 -- (its "name" is the legacy name = the username; there is no display-name store, so no
 -- display name goes either). Each of its rows leaves as a WHITELIST: a handle ("you" for
 -- the owner, "avatar N" for anyone else, N kept in the local 'AvatarHandles'), x / y / z and
--- is_self; the uuid, the name and any column added later never leave. The other queries'
--- rows carry no avatar identity (checked 2026-12-09: inv.search / inv.worn / inv.recent =
--- kind, name, item or folder id, asset / inventory type, description, no creator or owner;
--- outfit.list = name, item_count; landmark.list = name, category, description;
--- region.population = region, count, refreshing, updated_at; parcel.music = stream_url,
--- available, playing, muted) and pass unchanged.
+-- is_self; the uuid, the name and any column added later never leave.
+--
+-- The other queries' rows are free text (an item, folder, outfit or landmark can be named
+-- after a resident), so none of them is taken as name-free: every row still goes through
+-- 'Viewer.Ellie.Outbound.sealOutbound'. Three things are cut here already: calling cards (the
+-- item name IS an avatar's name), the item / folder id (no command she has takes one), and
+-- everything of the music stream's address but its host.
 providerQueryRows :: AvatarHandles -> Text -> [[CmdArg]] -> (AvatarHandles, [[CmdArg]])
 providerQueryRows handles0 queryName rows
   | queryName == "nearby.avatars" = mapAccumL privateRow handles0 rows
+  | "inv." `T.isPrefixOf` queryName =
+      (handles0, [ filter ((/= "id") . cmdArgName) row | row <- rows, CmdInt "asset_type" 2 `notElem` row ])
+  | queryName == "parcel.music" = (handles0, map (map streamHost) rows)
   | otherwise = (handles0, rows)
   where
+    streamHost (CmdText "stream_url" url) =
+      let (scheme, rest) = T.breakOn "://" url
+          host = T.takeWhile (`notElem` ("/?#" :: String)) (T.drop 3 rest)
+      in CmdText "stream_url" $
+           if T.null host then "" else scheme <> "://" <> T.takeWhileEnd (/= '@') host
+    streamHost arg = arg
     privateRow handles row =
       let isSelf = or [ flag | CmdBool "is_self" flag <- row ]
           textOf key = case [ value | CmdText name value <- row, name == key ] of
@@ -536,18 +674,24 @@ runProposal :: CommandSurface -> EllieState -> ProposedCommand -> IO ()
 runProposal surface state proposal = do
   result <- runCommand surface (proposedName proposal)
     (map proposedArgToCmdArg (proposedArgs proposal))
+  reportCommandResult state proposal result
+
+reportCommandResult :: EllieState -> ProposedCommand -> CmdResult -> IO ()
+reportCommandResult state proposal result = do
   (semantic, message) <- case result of
     CmdSucceeded detail -> do
       successMessage <- personalitySuccess state proposal detail
       pure (ActionAccepted, successMessage)
     CmdInvalidArgs detail -> pure (ActionFailed, detail)
-    CmdNotFound name -> pure (ActionFailed, "command not found: " <> name)
-    CmdNotImplemented name -> pure (ActionFailed, "command unavailable: " <> name)
+    CmdNotFound name -> pure (ActionFailed, cannotDoThat name)
+    CmdNotImplemented name -> pure (ActionFailed, cannotDoThat name)
   writeIORef (ellieResult state) message
   writeIORef (ellieStatus state) $ case semantic of
     ActionAccepted -> EllieProviderReady
     _ -> EllieCommandFailed
-  appendLine state EllieSpeaker semantic message
+  -- a refusal can list saved places by name
+  (if semantic == ActionAccepted then appendLine else appendForeignLine)
+    state EllieSpeaker semantic message
 
 personalitySuccess :: EllieState -> ProposedCommand -> Text -> IO Text
 personalitySuccess state proposal fallback
@@ -580,18 +724,29 @@ confirmEllieProposal :: CommandSurface -> EllieState -> IO ()
 confirmEllieProposal surface state = do
   pending <- atomicModifyIORef' (elliePending state) (\value -> (Nothing, value))
   case pending of
-    Nothing -> setFailure state "no Ellie proposal is awaiting confirmation"
-    Just proposal -> runProposal surface state proposal
+    Nothing -> setFailure state "There is nothing waiting for your OK any more. Please ask me again."
+    Just proposal -> do
+      shown <- readIORef (elliePendingPlace state)
+      planned <- planTeleport surface (proposedName proposal)
+        (map proposedArgToCmdArg (proposedArgs proposal))
+      case planned of
+        -- the owner pressed a button that named another place: ask again
+        Just (Right plan) | tplPlace plan /= shown ->
+          holdProposal state proposal (tplPlace plan)
+            ("That place has changed. Go to " <> tplPlace plan <> "?")
+        _ -> runProposal surface state proposal
 
 rejectEllieProposal :: EllieState -> IO ()
 rejectEllieProposal state = do
   pending <- atomicModifyIORef' (elliePending state) (\value -> (Nothing, value))
   case pending of
-    Nothing -> setFailure state "no Ellie proposal is awaiting rejection"
+    Nothing -> setFailure state "There is nothing waiting for your OK any more."
     Just _ -> do
+      place <- readIORef (elliePendingPlace state)
+      let said = if T.null place then "Okay, I won't." else "Okay, we'll stay right here."
       writeIORef (ellieStatus state) EllieProviderReady
-      writeIORef (ellieResult state) "Okay, we'll stay right here."
-      appendLine state EllieSpeaker Refusal "Okay, we'll stay right here."
+      writeIORef (ellieResult state) said
+      appendLine state EllieSpeaker Refusal said
 
 processEllieEvents :: CommandSurface -> EllieState -> [UIEvent] -> IO ()
 processEllieEvents surface state events = do
@@ -601,13 +756,15 @@ processEllieEvents surface state events = do
     submitCurrentInput = do
       text <- getInputBuf (fromIntegral WidgetIds.ellieInput)
       let ownerText = T.strip (T.pack text)
-      unless (T.null ownerText) $ do
+      busy <- readIORef (ellieInFlight state)
+      unless (T.null ownerText) $ if busy then submitEllieText surface state ownerText else do
+        -- While she is busy nothing is sent, so the words stay in the box.
         -- InputTextPersist reports TextChanged only when Enter is pressed.
         -- Clear both the engine-owned buffer and the mirrored state before the
         -- asynchronous turn starts so Enter and the Send button are identical.
         setInputBuf (fromIntegral WidgetIds.ellieInput) ""
         writeIORef (ellieInput state) ""
-        submitEllieText state ownerText
+        submitEllieText surface state ownerText
     handle (TextChanged eid) | eid == fromIntegral WidgetIds.ellieInput =
       submitCurrentInput
     handle (ButtonClicked eid) | eid == fromIntegral WidgetIds.ellieSend =
@@ -616,12 +773,24 @@ processEllieEvents surface state events = do
       confirmEllieProposal surface state
     handle (ButtonClicked eid) | eid == fromIntegral WidgetIds.ellieReject =
       rejectEllieProposal state
+    handle (ButtonClicked eid) | eid == fromIntegral WidgetIds.ellieNoticeOk =
+      acceptEllieNotice surface state
+    -- "Not now": the question goes back into her box. Not "nothing was sent": after a switch in
+    -- mid look-up the first company already has it
+    handle (ButtonClicked eid) | eid == fromIntegral WidgetIds.ellieNoticeNo = do
+      held <- atomicModifyIORef' (ellieHeld state) (\value -> (Nothing, value))
+      forM_ held $ \(EllieHeld question _) -> do
+        setInputBuf (fromIntegral WidgetIds.ellieInput) (T.unpack question)
+        writeIORef (ellieStatus state) EllieProviderReady
+        writeIORef (ellieResult state) "Okay, I won't send it."
+        writeIORef (ellieScrollBottom state) True   -- the chat is back in the pane, at its newest line
     -- [ELLIE-LOOK] a "try asking me" button sends its text exactly as if typed, through
     -- the ACTIVE provider (Envy 2026-12-07: never a silent provider switch).
     handle (ButtonClicked eid)
-      | Just prompt <- tryAskPrompt eid = submitEllieText state prompt
-    handle (ButtonClicked eid) | eid == fromIntegral WidgetIds.ellieProvidersToggle =
+      | Just prompt <- tryAskPrompt eid = submitEllieText surface state prompt
+    handle (ButtonClicked eid) | eid == fromIntegral WidgetIds.ellieProvidersToggle = do
       modifyIORef' (ellieProvidersOpen state) not
+      writeIORef (ellieScrollBottom state) True   -- the list takes room: her last line stays in sight
     handle _ = pure ()
     tryAskPrompt eid =
       let slot = fromIntegral eid - WidgetIds.ellieTryAskBase

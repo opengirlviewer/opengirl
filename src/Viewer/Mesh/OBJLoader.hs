@@ -32,6 +32,7 @@ import Linear (V2(..), V3(..), V4(..))
 import System.FilePath (takeDirectory, (</>))
 import Control.Exception (try, SomeException)
 
+import Viewer.Mesh.SiblingFile (siblingName)
 import Viewer.Mesh.Types
 
 -- ---------------------------------------------------------------------------
@@ -79,10 +80,13 @@ loadOBJ path = do
       dir = takeDirectory path
   -- Parse the OBJ to find mtllib references
   let lns = T.lines txt
-      mtlFiles = [ T.unpack (T.unwords rest) | ("mtllib":rest) <- map T.words lns ]
-  -- Load MTL files
-  mtlLib <- loadMTLFiles dir mtlFiles
-  return $ parseOBJWithMaterials (T.pack path) txt mtlLib
+      mtlFiles = [ T.unwords rest | ("mtllib":rest) <- map T.words lns ]
+  -- Load MTL files; a model may only name files that lie beside it
+  case mapM siblingName mtlFiles of
+    Left why    -> return (Left why)
+    Right names -> do
+      mtlLib <- loadMTLFiles dir names
+      return $ parseOBJWithMaterials (T.pack path) txt mtlLib
 
 -- | Parse OBJ text into a MeshModel (without MTL materials).
 {-# INLINE parseOBJ #-}

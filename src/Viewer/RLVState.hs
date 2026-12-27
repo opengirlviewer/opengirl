@@ -67,6 +67,10 @@ module Viewer.RLVState
   , rlvLoadRestrictions
     -- * Version
   , rlvVersionString
+    -- * Which rules this viewer applies
+  , rlvRules
+  , rlvIgnoredRules
+  , rlvIsApplied
   ) where
 
 import Data.IORef
@@ -74,7 +78,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
-import Data.Time.Clock (UTCTime, getCurrentTime, diffUTCTime)
+import Data.Time.Clock (UTCTime, addUTCTime, getCurrentTime, diffUTCTime)
 import Control.Monad (when, forM_)
 import Control.Exception (catch, SomeException)
 import System.IO (withFile, IOMode(..), hPutStrLn, hGetContents')
@@ -196,6 +200,48 @@ data RLVStateData = RLVStateData
 rlvVersionString :: Text
 rlvVersionString = "RestrainedLove viewer v3.4.1 (OpenGirl)"
 
+-- | [RLV-LIST] Every rule the public RLV API page names (its "=<y/n>" and "=<rem/add>" commands), and whether
+-- this viewer applies it: True = holding it changes what the user can do. An object may ask for any of them;
+-- one that is False is stored and reported, and does nothing. This is the ONE list that the RLV panel and the
+-- answers to scripts are made from. A rule that gets applied moves up here in the same commit; the gate (suite
+-- "rlv_rules") holds each rule in turn and compares the list with what the user can still do.
+-- The order is the order of the answers to scripts: one chat line holds 1023 bytes, less than all the names,
+-- so the _sec and _except variants of a rule stand last and are what a full line loses.
+rlvRules :: [(Text, Bool)]
+rlvRules =
+  [ (n, True) | n <- concatMap T.words
+      [ "unsit sit sendchat chatshout chatnormal chatwhisper redirchat"
+      , "detach addattach remattach addoutfit remoutfit"
+      , "emote" ] ]      -- @emote=add lifts a cut of long emotes that this viewer never makes
+  ++
+  [ (n, False) | n <- concatMap T.words
+      [ "tploc tplure tplm sendim recvim recvchat showloc shownames showinv showworldmap showminimap"
+      , "fartouch touchfar fly edit rez"
+      , "sittp"
+      , "tprequest recvemote startim shownametags showhovertextall showhovertextworld showhovertexthud"
+      , "viewnote viewscript viewtexture touchall touchthis touchme temprun alwaysrun defaultwear"
+      , "setenv setdebug editobj acceptpermission notify rediremote permissive"
+      , "camunlock setcam_unlock setcam_avdistmax setcam_avdistmin camdistmax camdistmin"
+      , "sendchannel sendimto startimto recvchatfrom recvemotefrom recvimfrom sendgesture"
+      , "tplocal standtp accepttp accepttprequest interact share setgroup allowidle denypermission"
+      , "touchworld touchattach touchattachself touchattachother touchhud editworld editattach"
+      , "showhovertext shownearby unsharedwear unsharedunwear sharedwear sharedunwear"
+      , "detachthis detachallthis attachthis attachallthis"
+      , "camzoommax camzoommin setcam_fovmin setcam_fovmax camdrawmin camdrawmax camdrawalphamin"
+      , "camdrawalphamax camdrawcolor camavdist camtextures setcam_textures"
+      , "sendchannel_except detachthis_except detachallthis_except attachthis_except attachallthis_except"
+      , "sendchannel_sec sendim_sec recvim_sec recvchat_sec recvemote_sec tplure_sec tprequest_sec"
+      , "share_sec shownames_sec" ] ]
+      -- sittp: only a forced sit (@sit:<id>=force) is held to it, the user's own click on a far seat is not
+
+-- | The rules an object can set and this viewer does not apply, in the order of 'rlvRules'.
+rlvIgnoredRules :: [Text]
+rlvIgnoredRules = [ n | (n, False) <- rlvRules ]
+
+-- | Does holding this rule change anything for the user? A name the list does not have: no.
+rlvIsApplied :: Text -> Bool
+rlvIsApplied name = lookup name rlvRules == Just True
+
 -- | Create new empty RLV state.
 {-# INLINE newRLVStateData #-}
 newRLVStateData :: IO RLVStateData
@@ -270,7 +316,16 @@ rlvAddRestriction st cmd option sourceUUID sourceName priority expiry = do
         , rrExpiry     = expiry
         , rrTimestamp  = now
         }
-  rlvModify (rlvRestrictions st) (rlvStoreAdd restr)
+  -- [RLV-STATUS] The stamps are the order of issue (@getstatus answers in it). The rules of one line can read the same
+  -- clock value, so a new one is put a picosecond behind the newest stamp when the clock has not moved on. A rule this
+  -- object already holds keeps its stamp: asking for it a second time changes nothing.
+  rlvModify (rlvRestrictions st) $ \m ->
+    let held   = [ rrTimestamp r | r <- Map.findWithDefault [] cmd m, rrOption r == option, rrSourceUUID r == sourceUUID ]
+        !stamp = case held of
+          t : _ -> t
+          []    -> maximum (now : [ addUTCTime 1e-12 (rrTimestamp r) | rs <- Map.elems m, r <- rs, rrTimestamp r >= now ])
+        !new   = restr { rrTimestamp = stamp }
+    in rlvStoreAdd new m
 
 -- | Remove the restriction (command, option) set by a specific object.
 -- Only the object that set a restriction can remove it, and only that option:

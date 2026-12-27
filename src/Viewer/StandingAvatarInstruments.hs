@@ -29,6 +29,7 @@ import Data.Word (Word8, Word32, Word64)
 import Numeric (showHex)
 import System.IO (hFlush, stdout)
 import System.IO.Unsafe (unsafePerformIO)
+import Viewer.LaunchManifest (maskAvatarId, objectKeyForLog)
 
 -- | The four protocol-relevant ParentID representations, plus a fixed-header
 -- failure.  @ParentFieldAbsent@ is semantically parent zero on the SL wire, but
@@ -128,10 +129,14 @@ uuidText bs
   where
     pad2 b = let s = showHex b "" in if length s == 1 then '0' : s else s
 
+-- | The object's key as the run log may show it: a resident's (PCode 47) as av#xxxx, a thing's whole.
+fullIDForLog :: CompressedParentObservation -> String
+fullIDForLog o = objectKeyForLog (cpoPCode o == 47) (uuidText (cpoFullID o))
+
 recoveryLine :: String -> Word32 -> Word32 -> CompressedParentObservation -> String
 recoveryLine src lid parent prior =
   "[COMP-PARENT-RECOVERY] lid=" ++ show lid
-    ++ " uuid=" ++ uuidText (cpoFullID prior)
+    ++ " uuid=" ++ fullIDForLog prior
     ++ " earlierWireParent=0(field-absent)"
     ++ " laterSource=" ++ src
     ++ " laterParent=" ++ show parent
@@ -187,12 +192,12 @@ noteCompressedParent bs = do
               [ "[COMP-PARENT] class="
                   ++ (if firstPrior then "ABSENT_AFTER_PARENT" else "ABSENT_ATTACHMENT")
                   ++ " lid=" ++ show lid
-                  ++ " uuid=" ++ uuidText (cpoFullID obs)
+                  ++ " uuid=" ++ fullIDForLog obs
                   ++ " pcode=" ++ show (cpoPCode obs)
                   ++ " state=" ++ show (cpoState obs)
                   ++ " wireParent=0(field-absent)"
                   ++ " priorExplicitParent=" ++ maybe "none" show priorParent
-                  ++ " ownerAvatarCandidate=" ++ uuidText (cpoOwnerID obs)
+                  ++ " ownerAvatarCandidate=" ++ maskAvatarId (uuidText (cpoOwnerID obs))
                   ++ " ownerCandidateIsNotProtocolParent=T" ]
               else []
         in (s0 { pdsCensus = c, pdsLastParent = hist,
@@ -204,7 +209,7 @@ noteCompressedParent bs = do
             !emitted = IntSet.insert (fromIntegral lid) (pdsEmittedTruncated s0)
             !ls = if first then
               [ "[COMP-PARENT] class=BITSET_TRUNCATED lid=" ++ show lid
-                  ++ " uuid=" ++ uuidText (cpoFullID obs)
+                  ++ " uuid=" ++ fullIDForLog obs
                   ++ " bytes=" ++ show (cpoBlobBytes obs)
                   ++ " specialCode=" ++ show (cpoSpecialCode obs) ]
               else []

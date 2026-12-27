@@ -128,8 +128,8 @@ import Renderer.Types (RenderLayer(..))
 import TransformModel (Pos(..), Rot(..), Scale(..), buildModelMatrix, SL)
 import Viewer.SceneTypes (SceneObject(..))
 import Viewer.Animesh (soIsAnimeshMarked, soAnimeshDrawsOwn, animeshDrawEnabled)
+import Viewer.Avatar.RootLift (avatarRootPos, rootOnSeat)
 import Viewer.PrimGeom (llPcodeAvatar, soRot, resolveWorldTransform, resolveWorldTransformAnimated, JointLookup)
-import Viewer.Skeleton (defaultBodySize, defaultPelvisToFoot)
 
 -- ---------------------------------------------------------------------------
 -- Visibility classifier
@@ -282,6 +282,10 @@ findAvatarParent objMap so0
 -- position + body yaw instead of the server's last-received transform,
 -- so the avatar visually tracks the predicted-walk path without 0.2s of
 -- network lag.
+--
+-- The height rule is 'Viewer.Avatar.RootLift.avatarRootPos': the default body's
+-- height plus this avatar's own @dz@; seated on an object, no standing part
+-- (the seat test reads @soParentID@, which 'seatCorrectAvatarRoot' keeps).
 {-# INLINE computeAvatarRootM44 #-}
 computeAvatarRootM44
   :: Maybe SceneObject            -- ^ @maybeAvatar@ (parent if any)
@@ -289,8 +293,9 @@ computeAvatarRootM44
   -> LLUUID                       -- ^ @myAgentID@
   -> (Float, Float, Float)        -- ^ @ownPredPos@ — client-predicted self-avatar position
   -> Rot SL                       -- ^ @ownBodyRot@ — client-predicted self-avatar body yaw
+  -> Float                        -- ^ @dz@ — this avatar's root lift this frame, metres (0 = the default body)
   -> M44 Float
-computeAvatarRootM44 maybeAvatar mm myAgentID ownPredPos ownBodyRot =
+computeAvatarRootM44 maybeAvatar mm myAgentID ownPredPos ownBodyRot dz =
   case maybeAvatar of
     Just avatar ->
       let isSelf = soFullID avatar == myAgentID
@@ -298,9 +303,8 @@ computeAvatarRootM44 maybeAvatar mm myAgentID ownPredPos ownBodyRot =
           px = if isSelf then ppx' else soPosX avatar
           py = if isSelf then ppy' else soPosY avatar
           pz = if isSelf then ppz' else soPosZ avatar
-          renderZ = pz - 0.5 * defaultBodySize + defaultPelvisToFoot
-          rootPos = Pos (V3 px py renderZ) :: Pos SL
           rootRot = if isSelf then ownBodyRot else soRot avatar
+          rootPos = avatarRootPos (rootOnSeat (soParentID avatar)) dz rootRot (Pos (V3 px py pz))
           rootScale = Scale (V3 1 1 1) :: Scale SL
       in buildModelMatrix rootPos rootRot rootScale
     Nothing -> mm  -- fallback (already M44)

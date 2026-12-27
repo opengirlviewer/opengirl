@@ -68,6 +68,30 @@ inline StatusLayout layoutStatus(float width,float scale,const StatusMeasure* in
  }
  return out;
 }
+// The row as two pieces: items before `split` (place, money, time, speed) and the switches after them. Input: a layout
+// made for width - 28 * scale. The switches end at the right edge, the first piece is centred on `centre` as far as
+// there is room. lo..hi = the plate of each piece; hi <= lo = that piece is empty. FREE: pure.
+struct StatusPieces {float lo[2]={0,0},hi[2]={0,0};};
+inline StatusPieces splitStatus(StatusLayout& out,const StatusMeasure* input,unsigned split,float width,float scale,float centre){
+ StatusPieces p;const float right=width-10*scale;float menuX=right;
+ for(unsigned i=0;i<out.count;++i)if(input[i].menu&&out.items[i].visible){out.items[i].x=right-out.items[i].width;menuX=out.items[i].x-3*scale;}
+ float first=right,last=0,a=1e9f,b=0;
+ for(unsigned i=0;i<out.count;++i)if(out.items[i].visible&&!input[i].menu){
+  const float x=out.items[i].x,e=x+out.items[i].width;
+  if(i<split){a=std::min(a,x);b=std::max(b,e);}else last=std::max(last,e);
+ }
+ for(unsigned i=0;i<out.count;++i)if(out.items[i].visible){
+  if(i>=split&&!input[i].menu)out.items[i].x+=menuX-last;
+  if(i>=split||input[i].menu)first=std::min(first,out.items[i].x);
+ }
+ if(first<right){p.lo[1]=std::max(0.f,first-8*scale);p.hi[1]=width;}
+ if(b>a){
+  const float w=b-a+26*scale,room=(first<right?p.lo[1]-8*scale:width)-w;
+  p.lo[0]=std::max(0.f,std::min(centre-w*.5f,room));p.hi[0]=p.lo[0]+w;
+  for(unsigned i=0;i<split&&i<out.count;++i)if(!input[i].menu)out.items[i].x+=p.lo[0]+12*scale-a;
+ }
+ return p;
+}
 // A name wider than its box (the region shortened for a real overflow) is drawn as the longest
 // whole-codepoint UTF-8 prefix + an ellipsis that fits, never cut mid-glyph; the full name stays in
 // the item's tooltip. `measure` is the caller's INK width (the strip measures where the last glyph's

@@ -90,12 +90,12 @@ The OpenSuite record build identifies itself to Second Life as OpenGirlDev.
 
 ## Captures are private
 A `.nrpcap` records the session's traffic. A privacy filter is on by default: chat and
-instant-message text are emptied, and names and avatar ids become stand-ins
-(`OPENGIRL_NETCAP_PRIVACY=0` turns it off; the recorder prints which one it used). The
-filter does not look at free text elsewhere (object names, hover text, notecards, group
-and inventory names), and a capture still holds region and parcel data, server
-addresses, and the session's access links: share a capture only after that session has
-logged out. A `.rdc` holds full textures from the frame. **Do not share a capture you
+instant-message text are emptied, and names and the avatar ids it recognises become
+stand-ins (`OPENGIRL_NETCAP_PRIVACY=0` turns it off; the recorder prints which one it
+used). It can miss an id. The filter does not look at free text elsewhere (object names,
+hover text, notecards, group and inventory names), and a capture still holds region and
+parcel data, server addresses, and the session's access links: share a capture only
+after that session has logged out, and only with someone you trust. A `.rdc` holds full textures from the frame. **Do not share a capture you
 did not make, and do not share yours without checking it first.** The readers here do
 not print chat; an unfiltered file contains it.
 

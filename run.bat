@@ -22,6 +22,15 @@ if not defined VIEWER_EXE (
 )
 for %%I in ("!VIEWER_EXE!") do set "BUILD=%%~dpI"
 
+REM Which GHC runtime did this exe link? A missing integration\rts\lib falls back to the stock one in silence, and that
+REM one can freeze (integration\rts\README.md). This only tells; it never stops the launch.
+powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\check_rts.ps1" -Exe "!VIEWER_EXE!"
+if errorlevel 1 (
+    echo.
+    echo WARNING: this viewer is NOT proven to have OpenGirl's fixed GHC runtime. See the [rts] line above.
+    echo.
+)
+
 REM DJ is optional: failure must never prevent the main viewer launching.
 REM This process-local flag also prevents a stale sibling worker being used.
 set "OPENGIRL_DJ_WORKER_UNAVAILABLE=1"
@@ -78,4 +87,4 @@ if "%OPENGIRL_PERF_LOG%"=="" set OPENGIRL_PERF_LOG=1
 REM Run
 powershell -Command "cabal run opengirl -- %* 2>&1 | Tee-Object -FilePath launch_log.txt"
 timeout /t 2 /nobreak >nul
-exit
+exit /b

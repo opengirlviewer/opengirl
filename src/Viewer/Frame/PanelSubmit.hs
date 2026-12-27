@@ -42,7 +42,9 @@
 -- > event handlers) lives AFTER the cut and stays in main.
 --
 -- > **No 'forkIO' anywhere.** The panel render + submit + buffer poke all
--- > run on the calling (render) thread.
+-- > run on the calling (render) thread. (The upload window's work has two
+-- > threads of its own, started and ended by "Viewer.Upload.Look"; they
+-- > touch no state of this block.)
 --
 -- > **'paletteInvalidQueueRef' is NOT touched here.** Palette buffers are
 -- > freed on the render thread only via the queue pattern; this block
@@ -52,16 +54,17 @@
 --
 -- The submit pipeline is effect-order-sensitive. Three invariants hold:
 --
--- 1. /Rate-limit semantics unchanged./ @shouldRebuildUI = throttle <= 0@.
+-- 1. /Rate-limit semantics unchanged./ @shouldRebuildUI = throttle <= 0@,
+--    or our own appearance bytes are waiting (see 2).
 --    On rebuild: render panels, poke buffer, set throttle to 4. On
 --    non-rebuild: @modifyIORef' uiThrottleRef (subtract 1)@. Preserved
 --    verbatim — the @when shouldRebuildUI@ / @when (not shouldRebuildUI)@
 --    pair fires in the same order as the original.
 --
 -- 2. /Our-appearance one-shot consumed inside the rebuild branch./ The
---    @gsOurAppearanceBytes@ ref is read; if @Just@, fed to
---    'aeSetFromBytes' and immediately reset to 'Nothing' so it is applied
---    exactly once. Preserved.
+--    @gsOurAppearanceBytes@ ref is emptied with one 'atomicModifyIORef'',
+--    and what was in it is fed to 'aeSetFromBytes', so it is applied
+--    exactly once and a message that comes in between waits for the next frame.
 --
 -- 3. /Poke\/submit ordering./ @pokePhase 5@ → read @uiCmdCount@ →
 --    @tPanelsDone@ → 'submitUIResubmit' → @pokePhase 6@ → @tSubmitDone@.
@@ -84,6 +87,7 @@ module Viewer.Frame.PanelSubmit
 
 import Data.IORef
 import Data.Int (Int64)
+import Data.Maybe (isJust)
 import Data.Word (Word32, Word64)
 import Control.Monad (when)
 import Data.Text (pack)
@@ -96,6 +100,7 @@ import Renderer.FFI (rendererSceneCommittedSkinnedCount)
 import Viewer.SceneTypes (SceneObject)
 import Viewer.Win32 (queryPerformanceCounter)
 import qualified Viewer.Frame.ThreadCpuAttr as TCA
+import Viewer.Frame.UploadWork (startUploadWork)
 
 import Viewer.UdpCircuit
   ( UdpConfig
@@ -104,6 +109,7 @@ import Viewer.UdpCircuit
   )
 import Viewer.UIFFI (UISubmitBuf(..), pokeUISubmitBuf, submitUIResubmit)
 import Viewer.UITypes (UIEvent, UICmd, UICmdRaw, cmdsToRaws)
+import Viewer.UiHidden (UiPart(..), uiBuild, uiHiddenHint, uiListBuilt, uiPartNow)
 
 import Viewer.TextureCache (TextureCache, textureCacheStats)
 import Viewer.MeshCache (MeshCache, meshCacheStats)
@@ -112,11 +118,12 @@ import Viewer.AnimationState (AvatarAnimState(..))
 
 import Viewer.GUI.Panels (renderAllPanels, PanelContext(..), scaleDeclaredSizes)
 import qualified Viewer.GUI.CameraGuide as CameraGuide
+import Viewer.GUI.UploadPanel (uploadPanelFrame)
 import Viewer.GUI.PanelState
   ( GUIState
   , InventoryState
   , gsRegionNameCache, gsBalance, gsParcelName, gsPanelOpen
-  , gsOurAppearanceBytes, gsUiScale
+  , gsOurAppearanceBytes, gsUiScale, gsUploadPanel
   , guiAddToast
   , guiAddChat
   )
@@ -192,6 +199,9 @@ data PanelSubmitCtx = PanelSubmitCtx
     -- These are NOT rate-limited — they refresh every frame so the tags track
     -- the moving camera. Empty when the name-tag pref is off.
   , psNameTagCmds         :: ![UICmd]
+    -- | [UIHIDDEN] What comes last, over everything: the teleport screen and the consent pages. Not empty = the UI is
+    -- shown, whatever the picture keys said.
+  , psFrontCmds           :: ![UICmd]
   , psForcePoke           :: !Bool   -- (b) the TP cover just went: poke once (no stale resubmit)
     -- | #8: cache of the last-rebuilt panel raws, so the per-frame name-tag
     -- re-poke can prepend them without re-running the throttled renderAllPanels.
@@ -306,8 +316,28 @@ runPanelSubmit PanelSubmitCtx{..} = do
   -- skip submitUI entirely (renderer_skip_imgui_rebuild crashes).
   tPanelsStart <- queryPerformanceCounter
   TCA.attrMark TCA.phHudPasses  -- [RTSATTR] close hud-passes/pre-panels phase
+  -- "Upload a model": in every frame, not only in those that build the windows anew, because a finished picture goes to the engine
+  -- in here. PIN_RENDER; it never waits, and while the window is closed it is one look into a map and one into an IORef.
+  uploadOpen <- Map.findWithDefault False "MeshUpload" <$> readIORef (gsPanelOpen guiState)
+  uploadPanelFrame startUploadWork uploadOpen (gsUploadPanel guiState)
   throttle <- readIORef psUiThrottleRef
-  let shouldRebuildUI = throttle <= 0
+  -- The receive thread has just drawn us with the server's bytes. The unsaved changes of "My avatar" go on again with
+  -- the panels, so these are built in the same frame.
+  bytesWait <- isJust <$> readIORef (gsOurAppearanceBytes guiState)
+  -- [UIHIDDEN] The one place that decides which part of the UI goes to the screen (Viewer.UiHidden has the rule). While it
+  -- is hidden no list is built: what a panel says only once (its new place after the window changed its size, the jump to
+  -- the newest line, a message's read mark) would be used up by a list that nobody sees. Back again = a new list at once.
+  (uiPart, sendAnew) <- uiPartNow guiState (not (null psFrontCmds))
+  let (shouldRebuildUI, onlyMyAvatar) = uiBuild uiPart (throttle <= 0 || bytesWait) sendAnew
+      -- "My avatar", once per build: the server's bytes go in, the avatar on the screen stays in step with the person's
+      -- numbers, and what is not saved yet goes into its file.
+      myAvatar open = do
+        atomicModifyIORef' (gsOurAppearanceBytes guiState) (\m -> (Nothing, m)) >>= mapM_ (aeSetFromBytes psAvatarEditorState)
+        renderAvatarEditor guiState psAvatarEditorState open
+  -- [UIHIDDEN] It goes on while the UI is hidden: the picture is of these numbers, not of the ones the server knows.
+  when onlyMyAvatar $ do
+    _ <- readIORef (gsPanelOpen guiState) >>= myAvatar . Map.findWithDefault False "AvatarEditor"
+    writeIORef psUiThrottleRef 4
   when shouldRebuildUI $ do
     -- [CAMGUIDE] PIN_RENDER: the first in-world UI build of the process opens the camera guide
     -- (unless Show at launch was cleared); every later build is one IORef read.
@@ -316,16 +346,8 @@ runPanelSubmit PanelSubmitCtx{..} = do
     -- Render agent panels that live outside Panels.hs
     panelMap <- readIORef (gsPanelOpen guiState)
     let isOpen' name = Map.findWithDefault False name panelMap
-    -- Load our visual params into editor when first received from server
-    mAppBytes <- readIORef (gsOurAppearanceBytes guiState)
-    case mAppBytes of
-      Just bytes -> do
-        aeSetFromBytes psAvatarEditorState bytes
-        writeIORef (gsOurAppearanceBytes guiState) Nothing  -- consume
-      Nothing -> pure ()
-    aeCmd <- if isOpen' "AvatarEditor"
-               then renderAvatarEditor psAvatarEditorState
-               else pure []
+    -- "My avatar": also while it is closed, because changes kept for later stay on our avatar.
+    aeCmd <- myAvatar (isOpen' "AvatarEditor")
     -- S3 AT ANY UI SCALE: RLV's S3 size + minimum x the user scale, as the S3 panels in Panels.hs.
     rlvCmd <- if isOpen' "RLV"
                 then do userScale <- readIORef (gsUiScale guiState)
@@ -334,6 +356,7 @@ runPanelSubmit PanelSubmitCtx{..} = do
     let allCmds = cmds ++ aeCmd ++ rlvCmd
         !raws = cmdsToRaws allCmds
     writeIORef psPanelRawsCache raws  -- #8: cache; poked (with fresh tags) below
+    uiListBuilt guiState
     writeIORef psUiThrottleRef 4  -- skip next 4 frames
   when (not shouldRebuildUI) $
     modifyIORef' psUiThrottleRef (subtract 1)
@@ -344,9 +367,14 @@ runPanelSubmit PanelSubmitCtx{..} = do
   -- re-poke runs per frame. When tags are off we skip the poke on throttled frames,
   -- preserving the original resubmit-cached fast path exactly.
   panelRaws <- readIORef psPanelRawsCache
-  let nameTagRaws = cmdsToRaws psNameTagCmds
-  when (shouldRebuildUI || not (null nameTagRaws) || psForcePoke) $
-    pokeUISubmitBuf uiSubmitBuf (panelRaws ++ nameTagRaws)
+  let nameTagRaws = cmdsToRaws (psNameTagCmds ++ psFrontCmds)
+  -- [UIHIDDEN] An empty list is a frame without any window for ImGui: no field has the keyboard, half-typed text stays in
+  -- its own store.
+  case uiPart of
+    UiHint -> pokeUISubmitBuf uiSubmitBuf (cmdsToRaws (uiHiddenHint (fromIntegral psWinW) (fromIntegral psWinH)))
+    UiNothing -> pokeUISubmitBuf uiSubmitBuf []
+    _ -> when (shouldRebuildUI || not (null nameTagRaws) || psForcePoke) $
+           pokeUISubmitBuf uiSubmitBuf (panelRaws ++ nameTagRaws)
   psPokePhase 5  -- after GPU submit + panels
   uiCmdCount <- readIORef (usbCount uiSubmitBuf)
   tPanelsDone <- queryPerformanceCounter

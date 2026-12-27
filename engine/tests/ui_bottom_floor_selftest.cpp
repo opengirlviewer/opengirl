@@ -58,6 +58,24 @@ int main() {
     sx = 0.f; sw = 3840.f;
     check(!UiFloor::narrowToIsland(0.f, &sx, &sw) && sx == 0.f && sw == 3840.f, "no island yet (0) = the plain full-width strip");
 
+    // fitRow: the thirteen buttons of the real bar at text size 2.0 (labels 1566 px, FramePadding.x 12, ItemSpacing.x 8, window padding 8).
+    auto width = [](const UiFloor::Row& r, int n, float text) { return n * 2 * r.padX + (n - 1) * r.gapX + r.k * text + n; };
+    UiFloor::Row r = UiFloor::fitRow(13, 1566.f, 1904.f, 12.f, 8.f);
+    check(r.k < 1.f && r.k >= .6f && r.padX == 12.f && r.gapX == 8.f && width(r, 13, 1566.f) <= 1904.1f, "1920 px: smaller labels are enough");
+    r = UiFloor::fitRow(13, 1566.f, 2000.f, 12.f, 8.f);
+    check(r.k == 1.f && r.padX == 12.f && r.gapX == 8.f, "a row that fits is left alone");
+    check(13 * 24.f + 12 * 8.f + .6f * 1566.f > 1264.f, "1280 px: with 0.60 alone words were cut off");
+    r = UiFloor::fitRow(13, 1566.f, 1264.f, 12.f, 8.f);
+    check(r.fits && r.k == .6f && r.padX > 6.f && r.padX < 12.f && r.gapX > 2.f && r.gapX < 8.f && width(r, 13, 1566.f) <= 1264.1f, "1280 px: every word fits, less room around them");
+    r = UiFloor::fitRow(13, 1566.f, 1008.f, 12.f, 8.f);
+    check(r.fits && r.k < .6f && r.k >= .4f && r.padX == 6.f && r.gapX == 2.f && width(r, 13, 1566.f) <= 1008.1f, "1024 px: every word fits, smaller labels");
+    r = UiFloor::fitRow(13, 1566.f, 640.f, 12.f, 8.f);
+    check(!r.fits && r.k == .4f, "far too narrow: not below 0.40, and it says so");
+    r = UiFloor::fitRow(13, 1566.f, 1008.f, 4.f, 1.f);
+    check(r.padX == 4.f && r.gapX == 1.f, "padding already below the floor is never made larger");
+    r = UiFloor::fitRow(0, 0.f, 100.f, 12.f, 8.f);
+    check(r.k == 1.f && r.fits, "no buttons: nothing to fit");
+
     std::printf("UI-BOTTOM-FLOOR: %s (%d failures)\n", failures ? "FAIL" : "PASS", failures);
     return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }

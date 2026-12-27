@@ -20,8 +20,15 @@ module Viewer.Ellie.Config
   , EllieProviderFile(..)
   , ellieCredentialEnv
   , providerKindName
+  , providerKindLabel
   , providerCredentialFile
+  , signInStamp
+  , noteSignInRefused
+  , clearSignInRefused
+  , signInRefused
+  , removeSignIn
   , providerAuthWithoutProbe
+  , providerKindClosed
   , loadEllieProviderConfig
   , loadEllieProviderFile
   , ellieUserFileName
@@ -29,13 +36,24 @@ module Viewer.Ellie.Config
   , parseUserChoice
   , loadEllieProviderChoice
   , loadEllieChosenConfig
+  , activeProviderConfig
   , setActiveProviderChoice
+  , builtInProviders
+  , ellieNoticeForConfig
+  , ellieProviderOnThisPC
+  , ellieSettingsFileLine
+  , ellieIsSettingsFileLine
+  , ellieBuiltInNow
+  , ellieNoticeFileFor
+  , loadEllieNoticeOk
+  , saveEllieNoticeOk
   , renderPrettyJSON
   , validateProviderToken
   ) where
 
+import Control.Applicative ((<|>))
 import Control.Exception (IOException, try)
-import Control.Monad (foldM)
+import Control.Monad (foldM, void, when)
 import Data.Aeson
   ( FromJSON(..), Value(..), eitherDecodeStrict', object, withObject, (.:), (.=) )
 import qualified Data.Aeson as Aeson
@@ -44,17 +62,19 @@ import qualified Data.Aeson.KeyMap as KeyMap
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import Data.Char (isAsciiLower, isDigit, toLower)
-import Data.List (sort, sortOn)
+import Data.List (isPrefixOf, sort, sortOn)
+import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Network.URI (URI(..), URIAuth(..), parseURI)
-import System.Directory (makeAbsolute)
+import System.Directory (doesFileExist, getModificationTime, makeAbsolute, removeFile)
 import System.Environment (lookupEnv)
-import System.FilePath (isRelative, normalise, takeDirectory, (</>))
+import System.FilePath (isRelative, normalise, splitDirectories, takeDirectory, (</>))
 
+import Viewer.Ellie.Notice (EllieNotice(..))
 import qualified Viewer.DevRoot as DevRoot   -- [NAME-SCRUB] per-user folder names
-import Viewer.Ellie.Types (EllieAuthState(..), ProviderError(..))
+import Viewer.Ellie.Types (EllieAuthState(..), EllieClosedWhy(..), ProviderError(..))
 import Viewer.SmallFileWriter (swReadBytes, swReplaceBytesVia)
 
 
@@ -99,6 +119,7 @@ data EllieProviderFile = EllieProviderFile
   , epfProviders :: ![(Text, EllieProviderConfig)]
   , epfMultiProvider :: !Bool
   , epfRaw :: !Value
+  , epfBuiltIn :: !Bool   -- ^ no file: 'builtInProviders', because the file cannot be read
   } deriving (Eq, Show)
 
 ellieCredentialEnv :: Text
@@ -112,6 +133,17 @@ providerKindName kind = case kind of
   AnthropicOAuth -> "anthropic_oauth"
   GoogleOAuth -> "google_oauth"
 
+-- | [ELLIE-NAMES] The ONE name a person reads for this provider, on the login screen and in
+-- Ellie's window (Envy 2026-12-21): the product they already know. The ids above, the keys in
+-- the settings files, the folders and the .bat names stay as they are, so no sign-in and no
+-- saved choice is lost (ellie-names-selftest).
+providerKindLabel :: EllieProviderKind -> Text
+providerKindLabel kind = case kind of
+  OpenAIResponses -> "OpenAI (API key)"
+  CodexOAuth -> "ChatGPT"
+  AnthropicOAuth -> "Claude"
+  GoogleOAuth -> "Google"
+
 -- | Where each CLI keeps its browser-authorized session, relative to the
 -- provider's private auth home.  Presence of this file is the only sign-in
 -- signal the viewer ever uses: its contents are never opened.
@@ -121,6 +153,72 @@ providerCredentialFile kind = case kind of
   CodexOAuth -> "auth.json"
   AnthropicOAuth -> ".credentials.json"
   GoogleOAuth -> ".gemini" </> "oauth_creds.json"
+
+-- | A refused sign-in is remembered beside the sign-in file, in Ellie's own folder.
+signInRefusedFile :: FilePath -> FilePath
+signInRefusedFile credential = takeDirectory credential </> "opengirl-signin-refused.txt"
+
+-- | The company refused this sign-in. Only the TIME of the sign-in file is kept, nothing from
+-- inside it: a new sign-in or a renewal writes that file again, and the note stops counting by
+-- itself. The login screen needs it: it asks nobody, and the file is there also when the sign-in
+-- has ended. The time is the one from BEFORE the refused request: a sign-in that arrived
+-- meanwhile was not the one refused. Not for the render thread (a file is written).
+noteSignInRefused :: FilePath -> BS.ByteString -> IO ()
+noteSignInRefused credential stamp = quietly (BS.writeFile (signInRefusedFile credential) stamp)
+
+-- | When the sign-in file was written. Empty = no such file.
+signInStamp :: FilePath -> IO BS.ByteString
+signInStamp credential = do
+  changed <- try (getModificationTime credential)
+  pure (either (\failure -> const "" (failure :: IOException)) (TE.encodeUtf8 . T.pack . show) changed)
+
+-- | The company answered with this sign-in, so it works.
+clearSignInRefused :: FilePath -> IO ()
+clearSignInRefused credential = quietly $ do
+  there <- doesFileExist (signInRefusedFile credential)
+  when there (removeFile (signInRefusedFile credential))
+
+-- | Was this very sign-in file refused? No note, or a file written since then: no.
+signInRefused :: FilePath -> IO Bool
+signInRefused credential = do
+  result <- try $ do
+    there <- doesFileExist (signInRefusedFile credential)
+    if not there then pure False else do
+      noted <- BS.readFile (signInRefusedFile credential)
+      stamp <- signInStamp credential
+      pure (noted == stamp && not (BS.null stamp))
+  pure (either (\failure -> const False (failure :: IOException)) id result)
+
+-- | Take a browser sign-in back: its file goes, and the note that it was refused. Only inside
+-- OpenGirl's own user folder: a list of the user's own may name the folder where the company's
+-- program keeps the user's OWN sign-in, and that one is not Ellie's to delete.
+removeSignIn :: EllieProviderConfig -> IO (Either Text ())
+removeSignIn config = case config of
+  EllieProviderConfig{} -> pure . Left $
+    "There is no browser sign-in to remove for " <> enCompany (ellieNoticeForConfig config) <> "."
+  EllieCliOAuthConfig{} -> do
+    let home = epcAuthHome config
+        credential = home </> providerCredentialFile (epcProvider config)
+        folded = map (map toLower) . splitDirectories . normalise
+    localAppData <- lookupEnv "LOCALAPPDATA"
+    ours <- case localAppData of
+      Just parent | not (null parent) -> do
+        root <- DevRoot.userFolderIn parent
+        pure (folded root `isPrefixOf` folded home && ".." `notElem` folded home)
+      _ -> pure False
+    there <- doesFileExist credential
+    if not there then pure (Right ())
+      else if not ours then pure . Left $
+        "This sign-in is in a folder of your own (" <> T.pack home <> "), so OpenGirl leaves it there."
+      else do
+        gone <- try (removeFile credential) :: IO (Either IOException ())
+        case gone of
+          Left _ -> pure (Left "Windows did not let me remove the sign-in file. Close OpenGirl, start it again and try once more.")
+          Right () -> Right () <$ clearSignInRefused credential
+
+-- | A note that cannot be written or removed changes nothing but one word on the login screen.
+quietly :: IO () -> IO ()
+quietly action = void (try action :: IO (Either IOException ()))
 
 -- | [ELLIE-AUTH r7] What a finished probe round publishes for a provider WITHOUT
 -- running anything. @Nothing@ = this kind's bridge has an inference-free sign-in
@@ -136,8 +234,20 @@ providerAuthWithoutProbe :: EllieProviderKind -> Maybe EllieAuthState
 providerAuthWithoutProbe kind = case kind of
   OpenAIResponses -> Just EllieAuthUnknown
   CodexOAuth -> Just EllieAuthUnverifiable
-  AnthropicOAuth -> Nothing
-  GoogleOAuth -> Just EllieAuthUnverifiable
+  AnthropicOAuth -> Just (EllieAuthClosed EllieClosedNotYet)
+  GoogleOAuth -> Just (EllieAuthClosed EllieClosedEnded)
+
+-- | [ELLIE-CLOSED] Why a provider is closed: its company ended the sign-in Ellie used, or we do
+-- not offer it yet. To open Anthropic again, revert the commit that added 'EllieClosedNotYet'.
+-- @Just@ = Ellie never signs in to it, never offers it and never sends it a request, also
+-- when an older sign-in is still on this computer. The roster keeps the entry, so somebody
+-- who had picked it reads why it stopped, and picks another one with a click.
+providerKindClosed :: EllieProviderKind -> Maybe EllieClosedWhy
+providerKindClosed kind = case kind of
+  OpenAIResponses -> Nothing
+  CodexOAuth -> Nothing
+  AnthropicOAuth -> Just EllieClosedNotYet
+  GoogleOAuth -> Just EllieClosedEnded
 
 -- | The config-file key naming each provider's CLI. Kept per-kind so the file
 -- stays self-describing instead of collapsing to an anonymous "executable".
@@ -196,12 +306,7 @@ instance FromJSON EllieProviderConfig where
 loadEllieProviderConfig :: FilePath -> IO (Either ProviderError EllieProviderConfig)
 loadEllieProviderConfig path = do
   fileResult <- loadEllieProviderFile path
-  pure $ do
-    providerFile <- fileResult
-    case lookup (epfActive providerFile) (epfProviders providerFile) of
-      Just config -> Right config
-      Nothing -> Left (ProviderUnavailable
-        "Ellie provider config names an active provider it does not define")
+  pure (fileResult >>= activeProviderConfig)
 
 -- | Load either file shape. Every CLI provider in the file has its machine
 -- paths expanded; an unexpandable path fails the whole file closed.
@@ -215,7 +320,7 @@ loadEllieProviderFile path = do
       "Ellie provider config is missing or unreadable"
     Just bytes -> case eitherDecodeStrict' bytes of
       Left _ -> pure . Left . ProviderUnavailable $
-        "Ellie provider config is invalid; strict schema required"
+        ellieSettingsFileLine
       Right rawValue -> case parseProviderFile rawValue of
         Left reason -> pure (Left (ProviderUnavailable reason))
         Right providerFile -> resolveProviderFile path providerFile
@@ -231,6 +336,7 @@ parseProviderFile rawValue = case rawValue of
           , epfProviders = [("default", config)]
           , epfMultiProvider = False
           , epfRaw = rawValue
+          , epfBuiltIn = False
           }
     | otherwise -> do
         let keys = sort (map Key.toText (KeyMap.keys fileObject))
@@ -256,6 +362,7 @@ parseProviderFile rawValue = case rawValue of
                     , epfProviders = ordered
                     , epfMultiProvider = True
                     , epfRaw = rawValue
+                    , epfBuiltIn = False
                     }
   _ -> Left "Ellie provider config must be a JSON object"
   where
@@ -267,9 +374,70 @@ parseProviderFile rawValue = case rawValue of
           config <- decodeConfigValue value
           Right (name, config)
 
+-- | What to do about a settings file this version cannot use. A pick in her window does not
+-- repair it (it writes ellie-user.json, never this file), and the installer keeps a file that is
+-- already there, so it has to be deleted first (ellie-names-selftest SETTINGS).
+ellieSettingsFileLine :: Text
+ellieSettingsFileLine = settingsFileIs
+  <> "damaged, or names a provider this version does not know. "
+  <> "Delete that file, then install OpenGirl again to get a good one."
+
+settingsFileIs :: Text
+settingsFileIs = "Ellie's settings file (ellie-providers.json) is "
+
+-- | Is this one of the lines about the settings file? A Refresh after the repair takes it away.
+ellieIsSettingsFileLine :: Text -> Bool
+ellieIsSettingsFileLine = T.isPrefixOf settingsFileIs
+
+-- | Follows that line while she uses 'builtInProviders'.
+ellieBuiltInNow :: Text
+ellieBuiltInNow = " Until then she uses her built-in list."
+
+-- | The shipped ellie-providers.json once more, for a PC where that file is missing or damaged:
+-- Ellie works without it. ellie-names-selftest compares the two, so a change goes into both.
+builtInProviders :: Value
+builtInProviders = object
+  [ "active" .= ("codex" :: Text)
+  , "providers" .= object
+      [ "anthropic" .= entry AnthropicOAuth "claude-opus-5-5" "claude" "Claude"
+      , "codex" .= entry CodexOAuth "auto" "codex" "Codex"
+      , "google" .= entry GoogleOAuth "gemini-2.5-pro" "gemini" "Gemini"
+      ]
+  ]
+  where
+    entry :: EllieProviderKind -> Text -> Text -> Text -> Value
+    entry kind model program folder = object
+      [ "provider" .= providerKindName kind
+      , "model" .= model
+      , "node_executable" .= ("node" :: Text)
+      , Key.fromText (cliExecutableKey kind) .= program
+      , "bridge_script" .= ("tools\\ellie_" <> program <> "_oauth_bridge.mjs")
+      , "auth_home" .= ("%LOCALAPPDATA%\\OpenGirl\\Ellie" <> folder <> "Auth")
+      , "sandbox_root" .= ("%LOCALAPPDATA%\\OpenGirl\\Ellie" <> folder <> "Sandbox")
+      , "response_timeout_ms" .= (60000 :: Int)
+      , "max_response_bytes" .= (262144 :: Int)
+      ]
+
+-- | The provider file, or the built-in list and the line that says so. Whoever wrote a list of
+-- their own (their own server) and made a typing error gets the built-in one too, which sends to
+-- OpenAI: while it is in use no earlier OK counts ('Viewer.Ellie.Providers.buildActiveEllieProvider').
+loadEllieProviderFileOrBuiltIn
+  :: FilePath -> IO (Either ProviderError (EllieProviderFile, Maybe Text))
+loadEllieProviderFileOrBuiltIn path = do
+  fileResult <- loadEllieProviderFile path
+  case fileResult of
+    Right file -> pure (Right (file, Nothing))
+    Left _ -> do
+      there <- doesFileExist path
+      builtIn <- either (pure . Left . ProviderUnavailable) (resolveProviderFile path)
+        (parseProviderFile builtInProviders)
+      let line | there = ellieSettingsFileLine
+               | otherwise = settingsFileIs <> "missing. Install OpenGirl again to put it back."
+      pure (fmap (\file -> (file { epfBuiltIn = True }, Just line)) builtIn)
+
 decodeConfigValue :: Value -> Either Text EllieProviderConfig
 decodeConfigValue value = case Aeson.fromJSON value of
-  Aeson.Error _ -> Left "Ellie provider config is invalid; strict schema required"
+  Aeson.Error _ -> Left ellieSettingsFileLine
   Aeson.Success config -> Right config
 
 -- | Provider names are file keys, chat-command arguments and widget labels, so
@@ -301,7 +469,7 @@ validateConfig config
         | any (isPlaceholder . T.pack)
             [ epcNodeExecutable config, epcCliExecutable config
             , epcBridgeScript config, epcAuthHome config, epcSandboxRoot config
-            ] -> Left "OAuth provider config still contains a placeholder"
+            ] -> Left "provider config still contains a placeholder"
         | otherwise -> Right config
 
 resolveProviderFile
@@ -333,14 +501,14 @@ resolveMachineConfig configPath config@EllieCliOAuthConfig{} = do
             else normalise bridge0
       in if any isRelative [authHome, sandboxRoot]
            then Left (ProviderUnavailable
-             "OAuth auth_home and sandbox_root must be absolute")
+             "auth_home and sandbox_root must be absolute")
            else Right config
               { epcBridgeScript = bridge
               , epcAuthHome = normalise authHome
               , epcSandboxRoot = normalise sandboxRoot
               }
     _ -> Left (ProviderUnavailable
-      "OAuth path expansion failed; zero provider attempts")
+      "Ellie's settings file names a folder OpenGirl cannot find. Nothing was sent.")
 
 expandMachinePath :: FilePath -> IO (Either Text FilePath)
 expandMachinePath rawPath0 = do
@@ -350,7 +518,7 @@ expandMachinePath rawPath0 = do
   pure $ do
     expanded <- result
     if "%" `T.isInfixOf` expanded
-      then Left "unsupported environment placeholder in OAuth path"
+      then Left "unsupported environment placeholder in a provider path"
       else Right (T.unpack expanded)
   where
     replaceOne (Left err) _ = pure (Left err)
@@ -402,52 +570,76 @@ parseUserChoice bytes = case (eitherDecodeStrict' bytes :: Either String Value) 
 -- roster's own @active@, no notice. Malformed user file, or one naming a
 -- provider the roster no longer offers: the roster's own @active@ plus a
 -- notice for the menu. A single-provider roster ignores the user file.
+-- "The roster's own @active@" is what 'openDefault' makes of it.
+-- A roster that cannot be read: the built-in list, and the notice says that and nothing else.
 loadEllieProviderChoice :: FilePath -> FilePath
                         -> IO (Either ProviderError (EllieProviderFile, Maybe Text))
 loadEllieProviderChoice rosterPath userPath = do
-  rosterResult <- loadEllieProviderFile rosterPath
+  rosterResult <- loadEllieProviderFileOrBuiltIn rosterPath
   case rosterResult of
     Left err -> pure (Left err)
-    Right roster
-      | not (epfMultiProvider roster) -> pure (Right (roster, Nothing))
+    Right (shipped, fileNotice)
+      | not (epfMultiProvider shipped) -> pure (Right (shipped, fileNotice))
       | otherwise -> do
           -- read-through: a switch still queued on the small-file writer wins over the disk
           userBytes <- swReadBytes userPath
-          let fallback = epfActive roster
-          pure . Right $ case userBytes of
+          let roster = openDefault shipped
+              fallback = epfActive roster
+              -- [ELLIE-NAMES] the name the person reads, not the file's key
+              fallbackName = maybe fallback (providerKindLabel . epcProvider)
+                               (lookup fallback (epfProviders roster))
+          pure . Right . fmap (fileNotice <|>) $ case userBytes of
             Nothing -> (roster, Nothing)
             Just bytes -> case parseUserChoice bytes of
               Left reason ->
                 (roster, Just ("Ellie's saved provider choice (" <> T.pack ellieUserFileName <> ") "
-                                 <> reason <> "; using " <> fallback <> "."))
+                                 <> reason <> "; using " <> fallbackName <> "."))
               Right name
                 | name `elem` map fst (epfProviders roster) -> (roster { epfActive = name }, Nothing)
                 | otherwise ->
                     (roster, Just ("Ellie's saved provider " <> name
-                                     <> " is no longer offered; using " <> fallback <> "."))
+                                     <> " is no longer offered; using " <> fallbackName <> "."))
+
+-- | [ELLIE-DEFAULT] Who Ellie starts with while nobody has picked one: the roster's own default,
+-- or, when that one is closed, the first open provider of the roster. The installer keeps an
+-- ellie-providers.json that is already there, so whoever updates from 0.7.0 - 0.7.3 still has the
+-- old one, whose default is Claude. Nothing is written: if Claude opens one day, the roster's own
+-- default counts again. A saved choice stays as it is, also a closed one ('ellieNothingUsableLine').
+openDefault :: EllieProviderFile -> EllieProviderFile
+openDefault file
+  | maybe False closed (lookup (epfActive file) (epfProviders file))
+  , name : _ <- [n | (n, config) <- epfProviders file, not (closed config)] = file { epfActive = name }
+  | otherwise = file
+  where
+    closed config = providerKindClosed (epcProvider config) /= Nothing
 
 -- | The provider Ellie should run: the roster merged with the user file.
 loadEllieChosenConfig :: FilePath -> FilePath -> IO (Either ProviderError EllieProviderConfig)
 loadEllieChosenConfig rosterPath userPath = do
   choiceResult <- loadEllieProviderChoice rosterPath userPath
-  pure $ do
-    (providerFile, _) <- choiceResult
-    case lookup (epfActive providerFile) (epfProviders providerFile) of
-      Just config -> Right config
-      Nothing -> Left (ProviderUnavailable
-        "Ellie provider config names an active provider it does not define")
+  pure (choiceResult >>= activeProviderConfig . fst)
+
+activeProviderConfig :: EllieProviderFile -> Either ProviderError EllieProviderConfig
+activeProviderConfig providerFile =
+  case lookup (epfActive providerFile) (epfProviders providerFile) of
+    Just config -> Right config
+    Nothing -> Left (ProviderUnavailable
+      "Ellie provider config names an active provider it does not define")
 
 -- | Persist a new active provider into the USER file only; the roster is never
 -- written. Single-provider rosters are refused because they have nothing to
 -- switch to, and a name the roster does not define is refused.
 setActiveProviderChoice :: FilePath -> FilePath -> Text -> IO (Either ProviderError ())
 setActiveProviderChoice rosterPath userPath name = do
-  rosterResult <- loadEllieProviderFile rosterPath
+  rosterResult <- loadEllieProviderFileOrBuiltIn rosterPath
   case rosterResult of
     Left err -> pure (Left err)
-    Right roster
+    Right (roster, _)
       | not (epfMultiProvider roster) -> pure . Left . ProviderUnavailable $
           "this Ellie provider config holds a single provider; nothing to switch to"
+      -- a row of the user's own list, drawn before that file was damaged
+      | epfBuiltIn roster, name `notElem` map fst (epfProviders roster) ->
+          pure (Left (ProviderUnavailable ellieSettingsFileLine))
       | name `notElem` map fst (epfProviders roster) -> pure . Left . ProviderUnavailable $
           "Ellie provider config does not define a provider by that name"
       | otherwise -> do
@@ -464,6 +656,54 @@ setActiveProviderChoice rosterPath userPath name = do
             Left (_ :: IOException) -> Left (ProviderUnavailable
               "Ellie provider choice could not be written")
             Right () -> Right ()
+
+-- | The notice for this provider: who gets the question and whose plan or key pays.
+ellieNoticeForConfig :: EllieProviderConfig -> EllieNotice
+ellieNoticeForConfig config = case epcProvider config of
+  CodexOAuth -> EllieNotice way "OpenAI" "ChatGPT (OpenAI)" "It uses your own ChatGPT plan. OpenAI's terms apply."
+    -- read off the requests of the real 0.122 to 0.180, 2026-12-23; before 0.145 the path goes along
+    ("OpenAI's command-line tool also sends OpenAI some details of its own: your Windows version and language, your time "
+      <> "zone, a number for this installation of the tool and, depending on its version, the path of my working folder, "
+      <> "which contains your Windows user name.")
+  AnthropicOAuth -> EllieNotice way "Anthropic" "Claude (Anthropic)" "It uses your own Claude plan. Anthropic's terms apply." ""
+  GoogleOAuth -> EllieNotice way "Google" "Google" "It uses your own Google account. Google's terms apply." ""
+  OpenAIResponses
+    | host == "api.openai.com" ->
+        EllieNotice (way <> " " <> host) "OpenAI" "a model run by OpenAI" (paidBy "OpenAI") ""
+    | loopbackHost (T.unpack host) ->
+        EllieNotice (way <> " " <> host) "the AI program on this PC" "an AI program on this PC"
+          "It uses the API key you gave OpenGirl." ""
+    | otherwise -> EllieNotice (way <> " " <> host) host ("a model run by " <> host) (paidBy host) ""
+  where
+    way = providerKindName (epcProvider config)
+    paidBy who = who <> " charges it to your own API key. " <> who <> "'s terms apply."
+    host = case config of
+      EllieProviderConfig{} -> T.toLower . T.pack $
+        maybe "" uriRegName (parseURI (T.unpack (epcEndpoint config)) >>= uriAuthority)
+      EllieCliOAuthConfig{} -> ""
+
+-- | Which notices the user pressed OK on, beside the user file. A file of its own: an older
+-- viewer refuses an @ellie-user.json@ that holds a second key.
+ellieNoticeFileFor :: FilePath -> FilePath
+ellieNoticeFileFor rosterPath = takeDirectory rosterPath </> "ellie-notice.json"
+
+-- | @{"ok": ["codex_oauth v1"]}@. A missing or garbled file reads as "none": the notice is
+-- shown again.
+loadEllieNoticeOk :: FilePath -> IO (Set.Set Text)
+loadEllieNoticeOk path = do
+  bytes <- swReadBytes path
+  pure $ case bytes >>= either (const Nothing) Just . eitherDecodeStrict' of
+    Just (Object saved) | Just (Array keys) <- KeyMap.lookup "ok" saved ->
+      Set.fromList [ key | String key <- foldr (:) [] keys ]
+    _ -> Set.empty
+
+-- | Queued on the small-file writer, which reports a failed write; then the OK lasts for
+-- this session only.
+saveEllieNoticeOk :: FilePath -> Set.Set Text -> IO ()
+saveEllieNoticeOk path keys = do
+  _ <- try (swReplaceBytesVia path (path ++ ".saving")
+              (renderPrettyJSON (object ["ok" .= Set.toList keys]))) :: IO (Either IOException ())
+  pure ()
 
 -- | Deterministic two-space JSON so the config stays hand-editable after the
 -- viewer rewrites it. Keys are sorted; scalars are encoded by aeson so every
@@ -505,6 +745,13 @@ validateEndpoint endpoint = case parseURI (T.unpack endpoint) of
       | uriScheme uri == "https:" -> Right ()
       | otherwise -> Left "non-loopback provider endpoint must use HTTPS"
 
+-- | The user's own list sends to a program on this PC, so the internet has no part in it.
+ellieProviderOnThisPC :: EllieProviderConfig -> Bool
+ellieProviderOnThisPC config = case config of
+  EllieProviderConfig{} -> maybe False (loopbackHost . uriRegName)
+    (parseURI (T.unpack (epcEndpoint config)) >>= uriAuthority)
+  EllieCliOAuthConfig{} -> False
+
 loopbackHost :: String -> Bool
 loopbackHost rawHost = map asciiLower rawHost `elem`
   ["localhost", "127.0.0.1", "[::1]", "::1"]
@@ -515,9 +762,9 @@ loopbackHost rawHost = map asciiLower rawHost `elem`
 validateProviderToken :: Text -> Either ProviderError Text
 validateProviderToken rawToken
   | T.strip rawToken == "" = Left (ProviderUnavailable
-      "OPENGIRL_ELLIE_PROVIDER_TOKEN is empty; zero network attempts")
+      "Ellie has no API key: OPENGIRL_ELLIE_PROVIDER_TOKEN is empty. Nothing was sent.")
   | isPlaceholder rawToken = Left (ProviderUnavailable
-      "OPENGIRL_ELLIE_PROVIDER_TOKEN is still a placeholder; zero network attempts")
+      "Ellie has no API key: OPENGIRL_ELLIE_PROVIDER_TOKEN still holds the example text. Nothing was sent.")
   | otherwise = Right rawToken
 
 isPlaceholder :: Text -> Bool

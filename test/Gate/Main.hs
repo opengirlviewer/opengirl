@@ -4,21 +4,22 @@
 module Main (main) where
 
 import qualified OpenGirl.Env
+import qualified Codec.Picture as Picture   -- mapTileSuite
 import Control.Concurrent (forkIO, killThread, threadDelay)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar, tryTakeMVar)
-import Control.Exception (Exception, bracket, finally, throwIO, try)
-import Control.Monad (forM, forM_, replicateM, unless, when)
-import Data.Bits (shiftR, xor)
+import Control.Exception (Exception, SomeException, bracket, evaluate, finally, throwIO, try)
+import Control.Monad (filterM, forM, forM_, replicateM, unless, when)
+import Data.Bits (shiftR, xor, (.&.), (.|.))
 import qualified Data.Aeson as Aeson
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Base64 as B64
 import qualified Data.ByteString.Char8 as BSC
 import qualified Data.ByteString.Lazy as BL
-import Data.Char (isAlphaNum, isDigit, isSpace)
+import Data.Char (isAlphaNum, isDigit, isSpace, toLower, toUpper)
 import Data.Either (isLeft, isRight)
 import Data.Foldable (toList)
 import Data.IORef
-import Data.List (group, intercalate, isInfixOf, isPrefixOf, sort, stripPrefix, tails)
+import Data.List (foldl', group, intercalate, isInfixOf, isPrefixOf, isSuffixOf, mapAccumL, nub, sort, stripPrefix, tails)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (catMaybes, isJust, isNothing, listToMaybe)
 import qualified Data.Sequence as Seq
@@ -28,7 +29,8 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word8, Word32, Word64)
 import Data.Int (Int32, Int64)
-import GHC.Clock (getMonotonicTimeNSec)  -- [ELLIE-AUTH r6] a fresh probe stamp for the header row
+import GHC.Float (castWord32ToFloat)
+import GHC.Clock (getMonotonicTime, getMonotonicTimeNSec)  -- [ELLIE-AUTH r6] a fresh probe stamp for the header row
 import System.Directory
   ( createDirectory
   , createDirectoryIfMissing
@@ -43,16 +45,22 @@ import System.Directory
   , setCurrentDirectory
   , withCurrentDirectory
   )
-import System.Environment (getArgs, lookupEnv, setEnv, unsetEnv)
-import System.Exit (ExitCode(..), exitFailure)
+import System.Environment (getArgs, getExecutablePath, lookupEnv, setEnv, unsetEnv)
+import System.Exit (ExitCode(..), exitFailure, exitSuccess)
 import System.FilePath ((</>), makeRelative, takeDirectory, takeExtension, takeFileName)
 import System.IO (IOMode(WriteMode), hClose, openTempFile, withBinaryFile)
+import qualified System.IO as StdIO (hSetEncoding, stderr, stdout, utf8)
 import System.Process (readProcessWithExitCode)
 import System.Timeout (timeout)
 import qualified Network.Socket as Socket
 import qualified Network.Socket.ByteString as SocketBS
 
+import LLCommon.LLSD (LLSD(..))
+import LLCommon.LLSDSerialize (deserialize)
+import NoUpload (faultsIn, plantedUploads, uploadFaults)
+
 import LLCommon.UUID (LLUUID(..), uuidToString, uuidFromString)
+import GHC.Conc (atomically, readTVar, readTVarIO, writeTVar)
 import LLMessage.RegionHandle (gridToRegionHandle)
 import LLMessage.ZeroCoding (setZeroCodingFlag, zeroCodeDecode, zeroCodeEncode)
 import qualified Viewer.ChildRegionState as CRS  -- [SEED404] C2 tp_dest_retire
@@ -61,19 +69,42 @@ import Viewer.Ellie
 import Viewer.Ellie.CliOAuth
 import Viewer.Ellie.Config
 import Viewer.Ellie.OpenAI
+import Viewer.Ellie.Outbound (sealOutbound)
 import Viewer.Ellie.Types
+import Viewer.HttpThrottle (newHttpThrottle)
+import Viewer.GLTFMaterialCache (exactIndex, gmeNormalTex, parseGLTFJSON)   -- indexNumberSuite
+import Viewer.AnimationCache (animCacheBooks, animCacheCensus, lookupAnimation, markReady, newAnimCacheWith, requestAnimation, retireAnimCacheAssets)
+import Viewer.AnimDecode (AnimAsset(..), JointAnim(..), RotKey(..))
+import Linear (Quaternion(..), V3(..))
 import Viewer.SmallFileWriter (PendingRead(NotPending), swPending)
+import qualified Viewer.TextureCache as TexC
 import Viewer.GUI.AreaSearch (newAreaSearchState)
 import Viewer.GUI.AvatarEditor (newAvatarEditorState, renderAvatarEditor)
+import Renderer.FFI (rendererIsImGuiEnabled, rendererSetEnginePanelVisible)
+import Viewer.Frame.HudDraws (freeHudDraws, hudDrawsPtr, hudDrawsRoom, newHudDraws, putHudDraw)
+import qualified Renderer.Types as RT
 import Viewer.UIFFI (getInputBuf, getWorkAreaTop, setInputBuf)
-import Viewer.Win32 (workFractionRect)
+import Viewer.Win32 (workFractionRect, getForegroundWindow)
 import qualified Viewer.GUI.PanelSpec as PanelSpec
 import qualified Viewer.GUI.WorldMap as WM   -- G5: the map's search timeout + canvas
+import qualified Viewer.ScriptPrompts as ScriptPrompts
+
+import qualified Viewer.MapTile as MapTile
+import qualified Control.Exception as MapEx (uninterruptibleMask_)
+import qualified Data.Vector.Storable as StorableVec
 import Viewer.GUI.PanelState
   ( DockLayout(..)
+  , gcParticipantIds
+  , guiAddChat
+  , guiChatNews
+  , guiOpenGroupIMSession
+  , guiOpenIMSession
+  , newGUIState
   , DockSlot(..)
   , FriendInfo(..)
   , PanelPlacementRequest(..)
+  , ChatMessage(cmFrom, cmMessage)
+  , guiAddChat, guiAddIMMessage, guiAddGroupIMMessage   -- chatLinksSuite
   , GUIState(..)
   , ToastNotification(..)
   , GroupInfo(..)
@@ -86,12 +117,17 @@ import Viewer.GUI.PanelState
   , TeleportEntry(..)
   , LandmarkPopulation(..)
   , MapRegionInfo(..)
+  , MapTileEntry(..)
   , RegionPick(..)
   , didYouMeanLine
+  , mapWishPlace
   , pickRegionByName
   , NearbyAvatar(..)
   , PayDialogData(..)
+  , PayShown(..)
+  , payWhat
   , PickedObject(..)
+  , ContextMenuData(..), BuildState(bsSelectedObjects), guiForgetObjects, guiSetBuildSelection   -- oldNumberSuite
   , PendingNotifType(..)
   , PendingNotification(..)
   , ServerLandmark(..)
@@ -118,17 +154,30 @@ import Viewer.GUI.PanelState
   , loadDockLayout
   , loadIMHistory
   , saveIMHistory
+  , gcMutedParticipants
+  , guiAddGroupIMMessage
+  , guiCacheName
+  , guiGroupChatAgentEnter
+  , guiAddQuestionToast
+  , guiAddToast
+  , guiDismissToast
   , loadPanelState
   , guiApplyCofSnapshot
+  , guiAddGroupChatSession, guiConvChildLabel, guiRemoveIMSession   -- the last two: groupTabsSuite
   , guiApplyPayPrice
   , guiClosePayDialog
   , guiMarkWorn
+  , guiSetBusyMode
+  , guiSetOurAgentId
   , guiTogglePanel
   , worldMapShowAt
   , newGUIStateWith
+  , loadPreferences
+  , savePreferences
   , newInventoryState
   , panelNameFromToggleId
   , saveDockLayout
+  , ScriptDialogData(..)
   , savePanelStateSnapshot
   , undockPanel
   , SavedWindowRect(..)
@@ -150,10 +199,13 @@ import Viewer.GUI.PanelState
 import Viewer.GUI.Panels
   ( PanelContext(..)
   , landmarkPeopleColor
+  , renderCommandsDialog
+  , renderChat   -- chatLinksSuite
   , applyDock
   , dockBand
   , dockNamedPanel
   , dockSlotRect
+  , renderToasts
   , floatNamedPanel
   , panelFloatWindowName
   , panelsChromeDock
@@ -165,6 +217,7 @@ import Viewer.GUI.Panels
   , toolbarTabHeight
   , toolbarTabFont
   , processUIEvents
+  , renderMuteList
   , staleForcedKeys
   , forgetRedockedRects
   , renderPanelControl
@@ -175,11 +228,19 @@ import Viewer.GUI.Panels
   , renderNotificationModal
   , renderPayDialog
   )
-import Viewer.GUI.MessageWiring (wireChat, wireChatterBoxInvitation, wireInstantMessage)
-import Viewer.GUI.EventHandlers (ViewerActions(..), handleUIEvents, openPayDialog, openPayDialogWith, payPriceTick)
+import Viewer.EventQueue (EQCallback(..), dispatchOne)
+import Viewer.GUI.ChatPanel (renderGroupChatPanel)
+import Viewer.GUI.MessageWiring (answerWhenBusy, wireChat, wireChatterBoxAgentListUpdate, wireChatterBoxInvitation, wireChatterBoxSessionEvent, wireChatterBoxSessionStart, wireInstantMessage, wireScriptDialog, wireFriendRightsUpdate)
+import Viewer.GUI.ChatPanel (renderGroupChatPanel)
+import Viewer.GUI.EventHandlers (ViewerActions(..), groupChatTick, handleChatInput, handleTypingIndicators, handleUIEvents, openPayDialog, openPayDialogWith, payPriceTick)
 import Viewer.PayPrice (decodePayPriceReply)
 import qualified Viewer.PayPrice as PayPrice
 import qualified Viewer.GUI.WidgetIds as WidgetIds
+import Viewer.GUI.EventHandlers (handleChatInput)   -- chatCommandsSuite
+import qualified Viewer.BuildPackets as BP   -- oldNumberSuite
+import Viewer.InventoryDirty (installInventoryHooks, notifyInventoryCapChanged, notifyInventoryDirty)   -- inventoryAsideSuite
+import Viewer.InventoryHandler (preloadPauseS, startInventoryPreload)
+import qualified Viewer.ScriptPermissions as ScriptPermissions   -- toastButtonSuite
 import qualified Viewer.LandmarkAsset as LA
 import Viewer.GUI.StatusBar (workTopDeferLimit)
 import Viewer.GUI.UnifiedSearch (renderUnifiedSearch, searchSplitterId)
@@ -187,26 +248,47 @@ import Viewer.GUI.PeopleSearch (withPeopleSplitter, peopleSplitterId, peopleDeta
 import Viewer.InventoryModel
 import Viewer.GUI.RLVPanel (renderRLVPanel)
 import Viewer.LaunchDisposition
-import Viewer.Login (LoginCredentials(..), LoginError(..), buildLoginParams, buildLoginParamsWith, effectiveStartLocation, loginCredentialsAfterSuccess, loginMfaPrompt, loginRetryCredentials, renderLoginFailure)
+import Viewer.Login (LoginCredentials(..), LoginError(..), buildLoginParams, buildLoginParamsWith, effectiveStartLocation, hashPassword, loginCredentialsAfterSuccess, loginWithPasswordForms, loginMfaPrompt, loginRetryCredentials, passwordRefusedAdvice, renderLoginFailure)
 import Viewer.LoginMfa
 import qualified System.Directory as Dir
 import qualified Data.Time.Clock as Clock
 import Viewer.LoginMachine (fallbackMachineIdentity)
-import Viewer.LaunchManifest (redactLaunchManifestEnv, maskAvatarId, maskGroupId, animStateKeysLine, storeOrphanUuidField, logLineHasKey)
-import Viewer.ParcelMusicCore (ParcelGeneral(..), parcelGeneralUnknown, generalSummary)
+import Viewer.LaunchManifest (redactLaunchManifestEnv, maskAvatarId, maskAvatarName, maskFreeText, maskProfileId, maskGroupId, animStateKeysLine, storeOrphanUuidField, logLineHasKey)
+import LLCommon.LLSD (LLSD(..), llsdArray, llsdMap)
+import Viewer.ParcelMusicCore (ParcelGeneral(..), parcelGeneralUnknown, generalSummary, replyIsOwnLand)
 import Viewer.LoginMenu
+import Viewer.HudMove (hudMatSweep)
+import Viewer.Materials (rememberMaterial)
 import Viewer.LoginProviderTiles
 import Viewer.LoginProfiles
+import Viewer.LaunchManifest (objectKeyForLog, objectNameForLog)   -- privacyMaskPeopleSuite
 import qualified Viewer.Dpapi as Dpapi
 import Viewer.PreSession (LoginMenuShot(..), importOfferAtChooserStart, parseLoginMenuShot)
+import qualified Viewer.Frame.UploadShots as UploadShots
 import Viewer.RLVState (newRLVStateData)
+import Viewer.RLVState (RLVActions(..), RLVStateData(..))        -- rlvChannelSuite
+import Viewer.RLVState (RLVWornAtt(..), rlvRules, rlvBlocksStand, rlvBlocksSit, rlvReadChatRules, rlvOutgoingChat)   -- rlvRulesSuite
+import Viewer.RLV (processRLVMessage, rlvKnownCommands)
+import Viewer.RLVLocks (RLVGate(..), RLVOrigin(..), RLVLayer(..), rlvGateDetach, rlvGateAttach, rlvGateOutfit)
+import qualified Viewer.RLV as RLV (rlvBlacklistAnswer)          -- rlvAnswersSuite
+import qualified Viewer.RLVState as RLVState (rlvIgnoredRules)   -- rlvAnswersSuite
 import Viewer.Terrain (newTerrainState)
 import Viewer.UdpCircuit
   ( UdpConfig(..)
   , handlePacket
   , newUdpConfig
+  , noteHandOff
+  , arriveByTeleport
+  , tpArrivalsRef
+  , countTpArrival
+  , selfAnimSourcedRef
+  , noteOwnAnimSources
   , parseUpdateCreateInventoryItem
   , sendTeleportLureRequest
+  , sendFriendshipOffer
+  , sendFriendshipAnswer
+  , sendGrantUserRights
+  , sendInstantMessage
   , sendTeleportOffer
   , createInventoryItemPacket
   , regionHandleRequestPacket
@@ -214,7 +296,18 @@ import Viewer.UdpCircuit
   , landmarkCreateBegin
   , landmarkCreateReplied
   , landmarkCreateExpired
+  , groundSitStart
+  , groundSitForget
+  , groundSitStep
+  , isGroundSitting
+  , standFromGround
+  , sendStand
+  , sendSitRequest
+  , sendTeleportHome
+  , sendTeleportToRegion
+  , teleportRequestClear
   )
+import Viewer.MusicSwitch (MusicOrder(..), musicEvent, musicOrder)
 import Viewer.UITypes
   ( KitOp(KitBroadcastWindowSize, KitBodyBegin, KitListBegin, KitSuiteBegin, KitSuiteEnd, KitSuiteInk
          , KitSuiteInkPop, KitSuiteButton, KitSuiteTile, KitSuiteSwitch, KitSuiteThemePicker, KitSuiteCaption
@@ -233,19 +326,34 @@ import Viewer.UITypes
   , uiSetWindowPos
   , uiSpacer
   )
-import Viewer.WndProc (makeWndProc, movementKeyAllowed, setKey, keyMoveLabel, takeOffDue)
+import Viewer.WndProc (makeWndProc, movementKeyAllowed, keptFromPanels, setKey, keyMoveLabel, takeOffDue)
+import Viewer.Splash (splashFlagsForTest, splashThreadGone)   -- [ESC-PICTURE]
+import qualified Viewer.UiHidden as Away
 import Viewer.Camera (defaultInput, LensShift(..), setProjLensShift, mat4Perspective, radians)
 import Viewer.GUI.ViewRect (ViewRect(..), centralKnown, viewRectFor, lensShiftsFor, wedgeEdges, wedgeBand)
 import Viewer.SceneCullFFI (extractFrustumPlanes)
-import qualified Viewer.Camera as KeysCam (InputState(..))
-import Foreign.Ptr (nullPtr)
+import Viewer.SetHome
+import qualified Viewer.Camera as KeysCam (InputState(..), CameraState(..))
+import Foreign.Marshal.Alloc (allocaBytes)
+import Foreign.Ptr (Ptr, nullPtr)
+import Foreign.Storable (pokeByteOff)
+import Foreign.Marshal.Array (peekArray)
 import Viewer.AutoRun (wTapStep)
 import Viewer.ParcelPoll (ParcelPollState(..), PollWhy(..), initialParcelPoll, parcelPollAfter, parcelPollDue)
 import qualified Viewer.Frame.ProtectStage as PS
+import qualified Viewer.SessionDeath as SD
+import Viewer.TeleportFailurePolicy (teleportFailureText)
 import qualified Viewer.Suite.Menu as SM
 import qualified Viewer.Suite.Render as SR
 import LLXml.XMLRPC (XmlRpcValue(..), lookupStruct, rpcString)
+import RtsPin (rtsPinCheck)
 
+
+-- | The keyboard state GetKeyState reads, for this thread only (256 bytes, 0x80 = held). The real keyboard is not touched.
+foreign import ccall unsafe "SetKeyboardState" gateSetKeyboardState :: Ptr Word8 -> IO Int32
+
+-- | [KEEPPLACE] What the two engine measurements say from now on: the menu bar's end, the free rectangle (left, top, right, bottom).
+foreign import ccall unsafe "renderer_gate_set_band" gateSetBand :: Float -> Float -> Float -> Float -> Float -> IO ()
 
 data GateFailure = GateFailure String
   deriving (Show)
@@ -289,12 +397,18 @@ duplicates values =
 -- so a single green suite can never be mistaken for the whole gate.
 main :: IO ()
 main = do
+  -- As the viewer does at its start: over ssh the console has code page 437, and a log line with a long dash ended the gate.
+  StdIO.hSetEncoding StdIO.stdout StdIO.utf8
+  StdIO.hSetEncoding StdIO.stderr StdIO.utf8
   OpenGirl.Env.adoptLegacyEnv  -- [NAME-SCRUB] pre-rename setting names still read (OpenGirl.Env)
   -- [SMALLFILE-WRITER] 2026-11-05: these cases save a file and read its bytes straight back (gui_state / dock_layout
   -- persistence round-trips), so the writer runs INLINE here (the opt-out = the old synchronous path). The async
   -- writer's own behaviour is checked by small-file-writer-selftest. Must be set before the first save.
   setEnv "OPENGIRL_SMALLFILE_ASYNC" "0"
   argv <- getArgs
+  case argv of   -- [INDEX-NUMBER] the second program of indexNumberSuite
+    ["--index-number", n] -> putStrLn (indexAnswer n) >> exitSuccess
+    _                     -> pure ()
   start <- getCurrentDirectory
   root <- findRepoRoot start
   setCurrentDirectory root
@@ -323,9 +437,33 @@ gateFailureClass reason
   | "landmarks.scan.sources" `isPrefixOf` reason = "HARNESS_PREREQ"
   | "landmarks." `isPrefixOf` reason             = "LANDMARKS"
   | "ellie header" `isPrefixOf` reason           = "ELLIE_HEADER"
+  | "chat_commands." `isPrefixOf` reason         = "CHAT_COMMANDS"  -- [CMD-SPOKEN] a command is said in public
+  | "group_blocked." `isPrefixOf` reason         = "GROUP_BLOCKED"  -- [GROUP-BLOCKED] a blocked person is heard in a group
+  | "im_log_name." `isPrefixOf` reason           = "IM_LOG_NAME"    -- [IM-LOG-NAME] a conversation is logged under another name
+  | "im_whose." `isPrefixOf` reason              = "IM_WHOSE"       -- [IM-WHOSE] a click acts on another conversation
+  | "group_tabs." `isPrefixOf` reason            = "GROUP_TABS"     -- [GROUP-TABS] another group is highlighted than the open one
+  | "unmute_one." `isPrefixOf` reason            = "UNMUTE_ONE"     -- [UNMUTE-ONE] a double click unmutes two people
+  | "chat_links." `isPrefixOf` reason            = "CHAT_LINKS"     -- [CHAT-LINKS] a link's click opens something else
+  | "ellie_incoming." `isPrefixOf` reason        = "ELLIE_INCOMING"
+  | "line_start." `isPrefixOf` reason            = "LINE_START"     -- [LINE-START] a typed line goes somewhere else than it says
+  | "command_names." `isPrefixOf` reason         = "COMMAND_NAMES"  -- [NAMES] a command acts for somebody who was not meant
+  | "friend_rights." `isPrefixOf` reason         = "FRIEND_RIGHTS"  -- [RIGHTS] a friend gets another right than the one we named
   | "camera." `isPrefixOf` reason                = "CAMERA"   -- [CAM-CARRY] a camera rule regressed
   | "suite." `isPrefixOf` reason                 = "SUITE"    -- [SUITE] a --suite menu rule regressed
+  | "layout_seed." `isPrefixOf` reason           = "LAYOUT_SEED"  -- [SEED] a saved notice is in the shipped layout
+  | "friend." `isPrefixOf` reason                = "FRIEND"   -- [A5] an answer to a friendship offer regressed
+  | "rts_pin: " `isPrefixOf` reason              = "RTS_PIN"  -- [RTS-PIN] linked runtime /= pinned runtime
+  | "damaged_cache." `isPrefixOf` reason         = "DAMAGED_CACHE"  -- a damaged texture file is used instead of fetched
   | "tp_dest_retire." `isPrefixOf` reason        = "TP_DEST_RETIRE"  -- [SEED404] C2 retire-before-connect
+  | "loop_end." `isPrefixOf` reason              = "LOOP_END"  -- [NO-END] a session stops listening to its region by the clock
+  | "anim_limit." `isPrefixOf` reason            = "ANIM_LIMIT"  -- [ANIM-LIMIT] decoded animations fill the memory in a full club
+  | "rlv." `isPrefixOf` reason                   = "RLV"      -- [RLV-LIST] what we say about RLV rules is not what we do
+  | "toast." `isPrefixOf` reason                 = "TOAST"    -- [TOAST-BTN] a toast's button answers another toast
+  | "old_number." `isPrefixOf` reason            = "OLD_NUMBER"  -- [OBJECT-NUMBER] an order goes to another object of the same number
+  | "map_tile." `isPrefixOf` reason              = "MAP_TILE"  -- [MAP-TILE] a map tile's pixels, or one that never ends
+  | "index_number." `isPrefixOf` reason          = "INDEX_NUMBER"  -- [INDEX-NUMBER] an index is read without a bound
+  | "keep_place." `isPrefixOf` reason            = "KEEP_PLACE"    -- [KEEPPLACE] a moved window jumps back to the middle
+  | "no upload" `isPrefixOf` reason              = "NO_UPLOAD"  -- this version cannot upload a model (NoUpload.hs)
   | otherwise                                    = "HARNESS_PREREQ"
 
 runGate :: Maybe String -> FilePath -> IO ()
@@ -337,26 +475,98 @@ runGate only root = do
   run "reducer"     (runReducerSelfTest root)
   run "registry"    (withFreshDirectory "registry" $ \_ -> registrySuite)
   run "ellie"       (withFreshDirectory "ellie" $ \_ -> ellieSuite root)
+  run "ellie_incoming" (ellieIncomingSuite root)
   run "inventory"   (inventorySuite root)
   run "launch"      launchManifestSuite
   run "privmask"    (privacyMaskSuite root)
+  run "layout_seed" (layoutSeedSuite root)
+  run "rlv_rules"   rlvRulesSuite
+  run "index_number" indexNumberSuite
+  run "keep_place"  keepPlaceSuite
+  run "index_rule"  (indexRuleSuite root)
   run "login"       (loginMenuSuite root)
+  run "rlv_panel"   rlvPanelSuite
   run "tp_offer"    teleportOfferSuite
+  run "friend_offer" friendshipOfferSuite
+  run "group_line" groupLineSuite
+  run "rlv_answers" rlvAnswersSuite
+  run "talk_number" talkNumberSuite
+  run "busy_answer" busyAnswerSuite
+  run "chat_news" chatNewsSuite
+  run "channel_number" channelNumberSuite
+  run "dead_settings" deadSettingsSuite
+  run "inv_aside" inventoryAsideSuite
+  run "im_closed" messagesClosedSuite
+  run "im_x" messagesXSuite
+  run "group_blocked" groupBlockedSuite
+  run "im_log_name" imLogNameSuite
+  run "im_whose" imWhoseSuite
+  run "group_tabs" groupTabsSuite
+  run "unmute_one" unmuteOneSuite
+  run "popout_stays" popOutStaysSuite
+  run "popout_seen" popOutSeenSuite
+  run "bars_stay" barsStaySuite
+  run "twin_names" twinNamesSuite
+  run "script_box" scriptBoxSuite
+  run "link_end" linkEndSuite
+  run "link_search" linkSearchSuite
+
+  run "map_tile" mapTileSuite
+  run "group_chat"  groupChatSuite
+  run "chat_windows" chatWindowsSuite
+  run "group_panel" groupPanelSuite
+  run "toast_buttons" toastButtonSuite
+  run "old_number"  oldNumberSuite
+  run "old_number_tp" (oldNumberTeleportSuite root)
   run "tp_controls" teleportControlsSuite
   run "tp_dest_retire" (tpDestRetireSuite root)
-  run "alpha_bug"   alphaBugSuite
+  run "loop_end"    (loopEndSuite root)
+  run "anim_limit"  animLimitSuite
+  run "alpha_bug"   (alphaBugSuite >> jumpLandingRows root >> groundSitRows root >> mapTileGateRows root >> mapPlaceGateRows >> mapJpegGateRows root >> poolFullGateRows root >> hudMatsGateRows >> damagedCacheGateRows root >> setHomeRows root)
+  run "rlv_status"  rlvStatusSuite
+  run "rlv_channel" rlvChannelSuite
+  run "chat_commands" (withFreshDirectory "chat-commands" $ \_ -> chatCommandsSuite)
+  run "chat_links"  (withFreshDirectory "chat-links" $ \_ -> chatLinksSuite)
+  run "line_start"  lineStartSuite
+  run "friend_rights" (withFreshDirectory "friend-rights" $ \_ -> friendRightsSuite)
+  run "command_names" (withFreshDirectory "command-names" $ \_ -> commandNamesSuite)
   run "panels"      (panelSuite root)
   run "landmarks"   (landmarksSuite root)
   run "dock"        (dockSlotWidthSuite >> dockCornerDropSuite >> dockFloatDockSuite >> dockRedockSameSlotSuite >> gui6ChromeSuite >> panelsFloatKeepSuite >> drawRangeGuardSuite)
   run "dp_slice"    dpSliceSuite
   run "window_rect" windowRectSuite
   run "camera"      (cameraDblClickSuite root)
+  run "widget_bands" (widgetBandsSuite root)
   run "splitters"   splittersSuite
   run "viewrect"    viewRectSuite
   run "suite"       (suiteMenuSuite root)
+  run "rts_pin"     (rtsPinSuite root)
+  run "no_upload"   (noUploadSuite root)
   case only of
     Nothing   -> putStrLn "PHASE01_GATE PASS ffi_stubs=PASS reducer=PASS registry=PASS ellie=PASS inventory=PASS launch_manifest=PASS login_menu=PASS tp_offer=PASS tp_controls=PASS alpha_bug=PASS panels=PASS viewers=0"
     Just name -> putStrLn ("PHASE01_GATE PARTIAL suite=" ++ name ++ " (filtered run -- NOT the whole gate)")
+
+-- [RTS-PIN] 2026-12-23 (lane-SUITE, Envy): the runtime our builds link = the one tools/rts_runtime.txt pins (RtsPin.hs).
+rtsPinSuite :: FilePath -> IO ()
+rtsPinSuite root =
+  rtsPinCheck root >>= either (throwIO . GateFailure . ("rts_pin: " ++)) (putStrLn . ("RTS_PIN_GATE " ++))
+
+-- Uploading a model costs L$, and this version cannot do it (Envy, 2026-12-23) ----
+-- "NoUpload" has the rules and says when it can go. Read here: the program of the viewer (app/ without the selftests), src/ and the
+-- cabal file. Each rule is also shown a mistake that it has to notice.
+noUploadSuite :: FilePath -> IO ()
+noUploadSuite root = do
+  programs <- filter (\path -> not ("Selftest" `isInfixOf` takeFileName path)) <$> haskellSourcesUnder (root </> "app")
+  sources  <- haskellSourcesUnder (root </> "src")
+  files <- forM ((root </> "opengirlH.cabal") : programs ++ sources) $ \path -> do
+    text <- BSC.filter (/= '\r') <$> BS.readFile path
+    pure (map (\c -> if c == '\\' then '/' else c) (makeRelative root path), text)
+  let faults  = uploadFaults files
+      planted = plantedUploads files
+      blind   = [ rule ++ " in " ++ fst file | (rule, file) <- planted, not (any ((rule ++ ": ") `isPrefixOf`) (faultsIn file)) ]
+  gateAssert ("no upload: " ++ intercalate "; " (take 8 faults)) (null faults)
+  gateAssert ("no upload NEGCTL: planted and not noticed: " ++ intercalate ", " blind) (null blind)
+  putStrLn ("NO_UPLOAD_GATE PASS files=" ++ show (length files) ++ " planted=" ++ show (length planted) ++ " noticed=" ++ show (length planted))
 
 -- SC-EV D1 (lane-HPC 2026-11-25) ----------------------------------------------
 -- The distance-protect shard's slice by index (PS.dpSliceMap, the default) must equal the pre-D1
@@ -382,6 +592,166 @@ dpSliceSuite = do
   gateAssert "dp.slice.neighbour-differs n=1001"
     (and [PS.dpSliceMap 251 c big /= PS.dpSliceList 251 (c + 1) big | c <- [0 .. 2]])
   putStrLn "DP_SLICE_GATE PASS sizes=13 cursors=0..4 map==list covers=all short-last=248"
+
+-- [KEEPPLACE] A window that somebody moved stays where it is when the UI was away (F6) and comes back (F5, Esc). The engine
+-- measures the menu bar and the docks from the frame before: in the first list after the way back there was no menu bar yet
+-- (0) and no docked panel, five frames later both are there again. The World Map stands for the floating windows that are put
+-- in their place when a measurement changes, Nearby for the corner slots.
+keepPlaceSuite :: IO ()
+keepPlaceSuite = do
+  inventory <- newInventoryState
+  let context w h = (landmarksGateContext inventory) { pcWinWidth = w, pcWinHeight = h }
+      whole w h = gateSetBand 27 0 57 w (h - 40)       -- the menu bar, the status bar and the toolbar are there
+      bare w h = gateSetBand 0 0 0 w h                 -- a frame without any of them
+      -- every window that this list puts in its place by force: x, y, width, height
+      forced = go Nothing Nothing
+      go _ size (SetWindowPosAlways x y : rest) = go (Just (x, y)) size rest
+      go at _ (SetWindowSizeAlways w h : rest) = go at (Just (w, h)) rest
+      go at size (BeginWindow label : rest) = named at size label rest
+      go at size (BeginWindowClose _ label : rest) = named at size label rest
+      go _ _ (EndWindow : rest) = go Nothing Nothing rest
+      go at size (_ : rest) = go at size rest
+      go _ _ [] = []
+      named (Just (x, y)) (Just (w, h)) label rest = (label, (x, y, w, h)) : go Nothing Nothing rest
+      named _ _ _ rest = go Nothing Nothing rest
+      ours cmds = [ w | w@(label, _) <- forced cmds, any (`T.isInfixOf` label) ["World Map", "Nearby"] ]
+      fresh = do
+        gs <- newGUIStateWith (Map.insert "WorldMap" True (Map.insert "Nearby" True PanelSpec.defaultPanelState))
+        modifyIORef' (gsDockLayout gs) (\dl -> dl { dlSlots = Map.singleton DockTR "Nearby" })
+        let list w h = do { cmds <- renderAllPanels gs (context w h); Away.uiListBuilt gs; pure (ours cmds) }
+        whole 1920 1080
+        first <- list 1920 1080
+        again <- list 1920 1080
+        pure (gs, list, first, again)
+      away gs = Away.hideUi gs >> bare 1920 1080
+  (gs1, list1, first, again) <- fresh
+  gateAssert ("keep_place.start: the first list puts both windows in their place: " ++ show first) (length first == 2)
+  gateAssert ("keep_place.steady: the next one leaves them alone: " ++ show again) (null again)
+  away gs1
+  _ <- Away.showUi "gate"
+  back1 <- list1 1920 1080
+  whole 1920 1080
+  back2 <- list1 1920 1080
+  -- Away again before the engine has measured the whole UI once.
+  away gs1
+  _ <- Away.showUi "gate"
+  twice1 <- list1 1920 1080
+  away gs1
+  _ <- Away.showUi "gate"
+  twice2 <- list1 1920 1080
+  whole 1920 1080
+  twice3 <- list1 1920 1080
+  -- The window got smaller while the UI was away: now both have to be put in their place, inside the new one.
+  Away.hideUi gs1
+  bare 1100 640
+  _ <- Away.showUi "gate"
+  small1 <- list1 1100 640
+  whole 1100 640
+  small2 <- list1 1100 640
+  small3 <- list1 1100 640
+  gateSetBand 0 0 0 0 0
+  gateAssert ("keep_place.back: a hide and the way back move no window, first and second list: " ++ show (back1, back2))
+    (null back1 && null back2)
+  gateAssert ("keep_place.twice: nor do two in a row: " ++ show (twice1, twice2, twice3)) (null twice1 && null twice2 && null twice3)
+  -- The first list counts by itself: with the places of the bigger window it would put the corner panel outside.
+  let inside (x, y, w, h) = x >= 0 && y >= 0 && x + w <= 1100.5 && y + h <= 640.5
+  gateAssert ("keep_place.smaller: in a smaller window the first list brings both into view, then they stay: "
+      ++ show (small1, small2, small3))
+    (length small1 == 2 && all (inside . snd) (small1 ++ small2) && null small3)
+  putStrLn "KEEP_PLACE_GATE PASS windows=2 ways=3"
+
+-- [INDEX-NUMBER] Every index in a material (picture, sampler, texture coordinates) is a small whole number and is read with a
+-- bound. The large ones are asked in a second program (this one, started again) with a time limit.
+indexAnswer :: String -> String
+indexAnswer n = "INDEX " ++ show (Aeson.decodeStrict' (BSC.pack n) >>= exactIndex) ++ " NORMAL "
+  ++ maybe "refused" (uuidToString . gmeNormalTex) (parseGLTFJSON (BSC.pack material))
+ where
+  picture k = "{\"uri\":\"" ++ uuidToString (testUuid k) ++ "\"}"
+  material = "{\"asset\":{\"version\":\"2.0\"},\"images\":[" ++ picture 0x71 ++ "," ++ picture 0x72 ++ "]"
+    ++ ",\"textures\":[{\"source\":0},{\"source\":1}],\"materials\":[{\"normalTexture\":{\"index\":" ++ n ++ "}}]}"
+
+indexNumberSuite :: IO ()
+indexNumberSuite = do
+  let picture k = uuidToString (testUuid k)
+      top = show (maxBound :: Int)
+      wanted =
+        [ ("0", "INDEX Just 0 NORMAL " ++ picture 0x71), ("1", "INDEX Just 1 NORMAL " ++ picture 0x72)
+        , ("1.0", "INDEX Just 1 NORMAL " ++ picture 0x72), ("10e-1", "INDEX Just 1 NORMAL " ++ picture 0x72)
+        , ("2", "INDEX Just 2 NORMAL refused"), ("3e2", "INDEX Just 300 NORMAL refused")
+        , ("1.5", "INDEX Nothing NORMAL refused"), ("-1", "INDEX Nothing NORMAL refused")
+        , (top, "INDEX Just " ++ top ++ " NORMAL refused")
+        , (show (toInteger (maxBound :: Int) + 1), "INDEX Nothing NORMAL refused")
+        , ("1e-1000000000", "INDEX Nothing NORMAL refused") ]
+      wrong = [ (n, got) | (n, want) <- wanted, let got = indexAnswer n, got /= want ]
+      refused = "INDEX Nothing NORMAL refused"
+  gateAssert ("index_number.small: ordinary numbers are read as before, wrong: " ++ show wrong) (null wrong)
+  exe <- getExecutablePath
+  let ask seconds n = do
+        r <- timeout (seconds * 1000000) (readProcessWithExitCode exe ["--index-number", n] "")
+        pure $ case r of
+          Just (ExitSuccess, out, _) -> takeWhile (`notElem` ("\r\n" :: String)) out
+          Just (code, _, err)        -> show code ++ " " ++ take 200 err
+          Nothing                    -> "no answer in " ++ show seconds ++ " s"
+  first <- ask 60 "1"
+  gateAssert ("index_number.second_program: it does not answer an ordinary number: " ++ first) (first == indexAnswer "1")
+  big <- forM ["1e10000000", "1e1000000000"] $ \n -> (,) n <$> ask 20 n
+  gateAssert ("index_number.big: a huge number has to be refused at once: " ++ show big) (all ((== refused) . snd) big)
+  putStrLn ("INDEX_NUMBER_GATE PASS small=" ++ show (length wanted) ++ " big=" ++ show (length big))
+
+-- [INDEX-NUMBER] The rule for all of src/ and app/: whole numbers out of a file or an answer are read with toBoundedInteger.
+-- The old model loader is switched off and left out (Mesh.Upload, meshUploadEnabled = False).
+indexRuleSuite :: FilePath -> IO ()
+indexRuleSuite root = do
+  sources <- (++) <$> haskellSourcesUnder (root </> "src") <*> haskellSourcesUnder (root </> "app")
+  gateAssert ("index_number.sources: only " ++ show (length sources) ++ " files under src/ and app/") (length sources > 300)
+  let word = "floating" ++ "OrInteger"
+      asleep = ["src/Viewer/Mesh/GLTFLoader.hs"]
+      code l = if "--" `isPrefixOf` dropWhile isSpace l then "" else l
+  hits <- fmap concat $ forM sources $ \p -> do
+    text <- BS.readFile p
+    let path = map (\c -> if c == '\\' then '/' else c) (makeRelative root p)
+    pure [ path ++ ":" ++ show i | BSC.pack word `BS.isInfixOf` text, path `notElem` asleep
+                                 , (i, l) <- zip [1 :: Int ..] (lines (BSC.unpack text)), word `isInfixOf` code l ]
+  gateAssert ("index_number.rule: " ++ word ++ " has no bound, use toBoundedInteger: " ++ intercalate ", " hits) (null hits)
+  putStrLn ("INDEX_RULE_GATE PASS files=" ++ show (length sources))
+
+-- [RLV-LIST] The one list of RLV rules (Viewer.RLVState.rlvRules) against the code. An object holds each rule alone, in every
+-- form a script sends, and what the USER can do then (stand up, sit down, say, shout, whisper, take off, attach, put on and
+-- take off clothes: the functions those paths ask) is compared with no rule at all. Something changes = the list has to say
+-- "applied", nothing changes = it must not. Every command the parser's table names has to be in the list.
+rlvRulesSuite :: IO ()
+rlvRulesSuite = do
+  let names = map fst rlvRules
+      collar = T.pack (uuidToString (testUuid 0x61))
+      item   = T.pack (uuidToString (testUuid 0x62))
+      userCan said = do
+        st <- newRLVStateData
+        forM_ said $ \line -> processRLVMessage st line collar "collar"
+        let gate = Just RLVGate
+              { rgState = st, rgWorn = pure [RLVWornAtt item collar (Just 2)]      -- worn on the skull
+              , rgItemRoot = \_ -> pure (Just collar), rgRootOf = \_ -> pure (Just collar), rgNotice = \_ -> pure () }
+        chat   <- rlvReadChatRules st
+        noUp   <- rlvBlocksStand st
+        noDown <- rlvBlocksSit st
+        off    <- rlvGateDetach gate RLVUser "gate" item
+        on     <- rlvGateAttach gate RLVUser "gate" (Just 2) False
+        wear   <- rlvGateOutfit gate RLVUser "gate" True (RLVLayerType 4)
+        strip  <- rlvGateOutfit gate RLVUser "gate" False (RLVLayerType 4)
+        pure ((noUp, noDown), [ rlvOutgoingChat chat kind 0 "hello" | kind <- [1, 2, 3] ], (off, on), (wear, strip))
+  gateAssert ("rlv.rules.duplicate: " ++ show (duplicates names)) (null (duplicates names))
+  gateAssert ("rlv.rules.names: " ++ show (length names))
+    (length names > 100 && all (T.all (\c -> c == '_' || (c >= 'a' && c <= 'z'))) names)
+  let unlisted = [ n | (n, _) <- rlvKnownCommands, n /= "clear", n `notElem` names ]
+  gateAssert ("rlv.rules.unlisted: " ++ show unlisted) (null unlisted)
+  free <- userCan []
+  wrong <- fmap concat $ forM rlvRules $ \(name, applied) -> do
+    held <- forM ["=n", ":skull=n", ":5=add"] $ \form -> userCan ["@" <> name <> form]
+    let changes = any (/= free) held
+    -- emote: its exception is granted without being asked for, so nothing can change
+    pure [ (name, applied) | name /= "emote", changes /= applied ]
+  gateAssert ("rlv.rules.list-says-what-the-code-does-not: " ++ show wrong) (null wrong)
+  putStrLn ("RLV_RULES_GATE PASS rules=" ++ show (length names) ++ " applied=" ++ show (length (filter snd rlvRules))
+    ++ " list==code")
 
 -- FFI stub-coverage gate ----------------------------------------------------
 
@@ -439,6 +809,31 @@ ffiStubCoverageSuite root = do
     ++ " owned_imports=" ++ show (length owned)
     ++ " missing=0 sources=" ++ show (length sources))
 
+-- [RLV-PANEL] The RLV window claims nothing that is not so. Each rule of the list is held alone and the window is drawn: a rule
+-- we apply counts as active; one we only store says "not applied", does not count as active and claims no block.
+-- Its lists are plain lines: a tree is popped whether it is open or not, and one that is not open breaks the window.
+rlvPanelSuite :: IO ()
+rlvPanelSuite = do
+  let notApplied = "Asked for by an object, not applied in this version" :: Text
+      claims = ["blocked", "hidden", "limited", "Restricted:"] :: [Text]
+  drawn <- forM (("nosuchrule", False) : rlvRules) $ \(name, applied) -> do
+    st <- newRLVStateData
+    _ <- processRLVMessage st ("@" <> name <> "=n") (T.pack (uuidToString (testUuid 0x61))) "collar"
+    ui <- renderRLVPanel st
+    let texts   = [ t | UIText t <- ui ]
+        trees   = length [ () | TreePush _ _ <- ui ] + length [ () | TreePop <- ui ]
+        saysNot = any (notApplied `T.isInfixOf`) texts
+        blocks  = any (\t -> any (`T.isInfixOf` t) claims) texts
+        active  = "Active restrictions: 1" `elem` texts
+        ok | applied   = active && not saysNot
+           | otherwise = "Active restrictions: 0" `elem` texts && "Asked for, not applied: 1" `elem` texts
+                           && saysNot && not blocks
+    pure ([ (name, applied, texts) | not ok ], trees)
+  let (wrong, trees) = (concatMap fst drawn, sum (map snd drawn))
+  gateAssert ("rlv.panel: trees=" ++ show trees ++ " wrong claims=" ++ show (length wrong) ++ " rules, first "
+    ++ show (take 2 wrong)) (null wrong && trees == 0)
+  putStrLn ("RLV_PANEL_GATE PASS rules=" ++ show (length rlvRules + 1) ++ " applied=active others=said-so trees=0")
+
 -- The symbol families ffi_stubs.c owns -- i.e. the ones the engine DLL supplies
 -- and the gate therefore has to stand in for.  Narrow on purpose: Win32
 -- (Viewer.Win32, Viewer.Splash) resolves from user32/gdi32/kernel32/comdlg32,
@@ -458,7 +853,8 @@ ffiStubFamilies =
   -- fcst_ / fcvis_ ADDED 2026-10-28 (lane-ALPHA), same reason: Viewer.Frame.Stamp and
   -- Viewer.Frame.VisCore sit in the gate's import closure, and their symbols come from the
   -- engine DLL or from a STANDALONE frame_core_*.cpp build, neither of which the gate links.
-  ["engine_", "fcst_", "fcvis_", "feed_", "lod_", "mesh_", "occlusion_", "opj_", "refit_", "renderer_", "scene_", "skin_info_"]
+  -- upload_ ADDED 2026-12-22 (lane-UPLOAD), same reason: Viewer.Upload.Preview takes them from the engine DLL.
+  ["engine_", "fcst_", "fcvis_", "feed_", "lod_", "mesh_", "occlusion_", "opj_", "refit_", "renderer_", "scene_", "skin_info_", "upload_"]
 
 familyOf :: String -> Maybe String
 familyOf sym = listToMaybe [ f | f <- ffiStubFamilies, f `isPrefixOf` sym ]
@@ -654,6 +1050,1829 @@ teleportOfferSuite = do
        _ -> False)
   putStrLn "TP_OFFER_GATE PASS udp=Low254/dialog22 ui=persistent+modal accept=Low71/VIA_LURE offer=Low70 eqg=PASS negative=dialog27"
 
+-- Group chat line gate ------------------------------------------------------
+
+-- [GROUP-BYTE] A line typed in a group's chat, as it goes out.  The expected bytes are written out from Linden's
+-- message template (Low 254); the last field, the bucket, is one zero byte in Linden's viewer (release 26.4,
+-- indra/llmessage/llinstantmessage.cpp:46).  We sent that field empty, and the grid refused six lines of six ("generic",
+-- live 2026-12-22).  A group notice (32) had the byte already.  A one-to-one line (0) keeps the empty field: it arrives.
+groupLineSuite :: IO ()
+groupLineSuite = do
+  let ourAgent = testUuid 0x10
+      ourSession = testUuid 0x20
+      club = testUuid 0x30
+      zeros n = replicate n 0 :: [Word8]
+      withNul s = BS.unpack (BSC.pack s) ++ [0]
+      -- Without the four bytes of the sequence number.
+      expected kind number bucket = BS.pack $ concat
+        [ [0x40], [0], [0xFF, 0xFF, 0x00, 0xFE]
+        , rawUuid ourAgent, rawUuid ourSession
+        , [0], rawUuid club, zeros 4, zeros 16, zeros 12   -- from a group: no; to; no estate, region, position
+        , [0, kind], number, zeros 4                       -- online; the kind of message; the chat's ID; no time
+        , [14], withNul "Gate Resident"
+        , [13, 0], withNul "Good evening"
+        , bucket ]
+  terrain <- newTerrainState
+  bracket (Socket.socket Socket.AF_INET Socket.Datagram Socket.defaultProtocol)
+          Socket.close $ \receiver ->
+    bracket (Socket.socket Socket.AF_INET Socket.Datagram Socket.defaultProtocol)
+            Socket.close $ \sock -> do
+    Socket.bind receiver
+      (Socket.SockAddrInet 0 (Socket.tupleToHostAddress (127, 0, 0, 1)))
+    Socket.getSocketName receiver >>= Socket.connect sock
+    cfg <- newUdpConfig sock ourAgent ourSession 0 terrain
+    forM_ [ ("group-line", 17, [1, 0, 0]), ("group-notice", 32, [1, 0, 0]), ("one-to-one-line", 0, [0, 0]) ] $
+      \(what, kind, bucket) -> do
+        sendInstantMessage cfg club club "Gate Resident" "Good evening" (fromIntegral kind)
+        sent <- fmap (\p -> BS.take 1 p <> BS.drop 5 p) <$> timeout 2000000 (SocketBS.recv receiver 2048)
+        gateAssert ("group.wire-bytes-" ++ what ++ ": the end " ++ show ((\p -> BS.unpack (BS.drop (BS.length p - 4) p)) <$> sent))
+          (sent == Just (expected kind (if kind == 0 then zipWith xor (rawUuid ourAgent) (rawUuid club) else rawUuid club) bucket))
+
+-- [TALK-NO] The number (the ID field) of a message between two people, read back from the wire.  The rule is written out
+-- here again from Linden's viewer 6ecec63, indra/newview/llimview.cpp:2343 (computeSessionID), and a message is filed
+-- there under the number it carries (:3291).  So the number must be the same in both directions and another one for
+-- every pair.  Our own side files by the sender, whatever the number says: the last two rows hold it to that.
+talkNumberSuite :: IO ()
+talkNumberSuite = do
+  let (ada, bo, cy, given) = (testUuid 0x31, testUuid 0x52, testUuid 0x93, testUuid 0xA7)
+      whole = Just . BS.pack
+      udp = Socket.socket Socket.AF_INET Socket.Datagram Socket.defaultProtocol
+  terrain <- newTerrainState
+  bracket udp Socket.close $ \receiver -> bracket udp Socket.close $ \sock -> do
+    Socket.bind receiver (Socket.SockAddrInet 0 (Socket.tupleToHostAddress (127, 0, 0, 1)))
+    Socket.getSocketName receiver >>= Socket.connect sock
+    let -- The 16 bytes behind the kind: 10 of header, 32 of sender and session, 51 of the message's own fields.
+        number from to kind = do
+          cfg <- newUdpConfig sock from (testUuid 0x20) 0 terrain
+          sendInstantMessage cfg to given "Gate Resident" "Good evening" kind
+          fmap (BS.take 16 . BS.drop 93) <$> timeout 2000000 (SocketBS.recv receiver 2048)
+    forM_ [(0, "typed-line"), (20, "busy-answer"), (41, "typing"), (42, "typing-over")] $ \(kind, what) -> do
+      there <- number ada bo kind
+      back <- number bo ada kind
+      gateAssert ("talk.one-number-both-ways-" ++ what ++ ": " ++ show (fmap BS.unpack there, fmap BS.unpack back))
+        (there == back && there == whole (zipWith xor (rawUuid ada) (rawUuid bo)))
+      fromAda <- number ada cy kind
+      fromBo <- number bo cy kind
+      gateAssert ("talk.two-senders-two-numbers-" ++ what) (fromAda /= fromBo)
+      self <- number ada ada kind
+      gateAssert ("talk.to-yourself-" ++ what) (self == whole (rawUuid ada))
+    others <- forM [4, 5, 6, 10, 11, 15, 17, 18, 24, 32, 35, 36, 38] (number ada bo)
+    gateAssert "talk.the-others-keep-the-number-they-were-given" (all (== whole (rawUuid given)) others)
+    asked <- number ada bo 26
+    gateAssert "talk.a-teleport-request-carries-none" (asked == whole (replicate 16 0))
+  gs <- newGUIStateWith PanelSpec.defaultPanelState
+  writeIORef (gsChatLogEnabled gs) False
+  sentRef <- newIORef ([] :: [(LLUUID, String)])
+  let quiet _ = pure ()
+      arrives who name text = wireInstantMessage gs quiet quiet (uuidBytes who) (uuidBytes given) (uuidToString who) name text 0
+      actions = ViewerActions
+        { vaSendIM = \to _ _ text _ -> modifyIORef' sentRef ((to, text) :)
+        , vaSendTyping = \_ _ _ _ -> pure () }
+  arrives ada "Gate Ada" "from Ada"
+  arrives bo "Gate Bo" "from Bo"
+  talks <- Map.map (map imText . toList . isMessages) <$> readIORef (gsIMSessions gs)
+  gateAssert ("talk.one-odd-number-two-senders-two-conversations: " ++ show (Map.elems talks))
+    (talks == Map.fromList [(uuidBytes ada, ["from Ada"]), (uuidBytes bo, ["from Bo"])])
+  forM_ [ada, bo] $ \who -> do
+    writeIORef (gsActiveIMTab gs) (Just (uuidBytes who))
+    boxes <- (\ui -> [box | InputTextChat box _ _ <- ui]) <$> renderIM gs
+    forM_ (take 1 boxes) $ \box -> setInputBuf 1001 "my answer" >> handleUIEvents gs actions "Gate" "Resident" [TextChanged box]
+  answered <- reverse <$> readIORef sentRef
+  gateAssert ("talk.the-answer-goes-to-the-open-conversation: " ++ show answered) (answered == [(ada, "my answer"), (bo, "my answer")])
+  -- A line half typed in a group's box: nobody is told (Linden's viewer: llfloaterimsession.cpp:978).
+  rooms <- newGUIStateWith PanelSpec.defaultPanelState
+  writeIORef (gsChatLogEnabled rooms) False
+  typingRef <- newIORef ([] :: [Int])
+  let club = uuidBytes (testUuid 0xC4)
+      typingActions = ViewerActions { vaSendTyping = \_ _ _ state -> modifyIORef' typingRef (state :) }
+  guiAddGroupIMMessage rooms club "Anna Lee" "Good evening" False
+  guiAddGroupChatSession rooms club "Gate Club"
+  clubBoxes <- (\ui -> [box | InputTextChat box _ _ <- ui]) <$> renderGroupChatPanel (const []) rooms
+  forM_ clubBoxes (`setInputBuf` "hello every")
+  writeIORef (gsGroupChatActiveTab rooms) (Just club)   -- a click on its tab; without it the old code was silent too
+  handleTypingIndicators rooms typingActions "Gate Resident"
+  told <- readIORef typingRef
+  gateAssert ("talk.no-typing-notice-to-a-group: " ++ show (length clubBoxes, told)) (length clubBoxes == 1 && null told)
+
+-- [BUSY-ONCE] Two people in busy mode, each with a whole GUI state; what one of them sends arrives at the other through the
+-- real arrival code.  Rule: Linden's viewer 6ecec63 (llimprocessing.cpp:541-567; llagent.cpp:1627 for the switch).
+-- Before, the answer was an ordinary message (kind 0) and went out every time, so the two never came to an end.
+busyAnswerSuite :: IO ()
+busyAnswerSuite = do
+  let person n name = do
+        gs <- newGUIStateWith PanelSpec.defaultPanelState
+        writeIORef (gsChatLogEnabled gs) False
+        guiSetBusyMode gs True
+        pure (testUuid n, name, gs)
+      quiet _ = pure ()
+      -- One message arrives; what goes back at once, as (text, kind).
+      arrive (_, _, gs) (who, name, _) (text, kind) = do
+        outRef <- newIORef ([] :: [(String, Int)])
+        wireInstantMessage gs quiet quiet (uuidBytes who) (uuidBytes who) (uuidToString who) name text kind
+        answerWhenBusy gs (\line k -> modifyIORef' outRef ((line, k) :)) (uuidBytes who) (uuidToString who) kind
+        reverse <$> readIORef outRef
+      -- To and fro until nobody answers; how many of the 40 messages allowed are left.
+      volley left to from msgs
+        | null msgs || left <= 0 = pure (left :: Int)
+        | otherwise = mapM (arrive to from) msgs >>= volley (left - length msgs) from to . concat
+      same :: (Eq a, Show a) => String -> a -> a -> IO ()
+      same what want got = gateAssert ("busy." ++ what ++ ": " ++ show got) (got == want)
+  ada@(_, _, adaGs) <- person 0x31 ("Gate Ada" :: String)
+  bo@(boId, _, _) <- person 0x52 "Gate Bo"
+  cy@(cyId, _, _) <- person 0x93 "Gate Cy"
+  line <- T.unpack <$> readIORef (gsBusyMessage adaGs)
+  volley 40 ada bo [("hello", 0)] >>= same "two-busy-people-come-to-an-end" 38
+  arrive ada bo ("still there?", 0) >>= same "once-per-person" []
+  arrive ada cy ("hello", 0) >>= same "of-the-kind-for-automatic-answers" [(line, 20)]
+  guiSetBusyMode adaGs True
+  forM [20, 19, 4, 17, 22, 26, 41, 42] (\kind -> arrive ada bo ("x", kind)) >>= same "only-for-a-person's-own-words" [] . concat
+  arrive ada (LLUUID (BS.replicate 16 0), "Second Life", adaGs) ("maintenance", 0) >>= same "not-for-the-grid-itself" []
+  modifyIORef' (gsMuted adaGs) (Set.insert (uuidToString cyId))
+  arrive ada cy ("hello", 0) >>= same "nobody-on-the-block-list" []
+  arrive ada bo ("hello again", 0) >>= same "switched-again-once-more" [(line, 20)]
+  guiSetBusyMode adaGs False
+  arrive ada bo ("and now?", 0) >>= same "not-busy-no-answer" []
+  kept <- Map.keys <$> readIORef (gsIMSessions adaGs)
+  same "every-line-is-shown" True (uuidBytes boId `elem` kept)
+
+-- [LINK-END] A link that somebody writes ends where the link ends, not with the sentence around it.  In each line the
+-- link stands between two bars; the line is said nearby without them, and read is what Chat draws: the link of the
+-- button (its tooltip names it in full) and the words before and behind it.
+linkEndSuite :: IO ()
+linkEndSuite = do
+  inventory <- newInventoryState
+  let drawn line = do
+        gs <- newGUIStateWith (Map.insert "Chat" True PanelSpec.defaultPanelState)
+        writeIORef (gsChatLogEnabled gs) False
+        guiAddChat gs "Bob Gate" (T.unpack line) 1
+        cmds <- renderAllPanels gs (landmarksGateContext inventory)
+        pure (T.concat (concat [ case cmd of
+                                   Tooltip tip | Just link <- T.stripPrefix "Click to open: " tip -> ["|", link, "|"]
+                                   UITextHang words' -> [words']
+                                   _ -> []
+                               | cmd <- cmds ]))
+      linesSaid =
+        [ "see |https://example.com/page|. It is new"
+        , "see |https://example.com/page|, please"
+        , "what about |https://example.com/page|?"
+        , "go to |https://example.com/page|!!!"
+        , "it is |https://example.com/page|: read it"
+        , "wait |https://example.com/page|..."
+        , "wait |https://example.com/page|\8230"
+        , "(|https://example.com/page|)"
+        , "look (|https://example.com/page|), it is new"
+        , "[|https://example.com/page|]"
+        , "'|https://example.com/page|'"
+        , "\171|https://example.com/page|\187"
+        , "|https://example.com/page|\160is good"
+        , "come |secondlife://Gate/128/128/30|, now"
+        , "(|https://example.com/wiki/Foo_(bar)|)"
+          -- These end as they are written, and did before.
+        , "|https://example.com/wiki/Foo_(bar)| is a page"
+        , "|https://example.com/a.b?x=1,2&y=(3)#top| too"
+        , "|https://example.com/ab-cd_ef-_|"
+        , "|https://example.com/| and |http://example.com|"
+        ]
+  wrong <- concat <$> mapM (\line -> do
+    got <- drawn (T.filter (/= '|') line)
+    pure [ line <> " -> " <> got | not (line `T.isInfixOf` got) ]) linesSaid
+  gateAssert ("linkend.the-link-alone-is-the-link: " ++ show (length wrong) ++ " of " ++ show (length linesSaid)
+              ++ " wrong: " ++ T.unpack (T.intercalate " ; " wrong)) (null wrong)
+
+-- [LINK-SEARCH] Each drawing of Chat looks for links in the last 100 lines, that of a conversation in the last 200.
+-- One very long line shows how the time grows with the length: its link is found at once, or not within a second.
+-- The two printed numbers are for the reader: what a full Chat costs per drawing.
+linkSearchSuite :: IO ()
+linkSearchSuite = do
+  inventory <- newInventoryState
+  let links cmds = length [ () | Tooltip tip <- cmds, "Click to open: " `T.isPrefixOf` tip ]
+      chatWith :: [String] -> IO (IO Int)
+      chatWith texts = do
+        gs <- newGUIStateWith (Map.insert "Chat" True PanelSpec.defaultPanelState)
+        writeIORef (gsChatLogEnabled gs) False
+        mapM_ (\text -> guiAddChat gs "Bob Gate" text 1) texts
+        pure (do cmds <- renderAllPanels gs (landmarksGateContext inventory)
+                 pure $! links cmds)
+      letters n = take n (cycle "the shop is open, come and look around; ") ++ " https://example.com/page"
+      perDrawing look = do
+        start <- getMonotonicTime
+        found <- mapM (const look) [1 .. 10 :: Int]
+        end <- sum found `seq` getMonotonicTime
+        pure (show (fromIntegral (round ((end - start) * 10000) :: Int) / 100 :: Double) ++ " ms")
+  ordinary <- chatWith (replicate 100 (letters 60)) >>= perDrawing
+  full <- chatWith (replicate 100 (letters 1000)) >>= perDrawing
+  putStrLn ("LINK_SEARCH_GATE one drawing with Chat open: 100 lines of 60 letters " ++ ordinary
+            ++ ", 100 lines of 1000 letters " ++ full)
+  long <- chatWith [letters 300000]
+  got <- timeout 1000000 long
+  gateAssert ("linksearch.a-long-line-costs-no-time: " ++ show got) (got == Just 1)
+
+-- [CHAT-NEWS] With Chat closed (a new user's screen) nothing said that something had been written there: the number on
+-- its button was the constant 0.  One line arrives through the real arrival code; the button is read from the whole
+-- picture, before and after.
+chatNewsSuite :: IO ()
+chatNewsSuite = do
+  inventory <- newInventoryState
+  let bob = testUuid 0x20
+      box = testUuid 0x40
+      quiet _ = pure ()
+      person gs = wireChat gs quiet (uuidToString bob) "Bob Gate" 1 1 "hello, are you new here?"
+      message who name line kind gs =
+        wireInstantMessage gs quiet quiet (uuidBytes who) (uuidBytes who) (uuidToString who) name line kind
+      button cmds = [ fst (T.breakOn "##" label) | ButtonToolbar 7020 label _ <- cmds ] ++ [ "glows: " <> label | ColorButton 7020 label _ _ _ <- cmds ]
+      screen = do
+        gs <- newGUIStateWith PanelSpec.defaultPanelState
+        writeIORef (gsChatLogEnabled gs) False
+        pure (gs, button <$> renderAllPanels gs (landmarksGateContext inventory))
+      same :: (Eq a, Show a) => String -> a -> a -> IO ()
+      same what want got = gateAssert ("chatnews." ++ what ++ ": " ++ show got) (got == want)
+  forM_ [ ("a-person-nearby", person)
+        , ("an-object's-message", message box "Rental Box" "Your rent ends tomorrow" 19)
+        , ("a-message-box", message box "Second Life" "Your object has been returned to you" 1)
+        , ("a-declined-teleport-offer", message bob "Bob Gate" "" 24) ] $ \(what, arrives) -> do
+    (gs, look) <- screen
+    look >>= same ("nothing-before-" ++ what) ["Chat"]
+    arrives gs
+    look >>= same what ["Chat(1)"]
+  (gs, look) <- screen
+  let chatOpen yes = modifyIORef' (gsPanelOpen gs) (Map.insert "Chat" yes)
+  person gs
+  chatOpen True
+  look >>= same "read-once-Chat-is-open" ["Chat"]
+  person gs
+  chatOpen False
+  look >>= same "seen-in-the-open-Chat" ["Chat"]
+  writeIORef (gsChatOverlay gs) True
+  person gs
+  _ <- look
+  writeIORef (gsChatOverlay gs) False
+  look >>= same "seen-in-the-chat-bar" ["Chat"]
+  guiAddChat gs "(me)" "hello" 1
+  guiAddChat gs "[Friends]" "Bob Gate is now online" 0
+  look >>= same "our-own-lines-are-no-news" ["Chat"]
+  mapM_ (const (guiChatNews gs)) [1 .. 120 :: Int]
+  look >>= same "two-digits-at-most" ["Chat(99+)"]
+
+-- [CHANNEL] What goes out for one typed line, as (chat type, channel, text): 1 = say, channel 0 = everybody nearby.
+channelNumberSuite :: IO ()
+channelNumberSuite = do
+  gs <- newGUIStateWith PanelSpec.defaultPanelState
+  writeIORef (gsChatLogEnabled gs) False
+  saidRef <- newIORef ([] :: [(Int, Int, String)])
+  writeIORef (gsOurAgentId gs) (uuidToString (testUuid 0x01))
+  -- A channel below 0 goes as the answer to a script's box, from ourselves: written here with -1 for the chat type.
+  let actions = ViewerActions
+        { vaSendChat = \kind channel line -> modifyIORef' saidRef ((kind, channel, line) :)
+        , vaScriptDialogReply = \who channel place line ->
+            modifyIORef' saidRef ((if who == testUuid 0x01 && place == 0 then -1 else -2, channel, line) :) }
+  wrong <- fmap concat $ forM
+        [ ("/1 menu", (1, 1, "menu"))
+        , ("/1menu", (1, 1, "menu"))
+        , ("/7open", (1, 7, "open"))
+        , ("/42,on", (1, 42, ",on"))
+        , ("/4294967296x", (1, 2147483647, "x"))   -- cut to 32 bits it was channel 0, aloud
+        , ("/99999999999999999999999 x", (1, 2147483647, "x"))
+        , ("/-5 menu", (-1, -5, "menu"))
+        , ("/-5menu", (-1, -5, "menu"))
+        , ("/-", (1, 0, "/-"))
+        , ("/--5 x", (1, 0, "/--5 x"))
+        , ("hello", (1, 0, "hello"))
+        , ("/me waves", (1, 0, "/me waves")) ] $ \(typed, want) -> do
+    writeIORef saidRef []
+    handleChatInput gs actions "Gate Resident" typed
+    said <- readIORef saidRef
+    pure [ show typed ++ " went out as " ++ show said | said /= [want] ]
+  gateAssert ("channel.typed: " ++ intercalate "; " wrong) (null wrong)
+
+-- [DEAD-SET] Five settings do nothing yet (Away Mode, Auto-AFK, Chat Font Scale, Max Bandwidth, Auto-decline Object
+-- Inventory), so no window offers them.
+deadSettingsSuite :: IO ()
+deadSettingsSuite = do
+  inventory <- newInventoryState
+  gs <- newGUIStateWith (foldr (`Map.insert` True) PanelSpec.defaultPanelState ["Preferences", "QuickActions"])
+  writeIORef (gsChatLogEnabled gs) False
+  writeIORef (gsCommandsOpen gs) True
+  pictures <- forM [0 .. 6] $ \tab -> do
+    writeIORef (gsPrefsActiveTab gs) tab
+    T.pack . show <$> renderAllPanels gs (landmarksGateContext inventory)
+  let shown word = any (T.isInfixOf (T.pack word)) pictures
+      -- One row that stays, for each place a dead one was taken from: Chat, Privacy, Network, Quick Actions, the commands.
+      kept = ["Auto-log Chat to File", "Auto-respond to IMs when enabled", "Auto-decline Group Invitations", "Disk Cache:", "Toggle busy mode (auto-respond", "/busy"]
+      dead = ["Away Mode", "Toggle away mode", "Auto-AFK", "Chat Font Scale", "Max Bandwidth", "Auto-decline Object", "/away", "/autoafk"]
+  gateAssert ("deadset.control, not drawn: " ++ show (filter (not . shown) kept)) (all shown kept)
+  gateAssert ("deadset.still-offered: " ++ show (filter shown dead)) (not (any shown dead))
+
+-- [INV-ASIDE] A small server on 127.0.0.1 plays the inventory server: 40 empty folders.  In the second run it answers 500 to
+-- every request that names the dead folder (the lowest id).  Before, the loader asked for the same first eight for ever.
+-- notifyInventoryCapChanged wakes the loader from its pauses, as a teleport does, so the suite does not wait for them.
+inventoryAsideSuite :: IO ()
+inventoryAsideSuite = Socket.withSocketsDo $ do
+  let dead = fixtureUuid '1' 1
+      good = [ fixtureUuid '4' i | i <- [1 .. 39] ]
+      changed = take 9 good
+      httpReply :: String -> String -> BS.ByteString
+      httpReply status body = BSC.pack
+        ("HTTP/1.1 " ++ status ++ "\r\nContent-Type: application/llsd+xml\r\nContent-Length: " ++ show (length body)
+          ++ "\r\nConnection: close\r\n\r\n" ++ body)
+      listing :: [String] -> [String] -> BS.ByteString
+      listing answered refused = httpReply "200 OK"
+        ("<llsd><map><key>folders</key><array>"
+          ++ concat [ "<map><key>folder_id</key><uuid>" ++ f ++ "</uuid><key>categories</key><array /><key>items</key><array /></map>"
+                    | f <- answered ]
+          ++ "</array><key>bad_folders</key><array>" ++ concat [ "<uuid>" ++ f ++ "</uuid>" | f <- refused ]
+          ++ "</array></map></llsd>")
+      listenHere :: IO Socket.Socket
+      listenHere = do
+        listener <- Socket.socket Socket.AF_INET Socket.Stream Socket.defaultProtocol
+        Socket.bind listener (Socket.SockAddrInet 0 (Socket.tupleToHostAddress (127, 0, 0, 1)))
+        Socket.listen listener 5
+        pure listener
+      waitUntil :: Double -> IO Bool -> IO ()
+      waitUntil deadline done = do
+        yes <- done
+        now <- getMonotonicTime
+        unless (yes || now > deadline) (notifyInventoryCapChanged >> threadDelay 20000 >> waitUntil deadline done)
+      -- One background load, then a report that ten folders changed, the dead one among them.
+      -- Result: (other folders loaded, the load said "complete", folders named as silent, changed folders read again)
+      load :: Bool -> IO (Int, Bool, [String], Int)
+      load fails = do
+        inv <- newInventoryState
+        done <- newIORef False
+        answeredRef <- newIORef Set.empty
+        let serve :: Socket.Socket -> IO ()
+            serve listener = do
+              (conn, _) <- Socket.accept listener
+              let answerOne :: IO ()
+                  answerOne = do
+                    request <- receiveHTTPRequest conn
+                    let asked = [ f | f <- dead : good, BSC.pack f `BS.isInfixOf` request ]
+                    if fails && dead `elem` asked
+                      then SocketBS.sendAll conn (httpReply "500 Internal Server Error" "")
+                      else do
+                        modifyIORef' answeredRef (Set.union (Set.fromList asked))
+                        SocketBS.sendAll conn (listing (filter (/= dead) asked) (filter (== dead) asked))
+              _ <- try answerOne :: IO (Either SomeException ())
+              Socket.close conn
+              serve listener
+        writeIORef (invNodes inv) (Map.singleton fixtureNullUuid [ InvEntryFolder ("Box " ++ f) f (-1) | f <- dead : good ])
+        bracket listenHere Socket.close $ \listener -> do
+          address <- Socket.getSocketName listener
+          port <- case address of
+            Socket.SockAddrInet value _ -> pure value
+            _ -> throwIO (GateFailure "loopback server did not bind IPv4")
+          let untilClosed :: IO (Either SomeException ())
+              untilClosed = try (serve listener)   -- closing the listener ends the thread (its accept fails)
+          _ <- forkIO (untilClosed >> pure ())
+          writeIORef (invFetchCapUrl inv) ("http://127.0.0.1:" ++ show port ++ "/inventory")
+          startInventoryPreload inv (testUuid 0x30) (writeIORef done True)
+          start <- getMonotonicTime
+          waitUntil (start + 10) $ do
+            loaded <- readIORef (invFetched inv)
+            silent <- readIORef (invNoAnswer inv)
+            finished <- readIORef done
+            pure (Set.fromList good `Set.isSubsetOf` loaded && (finished || not (Map.null silent)))
+          loaded <- readIORef (invFetched inv)
+          silent <- Map.elems <$> readIORef (invNoAnswer inv)
+          finished <- readIORef done
+          writeIORef answeredRef Set.empty
+          notifyInventoryDirty (dead : changed)
+          again <- getMonotonicTime
+          waitUntil (again + 10) (Set.isSubsetOf (Set.fromList changed) <$> readIORef answeredRef)
+          reread <- readIORef answeredRef
+          writeIORef (invFetchCapUrl inv) ""   -- no address any more: the worker sleeps for the rest of the gate
+          pure (length (filter (`Set.member` loaded) good), finished, silent, length (filter (`Set.member` reread) changed))
+  refused <- load False
+  gateAssert "invaside.the-pause-is-30-seconds-at-most" (map preloadPauseS [1, 2, 3, 4, 5, 6, 40] == [0, 4, 8, 16, 30, 30, 30])
+  gateAssert ("invaside.a-folder-refused-by-name-holds-nothing-up: " ++ show refused) (refused == (39, True, [], 9))
+  silent <- load True
+  installInventoryHooks (\_ -> pure ()) (pure ())
+  gateAssert ("invaside.a-folder-without-an-answer-holds-nothing-up: " ++ show silent) (silent == (39, False, ["Box " ++ dead], 9))
+
+-- [IM-CLOSED] Bob's tab, and a group's, is the one looked at last; then the Messages window is closed by its X.  A line
+-- that comes now is unread.  Eve, whose tab was not looked at, is the control.
+messagesClosedSuite :: IO ()
+messagesClosedSuite = do
+  inventory <- newInventoryState
+  let (bob, eve, club) = (testUuid 0x20, testUuid 0x40, testUuid 0x60)
+      quiet _ = pure ()
+      fresh = do
+        gs <- newGUIStateWith PanelSpec.defaultPanelState
+        writeIORef (gsChatLogEnabled gs) False
+        pure gs
+      -- As the receive thread hands it over: 0 = a person's line, 17 = a group's.
+      hears gs session who name kind =
+        wireInstantMessage gs quiet quiet (uuidBytes who) (uuidBytes session) (uuidToString who) name "are you there?" kind
+      unread gs key = maybe (-1) isUnread . Map.lookup (uuidBytes key) <$> readIORef (gsIMSessions gs)
+      draw gs = renderAllPanels gs (landmarksGateContext inventory)
+      button gs = (\cmds -> [ label | ColorButton 7023 label _ _ _ <- cmds ] ++ [ label | ButtonToolbar 7023 label _ <- cmds ]) <$> draw gs
+      same :: (Eq a, Show a) => String -> a -> a -> IO ()
+      same what want got = gateAssert ("imclosed." ++ what ++ ": " ++ show got) (got == want)
+      lookThenClose gs = draw gs >> processUIEvents gs [ButtonClicked 2009]
+  gs <- fresh
+  guiOpenIMSession gs (uuidBytes bob) "Bob Gate"
+  _ <- draw gs
+  hears gs bob bob "Bob Gate" 0
+  unread gs bob >>= same "read-while-the-window-is-open" 0
+  lookThenClose gs
+  hears gs eve eve "Eve Gate" 0
+  button gs >>= same "control-somebody-else" ["IMs(1)"]
+  hears gs bob bob "Bob Gate" 0
+  unread gs bob >>= same "the-last-person" 1
+  button gs >>= same "the-button-counts-both" ["IMs(2)"]
+  gs2 <- fresh
+  guiOpenGroupIMSession gs2 (uuidBytes club) "Gate Club"
+  lookThenClose gs2
+  hears gs2 club eve "Eve Gate" 17
+  unread gs2 club >>= same "the-last-group" 1
+
+-- [POPOUT-STAYS] Bob's conversation is popped out, then Messages is closed by its X.  His window stays, with what he
+-- writes, his own text box and buttons that are his: a second conversation stands before his in the list.  His window's
+-- X puts it back into Messages; then nothing of it is on the screen.
+popOutStaysSuite :: IO ()
+popOutStaysSuite = do
+  inventory <- newInventoryState
+  gs <- newGUIStateWith PanelSpec.defaultPanelState
+  writeIORef (gsChatLogEnabled gs) False
+  let (ann, bob) = (uuidBytes (testUuid 0x10), uuidBytes (testUuid 0x20))
+      quiet _ = pure ()
+      hears line = wireInstantMessage gs quiet quiet bob bob (uuidToString (testUuid 0x20)) "Bob Gate" line 0
+      draw = renderAllPanels gs (landmarksGateContext inventory)
+      -- The windows of conversations: their close button, the words in them and their text boxes.
+      windows cmds = [ (closeId, [ said | UITextHang said <- body ], [ box | InputTextChat box _ _ <- body ])
+                     | (closeId, body) <- popped cmds ]
+      popped cmds = case break isPopOut cmds of
+        (_, BeginWindowClose closeId _ : rest) -> let (body, more) = break (== EndWindow) rest in (closeId, body) : popped more
+        _ -> []
+      isPopOut cmd = case cmd of
+        BeginWindowClose _ title -> "###im_" `T.isInfixOf` title
+        _ -> False
+      same :: (Eq a, Show a) => String -> a -> a -> IO ()
+      same what want got = gateAssert ("popout." ++ what ++ ": " ++ show got) (got == want)
+      bobsX = fromIntegral (WidgetIds.imButton 1 WidgetIds.IMClose) :: Word32   -- Ann has slot 0
+  guiOpenIMSession gs ann "Ann Gate"
+  guiOpenIMSession gs bob "Bob Gate"
+  hears "are you there?"
+  _ <- draw
+  modifyIORef' (gsIMSessions gs) (Map.adjust (\s -> s { isWindowOpen = True }) bob)
+  before <- windows <$> draw
+  same "control-with-Messages-open" [(bobsX, ["are you there?"], 1)] [ (i, said, length boxes) | (i, said, boxes) <- before ]
+  processUIEvents gs [ButtonClicked 2009]
+  isOpen <- Map.lookup "IM" <$> readIORef (gsPanelOpen gs)
+  same "Messages-is-closed" (Just False) isOpen
+  after <- windows <$> draw
+  same "the-window-stays" before after
+  hears "hello?"
+  windows <$> draw >>= same "with-what-comes-next" [ (i, said ++ ["hello?"], boxes) | (i, said, boxes) <- before ]
+  handleUIEvents gs ViewerActions {} "Gate" "Resident" [ButtonClicked bobsX]
+  windows <$> draw >>= same "its-X-puts-it-back" []
+
+-- [POPOUT-STAYS] What is written into a popped-out conversation is in view: no toast, no number, and a group's window does
+-- not jump to its end under somebody who reads further up.  Ann, who is not popped out, is the control.
+popOutSeenSuite :: IO ()
+popOutSeenSuite = do
+  inventory <- newInventoryState
+  gs <- newGUIStateWith PanelSpec.defaultPanelState
+  writeIORef (gsChatLogEnabled gs) False
+  let (ann, bob, club) = (testUuid 0x10, testUuid 0x20, testUuid 0x60)
+      quiet _ = pure ()
+      hears who talk name kind =
+        wireInstantMessage gs quiet quiet (uuidBytes who) (uuidBytes talk) (uuidToString who) name "hello?" kind
+      popOut key = modifyIORef' (gsIMSessions gs) (Map.adjust (\s -> s { isWindowOpen = True }) (uuidBytes key))
+      -- The unread number, whether the window goes to its end, and how many toasts there have been.
+      after key = do
+        talk <- Map.lookup (uuidBytes key) <$> readIORef (gsIMSessions gs)
+        toasts <- readIORef (gsToasts gs)
+        pure (fmap isUnread talk, fmap isScrollBottom talk, length toasts)
+  guiOpenIMSession gs (uuidBytes bob) "Bob Gate"
+  guiOpenGroupIMSession gs (uuidBytes club) "Gate Club"
+  guiOpenIMSession gs (uuidBytes ann) "Ann Gate"
+  mapM_ popOut [bob, club]
+  _ <- renderAllPanels gs (landmarksGateContext inventory)
+  processUIEvents gs [ButtonClicked 2009]
+  hears bob bob "Bob Gate" 0
+  person <- after bob
+  hears ann club "Ann Gate" 17
+  clubTalk <- after club
+  hears ann ann "Ann Gate" 0
+  control <- after ann
+  gateAssert ("popoutseen.a-person " ++ show person ++ ", a-group " ++ show clubTalk ++ ", control " ++ show control)
+    ((person, clubTalk, control) == ((Just 0, Just False, 0), (Just 0, Just False, 0), (Just 1, Just True, 1)))
+
+-- [IM-X] The row under a conversation's tab had an X that did nothing (the pop-out's button).
+-- In the pop-out it does something: the conversation goes back into the window and is kept.
+messagesXSuite :: IO ()
+messagesXSuite = do
+  inventory <- newInventoryState
+  gs <- newGUIStateWith PanelSpec.defaultPanelState
+  writeIORef (gsChatLogEnabled gs) False
+  let bob = uuidBytes (testUuid 0x20)
+      buttons = (\cmds -> [ (i, label) | (i, label) <- [ (i, l) | Button i l <- cmds ] ++ [ (i, l) | ButtonWrap i l <- cmds ]
+                          , Just (_, WidgetIds.IMClose) <- [WidgetIds.imButtonAt (fromIntegral i)] ]) <$> renderAllPanels gs (landmarksGateContext inventory)
+      popped = maybe (error "imx: the conversation is gone") isWindowOpen . Map.lookup bob <$> readIORef (gsIMSessions gs)
+      same :: (Eq a, Show a) => String -> a -> a -> IO ()
+      same what want got = gateAssert ("imx." ++ what ++ ": " ++ show got) (got == want)
+  guiOpenIMSession gs bob "Bob Gate"
+  modifyIORef' (gsIMSessions gs) (Map.adjust (\s -> s { isWindowOpen = False }) bob)
+  _ <- buttons
+  buttons >>= same "no-button-without-effect-in-the-window" []
+  modifyIORef' (gsIMSessions gs) (Map.adjust (\s -> s { isWindowOpen = True }) bob)
+  out <- buttons
+  same "the-pop-out-keeps-its-buttons" ["Dock back here", "X"] (sort (map snd out))
+  handleUIEvents gs ViewerActions {} "Gate" "Resident" [ButtonClicked i | (i, "X") <- out]
+  popped >>= same "the-pop-out's-X-puts-it-back" False
+
+-- [GROUP-BLOCKED] A line in a group chat that we are not in yet comes as an invitation, and that way never asked the block
+-- list: a blocked person's line made a conversation, an unread number and a toast. In a chat we are in, it was dropped.
+groupBlockedSuite :: IO ()
+groupBlockedSuite = do
+  let (ann, bob) = (uuidToString (testUuid 0x10), uuidToString (testUuid 0x20))
+      hears blocked from = do
+        gs <- newGUIStateWith PanelSpec.defaultPanelState
+        writeIORef (gsChatLogEnabled gs) False
+        writeIORef (gsMuted gs) (Set.fromList blocked)
+        wireChatterBoxInvitation gs (const (pure ())) (uuidToString (testUuid 0x40)) from "Ann Gate" "hello all" 17
+        talks <- Map.elems <$> readIORef (gsIMSessions gs)
+        toasts <- length <$> readIORef (gsToasts gs)
+        pure (length talks, sum (map isUnread talks), toasts)
+      same :: String -> (Int, Int, Int) -> (Int, Int, Int) -> IO ()
+      same what want got = gateAssert ("group_blocked." ++ what ++ ": (conversations, unread, toasts) = " ++ show got) (got == want)
+  hears [] ann >>= same "control-a-line-shows" (1, 1, 1)
+  hears [ann] ann >>= same "a-blocked-person's-line-shows" (0, 0, 0)
+  hears [ann] bob >>= same "somebody-else's-line-still-shows" (1, 1, 1)
+  putStrLn "GROUP_BLOCKED_GATE PASS invitation: blocked person = no conversation, no unread number, no toast"
+
+-- [IM-LOG-NAME] A line sent with "/im name text" or "/re text" went to the right person, but the log file it was written to
+-- had OUR name, and "/re" after the tab was closed made a tab with our name, too.
+imLogNameSuite :: IO ()
+imLogNameSuite = withFreshDirectory "im-log-name" $ \dir -> forM_ ["/im Ann Gate hello", "/re hello"] $ \typed -> do
+  gs <- newGUIStateWith PanelSpec.defaultPanelState
+  writeIORef (gsChatLogEnabled gs) True
+  writeIORef (gsLastIMFrom gs) (Just (uuidBytes (testUuid 0x10), "Ann Gate"))
+  writeIORef (gsNearby gs) [ NearbyAvatar { naUUID = T.pack (uuidToString (testUuid 0x10)), naName = "Ann Gate", naX = 0, naY = 0, naZ = 0 } ]
+  sent <- newIORef []
+  handleChatInput gs ViewerActions { vaSendIM = \who _ _ said _ -> modifyIORef' sent ((who, said) :) } "Our Name" typed
+  titles <- map isPartnerName . Map.elems <$> readIORef (gsIMSessions gs)
+  said <- readIORef sent
+  let logs n = do
+        names <- filter ("im_" `isPrefixOf`) <$> listDirectory dir
+        if null names && n > (0 :: Int) then threadDelay 20000 >> logs (n - 1) else pure names
+  files <- logs 100
+  let got = (said, titles, map (take 12) files)
+  gateAssert ("im_log_name." ++ takeWhile (/= ' ') (drop 1 typed) ++ ": (sent, tabs, log files) = " ++ show got)
+    (got == ([(testUuid 0x10, "hello")], ["Ann Gate"], ["im_Ann Gate_"]))
+  threadDelay 50000   -- the writer thread lets go of the file
+  mapM_ (removeFile . (dir </>)) files
+
+-- [IM-WHOSE] A conversation's button in Messages had the number band + place in the list, in bands of 100. From the 101st
+-- conversation on it was another button of another conversation ("Profile" cleared somebody's messages, "Save" offered
+-- somebody a teleport); below that, a conversation that came in between the drawing and the click moved every place
+-- behind it. Here each button is found by its words among 101, 150 and 1,000 conversations, then a new conversation
+-- enters in front of all and another one grows, then comes the click. What it did is read off the state, the actions and
+-- the folder: once, on its own conversation, nothing else. The rows know no number, so they run on the old code, too.
+imWhoseSuite :: IO ()
+imWhoseSuite = withFreshDirectory "im-whose" $ \dir -> do
+  let key :: Int -> BS.ByteString
+      key n = BS.pack (fromIntegral (n `div` 256) : fromIntegral (n `mod` 256) : replicate 14 7)   -- in the order of n
+      whose k = case BS.unpack k of { (a : b : _) -> fromIntegral a * 256 + fromIntegral b; _ -> -1 } :: Int
+      nameOf n = "Person " <> T.pack (show n)
+      room :: Int -> IO GUIState
+      room count = do
+        gs <- newGUIStateWith PanelSpec.defaultPanelState
+        writeIORef (gsChatLogEnabled gs) False
+        guiAddIMMessage gs (key 1) (nameOf 1) "hello" False
+        modifyIORef' (gsIMSessions gs) $ \one -> Map.fromList
+          [ (key n, s { isPartnerName = nameOf n, isWindowOpen = False, isUnread = 0 }) | s <- take 1 (Map.elems one), n <- [1 .. count] ]
+        writeIORef (gsNearby gs) [ NearbyAvatar { naUUID = T.pack (uuidToString (LLUUID (key n))), naName = nameOf n
+                                                , naX = fromIntegral n, naY = 0, naZ = 0 } | n <- [1 .. count] ]
+        pure gs
+      -- Between a drawing and the click on it: a new conversation in front of all (whose = 0), and one that grows.
+      somebodyWrites gs = do
+        old <- readIORef (gsIMSessions gs)
+        guiAddIMMessage gs (BS.pack (0 : 0 : replicate 14 (fromIntegral (200 - Map.size old `mod` 100)))) "New Person" "hi" False
+        guiAddIMMessage gs (key 2) (nameOf 2) "more" False
+      actions did = ViewerActions
+        { vaRequestProfile = \who -> note did "profile" (whose (uuidBytes who))
+        , vaSendIM = \who _ _ _ dialog -> note did ("sent " ++ show dialog) (whose (uuidBytes who))
+        , vaOfferTeleport = \who _ -> note did "offered" (whose (uuidBytes who))
+        , vaFocusCamera = \(x, _, _) -> note did "camera" (round x) }
+      note did what n = modifyIORef' did ((what, n) :)
+      -- One click, five frames after its drawing: (what it did, to whom).
+      click :: GUIState -> UIEvent -> IO [(String, Int)]
+      click gs event = do
+        somebodyWrites gs
+        did <- newIORef []
+        before <- readIORef (gsIMSessions gs)
+        active <- readIORef (gsActiveIMTab gs)
+        processUIEvents gs [event]
+        handleUIEvents gs (actions did) "Gate" "Resident" [event]
+        now <- readIORef (gsIMSessions gs)
+        activeNow <- readIORef (gsActiveIMTab gs)
+        acted <- readIORef did
+        pure $ acted ++ [ ("opened", whose k) | activeNow /= active, Just k <- [activeNow] ] ++ concat
+          [ case Map.lookup k now of
+              Nothing -> [("closed", whose k)]
+              Just new -> [ ("cleared", whose k) | Seq.null (isMessages new), not (Seq.null (isMessages old)) ]
+                       ++ [ ("popped", whose k) | isWindowOpen new, not (isWindowOpen old) ]
+                       ++ [ ("docked", whose k) | isWindowOpen old, not (isWindowOpen new) ]
+                       ++ [ ("muted", whose k) | isMuted new /= isMuted old ]
+          | (k, old) <- Map.toList before ]
+      saved = do   -- the writer thread's file; its name says whose it is
+        let look n = do
+              names <- filter ("chat_" `isPrefixOf`) <$> listDirectory dir
+              if null names && n > (0 :: Int) then threadDelay 20000 >> look (n - 1) else pure names
+        names <- look 100
+        threadDelay 50000   -- the writer thread lets go of the file
+        forM names $ \name -> removeFile (dir </> name) >> pure ("saved", maybe (-1) (read . takeWhile isDigit) (stripPrefix "chat_Person_" name))
+      buttonsIn cmds = [ (i, l) | ButtonWrap i l <- cmds ] ++ [ (i, l) | Button i l <- cmds ] ++ [ (i, l) | TextButton i l _ _ _ <- cmds ]
+      numbered label cmds = [ i | (i, l) <- buttonsIn cmds, fst (T.breakOn "##" l) == label ]
+      inTheWindow = takeWhile (/= EndWindow)
+      isPopOut cmd = case cmd of { BeginWindowClose _ title -> "###im_" `T.isInfixOf` title; _ -> False }
+      ownWindow = inTheWindow . dropWhile (not . isPopOut)
+      sizes = [ (101, [1, 2, 100, 101]), (150, [1, 6, 51, 100, 101, 106, 150]), (1000, [1, 101, 102, 106, 500, 501, 602, 603, 1000]) ]
+      press label cmds = maybe (error ("im_whose.no-button: " ++ T.unpack label)) ButtonClicked (listToMaybe (numbered label cmds))
+      -- (surface, button, what it must do, once)
+      docked = [ ("Profile", "profile"), ("Pop Out", "popped"), ("Mute", "muted"), ("Request Teleport", "sent 26"), ("Offer Teleport", "offered"), ("Camera", "camera") ]
+      floating = [ ("Request Teleport", "sent 26"), ("Offer Teleport", "offered"), ("Camera", "camera"), ("X", "docked") ]
+  rows <- fmap concat $ forM [ (count, n) | (count, places) <- sizes, n <- places ] $ \(count, n) -> do
+    let at active open = do
+          gs <- room count
+          writeIORef (gsActiveIMTab gs) (Just (key active))
+          when open $ modifyIORef' (gsIMSessions gs) (Map.adjust (\s -> s { isWindowOpen = True }) (key n))
+          cmds <- renderIM gs
+          pure (gs, cmds)
+        other = if n == 3 then 4 else 3
+        row what want got = ((T.unpack what, count, n), [(want, n)], got)
+        -- "Clear" may ask first; the click that says yes is a second drawing's.
+        clear gs part = do
+          first <- click gs . press "Clear" . part =<< renderIM gs
+          again <- numbered "Clear them" . part <$> renderIM gs
+          more <- maybe (pure []) (click gs . ButtonClicked) (listToMaybe again)
+          pure (first ++ more)
+    inPanel <- forM docked $ \(label, want) -> do
+      (gs, cmds) <- at n False
+      row label want <$> click gs (press label (inTheWindow cmds))
+    fileOf <- do
+      (gs, cmds) <- at n False
+      got <- click gs (press "Save" (inTheWindow cmds))
+      row "Save" "saved" . (got ++) <$> saved
+    cleared <- do { (gs, _) <- at n False; row "Clear" "cleared" <$> clear gs inTheWindow }
+    named <- do { (gs, cmds) <- at n False; row "the name" "camera" <$> click gs (twice (press (nameOf n) (inTheWindow cmds))) }
+    stub <- do { (gs, cmds) <- at n True; row "Dock back here" "docked" <$> click gs (press "Dock back here" (inTheWindow cmds)) }
+    apart <- forM floating $ \(label, want) -> do
+      (gs, cmds) <- at other True
+      row ("own window: " <> label) want <$> click gs (press label (ownWindow cmds))
+    apartClear <- do { (gs, _) <- at other True; row "own window: Clear" "cleared" <$> clear gs ownWindow }
+    apartName <- do { (gs, cmds) <- at other True; row "own window: the name" "camera" <$> click gs (twice (press (nameOf n) (ownWindow cmds))) }
+    apartX <- do { (gs, cmds) <- at other True; row "own window: its X" "docked" <$> click gs (head [ ButtonClicked i | c@(BeginWindowClose i _) <- cmds, isPopOut c ]) }
+    let tabOf cmds = head [ i | TabItemClosable i label _ <- cmds, (nameOf n <> "###") `T.isPrefixOf` label ]
+    tab <- do { (gs, cmds) <- at other False; row "the tab" "opened" <$> click gs (TabChanged (tabOf cmds) 0) }
+    tabX <- do { (gs, cmds) <- at other False; row "the tab's X" "closed" <$> click gs (TabClosed (tabOf cmds)) }
+    pure (inPanel ++ [fileOf, cleared, named, stub] ++ apart ++ [apartClear, apartName, apartX, tab, tabX])
+  let wrong = [ (at, got) | (at, want, got) <- rows, got /= want ]
+      labels = nub [ label | ((label, _, _), _, _) <- rows ]
+  forM_ labels $ \label -> do
+    let bad = [ ((count, n), got) | ((l, count, n), got) <- wrong, l == label ]
+    unless (null bad) $ putStrLn ("  im_whose: " ++ show (length bad) ++ " of " ++ show (length [ () | ((l, _, _), _, _) <- rows, l == label ]) ++ " clicks on " ++ show label ++ " did something else, e.g. " ++ show (take 2 bad))
+  gateAssert ("im_whose.acts-on-its-own: " ++ show (length wrong) ++ " of " ++ show (length rows) ++ " wrong, e.g. " ++ show (take 3 wrong)) (null wrong)
+  -- "Mark All Read" had the number of place 50's "Mute".
+  everybody <- room 150
+  readAll <- click everybody (ButtonClicked 8950)
+  gateAssert ("im_whose.mark-all-read-mutes-nobody: " ++ show readAll) (null readAll)
+  -- A closed conversation's number is never another one's.
+  one <- room 3
+  writeIORef (gsActiveIMTab one) (Just (key 3))
+  drawn <- inTheWindow <$> renderIM one
+  _ <- click one (TabClosed (head [ i | TabItemClosable i label _ <- drawn, "Person 3###" `T.isPrefixOf` label ]))
+  _ <- renderIM one
+  late <- click one (press "Profile" drawn)
+  gateAssert ("im_whose.late-click-on-a-closed-one: " ++ show late) (null late)
+  -- "Clear" asks first, by name, and only its own question answers it.
+  asks <- room 3
+  writeIORef (gsActiveIMTab asks) (Just (key 1))
+  first <- click asks . press "Clear" =<< renderIM asks
+  question <- inTheWindow <$> renderIM asks
+  let yes = press "Clear them" question
+  gateAssert ("im_whose.clear-asks-first: " ++ show first) (null first && any (\c -> case c of { UIText t -> "Person 1?" `T.isInfixOf` t; _ -> False }) question)
+  kept <- click asks (press "Keep them" question)
+  afterNo <- inTheWindow <$> renderIM asks
+  notAsked <- click asks yes
+  gateAssert ("im_whose.keep-keeps: " ++ show (kept, notAsked)) (null kept && null notAsked && null (numbered "Clear them" afterNo))
+  -- A conversation that is closed takes the question with it: when that person writes again, "Clear" stands there.
+  let itsTab gs cmds = () <$ click gs (TabClosed (head [ i | TabItemClosable i label _ <- cmds, (nameOf 1 <> "###") `T.isPrefixOf` label ]))
+      command gs _ = handleChatInput gs ViewerActions {} "Gate Resident" "/clearim"
+      asking = not . null . numbered "Clear them"
+  forM_ [("its-tab", itsTab), ("a-command", command)] $ \(how, close) -> do
+    gs <- room 3
+    writeIORef (gsActiveIMTab gs) (Just (key 1))
+    _ <- click gs . press "Clear" =<< renderIM gs
+    up <- inTheWindow <$> renderIM gs
+    close gs up
+    guiAddIMMessage gs (key 1) (nameOf 1) "me again" False
+    writeIORef (gsActiveIMTab gs) (Just (key 1))
+    back <- inTheWindow <$> renderIM gs
+    gateAssert ("im_whose.closed-by-" ++ how ++ "-ends-the-question: " ++ show (asking up, asking back)) (asking up && not (asking back))
+  putStrLn ("IM_WHOSE_GATE PASS clicks=" ++ show (length rows) ++ " conversations=101,150,1000 (each button acts on its own; Clear asks first)")
+  where
+    twice (ButtonClicked i) = ButtonDoubleClicked i
+    twice event = event
+
+-- [GROUP-TABS] The tabs of the Group Chat panel were numbered by their place. A group that came in and sorted in front of the
+-- open one got its number: it was highlighted over the open one's messages and text box, a click on it was no news to the
+-- engine, and a line meant for it went to the other group. The stand-in here keeps the highlight as ImGui does (by the text
+-- behind "###") and reports a tab as the engine does (renderer_c_api.cpp, UI_TAB_ITEM: only a number that was not selected
+-- in the last picture). The rows know no number.
+groupTabsSuite :: IO ()
+groupTabsSuite = do
+  wrongRef <- newIORef ([] :: [String])
+  countRef <- newIORef (0 :: Int)
+  sentRef <- newIORef ([] :: [LLUUID])
+  let key :: Int -> BS.ByteString
+      key = uuidBytes . testUuid . fromIntegral   -- 1 to 240, in this order
+      who k = Map.findWithDefault (-1) k (Map.fromList [ (key n, n) | n <- [1 .. 200] ])
+      same :: (Eq a, Show a) => String -> a -> a -> IO ()
+      same what want got = do
+        modifyIORef' countRef (+ 1)
+        unless (got == want) $ modifyIORef' wrongRef ((what ++ ": " ++ show got ++ ", not " ++ show want) :)
+      actions = ViewerActions
+        { vaSendIM = \_ sess _ _ _ -> modifyIORef' sentRef (sess :)
+        , vaSendTyping = \_ _ _ _ -> pure () }
+      react gs events = processUIEvents gs events >> handleUIEvents gs actions "Gate" "Resident" events
+      opens gs n name = do
+        modifyIORef' (gsIMSessions gs) (Map.insert (key n) IMSession
+          { isPartnerName = name, isMessages = Seq.empty, isScrollBottom = False, isUnread = 0, isGroup = True
+          , isWindowOpen = False, isTyping = False, isOurTyping = False, isMuted = False })
+        guiAddGroupChatSession gs (key n) name
+      -- A panel, and what ImGui and the engine keep of its strip: the highlighted tab's identity, the number reported last.
+      newPanel = do
+        gs <- newGUIStateWith PanelSpec.defaultPanelState
+        writeIORef (gsChatLogEnabled gs) False
+        look <- newIORef (Nothing :: Maybe Text, Nothing :: Maybe Word32)
+        pure (gs, look)
+      -- One picture, and the viewer's answer to it: (the highlighted group, the group whose messages are shown), its text
+      -- box, the strip.
+      picture (gs, look) = do
+        cmds <- renderGroupChatPanel (const []) gs
+        groups <- Map.keys <$> readIORef (gsIMSessions gs)   -- the strip has them in this order
+        (chosen, reported) <- readIORef look
+        let tab number label = (snd (T.breakOn "###" label), number)
+            strip = [ tab number label | TabItem number label _ <- cmds ]
+            forced = [ tab number label | TabItem number label True <- cmds ]
+            lit = listToMaybe (forced ++ filter ((== chosen) . Just . fst) strip ++ strip)
+        writeIORef look (fst <$> lit, snd <$> lit)
+        react gs [ TabChanged number 0 | Just (_, number) <- [lit], Just number /= reported ]
+        pure ( ( [ who g | (g, one) <- zip groups strip, Just one == lit ]
+               , [ who g | BeginChild label _ _ _ <- cmds, g <- groups, label == guiConvChildLabel "##gc_msgs_" g ] )
+             , [ box | InputTextChat box _ _ <- cmds ], strip )
+      -- A click: ImGui highlights that tab in the next picture, and the engine reports it then.
+      clickOn (_, look) (ident, _) = modifyIORef' look (\(_, reported) -> (Just ident, reported))
+      -- Enter in the box on screen; the stand-in engine hands over the text of box 1001 (ffi_stubs.c). Who got the line?
+      typed gs boxes = do
+        setInputBuf 1001 "a line"
+        react gs (map TextChanged boxes)
+        map (who . uuidBytes) <$> atomicModifyIORef' sentRef (\s -> ([], s))
+  forM_ [("two names", "Gate Owls", "Gate Choir"), ("the same name twice", "Gate Twins", "Gate Twins")] $ \(what, nameA, nameC) -> do
+    view@(gs, look) <- newPanel
+    let (late, c, a) = (0x51, 0x52, 0x53)   -- in this order in the strip
+        row :: (Eq a, Show a) => String -> a -> a -> IO ()
+        row step = same (what ++ ", " ++ step)
+    opens gs a nameA
+    _ <- picture view
+    (_, _, alone) <- picture view
+    opens gs c nameC
+    (seen, boxes, strip) <- picture view
+    row "another group came in front: highlighted + shown" ([a], [a]) seen
+    row "the open group's tab is the same one" alone (drop 1 strip)
+    typed gs boxes >>= row "a line goes to" [a]
+    forM_ boxes $ \box -> setInputBuf box "half-typed"
+    clickOn view (head strip)
+    _ <- picture view
+    (seenC, boxesC, _) <- picture view
+    row "a click on the new tab: highlighted + shown" ([c], [c]) seenC
+    mapM getInputBuf (boxesC ++ boxes) >>= row "half-typed text stays with its group" ["", "half-typed"]
+    typed gs boxesC >>= row "a line after that click goes to" [c]
+    -- The click on a tab arrives when a third group has come in front: the list on screen is up to five pictures old.
+    (_, _, two) <- picture view
+    let (ident, number) = last two
+    opens gs late "Gate Late"
+    writeIORef look (Just ident, Just number)
+    react gs [TabChanged number 0]
+    (seenA, _, _) <- picture view
+    row "a click that arrives late: highlighted + shown" ([a], [a]) seenA
+    -- The open one is closed in Messages.
+    guiRemoveIMSession gs (key a)
+    _ <- picture view
+    (left, _, _) <- picture view
+    row "the open one was closed: highlighted = shown" (fst left) (snd left)
+  -- From the hundredth tab on a click did nothing.
+  view@(gs, _) <- newPanel
+  forM_ [1 .. 120] $ \n -> opens gs n ("Gate " <> T.pack (show n))
+  _ <- picture view
+  forM_ [1, 99, 100, 101, 120] $ \n -> do
+    (_, _, strip) <- picture view
+    clickOn view (strip !! (n - 1))
+    _ <- picture view
+    (seen, _, _) <- picture view
+    same ("a click on tab " ++ show n ++ " of 120: highlighted + shown") ([n], [n]) seen
+  wrong <- reverse <$> readIORef wrongRef
+  count <- readIORef countRef
+  forM_ wrong $ \text -> putStrLn ("  group_tabs: " ++ text)
+  gateAssert ("group_tabs.the-highlighted-group-is-the-open-one: " ++ show (length wrong) ++ " of " ++ show count ++ " wrong, e.g. " ++ show (take 1 wrong)) (null wrong)
+  putStrLn ("GROUP_TABS_GATE PASS rows=" ++ show count ++ " (highlighted = shown = who gets the line; also two groups of one name, 120 groups)")
+
+-- [BARS-STAY] "/closeall" and the ready-made layouts closed the menu bar with the windows, and nothing brought it back.
+barsStaySuite :: IO ()
+barsStaySuite = withFreshDirectory "bars-stay" $ \_ -> do
+  let bars = ["MenuBar", "StatsBar", "Toolbar"]
+      openAfter typed start = do
+        gs <- newGUIStateWith (foldr (`Map.insert` True) start ["Friends", "Inventory"])
+        writeIORef (gsChatLogEnabled gs) False
+        handleChatInput gs ViewerActions {} "Gate Resident" typed
+        Map.keys . Map.filter id <$> readIORef (gsPanelOpen gs)
+      same :: (Eq a, Show a) => String -> a -> a -> IO ()
+      same what want got = gateAssert ("barsstay." ++ what ++ ": " ++ show got) (got == want)
+  openAfter "/closeall" PanelSpec.defaultPanelState >>= same "close-all" bars
+  openAfter "/layout load minimal" PanelSpec.defaultPanelState >>= same "a-ready-made-layout" ("Chat" : bars)
+  openAfter "/closeall" (Map.insert "Toolbar" False PanelSpec.defaultPanelState) >>= same "a-bar-that-was-hidden-stays-hidden" ["MenuBar", "StatsBar"]
+  writeFile "gui_state.txt" "MenuBar=False\nToolbar=False\n"
+  healed <- newGUIState
+  shown <- (\m -> [ Map.lookup name m | name <- ["MenuBar", "Toolbar"] ]) <$> readIORef (gsPanelOpen healed)
+  same "a-saved-closed-menu-bar-comes-back" "[Just True,Just False]" (show shown)
+
+-- [TWIN-NAMES] Two buttons with one name in one place (a window, or a list in it) are ONE button for ImGui: the first one
+-- drawn answers a mouse click, a click on the other does nothing at all.  The engine hands the text over as it is, so the
+-- name is the whole text, also what stands behind "##".  Seen on the login screen (Edit and Remove of the second saved
+-- account), under Teleport History once a landmark was used, for the second hidden object, in the dock manager, and in the
+-- box of a script that has an "Ignore" of its own.
+twinNamesSuite :: IO ()
+twinNamesSuite = withFreshDirectory "twin-names" $ \_ -> do
+  inventory <- newInventoryState
+  wrongRef <- newIORef ([] :: [String])
+  let -- (place, number, name) of every button, in the order drawn.
+      drawn :: [UICmd] -> [([Text], Word32, Text)]
+      drawn = go []
+        where
+          go _ [] = []
+          go at (c : rest) = case c of
+            BeginWindow t                  -> go [t] rest
+            BeginWindowClose _ t           -> go [t] rest
+            EndWindow                      -> go [] rest
+            BeginChild t _ _ _             -> go (t : at) rest
+            BeginChildSpaced t _ _ _ _     -> go (t : at) rest
+            EndChild                       -> go (drop 1 at) rest
+            Button i t                     -> (at, i, t) : go at rest
+            ButtonWrap i t                 -> (at, i, t) : go at rest
+            ButtonSized i t _ _            -> (at, i, t) : go at rest
+            ColorButton i t _ _ _          -> (at, i, t) : go at rest
+            ColorButtonSized i t _ _ _ _ _ -> (at, i, t) : go at rest
+            _                              -> go at rest
+      -- Does a mouse click on the button with this number reach it?
+      answers :: [UICmd] -> Word32 -> Bool
+      answers cmds i = case [ (at, t) | (at, j, t) <- drawn cmds, j == i ] of
+        (at, t) : _ -> take 1 [ j | (at', j, t') <- drawn cmds, at' == at, t' == t ] == [i]
+        []          -> False
+      seen t = fst (T.breakOn "##" t)
+      named :: Text -> [UICmd] -> [Word32]
+      named name cmds = [ i | (_, i, t) <- drawn cmds, seen t == name ]
+      same :: (Eq a, Show a) => String -> a -> a -> IO ()
+      same what want got = unless (want == got) $ modifyIORef' wrongRef ((what ++ " got " ++ show got) :)
+      panelsWith open prepare = do
+        gs <- newGUIStateWith (foldr (`Map.insert` True) PanelSpec.defaultPanelState open)
+        writeIORef (gsChatLogEnabled gs) False
+        () <- prepare gs
+        pure (gs, renderAllPanels gs (landmarksGateContext inventory))
+  -- The login screen, "Manage accounts".
+  let account i name = LoginProfile
+        { lpId = i, lpLabel = name, lpFirst = name, lpLast = "Resident"
+        , lpPassword = "fixture-secret-not-logged", lpMfaTrusted = Nothing }
+      store = LoginProfileStore
+        { lpsSchema = loginProfileSchema, lpsLastUsed = Just (LastUsedProfile "main")
+        , lpsProfiles = [account "main" "Main", account "alt" "Alt"] }
+      manage = (initialLoginMenuModel 1920 1080 0 (Right store) (Left (CredentialLegacyNotFound [])) []) { lmScreen = ManageAccounts }
+      page = renderLoginMenu manage
+      click i = if answers page i then loginMenuActionForEvent manage (ButtonClicked i) else Nothing
+  same "edit-reaches-each-account" [Just (ShowEditAccount "main"), Just (ShowEditAccount "alt")] (map click (named "Edit" page))
+  same "remove-reaches-each-account" [Just (ShowRemoveConfirmation "main"), Just (ShowRemoveConfirmation "alt")]
+    (map click (named "Remove" page))
+  -- Landmarks: a place in Teleport History is picked, its Teleport works; then a landmark is clicked, and it works still.
+  (gs, render) <- panelsWith ["Landmarks"] $ \g -> do
+    writeIORef (gsServerLandmarks g) (serverLandmarksFrom "gate-lm-root" gateLandmarkNodes)
+    writeIORef (gsOldLocalBookmarks g) []
+    writeIORef (gsTeleportHistory g) (Seq.singleton (TeleportEntry "Alpha Isle" 10 20 30 "10:00"))
+    writeIORef (wmsRegions (gsWorldMap g)) (Map.fromList [((1000, 1001), MapRegionInfo 1000 1001 "Alpha Isle" 0 0 0)])
+  wentRef <- newIORef []
+  let send i = handleUIEvents gs ViewerActions { vaTeleportToRegion = \h x y z -> modifyIORef' wentRef ((h, x, y, z) :) }
+                 "Gate" "Resident" [ButtonClicked i]
+      history = fromIntegral WidgetIds.tpHistTeleport
+      clickHistory = do
+        cmds <- render
+        writeIORef wentRef []
+        when (answers cmds history) (send history)
+        readIORef wentRef
+      alpha = [(gridToRegionHandle 1000 1001, 10, 20, 30)]
+  _ <- render
+  send 16300
+  clickHistory >>= same "teleport-history" alpha
+  send (fromIntegral WidgetIds.landmarkRowBase)
+  isJust <$> readIORef (gsLandmarkPick gs) >>= same "a-landmark-is-picked" True
+  clickHistory >>= same "teleport-history-with-a-landmark-picked" alpha
+  -- Two hidden objects, two docked windows.
+  (_, hidden) <- panelsWith ["Derender"] $ \g -> writeIORef (gsDerendered g) (Set.fromList [11, 12])
+  (\cmds -> filter (answers cmds) (named "Show" cmds)) <$> hidden >>= same "show-each-hidden-object" [4100, 4101]
+  (_, docks) <- panelsWith ["DockManager"] $ \g ->
+    modifyIORef' (gsDockLayout g) (\dl -> dl { dlSlots = Map.fromList [(DockTL, "Ellie"), (DockBR, "IM")] })
+  (\cmds -> filter (answers cmds) (named "Undock" cmds)) <$> docks >>= same "undock-each" [25001, 25004]
+  -- The number on the Chat button changes with every line.  Its name may not: a line between press and release would
+  -- make it another button, and the click is lost.
+  (barGs, bar) <- panelsWith [] (\g -> modifyIORef' (gsPanelOpen g) (Map.insert "Chat" False))
+  barNames <- forM [0, 1, 2, 120] $ \n -> do
+    writeIORef (gsChatUnread barGs) n
+    (\cmds -> [ snd (T.breakOn "###" t) | ButtonToolbar 7020 t _ <- cmds ]) <$> bar
+  same "the-chat-button-keeps-its-name" ["###tbchat"] (nub (concat barNames))
+  -- A script's box with an "Ignore" of its own and two empty places.
+  (_, box) <- panelsWith [] $ \g -> writeIORef (gsScriptDialog g) (Just ScriptDialogData
+    { sdObjectID = BS.replicate 16 7, sdObjectName = "Gate Couch", sdMessage = "What now?", sdChannel = -5
+    , sdButtons = ["Ignore", "-", "-"] })
+  cmdsBox <- box
+  let replies = [ fromIntegral (WidgetIds.scriptDialogBtn i) | i <- [0, 1, 2] ]
+  same "our-ignore-answers" True (answers cmdsBox (fromIntegral WidgetIds.scriptDialogIgnore))
+  same "the-script's-buttons-answer" replies (filter (answers cmdsBox) replies)
+  same "the-script's-words-stay" ["Ignore", "-", "-"] [ seen t | r <- replies, (_, i, t) <- drawn cmdsBox, i == r ]
+  wrong <- reverse <$> readIORef wrongRef
+  gateAssert ("twins: " ++ intercalate "; " wrong) (null wrong)
+
+-- [SCRIPT-BOX] A script's box was 300 pixels wide at any UI scale, or as wide and as high as the first one this person
+-- ever got: of three names of 12 letters the third was cut off, on a 4K screen (scale 1.5) it was not there at all.
+-- No engine and no font here, so the row is laid out by the engine's rules: a button = its words + 2 x 12 px, the next
+-- one 9 px further, a line starts 15 px in, a ButtonWrap that does not fit starts a new line (renderer_c_api.cpp,
+-- UI_BUTTON), all of it times the UI scale; the window's size is raw pixels. Words: segoeui.ttf at 20 px, else 7.2 px a letter.
+scriptBoxSuite :: IO ()
+scriptBoxSuite = withFreshDirectory "script-box" $ \_ -> do
+  inventory <- newInventoryState
+  wrongRef <- newIORef ([] :: [String])
+  let same :: (Eq a, Show a) => String -> a -> a -> IO ()
+      same what want got = unless (want == got) $ modifyIORef' wrongRef ((what ++ " got " ++ show got) :)
+      wordsPx :: Text -> Float
+      wordsPx t = Map.findWithDefault (7.2 * fromIntegral (T.length t)) t $ Map.fromList
+        [ ("Yes", 22.6), ("No", 20.1), ("Stop", 30.7), ("Next >", 45.5), ("Permissions", 78.2), ("Turn Off", 55.0)
+        , ("Group Access", 90.0), ("Owner Only", 78.7), ("Everyone", 60.4) ]
+      isReply :: Word32 -> Bool
+      isReply i = i >= fromIntegral WidgetIds.scriptDialogBase && i < fromIntegral WidgetIds.scriptDialogIgnore
+      -- (name, where its button ends), in the order drawn: scale, window width, "beside the last item?", next x, commands.
+      walk :: Float -> Float -> Bool -> Float -> [UICmd] -> [(Text, Float)]
+      walk _ _ _ _ [] = []
+      walk scale width beside x (c : rest) =
+        let left = 15 * scale
+            put wraps label =
+              let name = fst (T.breakOn "##" label)
+                  w = (wordsPx name + 24) * scale
+                  start = if not beside || (wraps && x + w > width - left) then left else x
+              in (name, start + w) : walk scale width False (start + w + 9 * scale) rest
+        in case c of
+             SameLine                      -> walk scale width True x rest
+             Button i label | isReply i     -> put False label
+             ButtonWrap i label | isReply i -> put True label
+             _                             -> walk scale width False left rest
+      -- The size the window has: (width, does the height follow the content), and what is drawn in it.
+      window name scale prepare = do
+        gs <- newGUIStateWith PanelSpec.defaultPanelState
+        writeIORef (gsUiScale gs) scale
+        () <- prepare gs
+        cmds <- renderAllPanels gs (landmarksGateContext inventory)
+        let (before, from) = break (== PanelSpec.panelWindowCommand name) cmds
+            size = take 1 [ s | Just s <- map sizeOf (take 3 (reverse before)) ]
+        pure (size, takeWhile (/= EndWindow) (drop 1 from))
+      sizeOf :: UICmd -> Maybe (Float, Bool)
+      sizeOf c = case c of
+        SetWindowSizeAlways w h -> Just (w, h <= 0)
+        SetWindowSize w _       -> Just (w, False)
+        _                       -> Nothing
+      dialog names g = writeIORef (gsScriptDialog g) (Just ScriptDialogData
+        { sdObjectID = BS.replicate 16 7, sdObjectName = "Gate Couch", sdMessage = "What now?", sdChannel = -5
+        , sdButtons = names })
+      -- (names in the order drawn, those whose button ends outside the window)
+      look scale names = do
+        (size, inside) <- window "ScriptDialog" scale (dialog names)
+        let width = maybe 0 fst (listToMaybe size)
+            buttons = walk scale width False (15 * scale) inside
+        pure (map fst buttons, [ name | (name, end) <- buttons, end > width - 1 ])
+  (snd <$> look 1.0 ["Yes", "No", "Stop"]) >>= same "short-names-fit" []
+  (fst <$> look 1.0 ["1", "2", "3", "4", "5"]) >>= same "the-first-three-are-the-bottom-row" ["4", "5", "1", "2", "3"]
+  (snd <$> look 1.0 ["Group Access", "Owner Only", "Everyone"]) >>= same "cut-off-at-scale-1" []
+  (snd <$> look 1.0 ["Animation set number one", "Animation set number two", "Animation set number six"]) >>= same "long-names-cut-off" []
+  (snd <$> look 1.5 ["Next >", "Permissions", "Turn Off"]) >>= same "cut-off-on-a-4K-screen" []
+  let follows name scale prepare = fst <$> window name scale prepare
+  follows "ScriptDialog" 1.0 (dialog ["OK"]) >>= same "box-size" [(420, True)]
+  follows "ScriptDialog" 1.5 (dialog ["OK"]) >>= same "box-size-4K" [(630, True)]
+  follows "ScriptDialog" 1.0 (dialog ["!!llTextBox!!"]) >>= same "text-box-size" [(420, True)]
+  let page g = writeIORef (gsLoadURLPrompt g) (Just ScriptPrompts.LoadURLMsg
+        { ScriptPrompts.luObjectName = "Gate Sign", ScriptPrompts.luObjectID = testUuid 0x81, ScriptPrompts.luOwnerID = testUuid 0x82
+        , ScriptPrompts.luOwnerIsGroup = False, ScriptPrompts.luMessage = "Our page", ScriptPrompts.luURL = "https://example.com/" })
+  follows "LoadURL" 1.5 page >>= same "page-window-size" [(510, True)]
+  -- The height is asked for while a box is new (its words or the UI scale are), not for as long as it is open.  The engine
+  -- cuts a window to the room between the bars one frame after the content has given it its height: a box higher than that
+  -- room, asked for the content's height in every frame, jumped between the two heights until it was answered.
+  box <- newGUIStateWith PanelSpec.defaultPanelState
+  let usual = landmarksGateContext inventory
+      asksIn context name = do
+        cmds <- renderAllPanels box context
+        let (before, from) = break (== PanelSpec.panelWindowCommand name) cmds
+        pure (not (null from) && or [ h <= 0 | SetWindowSizeAlways _ h <- take 3 (reverse before) ])
+      framesIn context name n = mapM (const (asksIn context name)) [1 .. n :: Int]
+      frames = framesIn usual
+      whileNew = [True, True, True, False, False, False]
+  dialog ["OK"] box
+  frames "ScriptDialog" 6 >>= same "height-asked-for-while-new" whileNew
+  dialog ["Yes", "No"] box
+  frames "ScriptDialog" 6 >>= same "height-of-the-next-box" whileNew
+  writeIORef (gsUiScale box) 1.5
+  frames "ScriptDialog" 6 >>= same "height-at-a-new-scale" whileNew
+  framesIn usual { pcWinHeight = pcWinHeight usual + 400 } "ScriptDialog" 6 >>= same "height-in-a-bigger-window" whileNew
+  writeIORef (gsScriptDialog box) Nothing
+  frames "ScriptDialog" 1 >>= same "closed" [False]
+  dialog ["Yes", "No"] box
+  frames "ScriptDialog" 6 >>= same "height-when-opened-again" whileNew
+  page box
+  frames "LoadURL" 6 >>= same "height-of-the-page-window" whileNew
+  wrong <- reverse <$> readIORef wrongRef
+  gateAssert ("scriptbox: " ++ intercalate "; " wrong) (null wrong)
+
+-- [MAP-TILE] One wrong byte in a picture from the map server could send its decoder round in circles for ever: the tile
+-- stayed empty, and one processor core was busy until the viewer was closed.  A tile that the test makes keeps its
+-- pixels; three damaged copies of it (seed, [(place, wrong byte)]) have to end, in a picture or in a reason.  The 20 s
+-- are the test's own limit: a decoder that has none is red here and does not hang the gate.
+mapTileSuite :: IO ()
+mapTileSuite = do
+  wrongRef <- newIORef ([] :: [String])
+  let wrong what = modifyIORef' wrongRef (what :)
+      jpeg = BL.toStrict (Picture.encodeJpeg (Picture.generateImage
+        (\x y -> Picture.PixelYCbCr8 (fromIntegral (8 * x)) (fromIntegral (8 * y)) 90) 32 32))
+      -- Squares in two tones with a slope in each, all in one colour: a JPEG keeps one colour sample for four
+      -- pixels, our decoder blends it with its neighbours and the other one repeats it (15 of 255 apart on "jpeg").
+      checks = BL.toStrict (Picture.encodeJpeg (Picture.generateImage
+        (\x y -> Picture.PixelYCbCr8 (fromIntegral (64 + 80 * ((x `div` 8 + y `div` 8) `mod` 2) + x `mod` 8 + 2 * (y `mod` 8))) 172 90) 32 32))
+      direct = do
+        rgba <- Picture.convertRGBA8 <$> Picture.decodeImage checks
+        pure (fromIntegral (Picture.imageWidth rgba), fromIntegral (Picture.imageHeight rgba), Picture.imageData rgba)
+      damage (place, byte) picture = BS.take place picture <> BS.cons byte (BS.drop (place + 1) picture)
+      damaged :: [(Int, [(Int, Word8)])]
+      damaged =
+        [ (698, [(585, 3)])
+        , (230, [(125, 193), (367, 87), (459, 173)])
+        , (803, [(583, 141), (589, 79), (124, 36), (295, 185)]) ]
+  good <- MapTile.decodeMapTile checks
+  -- "direct" is another decoder: a value may be rounded another way, and no more than that. The same picture with red and
+  -- blue swapped, or one row lower, has to be over the limit.
+  let limit = 4 :: Int
+      apart seen = case (seen, direct) of
+        (Right (w, h, p), Right (w2, h2, q)) | (w, h) == (w2, h2) && StorableVec.length p == StorableVec.length q ->
+          maximum (0 : zipWith (\x y -> abs (fromIntegral x - fromIntegral y) :: Int) (StorableVec.toList p) (StorableVec.toList q))
+        _ -> 999
+      remade change = (\(w, h, p) -> (w, h, StorableVec.fromList (change (StorableVec.toList p)))) <$> good
+      swapped (red : green : blue : alpha : rest) = blue : green : red : alpha : swapped rest
+      swapped rest = rest
+      lower bytes = take (4 * 32) bytes ++ take (length bytes - 4 * 32) bytes
+      (asItCame, mixed, shifted) = (apart good, apart (remade swapped), apart (remade lower))
+  putStrLn ("map_tile.good-tile-keeps-its-pixels: at most " ++ show asItCame ++ " of 255 from the other decoder; red and blue swapped "
+    ++ show mixed ++ ", one row lower " ++ show shifted)
+  unless (asItCame <= limit) $
+    wrong ("map_tile.good-tile-keeps-its-pixels: " ++ either id (const (show asItCame ++ " of 255 apart, 999 = another size")) good)
+  unless (all (\n -> n > limit && n < 999) [mixed, shifted]) $
+    wrong ("map_tile.good-tile-keeps-its-pixels: this row would not see swapped colours or a shifted row: " ++ show (mixed, shifted))
+  -- Another size = another encoder: the wrong bytes are then in other places, so look for new ones.
+  unless (BS.length jpeg == 649) $
+    wrong ("map_tile.damaged-tile-ends: the test's tile has " ++ show (BS.length jpeg) ++ " bytes, not 649")
+  forM_ damaged $ \(seed, wrongBytes) -> do
+    began <- getMonotonicTime
+    ended <- timeout 20000000 $ do
+      result <- MapTile.decodeMapTile (foldr damage jpeg wrongBytes)
+      case result of
+        Left why             -> unwords (lines why) <$ evaluate (length why)
+        Right (w, h, pixels) -> (show w ++ " x " ++ show h ++ " pixels") <$ evaluate pixels
+    took <- subtract began <$> getMonotonicTime
+    let row = "map_tile.damaged-tile-ends: tile " ++ show seed
+    case ended of
+      Nothing  -> wrong (row ++ " is still being decoded after 20 s")
+      Just how -> putStrLn (row ++ " ended after " ++ show (round (1000 * took) :: Int) ++ " ms: " ++ how)
+  found <- reverse <$> readIORef wrongRef
+  gateAssert (intercalate "; " found) (null found)
+
+-- Message windows gate -----------------------------------------------------
+
+-- [CHATWIN] The Messages window came up 500 x 300 pixels at every interface scale, and at scale 1 the rows above and
+-- below the messages need 292 of them: not one line could be read (click run 2026-12-22).  The suite lays the real
+-- commands out with the engine's own measures (overlay_system.cpp: font 20 px, style sizes times 1.5 cut to whole
+-- pixels, all times the scale) and counts the lines of messages that are left.  The engine holds a window to its
+-- smallest size whenever it draws it (ui_components.h floaterBeforeBegin), so that size counts for a saved layout too.
+chatWindowsSuite :: IO ()
+chatWindowsSuite = do
+  inventory <- newInventoryState
+  gs <- newGUIStateWith (foldr (`Map.insert` True) PanelSpec.defaultPanelState ["Chat", "IM", "GroupChat"])
+  writeIORef (gsChatLogEnabled gs) False
+  let talk name = IMSession
+        { isPartnerName = name, isMessages = Seq.empty, isScrollBottom = False, isUnread = 0, isGroup = False
+        , isWindowOpen = False, isTyping = False, isOurTyping = False, isMuted = False }
+      person = uuidBytes (testUuid 0xC1)
+      club = uuidBytes (testUuid 0xC3)
+      draw = renderAllPanels gs (landmarksGateContext inventory)
+      begins name c = case c of
+        BeginWindow t        -> name `T.isPrefixOf` t
+        BeginWindowClose _ t -> name `T.isPrefixOf` t
+        _                    -> False
+      places c = case c of
+        SetWindowPos _ _        -> True
+        SetWindowPosAlways _ _  -> True
+        SetWindowSize _ _       -> True
+        SetWindowSizeAlways _ _ -> True
+        SetWindowMinSize _ _    -> True
+        _                       -> False
+      -- What places the window, and what is in it.
+      windowOf name cmds = case break (begins name) cmds of
+        (before, _ : after) -> (takeWhile places (reverse before), takeWhile (/= EndWindow) after)
+        _                   -> ([], [])
+      smallest placing = [ (w, h) | SetWindowMinSize w h <- placing ]
+  writeIORef (gsIMSessions gs) (Map.fromList
+    [ (person, talk "Gate Friend"), (uuidBytes (testUuid 0xC2), (talk "Gate Popped") { isWindowOpen = True })
+    , (club, (talk "Gate Club") { isGroup = True }) ])
+  guiAddGroupChatSession gs club "Gate Club"
+  writeIORef (gsActiveIMTab gs) (Just person)
+  wrongRef <- newIORef ([] :: [String])
+  let check label ok = unless ok (modifyIORef' wrongRef (label :))
+  forM_ [0.5, 0.75, 1, 1.5, 2] $ \scale -> do
+    writeIORef (gsUiScale gs) scale
+    cmds <- draw
+    forM_ [("messages", "Messages"), ("pop-out", "Gate Popped"), ("group-chat", "Group Chat"), ("nearby", "Chat  [")] $ \(what, name) -> do
+      let (placing, inside) = windowOf name cmds
+          at size = messageLines scale size inside
+          says part sizes = "chatwin." ++ what ++ "-" ++ part ++ " at scale " ++ show scale ++ ": "
+            ++ show [ (size, at size) | size <- sizes ] ++ " (size, lines of messages)"
+          opened = [ (w, h) | SetWindowSize w h <- placing ]
+      check (says "first-size" opened) (map ((>= 8) . at) opened == [True])
+      check (says "smallest-size" (smallest placing)) (map ((>= 5) . at) (smallest placing) == [True])
+  wrong <- reverse <$> readIORef wrongRef
+  gateAssert (intercalate "; " wrong) (null wrong)
+  -- Docked into a corner the slot owns the size, but only that of the Messages window, not of the pop-outs.
+  writeIORef (gsUiScale gs) 1
+  modifyIORef' (gsDockLayout gs) (\dl -> dl { dlSlots = Map.singleton DockTR "IM" })
+  docked <- replicateM 2 draw
+  gateAssert "chatwin.docked-messages-keep-the-slot" (all (null . smallest . fst . windowOf "Messages") docked)
+  gateAssert "chatwin.docked-pop-out-keeps-its-smallest-size"
+    (all ((== 1) . length . smallest . fst . windowOf "Gate Popped") docked)
+  putStrLn "CHAT_WINDOWS_GATE PASS scales=0.5,0.75,1,1.5,2 first>=8-lines smallest>=5-lines docked=slot-size(pop-outs keep theirs)"
+
+-- | How many lines of messages a window of this size shows at this scale.  A letter is 7.5 px wide, as in the picture.
+messageLines :: Float -> (Float, Float) -> [UICmd] -> Float
+messageLines scale (w, h) cmds = case break isChild cmds of
+    (above, child : inside) ->
+      (h - frame - 2 * px 8 - rowsHigh above - below child) / lineHigh child
+        - (if UIText " " `elem` takeWhile (/= EndChild) inside then 1 else 0)   -- the empty line at the end
+    _ -> 0
+  where
+    px :: Float -> Float
+    px v = fromIntegral (floor (v * 1.5 * scale) :: Int)
+    font = 20 * scale
+    frame = font + 2 * px 3
+    wide t = 7.5 * scale * fromIntegral (T.length (fst (T.breakOn "##" t)))
+    isChild c = case c of
+      BeginChild {}       -> True
+      BeginChildSpaced {} -> True
+      _                   -> False
+    lineHigh c = case c of
+      BeginChildSpaced _ _ _ _ k -> font + px 4 * k
+      _                          -> font + px 4
+    -- The text box with one row in it, and the line above it.
+    below c = case c of
+      BeginChild _ _ r _         -> max (negate r) (frame + px 4 + 12)
+      BeginChildSpaced _ _ r _ _ -> max (negate r) (frame + px 4 + 12)
+      _                          -> 0
+    rowsHigh above = let (done, row, _) = foldl step (0, Nothing, False) above in done + closed row
+    closed = maybe 0 ((+ px 4) . snd)
+    -- The rows above, the row being filled (how wide, how high), whether the next thing stays on it.
+    step (done, row, beside) c = case (c, size c) of
+      (SameLine, _) -> (done, row, True)
+      (_, Nothing)  -> (done, row, beside)
+      (_, Just (itemW, itemH, wraps)) -> case row of
+        Just (x, high) | beside, not (wraps && x + px 6 + itemW > w - 2 * px 10) ->
+          (done, Just (x + px 6 + itemW, max high itemH), False)
+        _ -> (done + closed row, Just (itemW, itemH), False)
+    size c = case c of
+      ColorText t _ _ _       -> Just (wide t, font, False)
+      UIText t                -> Just (wide t, font, False)
+      TextButton _ t _ _ _    -> Just (wide t, font, False)
+      Button _ t              -> Just (wide t + 2 * px 8, frame, False)
+      ColorButton _ t _ _ _   -> Just (wide t + 2 * px 8, frame, False)
+      ButtonWrap _ t          -> Just (wide t + 2 * px 8, frame, True)
+      InputText _ _           -> Just (200 * scale, frame, False)
+      InputTextPersist _ _ _  -> Just (200 * scale, frame, False)
+      TabBarBegin _ _         -> Just (0, frame, False)
+      Separator               -> Just (0, 0, False)
+      _                       -> Nothing
+
+-- Old object numbers gate ----------------------------------------------------
+
+-- [OBJECT-NUMBER] A region numbers its objects, and the next region gives the same numbers to other objects. The object menu and
+-- the Inspector stayed open over a teleport or a border, and Take, Delete, Return, Drop went out with the old number: to
+-- whatever has it over there. Every order now looks the number up at the click, by the object's full id.
+oldNumberSuite :: IO ()
+oldNumberSuite = do
+  gs <- newGUIStateWith PanelSpec.defaultPanelState
+  writeIORef (gsChatLogEnabled gs) False
+  sent <- newIORef ([] :: [Word32])
+  numberNow <- newIORef (0 :: Word32)
+  let lamp = testUuid 0xB0
+      note lid = modifyIORef' sent (++ [lid])
+      actions = ViewerActions
+        { vaObjectNumber = \full was -> if (full, was) == (lamp, 7) then readIORef numberNow else pure 0
+        , vaTouchObject = note, vaReturnObject = note, vaAttachToSkull = note, vaDropAttachment = note
+        , vaAttachAt = \_ lid -> note lid, vaDeRezMenu = \_ lid -> Right lamp <$ note lid }
+      menu = ContextMenuData
+        { cmLocalID = 7, cmFullID = lamp, cmName = "Gate Lamp", cmObjType = "Prim", cmMouseX = 0, cmMouseY = 0, cmHoverHash = 0
+        , cmHoverSet = [], cmHudState = 0, cmInWorld = True, cmOwnedBySelf = True, cmCanCopy = True, cmAttachList = True
+        , cmSelfAttach = Just (7, lamp) }
+      inspected = PickedObject
+        { poLocalID = 7, poFullID = lamp, poName = "Gate Lamp", poPosX = 0, poPosY = 0, poPosZ = 0
+        , poType = "Prim", poOwnerUUID = "", poDescription = "", poGroupUUID = "", poOwnerMask = 0
+        , poNextOwnerMask = 0, poSaleType = 0, poSalePrice = 0 }
+      open = writeIORef (gsContextMenu gs) (Just menu) >> writeIORef (gsPickedObject gs) (Just inspected)
+      button b = handleUIEvents gs actions "Gate" "Resident" [ButtonClicked b]
+      typed line = setInputBuf 1001 line >> handleUIEvents gs actions "Gate" "Resident" [TextChanged 1001]
+      orders =
+        [ ("menu Touch", button 4300), ("menu Return", button 4316), ("menu Attach to Skull", button 4322)
+        , ("menu Take", button 4323), ("menu Take Copy", button 4324), ("menu Delete", button 4325), ("menu Drop", button 4328)
+        , ("menu Attach at a point", button (fromIntegral BP.attachMenuFirstId)), ("Inspector Touch", button 4202)
+        , ("/return", typed "/return"), ("/return lamp", typed "/return lamp") ]
+      -- each order alone, with the menu and the Inspector freshly open on the lamp that was number 7 when they opened
+      out number = do
+        writeIORef numberNow number
+        forM orders $ \(what, order) -> do
+          open
+          writeIORef sent []
+          writeIORef (gsToasts gs) []
+          order
+          got <- readIORef sent
+          told <- not . null <$> readIORef (gsToasts gs)
+          stillOpen <- isJust <$> readIORef (gsContextMenu gs)
+          pure (what, got, told, stillOpen && "menu " `isPrefixOf` what)
+  here <- out 7
+  gateAssert ("old_number.witness: an order for an object that is here did not go out: " ++ show here)
+    (and [ got == [7] && not told && not left | (_, got, told, left) <- here ])
+  gone <- out 0
+  gateAssert ("old_number.gone: an order went out for an object that is not in this region: " ++ show [ w | (w, got, _, _) <- gone, not (null got) ])
+    (and [ null got | (_, got, _, _) <- gone ])
+  gateAssert ("old_number.told: nobody says that nothing was sent, or the menu stays: " ++ show [ w | (w, _, told, left) <- gone, not told || left ])
+    (and [ told && not left | (_, _, told, left) <- gone ])
+  moved <- out 9
+  gateAssert ("old_number.moved: the object has number 9 here, sent: " ++ show [ (w, got) | (w, got, _, _) <- moved, got /= [9] ])
+    (and [ got == [9] | (_, got, _, _) <- moved ])
+  open
+  guiSetBuildSelection (gsBuildState gs) [7] 0 0 0 0 0 0 1 1 1
+  guiForgetObjects gs
+  kept <- (,,) <$> (isJust <$> readIORef (gsContextMenu gs)) <*> (isJust <$> readIORef (gsPickedObject gs))
+               <*> (bsSelectedObjects <$> readIORef (gsBuildState gs))
+  gateAssert ("old_number.region: menu, Inspector, Build's selection after leaving the region: " ++ show kept) (kept == (False, False, []))
+  putStrLn ("OLD_NUMBER_GATE PASS orders=" ++ show (length orders) ++ " here=sent gone=not-sent+told moved=number-now region=closed")
+
+-- The step every teleport and every border crossing takes closes both. This reads the source: the step itself needs the engine.
+oldNumberTeleportSuite :: FilePath -> IO ()
+oldNumberTeleportSuite root = do
+  src <- filter (/= '\r') . BSC.unpack <$> BS.readFile (root </> "src" </> "Viewer" </> "TeleportHandler.hs")
+  let body = [ l | l <- takeWhile inBody (drop 1 (dropWhile (/= "teleportLocalTeardown ctx = do") (lines src)))
+                 , not ("--" `isPrefixOf` dropWhile isSpace l) ]
+      inBody l = null l || " " `isPrefixOf` l
+  mainProgram <- filter (/= '\r') . BSC.unpack <$> BS.readFile (root </> "app" </> "OpenGirl.hs")
+  gateAssert "old_number.wiring: an order no longer asks the scene for the object's number (app/OpenGirl.hs, vaObjectNumber)"
+    (any (isPrefixOf ", vaObjectNumber = sceneNumberNow" . dropWhile isSpace) (lines mainProgram))
+  gateAssert "old_number.teardown: teleportLocalTeardown not found in src/Viewer/TeleportHandler.hs" (length body > 50)
+  gateAssert "old_number.teardown: a teleport or a border leaves the object menu and the Inspector open"
+    (any ("guiForgetObjects (tcGuiState ctx)" `isInfixOf`) body)
+  putStrLn "OLD_NUMBER_TP_GATE PASS teardown=closes-menu+inspector"
+
+-- Toast buttons gate -------------------------------------------------------
+
+-- [TOAST-BTN] A click on a toast's button answers the toast it was drawn on, or nothing when that one is gone.  A gift comes
+-- in as from the grid, a hundred numbers later a script asks for a permission: Accept on the gift reaches the gift only.
+-- Dismiss goes by the toast too, not by its place in the list, which a new toast shifts.
+toastButtonSuite :: IO ()
+toastButtonSuite = do
+  gs <- newGUIStateWith PanelSpec.defaultPanelState
+  writeIORef (gsChatLogEnabled gs) False
+  didRef <- newIORef ([] :: [String])
+  wrongRef <- newIORef ([] :: [String])
+  let (giver, offer) = (testUuid 0x71, testUuid 0x72)
+      quiet _ = pure ()
+      did what = modifyIORef' didRef (what :)
+      actions = ViewerActions
+        { vaSendIM = \who session _ _ dialog -> did ("im " ++ show (who == giver, session == offer, dialog))
+        , vaGrantScriptPerm = \_ _ mask -> did ("permission " ++ show mask) }
+      same :: (Eq a, Show a) => String -> a -> a -> IO ()
+      same what want got = unless (want == got) $ modifyIORef' wrongRef ((what ++ " got " ++ show got) :)
+      titles = map tnTitle <$> readIORef (gsToasts gs)
+      -- What is drawn, the newest toast first: label and number of each button.
+      drawn = (\ui -> [ (label, i) | Button i label <- ui ]) <$> renderToasts gs 1920 1080
+      click i = do
+        writeIORef didRef []
+        processUIEvents gs [ButtonClicked i]
+        handleUIEvents gs actions "Gate" "Resident" [ButtonClicked i]
+        reverse <$> readIORef didRef
+      clickOn label buttons = concat <$> mapM click (take 1 [ i | (l, i) <- buttons, l == label ])
+  wireInstantMessage gs quiet quiet (uuidBytes giver) (uuidBytes offer) (uuidToString giver) "Gate Giver" "Nice Hat" 4
+  gift <- map tnId <$> readIORef (gsToasts gs)
+  forM_ [1 .. 99 :: Int] $ \_ -> guiAddToast gs "Parcel" "passing by" [] BS.empty 60 >>= guiDismissToast gs
+  asked <- guiAddQuestionToast gs "Script Permission" "Vendor asks" ("Grant", "Deny")
+    (ScriptPermissions.encodeScriptPermPayload (uuidBytes (testUuid 0x73)) (uuidBytes (testUuid 0x74)) 0x4) 600
+  gateAssert ("toast.a-hundred-numbers-apart: " ++ show (gift, asked)) (map (+ 100) gift == [asked])
+  both <- drawn
+  same "drawn" ["Grant", "Deny", "Dismiss", "Accept", "Decline", "Dismiss"] (map fst both)
+  same "each-button-its-own-number" 6 (length (nub (map snd both)))
+  clickOn "Accept" both >>= same "accept-reaches-the-gift-only" ["im (True,True,5)"]
+  titles >>= same "the-request-is-still-there" ["Script Permission"]
+  clickOn "Accept" both >>= same "a-toast-that-is-gone-answers-nothing" []
+  titles >>= same "nor-does-another-one-go" ["Script Permission"]
+  clickOn "Deny" both >>= same "deny-reaches-the-request" ["permission 0"]
+  titles >>= same "nothing-left" []
+  _ <- guiAddToast gs "Older" "one" [] BS.empty 60
+  _ <- guiAddToast gs "Newer" "two" [] BS.empty 60
+  two <- drawn
+  _ <- guiAddToast gs "Newest" "came between the picture and the click" [] BS.empty 60
+  _ <- clickOn "Dismiss" two
+  titles >>= same "dismiss-takes-its-own-toast" ["Newest", "Older"]
+  same "number-and-back" [] $ take 3
+    [ (n, b) | n <- [0 .. 300] ++ [99999999], b <- [minBound .. maxBound]
+             , WidgetIds.toastButtonAt (WidgetIds.toastButton n b) /= Just (n, b) ]
+  wrong <- reverse <$> readIORef wrongRef
+  gateAssert ("toast.buttons: " ++ show (length wrong) ++ " wrong: " ++ show wrong) (null wrong)
+  putStrLn "TOAST_BUTTONS_GATE PASS accept=its-own-toast gone=nothing deny=its-own-toast dismiss=its-own-toast numbers=distinct"
+
+-- [UNMUTE-ONE] Mute List: the row of the person who is unmuted is gone with the click, and the next one lies under the
+-- mouse.  The second click of a double click unmuted that person, too, here and on the account's list, without a word.
+-- The clicks go where the user's go: to the button that stands in the first row at that moment.
+unmuteOneSuite :: IO ()
+unmuteOneSuite = withFreshDirectory "unmute-one" $ \_ -> do
+  gs <- newGUIStateWith PanelSpec.defaultPanelState
+  toldRef <- newIORef ([] :: [(Bool, String)])
+  writeIORef (gsMuteToGrid gs) (\on who _ -> modifyIORef' toldRef (++ [(on, who)]))
+  let person n = uuidToString (testUuid n)
+      (anna, bert, cora) = (person 0x30, person 0x31, person 0x32)
+      people = Set.fromList [anna, bert, cora]
+      clickFirstRow = do
+        cmds <- renderMuteList gs
+        forM_ (take 1 [ i | Button i t <- cmds, "Unmute##" `T.isPrefixOf` t ]) $ \i -> do
+          processUIEvents gs [ButtonClicked i]
+          handleUIEvents gs ViewerActions {} "Gate" "Resident" [ButtonClicked i]
+      expect what want = do
+        got <- (,) <$> (Set.toList <$> readIORef (gsMuted gs)) <*> readIORef toldRef
+        gateAssert ("unmute_one." ++ what ++ ": (still muted, told the grid) = " ++ show got) (got == want)
+  writeIORef (gsMuted gs) people
+  writeIORef (gsMutedHere gs) (people, Set.empty)
+  clickFirstRow
+  expect "one-click-frees-one" ([bert, cora], [(False, anna)])
+  clickFirstRow
+  expect "a-double-click-frees-nobody-else" ([bert, cora], [(False, anna)])
+  threadDelay 800000
+  clickFirstRow
+  expect "a-click-after-the-pause-works" ([cora], [(False, anna), (False, bert)])
+  threadDelay 50000   -- the writer thread saves muted_avatars.txt in the folder that is current when it writes: this one
+  putStrLn "UNMUTE_ONE_GATE PASS double-click=one-person after-the-pause=works"
+
+-- Group Chat panel gate ----------------------------------------------------
+
+-- [GCPANEL] The panel's buttons had the numbers of the IM and Profile buttons of the people nearby (9200-9399): the X
+-- opened a conversation with the first person nearby, and nothing in the panel worked.  Here every button is found by its
+-- text in what is drawn and clicked as the viewer does it (UIEventDispatch: processUIEvents, then handleUIEvents), with a
+-- hundred people nearby.  The list of people was a tree that was closed without having been open (ImGui's error box).
+groupPanelSuite :: IO ()
+groupPanelSuite = do
+  gs <- newGUIStateWith PanelSpec.defaultPanelState
+  writeIORef (gsChatLogEnabled gs) False
+  let club n = uuidBytes (testUuid n)
+      (late, one, two) = (club 0xD1, club 0xD2, club 0xD3)   -- late sorts in front of the other two
+      person n = T.pack (uuidToString (testUuid n))
+      crowd = [ (person n, "Person " <> T.pack (show n)) | n <- [0x40 .. 0x57] ]
+      (anna, bert) = (person 0x30, person 0x31)
+      line from text = IMMessage { imFrom = from, imText = text, imTime = "12:00", imIsMe = False }
+      talk name = IMSession
+        { isPartnerName = name, isMessages = Seq.fromList [line "Anna Lee" "hello all", line "Bert Resident" "buy this"]
+        , isScrollBottom = False, isUnread = 0, isGroup = True, isWindowOpen = False, isTyping = False
+        , isOurTyping = False, isMuted = False }
+      openClub key name = do
+        modifyIORef' (gsIMSessions gs) (Map.insert key (talk name))
+        guiAddGroupChatSession gs key name
+      draw = renderGroupChatPanel (\t -> [UIText t]) gs
+      send i = do
+        processUIEvents gs [ButtonClicked i]
+        handleUIEvents gs ViewerActions {} "Gate" "Resident" [ButtonClicked i]
+      idOf what cmds = do
+        let ids = [ i | c <- cmds, Just (i, t) <- [button c], what == T.takeWhile (`notElem` ("#(" :: String)) t ]
+        gateAssert ("gcpanel.one-button-" ++ T.unpack what ++ " found=" ++ show (length ids)) (length ids == 1)
+        pure (case ids of { i : _ -> i; [] -> 0 })
+      button c = case c of
+        Button i t     -> Just (i, t)
+        ButtonWrap i t -> Just (i, t)
+        _              -> Nothing
+      press what = draw >>= idOf what >>= send
+      session key = Map.lookup key <$> readIORef (gsIMSessions gs)
+      is what key = maybe False what <$> session key
+      -- The people's Mute buttons, each with the name beside it.
+      rows cmds = [ (name, i) | (Button i t, SameLine, ColorText name _ _ _) <- zip3 cmds (drop 1 cmds) (drop 2 cmds)
+                              , "ute##pm" `T.isInfixOf` t ]
+      says text = elem (UIText text)
+  openClub one "Gate One"
+  openClub two "Gate Two"
+  writeIORef (gsNearby gs) [ NearbyAvatar { naUUID = person n, naName = "Nearby " <> T.pack (show n), naX = 1, naY = 2, naZ = 3 }
+                           | n <- [0x100 .. 0x163] ]
+  -- Bert's name comes after the grid has listed him, as most names do; the grid's own lines say "Bert Resident".
+  forM_ ([(anna, "Anna Lee"), (bert, "00000031...")] ++ crowd) $ \(who, name) -> guiGroupChatAgentEnter gs two who name
+  guiCacheName gs (T.unpack bert) "Bert"
+  writeIORef (gsGroupChatActiveTab gs) (Just two)
+  let theTwo what = do
+        keys <- Map.keys <$> readIORef (gsIMSessions gs)
+        gateAssert ("gcpanel." ++ what ++ "-opens-nobody-elses-conversation") (keys == [one, two])
+  -- 1. The buttons of the conversation on screen, and only of that one.
+  -- [GROUP-CLEAR] "Clear" asks first, by name; "Keep them" and every other button end the question.
+  let emptied = mapM (is (Seq.null . isMessages)) [one, two]
+      asked = any (\c -> case c of { UIText t -> "Gate Two?" `T.isInfixOf` t; _ -> False }) <$> draw
+  press "Clear"
+  asks <- (,) <$> asked <*> emptied
+  gateAssert ("gcpanel.clear-asks-first: " ++ show asks) (asks == (True, [False, False]))
+  yes <- draw >>= idOf "Clear them"
+  press "Keep them"
+  send yes
+  keeps <- (,) <$> asked <*> emptied
+  gateAssert ("gcpanel.keep-them-keeps: " ++ show keeps) (keeps == (False, [False, False]))
+  press "Clear"
+  mapM_ press ["Mute", "Unmute"]
+  gateAssert "gcpanel.another-button-ends-the-question" . not =<< asked
+  press "Clear"
+  press "Clear them"
+  theTwo "clear"
+  cleared <- emptied
+  gateAssert "gcpanel.clear-empties-the-one-on-screen" (cleared == [False, True])
+  openClub two "Gate Two"
+  press "Mute"
+  theTwo "mute"
+  muted <- mapM (is isMuted) [one, two]
+  gateAssert "gcpanel.mute-mutes-the-one-on-screen" (muted == [False, True])
+  press "Unmute"
+  gateAssert "gcpanel.unmute" . not =<< is isMuted two
+  press "Pop Out"
+  theTwo "pop-out"
+  popped <- mapM (is isWindowOpen) [one, two]
+  gateAssert "gcpanel.pop-out-opens-the-one-on-screen" (popped == [False, True])
+  -- Messages stays closed: a popped-out conversation is drawn without it (suite popout_stays).
+  gateAssert "gcpanel.pop-out-leaves-messages-closed" . (/= Just True) . Map.lookup "IM" =<< readIORef (gsPanelOpen gs)
+  -- 2. The people: hidden until asked for, then everybody the grid lists, each with a Mute of their own.
+  hidden <- draw
+  gateAssert "gcpanel.people-hidden-first" (null (rows hidden))
+  press "People "
+  shown <- draw
+  let names = map fst (rows shown)
+  gateAssert ("gcpanel.people-shown " ++ show (length names)) (names == "Anna Lee" : "Bert" : map snd crowd)
+  gateAssert "gcpanel.people-no-id-twice" (Set.size (Set.fromList (map snd (rows shown))) == 26)
+  gateAssert "gcpanel.no-tree" (null [ () | TreePop <- hidden ++ shown ] && null [ () | TreePush _ _ <- hidden ++ shown ])
+  gateAssert "gcpanel.both-lines-before-the-mute" (says "hello all" shown && says "buy this" shown)
+  forM_ (lookup "Bert" (rows shown)) send
+  quieter <- draw
+  gateAssert "gcpanel.person-mute-hides-their-lines" (says "hello all" quieter && not (says "buy this" quieter))
+  theTwo "person-mute"
+  forM_ [ i | (name, i) <- rows quieter, name /= "Bert" ] send
+  allMuted <- maybe Set.empty gcMutedParticipants . Map.lookup two <$> readIORef (gsGroupChatSessions gs)
+  gateAssert ("gcpanel.each-button-mutes-its-own-person " ++ show (Set.size allMuted))
+    (allMuted == Set.fromList (anna : bert : map fst crowd))
+  -- 3. With the list open the smallest window still shows five lines of messages.
+  forM_ [0.5, 0.75, 1, 1.5, 2] $ \scale -> do
+    writeIORef (gsUiScale gs) scale
+    cmds <- draw
+    let inside = drop 1 (dropWhile (not . begins) cmds)
+        begins c = case c of { BeginWindow _ -> True; BeginWindowClose _ _ -> True; _ -> False }
+        isPeople c = case c of { BeginChild t _ _ _ -> "##gc_people" `T.isPrefixOf` t; _ -> False }
+        (above, list) = break isPeople inside
+        high = case list of { BeginChild _ _ h _ : _ -> h; _ -> 0 }
+        below = drop 1 (dropWhile (/= EndChild) list)
+        left = [ messageLines scale (w, h - high - 6 * scale) (above ++ below) | SetWindowMinSize w h <- cmds ]
+    gateAssert ("gcpanel.lines-left-under-the-people at scale " ++ show scale ++ ": " ++ show left)
+      (high > 0 && map (>= 5) left == [True])
+  writeIORef (gsUiScale gs) 1
+  -- 4. The click belongs to the conversation that was on screen, whatever has opened in front of it since.
+  oldX <- draw >>= idOf "X"
+  openClub late "Gate Late"
+  writeIORef (gsGroupChatActiveTab gs) (Just one)
+  _ <- draw
+  send oldX
+  left2 <- Map.keys <$> readIORef (gsIMSessions gs)
+  gateAssert ("gcpanel.x-closes-its-own-conversation " ++ show (length left2)) (left2 == [late, one])
+  -- And the next X works although no tab has been clicked since.
+  press "X"
+  press "X"
+  gateAssert "gcpanel.x-again-without-a-tab-click" . Map.null =<< readIORef (gsIMSessions gs)
+  -- A line that comes later brings the group back into the panel.  Not group two: everybody in it is muted by now.
+  guiAddGroupIMMessage gs one "Anna Lee" "still here" False
+  gateAssert "gcpanel.a-new-line-brings-it-back" . says "still here" =<< draw
+  putStrLn "GROUP_PANEL_GATE PASS buttons=Clear,Mute,Pop-Out,People,X(own conversation) people=26(each their own Mute) tree=none lines-under-the-list>=5"
+
+-- Friendship offer gate ----------------------------------------------------
+
+-- [A5] An offer (dialog 38) comes in through the receive loop's dispatcher, the person clicks Accept or Decline, and
+-- the bytes are read back from a socket.  The expected bytes are written out from Linden's message template (Low 297
+-- and 298): both name the offer by the ID its message came with, accept also names our Calling Cards folder.  No
+-- IM 39 / 40 may go to the other person: those were all we sent before, so the region never heard an answer.
+friendshipOfferSuite :: IO ()
+friendshipOfferSuite = do
+  let ourAgent = testUuid 0x10
+      ourSession = testUuid 0x20
+      ada = testUuid 0x30
+      bob = testUuid 0x31
+      cleo = testUuid 0x32
+      theirSession = testUuid 0x40
+      adaOffer = testUuid 0x50
+      bobOffer = testUuid 0x51
+      cards = testUuid 0x60
+      -- Flags, then the message: the four bytes of the sequence number only say what was sent before.
+      withoutSeq packet = BS.take 1 packet <> BS.drop 5 packet
+      answer number offerId folder = BS.pack $ concat
+        [ [0x40], [0], [0xFF, 0xFF, 0x01, number]
+        , rawUuid ourAgent, rawUuid ourSession, rawUuid offerId, folder ]
+  guiState <- newGUIStateWith PanelSpec.defaultPanelState
+  peerImRef <- newIORef (0 :: Int)
+  terrain <- newTerrainState
+  bracket (Socket.socket Socket.AF_INET Socket.Datagram Socket.defaultProtocol)
+          Socket.close $ \receiver ->
+    bracket (Socket.socket Socket.AF_INET Socket.Datagram Socket.defaultProtocol)
+            Socket.close $ \sock -> do
+    Socket.bind receiver
+      (Socket.SockAddrInet 0 (Socket.tupleToHostAddress (127, 0, 0, 1)))
+    receiverAddress <- Socket.getSocketName receiver
+    Socket.connect sock receiverAddress
+    cfg <- newUdpConfig sock ourAgent ourSession 0 terrain
+    writeIORef (ucOnIM cfg) $ \fromId name msg dialog transactionId ->
+      wireInstantMessage guiState (const (pure ())) (const (pure ()))
+        (uuidBytes fromId) (uuidBytes transactionId)
+        (uuidToString fromId) name msg dialog
+    let actions = ViewerActions
+          { vaAnswerFriendship = sendFriendshipAnswer cfg cards
+          , vaSendIM = \_ _ _ _ _ -> modifyIORef' peerImRef (+ 1) }
+        click button = handleUIEvents guiState actions "Gate" "Resident" [ButtonClicked button]
+        nextPacket = fmap withoutSeq <$> timeout 2000000 (SocketBS.recv receiver 2048)
+
+    handlePacket cfg (synthImprovedIM 101 ada theirSession ourAgent adaOffer "Ada Resident" "Friends?" 38)
+    click 11900
+    accepted <- nextPacket
+    gateAssert "friend.accept-wire-bytes" (accepted == Just (answer 0x29 adaOffer (1 : rawUuid cards)))
+
+    handlePacket cfg (synthImprovedIM 102 bob theirSession ourAgent bobOffer "Bob Resident" "Friends?" 38)
+    click 11901
+    declined <- nextPacket
+    gateAssert "friend.decline-wire-bytes" (declined == Just (answer 0x2A bobOffer []))
+
+    peerIms <- readIORef peerImRef
+    gateAssert ("friend.instant-messages-sent-to-the-other-person: " ++ show peerIms) (peerIms == 0)
+    questions <- readIORef (gsPendingNotifs guiState)
+    gateAssert "friend.answer-did-not-close-the-question" (null questions)
+
+    -- Someone took OUR offer: the region says so with dialog 39.
+    handlePacket cfg (synthImprovedIM 103 cleo theirSession ourAgent (testUuid 0x52) "Cleo Resident" "" 39)
+    friends <- readIORef (gsFriends guiState)
+    let known who = (\f -> (fiOnline f, fiRightsGiven f, fiRightsHas f)) <$> Map.lookup (uuidToString who) friends
+    -- With 0 here the chat command /editright (it sends the rights we know, one bit changed) took it away again.
+    gateAssert "friend.new-friend-starts-with-sees-me-online"
+      (known ada == Just (True, 1, 1) && known cleo == Just (True, 1, 1) && known bob == Nothing)
+
+    -- Our own offer names OUR Calling Cards folder (it used to carry the other person's ID a second time).
+    sendFriendshipOffer cfg cards bob "Gate Resident"
+    offered <- nextPacket
+    gateAssert "friend.offer-names-our-calling-cards-folder"
+      (fmap (BS.isInfixOf (uuidBytes cards)) offered == Just True)
+  putStrLn "FRIEND_OFFER_GATE PASS accept=Low297 decline=Low298 peer_im=0 rights=1/1 offer=folder"
+
+-- Group chat gate ----------------------------------------------------------
+
+-- [IMC-3] Somebody's line opens a group's tab and we answer in it.  The grid takes a line (dialog 17) only from a person
+-- who is in the group's chat, so the start (15) has to go first and the line waits for the grid's yes.  The grid's
+-- answers come in through the event queue's own decoder.  Before: [17] at once, the grid refused it (our logs of 09-27
+-- and 10-01 hold five such answers, all thrown away) and the tab showed the line as said.
+groupChatSuite :: IO ()
+groupChatSuite = do
+  let us = testUuid 0x10
+      ada = testUuid 0x30
+      builders = testUuid 0x70
+      ravens = testUuid 0xB0
+      party = testUuid 0xC0          -- a chat between several people: no group of ours
+      key = uuidBytes builders
+      grp name n = GroupInfo { giGroupId = uuidToString n, giName = name, giTitle = "" }
+      start = (builders, 15, "")
+      said text = (builders, 17, text)
+  gs <- newGUIStateWith PanelSpec.defaultPanelState
+  writeIORef (gsChatLogEnabled gs) False
+  guiSetOurAgentId gs (uuidToString us)
+  writeIORef (gsGroups gs) [grp "Gate Builders" builders, grp "Gate Ravens" ravens]
+  sentRef <- newIORef ([] :: [(LLUUID, Int, String)])
+  askedRef <- newIORef ([] :: [LLUUID])     -- the names we asked the grid for
+  let quiet = const (pure ())
+      actions = ViewerActions { vaSendIM = \_ sess _ text dialog -> modifyIORef' sentRef ((sess, dialog, text) :) }
+      frame events = handleUIEvents gs actions "Gate" "Resident" events
+      -- What went out since the last look, oldest first.
+      sent = reverse <$> atomicModifyIORef' sentRef (\s -> ([], s))
+      -- Enter in a box: the stand-in engine hands over the text of box 1001, whichever box it was (ffi_stubs.c).
+      enterIn box line = setInputBuf 1001 line >> frame [TextChanged box]
+      -- The box of a conversation is the one its drawing shows ([CHATBOX]); the open tab's comes first.
+      boxesOf cmds = [box | InputTextChat box _ _ <- cmds]
+      typeInTab tab line = do
+        writeIORef (gsActiveIMTab gs) (Just (uuidBytes tab))
+        boxesOf <$> renderIM gs >>= mapM_ (\box -> enterIn box line) . take 1
+      -- The Group Chat panel draws one box, the one of its open tab.
+      openPanelTab tab = writeIORef (gsGroupChatActiveTab gs) (Just (uuidBytes tab))
+      typeInPanel line = boxesOf <$> renderGroupChatPanel (const []) gs >>= mapM_ (\box -> enterIn box line)
+      linesIn tab = maybe [] (map (\m -> (imFrom m, imText m)) . toList . isMessages) . Map.lookup (uuidBytes tab)
+                      <$> readIORef (gsIMSessions gs)
+      tabLines = linesIn builders
+      decoder = EQCallback
+        { eqOnChildEvent = \_ _ -> pure ()
+        , eqOnParcelProperties = \_ _ _ _ _ -> pure ()
+        , eqOnTeleportFinish = \_ _ _ _ _ _ -> pure ()
+        , eqOnTeleportLocal = \_ _ _ _ _ _ _ -> pure ()
+        , eqOnTeleportFailed = \_ _ -> pure ()
+        , eqOnGenericMessage = \_ -> pure ()
+        , eqOnChatterBoxInvitation = wireChatterBoxInvitation gs quiet
+        , eqOnChatterBoxSessionStart = wireChatterBoxSessionStart gs quiet
+        , eqOnChatterBoxSessionEvent = wireChatterBoxSessionEvent gs quiet
+        , eqOnChatterBoxAgentListUpdate = wireChatterBoxAgentListUpdate gs quiet (\who -> modifyIORef' askedRef (++ who))
+        , eqOnCrossedRegion = \_ _ _ _ _ -> pure ()
+        , eqOnObjectAnimation = \_ _ -> pure ()
+        , eqOnAgentGroupDataUpdate = \_ -> pure ()
+        }
+      grid name body = dispatchOne decoder (LLSDMap (Map.fromList
+        [("message", LLSDString name), ("body", LLSDMap (Map.fromList body))]))
+      invite tab who name text = grid "ChatterBoxInvitation"
+        [ ("session_id", LLSDUUID tab)
+        , ("instantmessage", LLSDMap (Map.fromList [("message_params", LLSDMap (Map.fromList
+            [ ("from_id", LLSDUUID who), ("from_name", LLSDString name)
+            , ("message", LLSDString text), ("type", LLSDInteger 17) ]))])) ]
+      yesTo tab = grid "ChatterBoxSessionStartReply"
+        [("success", LLSDBool True), ("temp_session_id", LLSDUUID tab), ("session_id", LLSDUUID tab)]
+      yes = yesTo builders
+      -- A no names the chat by temp_session_id only.
+      noTo tab = grid "ChatterBoxSessionStartReply"
+        [("success", LLSDBool False), ("temp_session_id", LLSDUUID tab), ("error", LLSDString "generic")]
+      expect what wanted = do
+        got <- sent
+        gateAssert ("groupchat." ++ what ++ ": " ++ show got) (got == wanted)
+      expectLineIn tab what wanted = do
+        got <- (\ls -> if null ls then ("", "") else last ls) <$> linesIn tab
+        gateAssert ("groupchat." ++ what ++ ": " ++ show got) (got == wanted)
+      expectLine = expectLineIn builders
+
+  -- Ada writes, we answer twice before the grid has let us in.
+  invite builders ada "Ada Resident" "Anyone here?"
+  typeInTab builders "Hello"
+  expect "first-line-asks-to-be-let-in" [start]
+  typeInTab builders "One more"
+  expect "one-start-only" []
+  expectLine "tab-shows-the-line" ("You", "One more")
+  yes
+  expect "nothing-goes-out-off-the-render-thread" []
+  frame []
+  expect "waiting-lines-go-out-in-order" [said "Hello", said "One more"]
+  typeInTab builders "Third"
+  expect "in-the-chat-a-line-goes-at-once" [said "Third"]
+  frame []
+  expect "nothing-twice" []
+
+  -- The grid sends our own line back to us, as Linden's viewer expects: no second copy, no toast.
+  before <- tabLines
+  toastsBefore <- length <$> readIORef (gsToasts gs)
+  wireInstantMessage gs quiet quiet (uuidBytes us) key (uuidToString us) "Gate Resident" "Third" 17
+  invite builders us "Gate Resident" "Third"
+  after <- tabLines
+  toastsAfter <- length <$> readIORef (gsToasts gs)
+  gateAssert "groupchat.own-line-shown-twice" (before == after && toastsBefore == toastsAfter)
+  typeInTab builders "Fourth"
+  expect "own-line-is-no-invitation" [said "Fourth"]
+
+  -- Somebody's line as an INVITATION: the grid does not count us in the chat (any more).
+  invite builders ada "Ada Resident" "Still here?"
+  typeInTab builders "Yes"
+  expect "after-an-invitation-the-start-goes-first" [start]
+  -- The grid says no.
+  noTo builders
+  expectLine "a-no-is-said" ("System", "This group's chat could not be opened. Your message was not sent.")
+  frame []
+  expect "after-a-no-nothing-goes-out" []
+
+  -- The grid says nothing for 30 seconds.
+  typeInTab builders "Hello again"
+  typeInTab builders "And again"
+  expect "after-a-no-the-next-line-asks-again" [start]
+  now <- getMonotonicTime
+  groupChatTick gs actions "Gate Resident" (now + 25)
+  expectLine "still-waiting" ("You", "And again")
+  groupChatTick gs actions "Gate Resident" (now + 31)
+  expectLine "silence-is-said" ("System", "This group's chat did not answer. Your last 2 messages were not sent.")
+  yes                                 -- too late: we are in, the lines are gone and were said to be
+  frame []
+  expect "after-silence-nothing-goes-out" []
+
+  -- The grid refuses a line we did send.
+  typeInTab builders "Fifth"
+  expect "late-yes-counts" [said "Fifth"]
+  grid "ChatterBoxSessionEventReply"
+    [ ("session_id", LLSDUUID builders), ("event", LLSDString "message"), ("success", LLSDBool True) ]
+  expectLine "a-taken-line-needs-no-word" ("You", "Fifth")
+  grid "ChatterBoxSessionEventReply"
+    [ ("session_id", LLSDUUID builders), ("event", LLSDString "message"), ("success", LLSDBool False)
+    , ("error", LLSDString "generic") ]
+  expectLine "a-refused-line-is-said" ("System", "Your message did not reach the group. Please send it again.")
+  -- The Group Chat panel's own box takes the same way.
+  openPanelTab builders
+  typeInPanel "Fifth"
+  expect "panel-box-asks-too" [start]
+  yes
+  frame []
+  expect "panel-line-goes-out" [said "Fifth"]
+
+  -- /groupim opens a chat (start, no line); a second time it only shows it.
+  forM_ [1, 2 :: Int] $ \_ -> do
+    setInputBuf 1001 "/groupim Gate Ravens"
+    frame [TextChanged 1001]
+  expect "opening-twice-starts-once" [(ravens, 15, "")]
+  yesTo ravens
+  listed <- Map.member (uuidBytes ravens) <$> readIORef (gsGroupChatSessions gs)
+  gateAssert "groupchat.an-open-chat-is-not-in-the-panel" listed
+
+  -- A chat between several people has no group to start: the line goes out as it always did.
+  invite party ada "Ada Resident" "Hi both"
+  typeInTab party "Hi"
+  expect "chat-with-several-people-as-before" [(party, 17, "Hi")]
+
+  -- Two groups' tabs side by side, one before and one after every other chat.  What is typed in one of them never leaves
+  -- with the other one's ID, whichever of them the grid answers first.
+  let owls = testUuid 0x01
+      finches = testUuid 0xE0
+  modifyIORef' (gsGroups gs) (++ [grp "Gate Owls" owls, grp "Gate Finches" finches])
+  invite owls ada "Ada Resident" "Hoo"
+  invite finches ada "Ada Resident" "Tweet"
+  typeInTab owls "Owl one"
+  typeInTab finches "Finch one"
+  expect "two-groups-one-start-each" [(owls, 15, ""), (finches, 15, "")]
+  typeInTab owls "Owl two"
+  typeInTab finches "Finch two"
+  yesTo finches
+  frame []
+  expect "a-yes-frees-its-own-lines-only" [(finches, 17, "Finch one"), (finches, 17, "Finch two")]
+  typeInTab owls "Owl three"
+  typeInTab finches "Finch three"
+  expect "one-open-one-waiting" [(finches, 17, "Finch three")]
+  yesTo owls
+  frame []
+  expect "the-other-yes-frees-the-other-lines" [(owls, 17, "Owl one"), (owls, 17, "Owl two"), (owls, 17, "Owl three")]
+  -- Both ask again; the last one asked is answered first, with a no.
+  invite owls ada "Ada Resident" "Hoo"
+  invite finches ada "Ada Resident" "Tweet"
+  typeInTab owls "Owl four"
+  typeInTab finches "Finch four"
+  expect "two-invitations-two-starts" [(owls, 15, ""), (finches, 15, "")]
+  noTo finches
+  yesTo owls
+  frame []
+  expect "a-no-drops-its-own-lines-only" [(owls, 17, "Owl four")]
+  expectLineIn finches "a-no-is-said-in-its-own-tab"
+    ("System", "This group's chat could not be opened. Your message was not sent.")
+  expectLineIn owls "the-other-tab-says-nothing" ("You", "Owl four")
+  openPanelTab owls
+  typeInPanel "Owl five"
+  expect "panel-box-goes-to-its-open-tab" [(owls, 17, "Owl five")]
+
+  -- Once we are in, the grid names everybody who is in the chat, and later each one who comes or goes.  That fills the
+  -- panel's list of people and writes nothing into the talk: 300 people were 300 lines, and the real ones were gone.
+  let person n = uuidToString (LLUUID (BS.pack ([fromIntegral (n `div` 256 :: Int), fromIntegral (n `mod` 256)] ++ replicate 14 0xAB)))
+      crowd = map person [1 .. 300]
+      moves tab move people = grid "ChatterBoxSessionAgentListUpdates"
+        [ ("session_id", LLSDUUID tab)
+        , ("agent_updates", LLSDMap (Map.fromList
+            [ (p, LLSDMap (Map.fromList [("transition", LLSDString move)])) | p <- people ])) ]
+      peopleIn tab = maybe 0 (Map.size . gcParticipantIds) . Map.lookup (uuidBytes tab) <$> readIORef (gsGroupChatSessions gs)
+      unreadIn tab = maybe 0 isUnread . Map.lookup (uuidBytes tab) <$> readIORef (gsIMSessions gs)
+  writeIORef (gsActiveIMTab gs) (Just (uuidBytes owls))
+  talk <- linesIn finches
+  unread <- unreadIn finches
+  modifyIORef' (gsNameCache gs) (Map.insert (person 7) "Known Resident")
+  moves finches "ENTER" crowd
+  asked <- readIORef askedRef
+  gateAssert ("groupchat.names-we-lack-are-asked-for: " ++ show (length asked))
+    (sort (map uuidToString asked) == sort (filter (/= person 7) crowd))
+  peopleIn finches >>= \n -> gateAssert ("groupchat.everybody-is-in-the-list: " ++ show n) (n == 300)
+  linesIn finches >>= \ls -> gateAssert ("groupchat.who-comes-is-no-line-in-the-talk: " ++ show (length ls - length talk))
+    (ls == talk)
+  moves finches "LEAVE" (take 299 crowd)
+  askedLater <- length <$> readIORef askedRef
+  gateAssert ("groupchat.who-leaves-needs-no-name: " ++ show askedLater) (askedLater == 299)
+  peopleIn finches >>= \n -> gateAssert ("groupchat.who-left-is-off-the-list: " ++ show n) (n == 1)
+  linesIn finches >>= \ls -> gateAssert "groupchat.who-leaves-is-no-line-in-the-talk" (ls == talk)
+  unreadIn finches >>= \n -> gateAssert ("groupchat.people-count-as-unread: " ++ show (n, unread)) (n == unread)
+  -- Our tab of a chat is closed, its people still come and go: the tab stays closed.
+  modifyIORef' (gsIMSessions gs) (Map.delete (uuidBytes finches))
+  moves finches "ENTER" (take 1 crowd)
+  tabBack <- Map.member (uuidBytes finches) <$> readIORef (gsIMSessions gs)
+  gateAssert "groupchat.a-closed-tab-opened-again" (not tabBack)
+  putStrLn "GROUP_CHAT_GATE PASS start=once lines=wait+in-order no=said silence=said refused=said own-line=once several=as-before two-groups=own-id"
+
 -- Friends / IM teleport-control gate ---------------------------------------
 
 -- [SEED404] C2 (lane-GUI 2026-12-17, Envy GO): the TP's dest-child retire is PIN_SEQ before the root's
@@ -687,7 +2906,114 @@ tpDestRetireSuite root = do
     (all (== Nothing) [ CRS.endpointFromDotted h p
                       | (h, p) <- [ ("10.0.0", 13005), ("10.0.0.1.2", 13005), ("256.0.0.1", 13005)
                                   , ("10.0.0.-1", 13005), ("sim.example", 13005), ("10.0.0.1", 0) ] ])
-  putStrLn "TP_DEST_RETIRE_GATE PASS order=retire<alive-flip<openUdpCircuit<phase3-connected neg=refused endpoint=3/3"
+  -- [SEED404] C3: a child of an EARLIER home whose long poll ends only after we arrived on its sim.
+  let here = CRS.Endpoint 0x0A000001 13005
+      there = CRS.Endpoint 0x0A000001 13006
+  children <- BSC.unpack <$> BS.readFile (root </> "src" </> "Viewer" </> "ChildRegions.hs")
+  let retireBody = maybe "" (`drop` children) (tpFirstIndex "retireDestChild simIp simPort = do" children)
+      marks = ["writeIORef rootDestRef (Just ep)", "xs<-M.toList <$> readIORef ref", "nothing to retire"]
+      lateRows :: [(String, Bool)]
+      lateRows =
+        [ ( "a late child of the sim we went to must not release its queue"
+          , CRS.releaseForbidden False (Just here) here )
+        , ( "a retired destination child must not release its queue"
+          , CRS.releaseForbidden True Nothing here && CRS.releaseForbidden True (Just there) here )
+        , ( "a child of any other sim still releases its queue"
+          , not (CRS.releaseForbidden False (Just there) here) && not (CRS.releaseForbidden False Nothing here) )
+        , ( "the destination is written down before the child lookup"
+          , case mapM (`tpFirstIndex` retireBody) marks of
+              Just [a, b, c] -> a < b && b < c
+              _ -> False )
+        , ( "the child event queue asks releaseForbidden with the last destination"
+          , tpOccurrences "runChildEQ http region url live (releaseForbidden <$> readIORef retired <*> readIORef rootDestRef" children == 1 )
+        ]
+      lateBad = [ name | (name, ok) <- lateRows, not ok ]
+  gateAssert ("tp_dest_retire.late: " ++ show (length lateBad) ++ " of " ++ show (length lateRows) ++ " red: " ++ show lateBad)
+    (null lateBad)
+  putStrLn "TP_DEST_RETIRE_GATE PASS order=retire<alive-flip<openUdpCircuit<phase3-connected neg=refused endpoint=3/3 late=5/5"
+
+-- [NO-END] The loop that listens to the region has no end by time while a person is logged in: both session starts (login, and
+-- teleport or border) pass Nothing as its limit. They passed 86,400 s, and whoever stayed a day in one region was logged out.
+-- What the limit does is tested on a real socket in udp-guard-selftest (G12-G14); this reads who passes one.
+-- | [ANIM-LIMIT] The decoded animations have a limit by keys (their memory), not only by pieces. Found 2026-12-24 in a club log of
+-- 12-20: 90 avatars, +712 MB in 11.5 minutes. Oldest out first; what is asked for again near the limit counts as new; what a
+-- playback holds stays whole; the books (pieces, keys, order) are right after every kind of step.
+animLimitSuite :: IO ()
+animLimitSuite = do
+  throttle <- newHttpThrottle
+  let ident n = LLUUID (BS.pack (replicate 12 0 ++ [ fromIntegral (n `div` d) | d <- [16777216, 65536, 256, 1 :: Int] ]))
+      asset keys = AnimAsset
+        { aaPriority = 3, aaDuration = 1, aaLoopIn = 0, aaLoopOut = 1, aaLoop = True, aaEaseIn = 0, aaEaseOut = 0, aaHandPose = 0
+        , aaJoints = [ JointAnim "mPelvis" (-1) [ RotKey (fromIntegral i) (Quaternion 1 (V3 0 0 0)) | i <- [1 .. keys :: Int] ] [] ] }
+      admit c keys = mapM_ (\n -> markReady c (ident n) (asset keys))
+      here c ns = filterM (fmap isJust . lookupAnimation c . ident) ns
+      booksRight c = (\(kept, counted) -> kept == counted) <$> animCacheBooks c
+      sizes c = (\((n, k, _), _) -> (n, k)) <$> animCacheBooks c
+  -- By keys: 300 animations of 500 keys, room for 10,000 keys = the newest 20.
+  byKeys <- newAnimCacheWith 8192 10000 throttle
+  admit byKeys 500 [1 .. 300]
+  left <- here byKeys [1 .. 300]
+  size <- sizes byKeys
+  gateAssert ("anim_limit.keys: 300 animations of 500 keys, room for 10,000; resident (pieces, keys) = " ++ show size)
+    (size == (20, 10000) && left == [281 .. 300])
+  -- What is asked for again goes last. 281 is the oldest; five new ones push out 282 to 286 instead. A resident animation is
+  -- not fetched a second time (False).
+  again <- requestAnimation byKeys "" (ident 281)
+  admit byKeys 500 [301 .. 305]
+  kept <- here byKeys [281 .. 305]
+  gateAssert ("anim_limit.again: an animation that is asked for again must stay; left: " ++ show (again, kept))
+    (not again && kept == 281 : [287 .. 305])
+  -- A larger one takes the room of several; one that is larger than the limit is alone, and goes with the next.
+  admit byKeys 2500 [400]
+  mixed <- (,) <$> sizes byKeys <*> here byKeys [281, 287, 288, 289, 290, 291, 292, 400]
+  admit byKeys 50000 [401]
+  giant <- (,) <$> sizes byKeys <*> here byKeys [305, 400, 401]
+  admit byKeys 500 [402]
+  after <- (,) <$> sizes byKeys <*> here byKeys [401, 402]
+  gateAssert ("anim_limit.giant: " ++ show (mixed, giant, after))
+    (mixed == ((16, 10000), [281, 292, 400]) && giant == ((1, 50000), [401]) && after == ((1, 500), [402]))
+  -- The same id twice is one piece; the books are right.
+  admit byKeys 700 [402, 402, 403, 402]
+  twice <- sizes byKeys
+  right1 <- booksRight byKeys
+  -- A playback's own copy stays whole while its animation is thrown out.
+  held <- lookupAnimation byKeys (ident 402)
+  admit byKeys 500 [500 .. 540]
+  gone <- here byKeys [402, 403]
+  let heldKeys = maybe 0 (sum . map (length . jaRotKeys) . aaJoints) held
+  gateAssert ("anim_limit.books: twice " ++ show twice ++ " books " ++ show right1 ++ " held " ++ show heldKeys ++ " resident " ++ show gone)
+    (twice == (2, 1400) && right1 && heldKeys == 700 && null gone)
+  -- A failed one is no piece and is not thrown out; a teleport empties the cache, and it goes on working.
+  _ <- requestAnimation byKeys "" (ident 900)
+  failed <- waitFor (elem ("animEntries", 21) <$> animCacheCensus byKeys)
+  admit byKeys 500 [600 .. 640]
+  census <- animCacheCensus byKeys
+  right2 <- booksRight byKeys
+  _ <- retireAnimCacheAssets byKeys
+  empty <- sizes byKeys
+  admit byKeys 500 [700 .. 730]
+  refilled <- (,) <$> sizes byKeys <*> booksRight byKeys
+  gateAssert ("anim_limit.teleport: " ++ show (failed, census, right2, empty, refilled))
+    (failed && census == [("animEntries", 21), ("animReady", 20), ("animKeysK", 10)] && right2 && empty == (0, 0) && refilled == ((20, 10000), True))
+  -- The limit by pieces works as before, and without a key limit nothing goes.
+  byCount <- newAnimCacheWith 100 maxBound throttle
+  admit byCount 10 [1 .. 300]
+  counted <- (,,) <$> sizes byCount <*> here byCount [1 .. 300] <*> booksRight byCount
+  gateAssert ("anim_limit.pieces: " ++ show counted) (counted == ((100, 1000), [201 .. 300], True))
+ where
+  waitFor ask = go (100 :: Int)
+    where go 0 = pure False
+          go n = ask >>= \yes -> if yes then pure True else threadDelay 50000 >> go (n - 1)
+
+loopEndSuite :: FilePath -> IO ()
+loopEndSuite root = do
+  starts <- fmap concat $ forM [["app", "OpenGirl.hs"], ["src", "Viewer", "TeleportHandler.hs"]] $ \path -> do
+    src <- filter (/= '\r') . BSC.unpack <$> BS.readFile (foldl (</>) root path)
+    pure [ dropWhile isSpace l | l <- lines src, "runReceiveLoop " `isInfixOf` l, not ("--" `isPrefixOf` dropWhile isSpace l) ]
+  gateAssert ("loop_end.starts: want one start in each of the two files, got " ++ show starts) (length starts == 2)
+  let limited = [ l | l <- starts, not (any (`isPrefixOf` l) ["runReceiveLoop udpCfg Nothing ", "runReceiveLoop (tcUdpCfg ctx) Nothing "]) ]
+  gateAssert ("loop_end.limit: a session stops listening after a time: " ++ show limited) (null limited)
+  putStrLn "LOOP_END_GATE PASS starts=2 limit=none"
 
 tpRetireMarks :: [String]
 tpRetireMarks =
@@ -763,19 +3089,21 @@ teleportControlsSuite = do
   writeIORef (gsIMSessions guiState) (Map.singleton targetKey p2pSession)
   friendUI <- renderFriends guiState
   imUI <- renderIM guiState
+  let friendBtn = fromIntegral . WidgetIds.friendButton 0 :: WidgetIds.FriendButton -> Word32   -- the only friend = slot 0
+      imBtn = fromIntegral . WidgetIds.imButton 0 :: WidgetIds.IMButton -> Word32   -- the only conversation = slot 0
   -- 2026-10-28 (gate-green item 2): the owner's 09-27 GUI batch (e4f91fc89) moved these
   -- buttons to wrap-aware ButtonWrap and shortened the Friends labels to "Request TP" /
   -- "Offer TP" (Panels.hs renderFriend5); the IM buttons kept their labels but are
   -- ButtonWrap too.  The code is right and these expectations were old.  The group
   -- negatives below compared against the old Button form, so they could not fail.
   gateAssert "tp.controls.friends-request-visible"
-    (ButtonWrap (fromIntegral (WidgetIds.friendTpRequest 0)) "Request TP##fr0" `elem` friendUI)
+    (ButtonWrap (friendBtn WidgetIds.FriendRequestTP) "Request TP##fr0" `elem` friendUI)
   gateAssert "tp.controls.friends-offer-visible"
-    (ButtonWrap 9700 "Offer TP##fr0" `elem` friendUI)
+    (ButtonWrap (friendBtn WidgetIds.FriendOfferTP) "Offer TP##fr0" `elem` friendUI)
   gateAssert "tp.controls.im-request-visible"
-    (ButtonWrap (fromIntegral (WidgetIds.imTpRequest 0)) "Request Teleport" `elem` imUI)
+    (ButtonWrap (imBtn WidgetIds.IMRequestTP) "Request Teleport" `elem` imUI)
   gateAssert "tp.controls.im-offer-visible"
-    (ButtonWrap 8800 "Offer Teleport" `elem` imUI)
+    (ButtonWrap (imBtn WidgetIds.IMOfferTP) "Offer Teleport" `elem` imUI)
 
   requestsRef <- newIORef ([] :: [(LLUUID, LLUUID, String, String, Int)])
   offersRef <- newIORef ([] :: [(LLUUID, String)])
@@ -786,10 +3114,10 @@ teleportControlsSuite = do
             modifyIORef' offersRef ((toAgent, fromName) :)
         }
   handleUIEvents guiState actions "Gate" "Resident"
-    [ ButtonClicked (fromIntegral (WidgetIds.friendTpRequest 0))
-    , ButtonClicked 9700
-    , ButtonClicked (fromIntegral (WidgetIds.imTpRequest 0))
-    , ButtonClicked 8800
+    [ ButtonClicked (friendBtn WidgetIds.FriendRequestTP)
+    , ButtonClicked (friendBtn WidgetIds.FriendOfferTP)
+    , ButtonClicked (imBtn WidgetIds.IMRequestTP)
+    , ButtonClicked (imBtn WidgetIds.IMOfferTP)
     ]
   requests <- readIORef requestsRef
   offers <- readIORef offersRef
@@ -804,12 +3132,12 @@ teleportControlsSuite = do
     (Map.singleton (uuidBytes groupTarget) groupSession)
   groupUI <- renderIM groupState
   gateAssert "tp.controls.group-request-hidden"
-    (ButtonWrap (fromIntegral (WidgetIds.imTpRequest 0)) "Request Teleport" `notElem` groupUI)
+    (ButtonWrap (imBtn WidgetIds.IMRequestTP) "Request Teleport" `notElem` groupUI)
   gateAssert "tp.controls.group-offer-hidden"
-    (ButtonWrap 8800 "Offer Teleport" `notElem` groupUI)
+    (ButtonWrap (imBtn WidgetIds.IMOfferTP) "Offer Teleport" `notElem` groupUI)
   handleUIEvents groupState actions "Gate" "Resident"
-    [ ButtonClicked (fromIntegral (WidgetIds.imTpRequest 0))
-    , ButtonClicked 8800
+    [ ButtonClicked (imBtn WidgetIds.IMRequestTP)
+    , ButtonClicked (imBtn WidgetIds.IMOfferTP)
     ]
   gateAssert "tp.controls.group-negative-request"
     =<< ((== requests) <$> readIORef requestsRef)
@@ -843,7 +3171,7 @@ teleportControlsSuite = do
   infixSearch <- readIORef tpSearchRef
   infixPending <- readIORef (wmsPendingTeleport (gsWorldMap infixState))
   gateAssert ("tp.exact.local-infix-searches: " ++ show (infixTps, infixSearch, infixPending))
-    (null infixTps && infixSearch == ["Dore"] && infixPending == Just ("Dore", 128, 128, 30))
+    (null infixTps && infixSearch == ["Dore"] && fmap mapWishPlace infixPending == Just ("Dore", 128, 128, 30))
   exactState <- newGUIStateWith PanelSpec.defaultPanelState
   seedRegions exactState [doremi, dore]
   typeTp exactState "/tp Dore"
@@ -970,33 +3298,1141 @@ teleportControlsSuite = do
   putStrLn "MAP_EXACT_GATE PASS slash-map-exact=Dore slash-map-infix=DoReMiFaSoL box-exact=Dore tp=0"
 
   -- A8 (alpha 2026-11-10): Remove asks once more. Click 1 only arms (friend kept, the row reads
-  -- "Sure? Remove"); click 2 on the same row removes. NEG: the unarmed label is plain "Remove".
+  -- "Sure? Remove <name>"); click 2 removes, once the question could be read (0.7 s): a double click only arms.
+  -- NEG: the unarmed label is plain "Remove".
   removedRef <- newIORef ([] :: [LLUUID])
   let rmActions = ViewerActions { vaRemoveFriend = \u -> modifyIORef' removedRef (u :) }
-  gateAssert "friends.remove.unarmed-label" (ButtonWrap 9900 "Remove##fr0" `elem` friendUI)
+      removeBtn = friendBtn WidgetIds.FriendRemove
+  gateAssert "friends.remove.unarmed-label" (ButtonWrap removeBtn "Remove##fr0" `elem` friendUI)
   rmState <- newGUIStateWith PanelSpec.defaultPanelState
   writeIORef (gsFriends rmState) (Map.singleton targetText friend)
-  handleUIEvents rmState rmActions "Gate" "Resident" [ButtonClicked 9900]
+  _ <- renderFriends rmState   -- drawing gives the person their buttons
+  handleUIEvents rmState rmActions "Gate" "Resident" [ButtonClicked removeBtn, ButtonClicked removeBtn]
   removed1 <- readIORef removedRef
   kept1 <- Map.member targetText <$> readIORef (gsFriends rmState)
   armedUI <- renderFriends rmState
   gateAssert "friends.remove.first-click-only-arms" (null removed1 && kept1)
-  gateAssert "friends.remove.armed-label" (ButtonWrap 9900 "Sure? Remove##fr0" `elem` armedUI)
-  handleUIEvents rmState rmActions "Gate" "Resident" [ButtonClicked 9900]
+  gateAssert "friends.remove.armed-label" (ButtonWrap removeBtn "Sure? Remove Gate Friend##fr0" `elem` armedUI)
+  threadDelay 800000
+  handleUIEvents rmState rmActions "Gate" "Resident" [ButtonClicked removeBtn]
   removed2 <- readIORef removedRef
   kept2 <- Map.member targetText <$> readIORef (gsFriends rmState)
   gateAssert "friends.remove.second-click-removes" (removed2 == [target] && not kept2)
   putStrLn "FRIEND_REMOVE_GATE PASS click1=armed(kept) click2=removed label=Sure?"
 
+-- [RLV-IGNORED] A script that asks which rules this viewer ignores gets the list (@versionnumbl, @getblacklist[:part]), in the
+-- form of the public RLV API page. The plain version answers stay what they were.
+rlvAnswersSuite :: IO ()
+rlvAnswersSuite = do
+  st <- newRLVStateData
+  let ask line = processRLVMessage st line (T.pack (uuidToString (testUuid 0x61))) "collar"
+      ignored = RLVState.rlvIgnoredRules
+      variant n = any (`T.isSuffixOf` n) ["_sec", "_except"]
+  gateAssert "rlv.answers.page-example"
+    (RLV.rlvBlacklistAnswer (Just "2080000") ["sendim", "recvim"] == "2080000,sendim,recvim")
+  plain <- mapM ask ["@version=2222", "@versionnew=2222", "@versionnum=2222"]
+  gateAssert ("rlv.answers.version-unchanged: " ++ show plain)
+    (plain == [["RestrainedLove viewer v3.4.1 (OpenGirl)"], ["RestrainedLove viewer v3.4.1 (OpenGirl)"], ["3040100"]])
+  -- The whole list is longer than a chat line: whole names only, and every rule that is not a variant of another is there.
+  let whole label said = do
+        let names = concatMap (T.splitOn ",") said
+        gateAssert ("rlv.answers." ++ label ++ ": " ++ show (length names, map T.length said))
+          (length said == 1 && all ((<= 1023) . T.length) said && names == take (length names) ignored
+            && all (`elem` names) (filter (not . variant) ignored))
+  numbered <- ask "@versionnumbl=2222"
+  gateAssert ("rlv.answers.versionnumbl: " ++ show (map (T.take 30) numbered))
+    (map (T.take 14) numbered == ["3040100,tploc,"])
+  whole "versionnumbl-list" (map (T.drop 8) numbered)
+  ask "@getblacklist=2222" >>= whole "getblacklist"
+  touch <- ask "@getblacklist:touch=2222"
+  gateAssert ("rlv.answers.filter: " ++ show touch)
+    (touch == [T.intercalate "," (filter ("touch" `T.isInfixOf`) ignored)] && "touchfar" `T.isInfixOf` T.concat touch)
+  capitals <- ask "@getblacklist:SendIM=2222"
+  gateAssert ("rlv.answers.filter-capitals: " ++ show capitals) (capitals == ["sendim,sendimto,sendim_sec"])
+  applied <- ask "@getblacklist:sendchat=2222"
+  gateAssert ("rlv.answers.applied-rule-is-not-ignored: " ++ show applied) (all T.null applied)
+  putStrLn ("RLV_ANSWERS_GATE PASS ignored=" ++ show (length ignored) ++ " line<=1023 filter=part versions=unchanged")
+
+-- [CMD-SPOKEN] The chat box SAYS a line that no command case knows, slash and all (gestures start with a slash too).
+-- So a command whose case can never match tells everyone nearby what was typed.  "/offerfriend name" and "/viewnote
+-- name" did that from their first day (2026-03-06 and 03-13): each compared one letter too few; found live 12-22.
+-- Every command the help window lists is typed here as it stands there, and none of them may be said.
+chatCommandsSuite :: IO ()
+chatCommandsSuite = do
+  gs <- newGUIStateWith PanelSpec.defaultPanelState
+  saidRef <- newIORef ([] :: [(Int, Int, String)])
+  offerRef <- newIORef ([] :: [(LLUUID, String)])
+  struckRef <- newIORef ([] :: [String])   -- [TRIM] whoever was ejected, banned, frozen or offered a teleport
+  -- Only these actions exist.  A command that asks for any other one ends with "missing field": its case was
+  -- found, and that is all the first part asks.
+  let actions = ViewerActions
+        { vaSendChat = \kind channel line -> modifyIORef' saidRef ((kind, channel, line) :)
+        , vaOfferFriendship = \who myName -> modifyIORef' offerRef ((who, myName) :)
+        , vaEjectUser = \_ -> modifyIORef' struckRef ("eject" :)
+        , vaEstBan = \_ -> modifyIORef' struckRef ("ban" :)
+        , vaFreezeUser = \_ _ -> modifyIORef' struckRef ("freeze" :)
+        , vaOfferTeleport = \_ _ -> modifyIORef' struckRef ("teleport" :)
+        }
+      typedIn :: GUIState -> String -> IO [(Int, Int, String)]
+      typedIn state line = do
+        writeIORef saidRef []
+        _ <- try (handleChatInput state actions "Gate Resident" line) :: IO (Either SomeException ())
+        reverse <$> readIORef saidRef
+      typed = typedIn gs
+      unknown = "/nosuchcommand Bob" :: String
+      speaks = ["/shout msg", "/whisper msg", "/me action", "/N message", "//message"] :: [String]
+  writeIORef (gsCommandsOpen gs) True
+  window <- renderCommandsDialog gs
+  let listed = [ T.unpack t | UIText t <- window, "/" `T.isPrefixOf` t ]
+  gateAssert ("chat_commands.help-window-read: " ++ show (length listed))
+    (length listed > 100 && all (`elem` listed) (["/offerfriend name", "/viewnote name"] ++ speaks))
+  -- The witness, before and after: a line nobody knows IS said, so a command without a case shows up below.
+  before <- typed unknown
+  gateAssert ("chat_commands.unknown-line-is-said: " ++ show before) (before == [(1, 0, unknown)])
+  -- The four that are meant to speak say what follows them ("/me" goes out whole, that is the grid's own form).
+  forM_ [ ("/shout hello", (2, 0, "hello")), ("/whisper hello", (3, 0, "hello"))
+        , ("/me waves", (1, 0, "/me waves")), ("/5 hello", (1, 5, "hello")) ] $ \(line, want) -> do
+    said <- typed line
+    gateAssert ("chat_commands.speaks: " ++ show (line, said)) (said == [want])
+  -- A row like "/map [region]" works without its argument too.
+  let rows = concat [ row : [ takeWhile (/= ' ') row | '[' `elem` row ] | row <- listed, row `notElem` speaks ]
+  leaks <- fmap concat $ forM rows $ \row -> do
+    said <- typed row
+    pure [ row | not (null said) ]
+  gateAssert ("chat_commands.said-in-public: " ++ show leaks) (null leaks)
+  -- [ANYCASE] The same commands in capitals: "/HELP" was said to everyone nearby (found 2026-12-22).
+  let capitals row = let (word, rest) = break (== ' ') row in map toUpper word ++ rest
+  leaksBig <- fmap concat $ forM (rows ++ ["/tp HOME", "/clear CONSOLE", "/clear IM", "/layout LIST", "/layout SAVE Gate"]) $ \row -> do
+    big <- typed (capitals row)
+    pure [ row | not (null big) ]
+  gateAssert ("chat_commands.said-in-capitals: " ++ show leaksBig) (null leaksBig)
+  -- What we do not know goes out letter for letter as typed: a gesture's or an object's word, a channel.
+  forM_ [ ("/SHOUT Hello You", (2, 0, "Hello You")), ("/Whisper Hello", (3, 0, "Hello")), ("/ME Waves", (1, 0, "/me Waves"))
+        , ("/5 HELLO You", (1, 5, "HELLO You")), ("/NoSuchCommand Bob", (1, 0, "/NoSuchCommand Bob"))
+        , ("/Dance", (1, 0, "/Dance")), ("/HELPME", (1, 0, "/HELPME")), ("HELP Me", (1, 0, "HELP Me")), ("/Time to go", (1, 0, "/Time to go")) ] $ \(line, want) -> do
+    out <- typed line
+    gateAssert ("chat_commands.letters-kept: " ++ show (line, out)) (out == [want])
+  -- [TRIM] Blanks around a line are not part of it, and a line without its second half is answered here, not said.  One
+  -- person is nearby: an empty name fits everybody, so "/eject " with an early Enter ejected her.
+  gs3 <- newGUIStateWith PanelSpec.defaultPanelState
+  writeIORef (gsNearby gs3)
+    [ NearbyAvatar { naUUID = T.pack (uuidToString (testUuid 0x30)), naName = "Anna Lee", naX = 0, naY = 0, naZ = 0 } ]
+  let silent = [ "/help ", " /help", "/help\n", "\t/HELP ", "/mute\tNobody", "/anim", "/ANIM", "/anim ", "/SHOUT", "/me ", "/layout save "
+               , "/1", "/1 ", "/-5 ", "   ", "\n", "/eject ", "/eject", "/estban  ", "/freeze\n", "/tpoffer ", "/tphere " ] :: [String]
+      heard = [ (" /1 secret ", (1, 1, "secret")), ("  hello  ", (1, 0, "hello")), ("hello\nyou\n", (1, 0, "hello\nyou"))
+              , ("/shout  Hi ", (2, 0, " Hi")), ("/me\tWaves", (1, 0, "/me Waves")), (" /NoSuchCommand Bob ", (1, 0, "/NoSuchCommand Bob")) ]
+  blanks <- fmap concat $ forM ([ (line, []) | line <- silent ] ++ [ (line, [want]) | (line, want) <- heard ]) $ \(line, want) -> do
+    writeIORef struckRef []
+    out <- typedIn gs3 line
+    struck <- readIORef struckRef
+    pure [ (line, out, struck) | out /= want || not (null struck) ]
+  gateAssert ("chat_commands.blanks-around: " ++ show blanks) (null blanks)
+  answers <- map cmMessage . toList <$> readIORef (gsChatMessages gs3)
+  let owed = [ "/anim needs something after it, see /help. Nobody else heard this."
+             , "/layout save needs something after it, see /help. Nobody else heard this.", "/1 is a channel without any words after it. Nobody else heard this." ]
+  gateAssert ("chat_commands.unfinished-is-answered: " ++ show (filter (`notElem` answers) owed)) (all (`elem` answers) owed)
+  after <- typed unknown
+  gateAssert ("chat_commands.unknown-line-is-said-after: " ++ show after) (after == [(1, 0, unknown)])
+  -- What the two do, on a fresh state.  An offer goes to the one person the name fits, never to the first of several.
+  gs2 <- newGUIStateWith PanelSpec.defaultPanelState
+  writeIORef (gsNearby gs2)
+    [ NearbyAvatar { naUUID = T.pack (uuidToString (testUuid n)), naName = name, naX = 0, naY = 0, naZ = 0 }
+    | (name, n) <- [("Anna Lee", 0x30), ("Bob Builder", 0x40), ("Bobby Tables", 0x50)] ]
+  writeIORef offerRef []
+  saidOffers <- concat <$> mapM (typedIn gs2) ["/offerfriend bob", "/offerfriend Nobody", "/offerfriend bob builder"]
+  offers <- readIORef offerRef
+  gateAssert ("chat_commands.offerfriend: " ++ show (length offers, saidOffers))
+    (offers == [(testUuid 0x40, "Gate Resident")] && null saidOffers)
+  saidNotes <- concat <$> mapM (typedIn gs2) ["/NOTE Bob Builder owes me a Hat", "/ViewNote builder"]
+  shown <- map cmMessage . toList <$> readIORef (gsChatMessages gs2)
+  gateAssert ("chat_commands.viewnote: " ++ show (shown, saidNotes))
+    ("Bob Builder: owes me a Hat" `elem` shown && null saidNotes)
+  putStrLn ("CHAT_COMMANDS_GATE PASS listed=" ++ show (length listed) ++ " typed=" ++ show (length rows)
+    ++ " said=0 capitals=0 blanks=0 unfinished=answered unknown=said-as-typed offerfriend=one-person viewnote=shown-to-me-only")
+
+-- [CHAT-LINKS] A click on a link opens the link that was drawn under the mouse: in nearby chat, in the open
+-- conversation, in one that has its own window, and in a group.  Two links never share a button number.  Every part
+-- runs before the gate stops, so one run shows all that is wrong.
+chatLinksSuite :: IO ()
+chatLinksSuite = do
+  inventory <- newInventoryState
+  openedRef <- newIORef ([] :: [String])
+  let -- Two kinds of link whose click ends in an action a test can watch: a person's and a place's.
+      actions = ViewerActions
+        { vaRequestProfile = \who -> modifyIORef' openedRef (("person " ++ uuidToString who) :)
+        , vaSearchMapName = \region -> modifyIORef' openedRef (("place " ++ region) :)
+        }
+      key :: Word8 -> BS.ByteString
+      key = uuidBytes . testUuid
+      person :: Word8 -> Text
+      person n = "secondlife:///app/agent/" <> T.pack (uuidToString (testUuid n)) <> "/about"
+      place :: Int -> Text
+      place n = "secondlife://Gate" <> T.pack (show n) <> "/128/128/30"
+      wanted :: Text -> [String]
+      wanted link = case T.stripPrefix "secondlife:///app/agent/" link of
+        Just rest -> ["person " ++ T.unpack (T.takeWhile (/= '/') rest)]
+        Nothing   -> ["place " ++ T.unpack (T.takeWhile (/= '/') (T.drop (T.length "secondlife://") link))]
+      byLetters :: Text -> Int
+      byLetters = (`mod` 200) . abs . T.foldl' (\h c -> h * 31 + fromEnum c) 0
+      -- The first place link from this one on that had the same number as the link.
+      twinOf :: Int -> Text -> Text
+      twinOf start link = place (until (\n -> byLetters (place n) == byLetters link) (+ 1) start)
+      fresh = do
+        gs <- newGUIStateWith (Map.union (Map.fromList [("Chat", True), ("IM", True), ("GroupChat", True)])
+                                         PanelSpec.defaultPanelState)
+        writeIORef (gsChatLogEnabled gs) False
+        writeIORef (gsActiveIMTab gs) (Just (key 0xA0))
+        pure gs
+      says gs line = guiAddChat gs "Gate Nearby" (T.unpack line) 1
+      writes gs who line = guiAddIMMessage gs (key who) (T.pack ("Gate " ++ show who)) line False
+      -- The link buttons of a drawing: number, name, and the link the tooltip shows.
+      linksOf :: [UICmd] -> [(Word32, Text, Text)]
+      linksOf cmds = [ (bid, name, link) | (ColorButton bid name _ _ _, Tooltip tip) <- zip cmds (drop 1 cmds)
+                                         , Just link <- [T.stripPrefix "Click to open: " tip] ]
+      drawAll gs = linksOf <$> renderAllPanels gs (landmarksGateContext inventory)
+      drawNearby gs = linksOf <$> renderChat gs
+      click gs (bid, _, _) = do
+        writeIORef openedRef []
+        handleUIEvents gs actions "Gate" "Resident" [ButtonClicked bid]
+        reverse <$> readIORef openedRef
+      opensItsOwn gs button@(_, _, link) = (== wanted link) <$> click gs button
+      -- (as many buttons as links were written, and each opens its own link)
+      judge n drawn ok = (length drawn == n && and ok, show (length drawn) ++ " drawn, " ++ show (length (filter not ok)) ++ " open another link")
+      parts :: [(String, IO (Bool, String))]
+      parts =
+        [ ("two-links-nearby-and-friend", do
+            -- One is said nearby, one is written by a friend.
+            gs <- fresh
+            says gs ("look " <> twinOf 1 (person 0x61))
+            writes gs 0xA0 ("this is " <> person 0x61)
+            drawn <- drawAll gs
+            judge 2 drawn <$> mapM (opensItsOwn gs) drawn)
+        , ("270-links-in-four-windows", do
+            gs <- fresh
+            forM_ [1 .. 90] $ \n -> says gs ("see " <> place n)
+            forM_ [101 .. 160] $ \n -> writes gs 0xA0 ("see " <> place n)
+            forM_ [201 .. 260] $ \n -> writes gs 0xA8 ("see " <> place n)
+            modifyIORef' (gsIMSessions gs) (Map.adjust (\s -> s { isWindowOpen = True }) (key 0xA8))
+            guiAddGroupChatSession gs (key 0xB0) "Gate Group"
+            forM_ [301 .. 360] $ \n -> guiAddGroupIMMessage gs (key 0xB0) "Gate Member" ("see " <> place n) False
+            writeIORef (gsGroupChatActiveTab gs) (Just (key 0xB0))
+            drawn <- drawAll gs
+            (same, got) <- judge 270 drawn <$> mapM (opensItsOwn gs) drawn
+            let numbers = Set.size (Set.fromList [ bid | (bid, _, _) <- drawn ])
+            pure (same && numbers == 270, got ++ ", " ++ show numbers ++ " numbers"))
+        , ("line-between-drawing-and-click", do
+            -- It arrives in a conversation that sorts in front of the open one, and nearby.
+            gs <- fresh
+            writes gs 0xA0 ("this is " <> person 0x62)
+            drawn <- drawAll gs
+            writes gs 0x10 ("no, this " <> twinOf 1000 (person 0x62))
+            says gs ("or this " <> twinOf 2000 (person 0x62))
+            judge 1 drawn <$> mapM (opensItsOwn gs) drawn)
+        , ("same-link-again", do
+            -- Three copies in one window, one in another: each is a button of its own, and each opens the link.
+            gs <- fresh
+            says gs ("first " <> place 7)
+            says gs ("again " <> place 7 <> " and " <> place 7)
+            writes gs 0xA0 ("here too " <> place 7)
+            nearby <- drawNearby gs
+            drawn <- drawAll gs
+            (same, got) <- judge 4 drawn <$> mapM (opensItsOwn gs) drawn
+            let names = Set.size (Set.fromList [ name | (_, name, _) <- nearby ])
+                texts = Set.size (Set.fromList [ fst (T.breakOn "##" name) | (_, name, _) <- nearby ])
+            pure (same && (length nearby, names, texts) == (3, 3, 1)
+                 , got ++ ", nearby " ++ show (length nearby) ++ " copies with " ++ show names ++ " names"))
+        , ("same-link-again-in-every-window", do
+            -- Each window by itself, with the same three lines: as many buttons, a name for each, and each opens its link.
+            -- Places only: nearby chat and the chat bar show a person's link as the name, not as a button.
+            let three = ["first " <> place 7, "then " <> place 8, "again " <> place 7]
+                talk poppedOut gs = do
+                  forM_ three (writes gs 0xA0)
+                  modifyIORef' (gsIMSessions gs) (Map.adjust (\s -> s { isWindowOpen = poppedOut }) (key 0xA0))
+                club gs = do
+                  guiAddGroupChatSession gs (key 0xB0) "Gate Group"
+                  forM_ three $ \line -> guiAddGroupIMMessage gs (key 0xB0) "Gate Member" line False
+                  writeIORef (gsGroupChatActiveTab gs) (Just (key 0xB0))
+                windows =
+                  [ ("Chat", ["Chat"], \gs -> mapM_ (says gs) three)
+                  , ("bar", [], \gs -> writeIORef (gsChatOverlay gs) True >> mapM_ (says gs) three)
+                  , ("IM", ["IM"], talk False)
+                  , ("popped-out", ["IM"], talk True)
+                  , ("GroupChat", ["GroupChat"], club) ]
+            results <- forM windows $ \(window, open, fill) -> do
+              gs <- fresh
+              writeIORef (gsChatOverlay gs) False
+              writeIORef (gsPanelOpen gs) $
+                Map.union (Map.fromList [ (panel, panel `elem` open) | panel <- ["Chat", "IM", "GroupChat"] ]) PanelSpec.defaultPanelState
+              () <- fill gs
+              drawn <- drawAll gs
+              (own, got) <- judge 3 drawn <$> mapM (opensItsOwn gs) drawn
+              let names = Set.size (Set.fromList [ name | (_, name, _) <- drawn ])
+              pure (own && names == 3, window ++ ": " ++ got ++ ", " ++ show names ++ " names")
+            pure (all fst results, intercalate "; " [ got | (False, got) <- results ]))
+        , ("person-link-in-messages-and-group-chat", do
+            -- There a person's link is a button (nearby chat shows the name): one in each window, and it opens that person.
+            let who = "this is " <> person 0x64
+                talk poppedOut gs = do
+                  writes gs 0xA0 who
+                  modifyIORef' (gsIMSessions gs) (Map.adjust (\s -> s { isWindowOpen = poppedOut }) (key 0xA0))
+                club gs = do
+                  guiAddGroupChatSession gs (key 0xB0) "Gate Group"
+                  guiAddGroupIMMessage gs (key 0xB0) "Gate Member" who False
+                  writeIORef (gsGroupChatActiveTab gs) (Just (key 0xB0))
+                windows =
+                  [ ("IM", ["IM"], talk False)
+                  , ("popped-out", ["IM"], talk True)
+                  , ("GroupChat", ["GroupChat"], club) ]
+            results <- forM windows $ \(window, open, fill) -> do
+              gs <- fresh
+              writeIORef (gsPanelOpen gs) $
+                Map.union (Map.fromList [ (panel, panel `elem` open) | panel <- ["Chat", "IM", "GroupChat"] ]) PanelSpec.defaultPanelState
+              () <- fill gs
+              drawn <- drawAll gs
+              (own, got) <- judge 1 drawn <$> mapM (opensItsOwn gs) drawn
+              pure (own, window ++ ": " ++ got)
+            pure (all fst results, intercalate "; " [ got | (False, got) <- results ]))
+        , ("mouse-down-and-up", do
+            -- They come from two drawings; lines arrive in between and old ones leave the window.
+            gs <- fresh
+            forM_ [1 .. 60] $ \n -> says gs ("see " <> place n)
+            says gs ("mine " <> place 500)
+            let mine = filter (\(_, _, link) -> link == place 500)
+            down <- mine <$> drawNearby gs
+            forM_ [61 .. 140] $ \n -> says gs ("see " <> place n)
+            up <- mine <$> drawNearby gs
+            pure (length down == 1 && down == up, show (down, up)))
+        , ("51000-other-links", do
+            -- A number from before never opens another link, and the link opens when it is drawn again.
+            gs <- fresh
+            says gs ("mine " <> place 500)
+            before <- drawNearby gs
+            others <- fmap sum $ forM [0 .. 5] $ \r -> do
+              forM_ [0 .. 99] $ \row ->
+                says gs (T.unwords [ place (1000 + (r * 100 + row) * 85 + k) | k <- [0 .. 84] ])
+              length <$> drawNearby gs
+            late <- concat <$> mapM (click gs) before
+            says gs ("mine " <> place 500)
+            again <- filter (\(_, _, link) -> link == place 500) <$> drawNearby gs
+            (same, got) <- judge 1 again <$> mapM (opensItsOwn gs) again
+            pure (same && length before == 1 && others == 51000 && late `elem` [[], wanted (place 500)]
+                 , got ++ ", " ++ show others ++ " others, the old number opens " ++ show late))
+        ]
+  wrong <- fmap concat $ forM parts $ \(name, part) -> do
+    (ok, got) <- part
+    putStrLn ("CHAT_LINKS_GATE part=" ++ name ++ (if ok then " ok" else " WRONG: " ++ take 300 got))
+    pure [ name | not ok ]
+  gateAssert ("chat_links.wrong: " ++ intercalate " " wrong) (null wrong)
+  putStrLn ("CHAT_LINKS_GATE PASS parts=" ++ show (length parts))
+
+-- [LINE-START] Where a typed line goes.  The expected values are those of Linden's viewer (indra/newview/llfloaterimnearbychat.cpp,
+-- commit 6ecec638, 2026-12-17; read by lane-HUNTH): 916-921 "//", 924-953 the number and the blanks after it, 957-960 what is no
+-- channel, 647-674 and 804-808 a channel behind "/shout" and "/whisper".  Not Linden's, our choice: a channel without words, and
+-- "//text" before any channel was used, are answered here and stay in the box.
+-- Every line is typed into the chat bar's box (1002): the engine hands it over and empties the box, and what stands in the box
+-- afterwards is read back.  The stand-in for the engine gives out the text of slot 1001 as the line typed last.
+lineStartSuite :: IO ()
+lineStartSuite = do
+  inventory <- newInventoryState
+  saidRef <- newIORef ([] :: [(Int, Int, String)])
+  wentRef <- newIORef ([] :: [(Word64, Float, Float, Float)])
+  let dore = (gridToRegionHandle 1001 1000, 1, 2, 3)
+      -- A channel below 0 goes as the answer to a script's box, from ourselves: written here with -1 for how loud.
+      actions = ViewerActions
+        { vaSendChat = \loud channel line -> modifyIORef' saidRef (++ [(loud, channel, line)])
+        , vaScriptDialogReply = \who channel place line ->
+            modifyIORef' saidRef (++ [(if who == testUuid 0x01 && place == 0 then -1 else -2, channel, line)])
+        , vaTeleportToRegion = \handle x y z -> modifyIORef' wentRef (++ [(handle, x, y, z)]) }
+      newViewer = do
+        gs <- newGUIStateWith (Map.insert "Chat" False PanelSpec.defaultPanelState)
+        writeIORef (gsChatLogEnabled gs) False
+        writeIORef (gsOurAgentId gs) (uuidToString (testUuid 0x01))
+        writeIORef (wmsRegions (gsWorldMap gs)) (Map.singleton (1001, 1000) (MapRegionInfo 1001 1000 "Dore" 0 0 0))
+        pure gs
+      answersOf gs = do
+        rows <- toList <$> readIORef (gsChatMessages gs)
+        pure [ T.unpack (cmMessage row) | row <- rows, cmFrom row == "[Chat]" ]
+      -- What one line did: said, teleported to, answered in Chat, left in the box.
+      enter gs line = do
+        writeIORef saidRef []
+        writeIORef wentRef []
+        setInputBuf 1001 line
+        setInputBuf 1002 ""
+        before <- length <$> answersOf gs
+        handleUIEvents gs actions "Gate" "Resident" [TextChanged 1002]
+        said <- readIORef saidRef
+        went <- readIORef wentRef
+        answers <- drop before <$> answersOf gs
+        box <- getInputBuf 1002
+        pure (said, went, answers, box)
+      goesOut =   -- typed before, typed now, what goes out
+        [ ([], "/1text", (1, 1, "text"))
+        , ([], "/1 text", (1, 1, "text"))
+        , ([], "/1   text", (1, 1, "text"))
+        , ([], "/1\ttext", (1, 1, "text"))
+        , ([], "/-5 text", (-1, -5, "text"))
+        , ([], "/-5text", (-1, -5, "text"))
+        , ([], "/-5  text", (-1, -5, "text"))
+        , ([], "/0 text", (1, 0, "text"))
+        , ([], "/ 1 text", (1, 0, "/ 1 text"))
+        , ([], "/--5 text", (1, 0, "/--5 text"))
+        , ([], "text /1 text", (1, 0, "text /1 text"))
+        , ([], "/shout /1 text", (2, 1, "text"))
+        , ([], "/s /1text", (2, 1, "text"))
+        , ([], "/whisper /1 text", (3, 1, "text"))
+        , ([], "/w /1  text", (3, 1, "text"))
+        , ([], "/SHOUT /1 Text", (2, 1, "Text"))
+        , ([], "/shout text /1", (2, 0, "text /1"))
+        , (["/7 x"], "//text", (1, 7, "text"))
+        , (["/7 x"], "// text", (1, 7, " text"))
+        , (["/7 x"], "//Text Two", (1, 7, "Text Two"))
+        , (["/7 x"], "/shout //text", (2, 7, "text"))
+        , (["/7 x", "hello", "//y"], "//text", (1, 7, "text"))
+        , (["/7 x", "/shout /8 y"], "//text", (1, 8, "text"))
+        , (["/7 x", "/-5 y"], "//text", (-1, -5, "text"))
+        , (["/7 x", "/0 y"], "//text", (1, 0, "text"))
+        , (["/7 x"], "/ 1 text", (1, 0, "/ 1 text"))
+        ] :: [([String], String, (Int, Int, String))]
+      stays =     -- typed before, typed now, how the answer begins
+        [ ([], "//text", "// sends to the channel used last")
+        , ([], "/shout //text", "// sends to the channel used last")
+        , ([], "/1", "/1 is a channel without any words")
+        , ([], "/-5 ", "/-5 is a channel without any words")
+        , ([], "/shout /1", "/shout /1 is a channel without any words")
+        , (["/7 x"], "//", "// is a channel without any words")
+        , ([], "/anim", "/anim needs something after it")
+        , ([], "/ANIM ", "/anim needs something after it")
+        , ([], "/layout save", "/layout save needs something after it")
+        ] :: [([String], String, String)]
+      hint = "To go there: click the link, or type /tp and the link."
+      links = [ "http://maps.secondlife.com/secondlife/Dore/1/2/3", "https://maps.secondlife.com/secondlife/Dore/1/2/3"
+              , "http://slurl.com/secondlife/Dore/1/2/3", "secondlife://Dore/1/2/3", "secondlife:///app/teleport/Dore/1/2/3" ] :: [String]
+      wrongIf what got want = [ what ++ " -> " ++ show got | got /= want ]
+  out <- fmap concat $ forM goesOut $ \(before, line, want) -> do
+    gs <- newViewer
+    mapM_ (enter gs) before
+    got <- enter gs line
+    pure (wrongIf (show (before, line)) got ([want], [], [], ""))
+  kept <- fmap concat $ forM stays $ \(before, line, start) -> do
+    gs <- newViewer
+    mapM_ (enter gs) before
+    (said, went, answers, box) <- enter gs line
+    pure (wrongIf (show (before, line)) (said, went, map (start `isPrefixOf`) answers, box) ([], [], [True], line))
+  -- A refused line that is finished then goes out and leaves the box.
+  finished <- do
+    gs <- newViewer
+    _ <- enter gs "/1"
+    wrongIf "\"/1\", then \"/1 text\"" <$> enter gs "/1 text" <*> pure ([(1, 1, "text")], [], [], "")
+  -- Place links: said, never a teleport by themselves; "/tp <link>" goes there and says nothing.
+  places <- fmap concat $ forM links $ \link -> do
+    gs <- newViewer
+    let whole = link ++ " come and see"
+    more <- enter gs whole
+    alone <- enter gs link
+    shouted <- enter gs ("/shout " ++ link)
+    tp <- enter gs ("/tp " ++ link)
+    pure (wrongIf (show whole) more ([(1, 0, whole)], [], [], "") ++ wrongIf (show link) alone ([(1, 0, link)], [], [hint], "")
+          ++ wrongIf ("/shout " ++ show link) shouted ([(2, 0, link)], [], [hint], "") ++ wrongIf ("/tp " ++ show link) tp ([], [dore], [], ""))
+  webPage <- do
+    gs <- newViewer
+    wrongIf "a web page" <$> enter gs "https://example.com/page" <*> pure ([(1, 0, "https://example.com/page")], [], [], "")
+  -- The link is a button in our own line and in somebody else's, in the Chat window and in the chat bar, and a click goes there.
+  clicks <- fmap concat $ forM [ (link, ours, inWindow) | link <- links, ours <- [True, False], inWindow <- [True, False] ] $ \(link, ours, inWindow) -> do
+    gs <- newViewer
+    writeIORef (gsPanelOpen gs) (Map.insert "Chat" inWindow PanelSpec.defaultPanelState)
+    writeIORef (gsChatOverlay gs) (not inWindow)
+    if ours then () <$ enter gs link else guiAddChat gs "Bob Gate" ("come to " ++ link ++ " now") 1
+    cmds <- renderAllPanels gs (landmarksGateContext inventory)
+    let buttons = [ i | (ColorButton i _ _ _ _, Tooltip tip) <- zip cmds (drop 1 cmds), tip == "Click to open: " <> T.pack link ]
+    writeIORef wentRef []
+    handleUIEvents gs actions "Gate" "Resident" (map ButtonClicked buttons)
+    went <- readIORef wentRef
+    pure (wrongIf ("a click on " ++ show link ++ (if ours then ", our line" else ", Bob's line") ++ (if inWindow then ", Chat window" else ", chat bar"))
+                  (length buttons, went) (1, [dore]))
+  -- A link to a person is no button in either of them, it is the name (relay objects write one in every line).
+  names <- fmap concat $ forM [True, False] $ \inWindow -> do
+    gs <- newViewer
+    writeIORef (gsPanelOpen gs) (Map.insert "Chat" inWindow PanelSpec.defaultPanelState)
+    writeIORef (gsChatOverlay gs) (not inWindow)
+    writeIORef (gsNameCache gs) (Map.singleton (uuidToString (testUuid 0x40)) "Anna Lee")
+    guiAddChat gs "Gate Relay" ("secondlife:///app/agent/" ++ uuidToString (testUuid 0x40) ++ "/about: hello") 1
+    cmds <- renderAllPanels gs (landmarksGateContext inventory)
+    let drawn = T.pack (show cmds)
+    pure (wrongIf ("a link to a person" ++ (if inWindow then ", Chat window" else ", chat bar"))
+                  ("app/agent" `T.isInfixOf` drawn, "Anna Lee: hello" `T.isInfixOf` drawn) (False, True))
+  let wrong = out ++ kept ++ finished ++ places ++ webPage ++ clicks ++ names
+      asked = length goesOut + length stays + 1 + 4 * length links + 1 + 4 * length links + 2
+  gateAssert ("line_start.rows: " ++ show (length wrong) ++ " of " ++ show asked ++ " wrong: " ++ intercalate " ; " wrong) (null wrong)
+  putStrLn ("LINE_START_GATE PASS rows=" ++ show asked ++ " channel=as-Linden last-channel=kept refused=stays-in-the-box place-link=said,button,/tp-only person-link=name")
+
+-- [RIGHTS] What friends may do: see us online (1), see us on the map (2), change our objects (4).  /mapright and /editright
+-- switched 1 and 2, so "/editright" let a friend see where we are; the letters beside a name were one bit off too; and a change
+-- while we were logged in stood on the wrong side of them, or nowhere.  Every number here is written out, not computed.
+friendRightsSuite :: IO ()
+friendRightsSuite = do
+  let us = testUuid 0x01
+      session = testUuid 0x08
+      alice = testUuid 0x10
+      alan = testUuid 0x20
+      stranger = testUuid 0x40
+      -- Every combination, the letters for it, and what /mapright and /editright make of it.
+      combos = [ (0, "..", 2, 4), (1, "..", 3, 5), (2, "M.", 0, 6), (3, "M.", 1, 7)
+               , (4, ".E", 6, 0), (5, ".E", 7, 1), (6, "ME", 4, 2), (7, "ME", 5, 3) ] :: [(Int, String, Int, Int)]
+      block who rights = rawUuid who ++ [fromIntegral rights, 0, 0, 0] :: [Word8]
+      -- GrantUserRights = Low 320, as we send it; ChangeUserRights = Low 321, as the region sends it.
+      granted who rights = BS.pack $ concat
+        [ [0x40], [0], [0xFF, 0xFF, 0x01, 0x40], rawUuid us, rawUuid session, [1], block who rights ]
+      changed giver blocks = BS.pack $ concat
+        [ [0], [0, 0, 0, 9], [0], [0xFF, 0xFF, 0x01, 0x41], rawUuid giver, [fromIntegral (length blocks)], concat blocks ]
+  outRef <- newIORef (0 :: Int)
+  terrain <- newTerrainState
+  bracket (Socket.socket Socket.AF_INET Socket.Datagram Socket.defaultProtocol) Socket.close $ \receiver ->
+    bracket (Socket.socket Socket.AF_INET Socket.Datagram Socket.defaultProtocol) Socket.close $ \sock -> do
+      Socket.bind receiver (Socket.SockAddrInet 0 (Socket.tupleToHostAddress (127, 0, 0, 1)))
+      Socket.getSocketName receiver >>= Socket.connect sock
+      cfg <- newUdpConfig sock us session 0 terrain
+      let actions = ViewerActions
+            { vaGrantFriendRights = \who rights -> modifyIORef' outRef (+ 1) >> sendGrantUserRights cfg who rights }
+          -- Alice stands before Alan, and she lets us see her on the map.
+          newViewer names given has = do
+            gs <- newGUIStateWith (Map.insert "Chat" False PanelSpec.defaultPanelState)
+            writeIORef (gsChatLogEnabled gs) False
+            writeIORef (gsOurAgentId gs) (uuidToString us)
+            writeIORef (gsFriends gs) (Map.fromList
+              [ (uuidToString who, FriendInfo { fiName = name, fiOnline = True, fiRightsGiven = g, fiRightsHas = h })
+              | (who, name, g, h) <- zipWith (\who (name, (g, h)) -> (who, name, g, h)) [alice, alan] (zip names [(1, 2), (given, has)]) ])
+            writeIORef (ucOnGrantRights cfg) (wireFriendRightsUpdate gs (const (pure ())) us)
+            pure gs
+          -- (given, has) of Alice and of Alan.
+          rightsNow gs = do
+            friends <- readIORef (gsFriends gs)
+            pure [ (fiRightsGiven f, fiRightsHas f) | who <- [alice, alan], Just f <- [Map.lookup (uuidToString who) friends] ]
+          -- One typed line: the packets it sent, everybody's rights after it, what Chat says, what is left in the box.
+          enter gs line = do
+            writeIORef outRef 0
+            before <- length <$> readIORef (gsChatMessages gs)
+            setInputBuf 1001 line
+            setInputBuf 1002 ""
+            ended <- try (handleUIEvents gs actions "Gate" "Own" [TextChanged 1002]) :: IO (Either SomeException ())
+            calls <- readIORef outRef
+            packets <- replicateM calls (timeout 2000000 (SocketBS.recv receiver 2048))
+            rights <- rightsNow gs
+            said <- map (T.unpack . cmMessage) . drop before . toList <$> readIORef (gsChatMessages gs)
+            box <- getInputBuf 1002
+            pure ( [ BS.take 1 p <> BS.drop 5 p | Just p <- packets ], rights, said ++ [ "STOPPED: " ++ show e | Left e <- [ended] ], box )
+          gate = ["Gate Alice", "Gate Alan"]
+      -- 1. Each command changes its own right and no other, for this friend and nobody else, and says so.
+      switched <- forM [ (given, line, want, answer)
+                       | (given, _, viaMap, viaEdit) <- combos
+                       , (line, want, answer) <-
+                           [ ("/mapright Gate Alan", viaMap, if given `elem` [2, 3, 6, 7]
+                               then "Gate Alan can no longer see you on the map."
+                               else "Gate Alan can now see you on the map. To take this back, type /mapright Gate Alan again.")
+                           , ("/editright Gate Alan", viaEdit, if given >= 4
+                               then "Gate Alan can no longer change your objects."
+                               else "Gate Alan can now change, delete or take ANY of your objects in the world. To take this back, type /editright Gate Alan again.")
+                           ] ] $ \(given, line, want, answer) -> do
+        gs <- newViewer gate given 5
+        (sent, rights, said, box) <- enter gs line
+        pure ( [ show given ++ " " ++ line ++ " -> " ++ show rights | sent /= [granted alan want] || rights /= [(1, 2), (want, 5)] ]
+             , [ show given ++ " " ++ line ++ " says " ++ show (said, box) | said /= [answer] || box /= "" ] )
+      -- 2. Nothing short of the full name.
+      refused <- forM
+        [ (gate, "/editright alan", "/editright needs the full name: /editright Gate Alan."), (gate, "/mapright alan", "/mapright needs the full name: /mapright Gate Alan.")
+        , (gate, "/editright al", "fits 2 friends"), (gate, "/editright gate al", "fits 2 friends"), (gate, "/editright Gate Alan Smith", "none of your friends")
+        , (gate, "/editright Alan Gate", "none of your friends"), (gate, "/editright", "/editright full name")
+        , (["Gate Twin", "Gate Twin"], "/editright Gate Twin", "2 of your friends are called 'Gate Twin'") ] $ \(names, line, words') -> do
+        gs <- newViewer names 1 0
+        got@(sent, rights, said, box) <- enter gs line
+        pure [ line ++ " -> " ++ show got | not (null sent && rights == [(1, 2), (1, 0)] && box == line && map (words' `isInfixOf`) said == [True]) ]
+      accepted <- forM [ (gate, "/EDITRIGHT  gate  ALAN "), (["Gate Alice", "Alan"], "/editright Alan Resident"), (["Alan Gate", "Alan"], "/editright alan") ] $ \(names, line) -> do
+        gs <- newViewer names 1 0
+        got@(sent, rights, _, box) <- enter gs line
+        pure [ line ++ " -> " ++ show got | sent /= [granted alan 5] || rights /= [(1, 2), (5, 0)] || box /= "" ]
+      -- 3. The letters: what they let us do / what we let them do.  The text over them says which side is whose.
+      drawn <- forM [ (given, has, h ++ "/" ++ g) | (given, g, _, _) <- combos, (has, h, _, _) <- combos ] $ \(given, has, want) -> do
+        gs <- newViewer gate given has
+        cmds <- renderFriends gs
+        let rows = [ (T.unpack t, [ hint | Tooltip hint <- [next] ]) | (ColorTextAtomic t _ _ _, next) <- zip cmds (drop 1 cmds), T.length t == 5, T.index t 2 == '/' ]
+            explains hint = BS.length (TE.encodeUtf8 hint) <= 127 && all (`T.isInfixOf` hint)
+              [ "M = may see on the map", "E = may edit objects", "Left: they let you", "right: you let them", "/mapright", "/editright" ]
+        pure ( [ show (given, has) ++ " -> " ++ show (map fst rows) | map fst rows /= ["M./..", want] ]
+             , [ "over " ++ letters ++ ": " ++ show hints | (letters, hints) <- rows, map explains hints /= [True] ] )
+      -- 4. A change that comes in: ours comes back with us first, a friend's names the friend first.
+      heard <- forM
+        [ ("ours", changed us [block alan 3], [(1, 2), (3, 1)]), ("a friend's", changed alan [block us 6], [(1, 2), (1, 6)])
+        , ("ours for two", changed us [block alan 3, block alice 5], [(5, 2), (3, 1)]), ("a stranger's", changed stranger [block us 4], [(1, 2), (1, 1)])
+        , ("ours for a stranger", changed us [block stranger 4], [(1, 2), (1, 1)])
+        , ("cut short", BS.take 40 (changed alan [block us 6]), [(1, 2), (1, 1)]) ] $ \(name, packet, want) -> do
+        gs <- newViewer gate 1 1
+        handlePacket cfg packet
+        rights <- rightsNow gs
+        pure [ name ++ " -> " ++ show rights | rights /= want ]
+      let groups = [ ("own-right-only", concatMap fst switched), ("says-so", concatMap snd switched), ("full-name-only", concat (refused ++ accepted))
+                   , ("letters", concatMap fst drawn), ("hover", take 1 (concatMap snd drawn)), ("incoming", concat heard) ] :: [(String, [String])]
+      gateAssert ("friend_rights.rows: wrong " ++ unwords [ name ++ "=" ++ show (length wrong) | (name, wrong) <- groups ]
+                  ++ " ; the first of each: " ++ intercalate " ; " (concatMap (take 3 . snd) groups)) (all (null . snd) groups)
+      putStrLn ("FRIEND_RIGHTS_GATE PASS switched=" ++ show (length switched) ++ " part-of-a-name=" ++ show (length refused) ++ "(nothing sent) letters="
+        ++ show (length drawn) ++ " incoming=" ++ show (length heard) ++ " wire=Low320/Low321")
+
+-- [NAMES] A command that takes a name acts for the ONE person (or group) the name means, or for nobody (Envy, 12-23: "no command
+-- may ever fall back to the first person nearby").  Most of them took the first of several, and a name that is not there is part
+-- of every name.  Alice stands before Alan in every list here, so whoever takes the first one takes the wrong one.
+-- Each line is typed into the chat bar's box, as in lineStartSuite.  What counts: what went out, what changed in the viewer, what
+-- stands in Chat, and what is left in the box.
+commandNamesSuite :: IO ()
+commandNamesSuite = do
+  outRef <- newIORef ([] :: [String])
+  let known = [ (0x01, "ourselves"), (0x10, "Alice"), (0x20, "Alan"), (0x50, "Bob"), (0x60, "Carl"), (0x68, "Carl-2"), (0x80, "Dana")
+              , (0x90, "Erin"), (0xA0, "Ann"), (0xB0, "Annabel"), (0x30, "Group"), (0x38, "Garden") ] :: [(Word8, String)]
+      idOf n = uuidToString (testUuid n)
+      who ident = head ([ name | (n, name) <- known, idOf n == ident ] ++ [ident])
+      whoU = who . uuidToString
+      out what = modifyIORef' outRef (++ [what])
+      actions = ViewerActions
+        { vaSendChat = \_ _ line -> out ("SAID " ++ line)
+        , vaSendIM = \to _ _ line _ -> out ("im " ++ whoU to ++ ": " ++ line)
+        , vaFocusCamera = \(x, _, _) -> out ("look at x=" ++ show x)
+        , vaCopyToClipboard = \line -> True <$ out ("copy " ++ who line)
+        , vaRequestProfile = \u -> out ("profile " ++ whoU u)
+        , vaOfferTeleport = \u _ -> out ("tpoffer " ++ whoU u)
+        , vaOfferFriendship = \u _ -> out ("offerfriend " ++ whoU u)
+        , vaEjectUser = \u -> out ("eject " ++ whoU u)
+        , vaEstBan = \u -> out ("estban " ++ whoU u)
+        , vaFreezeUser = \u on -> out ("freeze " ++ whoU u ++ " " ++ show on)
+        , vaGrantFriendRights = \u rights -> out ("rights " ++ whoU u ++ " " ++ show rights)
+        , vaInviteToGroup = \g u _ -> out ("invite " ++ whoU u ++ " " ++ whoU g)
+        , vaLeaveGroup = \g -> out ("leave " ++ whoU g)
+        , vaGroundSit = out "ground sit"
+        , vaSendAgentSit = out "the end of a sit on an object" }
+      newViewer = do
+        gs <- newGUIStateWith (Map.insert "Chat" False PanelSpec.defaultPanelState)
+        writeIORef (gsChatLogEnabled gs) False
+        writeIORef (gsOurAgentId gs) (idOf 0x01)
+        writeIORef (gsNearbyYouIdx gs) 0
+        -- Erin's name has not come yet: she is listed under her id, 90919293-...
+        writeIORef (gsNearby gs)
+          [ NearbyAvatar { naUUID = T.pack (idOf n), naName = T.pack name, naX = x, naY = 0, naZ = 0 }
+          | (n, name, x) <- [ (0x01, "Gate Own", 0), (0x10, "Gate Alice", 10), (0x20, "Gate Alan", 20), (0x50, "Bob Tester", 30)
+                            , (0x60, "Carl Twin", 40), (0x68, "Carl Twin", 50), (0x80, "Dana", 60), (0x90, idOf 0x90, 70) ] ]
+        -- Bob is one person with two spellings.  All three may see us online (1).
+        writeIORef (gsFriends gs) (Map.fromList
+          [ (idOf n, FriendInfo { fiName = name, fiOnline = True, fiRightsGiven = 1, fiRightsHas = 0 })
+          | (n, name) <- [ (0x10, "Gate Alice"), (0x20, "Gate Alan"), (0x50, "Bobby Tester") ] ])
+        writeIORef (gsGroups gs)
+          [ GroupInfo { giGroupId = idOf n, giName = name, giTitle = "" } | (n, name) <- [ (0x38, "Gate Garden"), (0x30, "Gate Group") ] ]
+        writeIORef (gsMuted gs) Set.empty       -- a new state reads what the line before it saved
+        writeIORef (gsWatchlist gs) Set.empty
+        writeIORef (gsFriendNotes gs) (Map.fromList [ (idOf n, "met at Dore") | n <- [0x10, 0x20] ])
+        pure gs
+      facts gs = do
+        muted <- Set.toList <$> readIORef (gsMuted gs)
+        watched <- Set.toList <$> readIORef (gsWatchlist gs)
+        notes <- Map.toList <$> readIORef (gsFriendNotes gs)
+        friends <- Map.toList <$> readIORef (gsFriends gs)
+        chats <- Map.keys <$> readIORef (gsIMSessions gs)
+        groups <- readIORef (gsGroups gs)
+        paying <- readIORef (gsPayDialog gs)
+        pure ([ "muted " ++ who i | i <- muted ] ++ [ "watched " ++ who i | i <- watched ] ++ [ "note " ++ who i ++ ": " ++ T.unpack n | (i, n) <- notes ]
+              ++ [ "has rights " ++ who i ++ " " ++ show (fiRightsGiven f) | (i, f) <- friends ] ++ [ "chat " ++ whoU (LLUUID key) | key <- chats ]
+              ++ [ "group " ++ giName g | g <- groups ] ++ [ "pay " ++ whoU (pdTargetUUID d) ++ " " ++ show (pdPrefill d) | Just d <- [paying] ])
+      -- Our lines in Chat: the answers ("[Chat]"), and what a command shows.  A row without a sender belongs to the one above.
+      linesOf gs = do
+        rows <- toList <$> readIORef (gsChatMessages gs)
+        pure [ (T.unpack (cmFrom row), T.unpack (cmMessage row)) | row <- rows, not (T.null (cmFrom row)) ]
+      -- What one line did, the answers it got, and what is left in the box.
+      enter gs line = do
+        writeIORef outRef []
+        old <- facts gs
+        shown <- length <$> linesOf gs
+        setInputBuf 1001 line
+        setInputBuf 1002 ""
+        ended <- try (handleUIEvents gs actions "Gate" "Own" [TextChanged 1002]) :: IO (Either SomeException ())
+        went <- readIORef outRef
+        new <- facts gs
+        added <- drop shown <$> linesOf gs
+        box <- getInputBuf 1002
+        pure ( went ++ [ '+' : fact | fact <- new, fact `notElem` old ] ++ [ '-' : fact | fact <- old, fact `notElem` new ]
+                 ++ [ from ++ " " ++ text | (from, text) <- added, from /= "[Chat]" ] ++ [ "STOPPED: " ++ show e | Left e <- [ended] ]
+             , [ text | ("[Chat]", text) <- added ], box )
+      -- Typed before it, the command, what follows the name, and what it does for Alan.
+      people =
+        [ ("", "/look", "", ["look at x=20.0"])
+        , ("", "/distance", "", ["[Distance] Gate Alan: 20m"])
+        , ("", "/uuid", "", ["copy Alan", "[UUID] Gate Alan: " ++ idOf 0x20 ++ " (copied)"])
+        , ("", "/avatar", "", ["[Avatar] Gate Alan (Friend)"])
+        , ("", "/profile", "", ["profile Alan"])
+        , ("", "/viewnote", "", ["[Notes] Gate Alan: met at Dore"])
+        , ("", "/tpoffer", "", ["tpoffer Alan"])
+        , ("", "/tphere", "", ["tpoffer Alan"])
+        , ("", "/offerfriend", "", ["offerfriend Alan"])
+        , ("", "/eject", "", ["eject Alan"])
+        , ("", "/estban", "", ["estban Alan"])
+        , ("", "/freeze", "", ["freeze Alan True"])
+        , ("", "/unfreeze", "", ["freeze Alan False"])
+        , ("", "/mute", "", ["+muted Alan"])
+        , ("", "/block", "", ["+muted Alan"])
+        , ("", "/ignore", "", ["+muted Alan"])
+        , ("both", "/unmute", "", ["-muted Alan"])
+        , ("both", "/unblock", "", ["-muted Alan"])
+        , ("", "/watch", "", ["+watched Alan", "[Watch] Added Gate Alan to watchlist"])
+        , ("both", "/unwatch", "", ["-watched Alan", "[Watch] Removed Gate Alan from watchlist"])
+        , ("", "/mapright", "", ["rights Alan 3", "+has rights Alan 3", "-has rights Alan 1"
+                              , "[Friends] Gate Alan can now see you on the map. To take this back, type /mapright Gate Alan again."])
+        , ("", "/editright", "", ["rights Alan 5", "+has rights Alan 5", "-has rights Alan 1"
+                               , "[Friends] Gate Alan can now change, delete or take ANY of your objects in the world. To take this back, type /editright Gate Alan again."])
+        , ("", "/im", "", ["+chat Alan"])
+        , ("", "/im", " hello there", ["im Alan: hello there", "+chat Alan"])
+        , ("", "/note", " owes me a hat", ["+note Alan: owes me a hat", "-note Alan: met at Dore"])
+        , ("", "/invite", " gate group", ["invite Alan Group"])
+        , ("", "/pay", " 5", ["+pay Alan Just \"5\""])
+        ] :: [(String, String, String, [String])]
+      own = ["/uuid", "/im", "/pay"] :: [String]   -- alone: our own id, the messages, the thing we picked
+      groupRows =
+        [ ("", "/leave", "", ["leave Group", "-group Gate Group"])
+        , ("", "/groupim", "", ["im Group: ", "+chat Group"]) ] :: [(String, String, String, [String])]
+      prepared before = do
+        gs <- newViewer
+        when (before == "both") $ do
+          writeIORef (gsMuted gs) (Set.fromList (map idOf [0x10, 0x20]))
+          writeIORef (gsWatchlist gs) (Set.fromList (map idOf [0x10, 0x20]))
+        pure gs
+      -- Nothing done, one answer with all these words in it, and the line still in the box.
+      refused gs line wordsOf = do
+        (did, answers, box) <- enter gs line
+        pure [ show line ++ " -> " ++ show (did, answers, box)
+             | not (null did && box == line && length answers == 1 && all (`isInfixOf` concat answers) wordsOf) ]
+      acts gs line want = do
+        got <- enter gs line
+        pure [ show line ++ " -> " ++ show got | got /= (want, [], "") ]
+      tableRow short several one (before, command, rest, want) = do
+        -- Every command alone shows how it is typed, but for the three that mean something then.
+        alone <- fmap concat $ forM [ command ++ blank | blank <- ["", " "], command `notElem` own ] $ \line -> do
+          gs <- prepared before
+          refused gs line [command ++ " needs something after it: " ++ command ++ " "]
+        many <- prepared before >>= \gs -> refused gs (command ++ " " ++ short ++ rest) [command, "fits", several]
+        exact <- prepared before >>= \gs -> acts gs (command ++ " " ++ one ++ rest) want
+        pure (alone ++ many ++ exact)
+      fresh check = newViewer >>= check :: IO [String]
+      newFriends gs = writeIORef (gsFriends gs) (Map.fromList
+        [ (idOf n, FriendInfo { fiName = name, fiOnline = True, fiRightsGiven = 1, fiRightsHas = 1 }) | (n, name) <- [ (0xA0, "Ann Resident"), (0xB0, "Annabel Lee") ] ])
+      single =
+        [ -- One person in two lists, under two spellings.
+          fresh (\gs -> acts gs "/tpoffer bob" ["tpoffer Bob"])
+        , fresh (\gs -> acts gs "/im bob" ["+chat Bob"])
+        , fresh (\gs -> acts gs "/im Bobby Tester hi" ["im Bob: hi", "+chat Bob"])
+          -- John Doe is not here, John Smith is: the text for the one does not go to the other.
+        , fresh (\gs -> refused gs "/im Bob Doe hi" ["/im Bob Tester and your text"])
+        , fresh (\gs -> refused gs "/note Bob Doe owes me" ["/note Bob Tester and your text"])
+        , fresh (\gs -> refused gs "/im Zoe hi" ["is called 'Zoe'"])
+        , fresh (\gs -> acts gs "/IM  gate  ALAN   Hello  You" ["im Alan: Hello  You", "+chat Alan"])
+        , fresh (\gs -> acts gs "/im Dana Resident hi" ["im Dana: hi", "+chat Dana"])
+        , fresh (\gs -> acts gs "/mute Dana Resident" ["+muted Dana"])
+          -- "Bob Resident" is a full name: Bob, who has just left, and not Bob Tester, who stands here.  A group has no surname.
+        , fresh (\gs -> refused gs "/estban Bob Resident" ["nobody nearby is called 'Bob Resident'"])
+        , fresh (\gs -> refused gs "/pay Bob Resident 5" ["nobody nearby is called 'Bob Resident'"])
+        , fresh (\gs -> refused gs "/editright Alan Resident" ["none of your friends is called 'Alan Resident'"])
+        , fresh (\gs -> refused gs "/im Bob Resident" ["no friend is called 'Bob Resident'"])
+        , fresh (\gs -> refused gs "/im Bob Resident hi" ["no friend is called 'Bob Resident'"])
+        , fresh (\gs -> refused gs "/leave Group Resident" ["none of your groups is called 'Group Resident'"])
+          -- A new friend is "Ann Resident" until the grid's answer comes, and Annabel Lee has her name in hers.
+        , fresh (\gs -> newFriends gs >> acts gs "/im Ann hi" ["im Ann: hi", "+chat Ann"])
+        , fresh (\gs -> newFriends gs >> acts gs "/im Ann Resident hi" ["im Ann: hi", "+chat Ann"])
+        , fresh (\gs -> newFriends gs >> acts gs "/tpoffer ann resident" ["tpoffer Ann"])
+        , fresh (\gs -> refused gs "/pay Bob Tester 0" ["/pay needs a name and an amount"])
+          -- Ourselves, two people of one name, a person without a name yet.
+        , fresh (\gs -> refused gs "/mute Gate Own" ["nobody nearby"])
+        , fresh (\gs -> refused gs "/freeze Carl Twin" ["fits 2 people", "the same name"])
+        , fresh (\gs -> refused gs "/eject 9192" ["nobody nearby"])
+        , fresh (\gs -> refused gs "/mapright Dana" ["none of your friends"])
+        , fresh (\gs -> refused gs "/unwatch Gate Alan" ["nobody on your watch list"])
+          -- The group of an invitation.
+        , fresh (\gs -> refused gs "/invite Gate Alan" ["name of a group after Gate Alan"])
+        , fresh (\gs -> refused gs "/invite Gate Alan gate g" ["fits 2 groups"])
+        , fresh (\gs -> acts gs "/invite alan gate group" ["invite Alan Group"])
+          -- The same as the Sit button on the ground, not the message that ends a sit on an object.
+        , fresh (\gs -> acts gs "/groundsit" ["ground sit"])
+        , fresh (\gs -> acts gs "/gsit" ["ground sit"])
+        , fresh (\gs -> writeIORef (gsSelfSeated gs) True >> refused gs "/groundsit" ["/groundsit: you are sitting already. Click Get up first."])
+        , fresh (\gs -> writeIORef (gsSelfSeated gs) True >> refused gs "/gsit" ["/gsit: you are sitting already. Click Get up first."])
+        ] :: [IO [String]]
+  -- A start reads the watch list file and closes it: here it can be deleted right after, and the list is still known.
+  -- (Forced to the end first: a file left open would also stop the clean-up of this suite, and that error hides ours.)
+  writeFile "watchlist.txt" (idOf 0x20 ++ "\n")
+  started <- newGUIStateWith (Map.insert "Chat" False PanelSpec.defaultPanelState)
+  deleted <- try (removeFile "watchlist.txt") :: IO (Either SomeException ())
+  listed <- Set.toList <$> readIORef (gsWatchlist started)
+  let watchFile = either (const "still open") (const "closed") deleted ++ ", holds " ++ unwords (map who listed)
+  _ <- evaluate (length watchFile)
+  gateAssert ("command_names.watch-file: " ++ watchFile) (watchFile == "closed, holds Alan")
+  table <- concat <$> mapM (tableRow "gate al" "Gate Alice, Gate Alan" "Gate Alan") people
+  clubs <- concat <$> mapM (tableRow "gate g" "Gate Garden, Gate Group" "Gate Group") groupRows
+  others <- concat <$> sequence single
+  -- The letters beside a friend's name in the Friends window: M = the map, E = our objects.  They were one bit off, too.
+  letters <- fmap concat $ forM [ (1, "../.."), (3, "../M."), (5, "../.E") ] $ \(rights, want) -> do
+    gs <- newViewer
+    modifyIORef' (gsFriends gs) (Map.map (\f -> f { fiRightsGiven = rights }) . Map.take 1)
+    cmds <- renderFriends gs
+    let drawn = [ T.unpack t | ColorTextAtomic t _ _ _ <- cmds, T.length t == 5, T.index t 2 == '/' ]
+    pure [ "rights " ++ show rights ++ " -> " ++ show drawn | drawn /= [want] ]
+  let wrong = table ++ clubs ++ others ++ letters
+      asked = sum [ if command `elem` own then 2 else 4 | (_, command, _, _) <- people ++ groupRows ] + length single + 3
+  gateAssert ("command_names.rows: " ++ show (length wrong) ++ " of " ++ show asked ++ " wrong: " ++ intercalate " ; " wrong) (null wrong)
+  putStrLn ("COMMAND_NAMES_GATE PASS commands=" ++ show (length people + length groupRows) ++ " rows=" ++ show asked
+    ++ " no-name=shows-how several=asks one=acts same-person-twice=one text-after-short-name=not-sent")
+
+-- [RLV-STATUS] @getstatus names the rules of the object that asks, and only those; @getstatusall those of all objects. The first
+-- six questions and answers are the examples of the public RLV API page, with a second object's rules held at the same time.
+rlvStatusSuite :: IO ()
+rlvStatusSuite = do
+  st <- newRLVStateData
+  wrongRef <- newIORef ([] :: [(String, Text, [Text])])
+  let object n line = processRLVMessage st line (T.pack (uuidToString (testUuid n))) (T.pack ("object" ++ show n))
+      cuffs = object 0x61
+      cage  = object 0x62
+      expect who asker rows = forM_ rows $ \(line, want) -> do
+        said <- asker line
+        unless (said == [want]) $ modifyIORef' wrongRef ((who, line, said) :)
+  _ <- cuffs "@tploc=n,tplure=n,tplm=n,sittp=n"
+  _ <- cage "@fly=n,tploc=n,detach:spine=n"
+  expect "asking-object" cuffs
+    [ ("@getstatus=2222",        "/tploc/tplure/tplm/sittp")
+    , ("@getstatus:sittp=2222",  "/sittp")
+    , ("@getstatus:tpl=2222",    "/tploc/tplure/tplm")
+    , ("@getstatus:tpl;#=2222",  "#tploc#tplure#tplm")
+    , ("@getstatus:;#=2222",     "#tploc#tplure#tplm#sittp")
+    , ("@getstatus:;=2222",      "/tploc/tplure/tplm/sittp")
+    , ("@getstatus:fly=2222",    "/") ]
+  expect "other-object" cage
+    [ ("@getstatus=2222",        "/fly/tploc/detach:spine")
+    , ("@getstatus:detach=2222", "/detach:spine") ]
+  expect "object-without-rules" (object 0x63) [("@getstatus=2222", "/"), ("@getstatus:;#=2222", "#")]
+  expect "all-objects" (object 0x63)
+    [ ("@getstatusall=2222",       "/tploc/tplure/tplm/sittp/fly/tploc/detach:spine")
+    , ("@getstatusall:tpl;#=2222", "#tploc#tplure#tplm#tploc") ]
+  -- The separator is said too: a sign or several are taken, a word, a number or a blank is not ("/" stands in its place).
+  expect "separator" cuffs
+    [ ("@getstatus:tpl;||=2222",         "||tploc||tplure||tplm")
+    , ("@getstatus:zz;unlock=2222",      "/")
+    , ("@getstatus:zz;/me kneels=2222",  "/")
+    , ("@getstatus:zz;5=2222",           "/")
+    , ("@getstatus:sittp;# #=2222",      "/sittp")   -- no comma here: it would end the command
+    , ("@getstatusall:zz;unlock=2222",   "/") ]
+  -- Asked for a second time a rule stays where it is; taken back and asked for again it goes to the end.
+  _ <- cuffs "@tploc=n"
+  _ <- cage "@fly=n"
+  expect "second-time" cuffs [("@getstatus=2222", "/tploc/tplure/tplm/sittp")]
+  expect "second-time-all" cage [("@getstatusall=2222", "/tploc/tplure/tplm/sittp/fly/tploc/detach:spine")]
+  _ <- cuffs "@tploc=y,tploc=n"
+  expect "taken-back" cuffs [("@getstatus=2222", "/tplure/tplm/sittp/tploc")]
+  wrong <- reverse <$> readIORef wrongRef
+  gateAssert ("rlv.status: " ++ show (length wrong) ++ " wrong: " ++ show wrong) (null wrong)
+  putStrLn "RLV_STATUS_GATE PASS own-rules-only part separator=signs-only order=first-issued all-objects"
+
+-- [RLV-CHANNEL] The answer to a script's question is said in the user's name, on the channel the script gives.  The chat
+-- packet has 32 bits for it: a number that does not fit names no channel, the question gets no answer and nothing is said.
+-- Nor is anything said on the two channels that people nearby see, 0 and 2147483647 (script errors).
+rlvChannelSuite :: IO ()
+rlvChannelSuite = do
+  st <- newRLVStateData
+  saidRef <- newIORef ([] :: [(Int, Text)])
+  writeIORef (rlvActions st) $ Just RLVActions
+    { rlvaSendChat = \chan line -> modifyIORef' saidRef ((chan, line) :)
+    , rlvaForceSit = \_ -> pure (), rlvaUnsit = pure (), rlvaTeleportGlobal = \_ _ _ -> pure ()
+    , rlvaAttachPath = \_ _ -> pure (), rlvaDetachPath = \_ _ -> pure (), rlvaRemOutfit = pure ()
+    , rlvaDetachItems = \_ -> pure (), rlvaRequestAgentData = pure ()
+    , rlvaGetInvWorn = \_ -> pure "", rlvaGetInv = \_ -> pure "", rlvaFindFolder = \_ -> pure ""
+    , rlvaWornAtts = pure [], rlvaItemPaths = \_ -> pure [], rlvaWornLayers = pure Nothing
+    , rlvaRootOf = \_ -> pure Nothing, rlvaSitTarget = pure Nothing, rlvaSeatDistance = \_ -> pure Nothing }
+  let version = "RestrainedLove viewer v3.4.1 (OpenGirl)" :: Text
+      ask line = do
+        writeIORef saidRef []
+        back <- processRLVMessage st line (T.pack (uuidToString (testUuid 0x61))) "collar"
+        said <- reverse <$> readIORef saidRef
+        pure (back, said)
+      -- The witness first: on a channel of 32 bits the answer IS said, on exactly that channel.
+      answered = [ ("@version=" <> T.pack (show chan), ([version], [(chan, version)]))
+                 | chan <- [2222, -2222, 1, 2147483646, -2147483648] ]
+      seenByAll = [ ("@version=" <> chan, ([version], [])) | chan <- ["0", "2147483647"] ]
+      noChannel = [ (line, ([], [])) | line <-
+        [ "@getstatus:zz;I love my new Owner=4294967296", "@getstatus:zz;/me kneels=4294967296"
+        , "@some words=n,getstatus=4294967296", "@getblacklist=4294967296", "@versionnumbl=-4294967296"
+        , "@version=4294967296", "@version=-4294967296", "@version=8589934592", "@version=0x100000000"
+        , "@version=4294967297", "@version=2147483648", "@version=-2147483649"
+        , "@version=18446744073709551616", "@version=18446744073709551617" ] ]
+      rows = answered ++ seenByAll ++ noChannel
+  wrong <- fmap concat $ forM rows $ \(line, want) -> do
+    got <- ask line
+    pure [ (line, got) | got /= want ]
+  gateAssert ("rlv.channel: " ++ show (length wrong) ++ " wrong: " ++ show wrong) (null wrong)
+  putStrLn ("RLV_CHANNEL_GATE PASS answered=" ++ show (length answered) ++ " seen-by-all=" ++ show (length seenByAll)
+    ++ " no-channel=" ++ show (length noChannel))
+
+-- | [MAPTILE] The UI is drawn without a colour conversion, so its pictures are stored without one
+-- (rendererCreateTextureUI). The World Map's tiles were stored like the world's textures: too dark, twice the memory.
+mapTileGateRows :: FilePath -> IO ()
+mapTileGateRows root = do
+  app <- lines . BSC.unpack <$> BS.readFile (root </> "app" </> "OpenGirl.hs")
+  let upload = take 12 (dropWhile (not . isInfixOf "drainMapTileUploads = do") app)
+      storedBy f = any (("<- " ++ f ++ " w h ") `isInfixOf`) upload
+  gateAssert ("MAPTILE: how a tile is stored: " ++ show (filter (" w h " `isInfixOf`) upload))
+    (storedBy "rendererCreateTextureUI" && not (storedBy "rendererCreateTextureEx"))
+  -- A tile is a picture of 256 x 256 for 2^(level-1) regions a side. The map asks for the level whose tile is drawn pixel
+  -- for pixel: a finer one looks the same and takes ten times the tiles (255 instead of 25 at 64 pixels a region).
+  let pixels = [(px, 256 `div` 2 ^ (WM.panelZoomToApiZoom px - 1)) | px <- WM.mapZoomLevels]
+  gateAssert ("MAPTILE: pixels a region (on screen, in the tile): " ++ show pixels) (all (uncurry (==)) pixels)
+  putStrLn "CHECK MAPTILE PASS"
+
+-- | [MAPPLACE] One tile now covers up to 64 x 64 regions. At every zoom the gold dot and outline (a search hit, "Show on
+-- map"), the green dot (we) and a double click must be on the region that the tiles show at that place, and the region that
+-- the map is centred on must be in the middle. A tile that did not come leaves the dark ground: it must not look like open sea.
+mapPlaceGateRows :: IO ()
+mapPlaceGateRows = do
+  gs <- newGUIStateWith PanelSpec.defaultPanelState
+  tps <- newIORef []
+  let wms = gsWorldMap gs
+      home = (1006, 1003)
+      canvas = (601, 481)   -- odd: its middle is between two pixels
+      draw = WM.renderWorldMapPanel gs 1 canvas (uncurry handleOf home) "Home" (200, 40, 30) [] (-1)
+      handleOf gx gy = gridToRegionHandle (fromIntegral (gx :: Int)) (fromIntegral (gy :: Int))
+      actions = ViewerActions { vaTeleportToRegion = \h _ _ _ -> modifyIORef' tps (h :) }
+      gold = (1.0, 0.85, 0.2)
+      green = (0.2, 1.0, 0.2)
+  -- (1023, 1024) and (1024, 1023) are at the edge of a tile at every zoom.
+  forM_ [(px, at) | px <- WM.mapZoomLevels, at <- [home, (1003, 1001), (1000, 1000), (1023, 1024), (1024, 1023)]] $ \(px, at) -> do
+    uncurry (worldMapShowAt gs) at (Just (200, 40))
+    writeIORef (wmsZoom wms) px
+    _ <- draw   -- says which tiles are in view
+    (x0, x1, y0, y1, level) <- readIORef (wmsTileView wms)
+    let keys = [(x, y, level) | x <- [x0 .. x1], y <- [y0 .. y1]]
+        side = 2 ^ (level - 1) :: Int
+    writeIORef (wmsTileCache wms) (Map.fromList [(k, MTEReady n 0) | (k, n) <- zip keys [1 ..]])
+    cmds <- draw
+    let shown (x, y) =   -- the regions that the tiles show at this place; two tiles never share one
+          [ (tx * side + floor ((x - l) / w * fromIntegral side), ty * side + side - 1 - floor ((y - t) / h * fromIntegral side))
+          | DrawImage n l t w h <- cmds, x >= l, x < l + w, y >= t, y < t + h, let (tx, ty, _) = keys !! (fromIntegral n - 1) ]
+        dots c = [(x, y) | DrawCircleFilled x y _ r g b <- cmds, (r, g, b) == c]
+        cell = fromIntegral px
+        outline = [(x + cell / 2, y + cell / 2) | DrawRectFilled x y w h r g b <- cmds, (r, g, b) == gold, w == cell, h == 2] :: [(Float, Float)]
+        (midX, midY) = (601 / 2 + (200 / 256 - 0.5) * cell, 481 / 2 + (0.5 - 40 / 256) * cell)   -- the dot of a region in the middle
+    writeIORef tps []
+    forM_ (dots gold) $ \(x, y) -> handleUIEvents gs actions "Gate" "Resident" [MapDoubleClicked 18100 x y]
+    clicked <- readIORef tps
+    let label = "MAPPLACE zoom " ++ show px ++ " tile of " ++ show side ++ " region " ++ show at ++ ": "
+    gateAssert (label ++ "the gold dot is on " ++ show (map shown (dots gold))) (map shown (dots gold) == [[at]])
+    gateAssert (label ++ "the region is not in the middle: its dot is at " ++ show (dots gold) ++ " and not at " ++ show (midX, midY))
+      (and [abs (x - midX) <= 0.5 && abs (y - midY) <= 0.5 | (x, y) <- dots gold])
+    gateAssert (label ++ "a tile lies between two pixels, its picture is blurred")
+      (and [v == fromIntegral (round v :: Int) | DrawImage _ l t _ _ <- cmds, v <- [l, t]])
+    gateAssert (label ++ "the double click goes to " ++ show clicked) (clicked == [uncurry handleOf at])
+    gateAssert (label ++ "the outline is on " ++ show (map shown outline)) (at == home || take 1 (map shown outline) == [[at]])
+    gateAssert (label ++ "we are on " ++ show (map shown (dots green)))
+      (all (== [home]) (map shown (dots green)) && (at /= home || length (dots green) == 1))
+    writeIORef (wmsTileCache wms) (Map.fromList [(k, MTEFailed) | k <- keys])
+    bare <- draw
+    gateAssert (label ++ "tiles that did not come are drawn") (null [() | DrawImage {} <- bare])
+    gateAssert (label ++ "the ground under them") ([(r, g, b) | DrawRectFilled 0 0 w h r g b <- bare, (w, h) == canvas] == [(0.04, 0.06, 0.09)])
+  putStrLn "CHECK MAPPLACE PASS"
+
+-- | [MAPJPEG] A World Map tile comes from a server. Only a whole JPEG of at most 1 MB and 512 x 512 that is here in time
+-- is a tile. Everything else is a failed tile, and nothing a server sends may end the viewer or keep it busy.
+mapJpegGateRows :: FilePath -> IO ()
+mapJpegGateRows root = do
+  let file = either error id . B64.decode . BSC.pack
+      marker m = BS.pack [0xFF, m]
+      -- 32 x 16, red over blue.
+      jpg = file $
+        "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMU" ++
+        "FRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU" ++
+        "FBQUFBQUFBT/wAARCAAQACADAREAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAf/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QA" ++
+        "FwEBAQEBAAAAAAAAAAAAAAAAAAkHCP/EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAMAwEAAhEDEQA/AIEzJ3GAAAlKmCe4AAD/2Q=="
+      shortPng = file "iVBORw0KGgoAAAANSUhEUgAAAQAAAAEACAIAAADTED8xAAAAC0lEQVR42mNggAEAAAoAAewkA7kAAAAASUVORK5CYII="
+      wholePng = file "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mPg5GAHAAA2ABlQSPmGAAAAAElFTkSuQmCC"
+      (beforeSize, size) = BS.breakSubstring (marker 0xC0) jpg
+      sized :: (Int, Int) -> BS.ByteString
+      sized (w, h) = beforeSize <> BS.take 5 size
+        <> BS.pack (map fromIntegral [h `div` 256, h `mod` 256, w `div` 256, w `mod` 256]) <> BS.drop 9 size
+      (beforeScan, scan) = BS.breakSubstring (marker 0xDA) jpg
+      scans n = beforeScan <> BS.concat (replicate n (BS.take (BS.length scan - 2) scan)) <> marker 0xD9
+      filled n = jpg <> BS.replicate (n - BS.length jpg) 0
+      decoded label ok body = do
+        got <- MapTile.decodeMapTile body
+        gateAssert ("MAPJPEG: " ++ label ++ ": " ++ either id (\(w, h, _) -> show w ++ " x " ++ show h) got) (ok got)
+      taken label = decoded ("taken: " ++ label) isRight
+      refused label = decoded ("refused: " ++ label) isLeft
+      comesBack label = decoded ("comes back: " ++ label) (const True)
+      near :: [Word8] -> [Word8] -> Bool
+      near a b = length a == length b && and (zipWith (\p q -> abs (fromIntegral p - fromIntegral q) <= (12 :: Int)) a b)
+  picture <- MapTile.decodeMapTile jpg
+  let pixel x y = case picture of
+        Right (32, 16, p) | StorableVec.length p == 2048 -> [p StorableVec.! ((y * 32 + x) * 4 + c) | c <- [0 .. 3]]
+        _ -> []
+  gateAssert ("MAPJPEG: the picture, 32 x 16, red over blue: " ++ show [pixel 5 2, pixel 26 13])
+    (near (pixel 5 2) [200, 30, 30, 255] && near (pixel 26 13) [30, 30, 200, 255])
+  taken "512 x 512" (sized (512, 512))
+  mapM_ (\s -> refused ("a header of " ++ show s) (sized s)) [(513, 16), (16, 513), (4096, 4096), (65535, 65535), (0, 16)]
+  mapM_ (\n -> refused ("cut off after " ++ show n ++ " of " ++ show (BS.length jpg) ++ " bytes") (BS.take n jpg))
+    [0, 1, 2, 150, BS.length jpg - 10, BS.length jpg - 2]
+  refused "a PNG with fewer pixels than its header says" shortPng
+  refused "the same with a JPEG's end mark behind it" (shortPng <> marker 0xD9)
+  refused "a healthy PNG with a JPEG's end mark behind it" (wholePng <> marker 0xD9)
+  taken "64 scans" (scans 64)
+  refused "65 scans" (scans 65)
+  taken "a body of 1 MB" (filled MapTile.mapTileMaxBytes)
+  refused "a body of 1 MB and a byte" (filled (MapTile.mapTileMaxBytes + 1))
+  -- Damaged on purpose. A picture or a failed tile are both fine here, as long as we are still running.
+  comesBack "damaged codes"
+    (foldr (\at b -> BS.take at b <> BS.singleton 0xF1 <> BS.drop (at + 1) b) jpg [221, 268])
+  comesBack "a damaged table of codes"
+    (beforeScan <> BS.pack ([0xFF, 0xC4, 1, 19, 0] ++ replicate 7 0 ++ [255, 1] ++ replicate 7 0) <> BS.replicate 256 0
+      <> BS.take 14 scan <> BS.pack [0xFF, 0, 0, 0] <> marker 0xD9)
+  reads <- newIORef (0 :: Int)
+  endless <- MapTile.bodyUpTo 1000 (modifyIORef' reads (+ 1) >> pure (BS.replicate 100 7))
+  readsDone <- readIORef reads
+  gateAssert ("MAPJPEG: a body without an end, limit 1000: left after " ++ show readsDone ++ " reads of 100")
+    (isNothing endless && readsDone == 11)
+  pieces <- newIORef [BS.replicate 600 1, BS.replicate 400 2]
+  fits <- MapTile.bodyUpTo 1000 (atomicModifyIORef' pieces (\ps -> (drop 1 ps, BS.concat (take 1 ps))))
+  gateAssert "MAPJPEG: a body as long as the limit comes whole" (fits == Just (BS.replicate 600 1 <> BS.replicate 400 2))
+  t0 <- Clock.getCurrentTime
+  silent <- MapTile.atMost 200000 (MapEx.uninterruptibleMask_ (threadDelay 4000000) >> pure (Just ()))
+  waited <- (`Clock.diffUTCTime` t0) <$> Clock.getCurrentTime
+  gateAssert ("MAPJPEG: a server that says nothing, limit 0.2 s: given up after " ++ show waited) (isNothing silent && waited < 2)
+  broken <- MapTile.atMost 2000000 (throwIO (userError "no route") :: IO (Maybe ()))
+  gateAssert "MAPJPEG: a fetch that throws is a failed tile" (isNothing broken)
+  app <- lines . BSC.unpack <$> BS.readFile (root </> "app" </> "OpenGirl.hs")
+  let fetcher = take 14 (dropWhile (not . isInfixOf "writeIORef (wmsTileFetcher wms0)") app)
+  gateAssert "MAPJPEG: the viewer gets its tiles this way, and decodes no picture by what it says it is"
+    (any ("<- fetchMapTile mapTileMgr url" `isInfixOf`) fetcher && not (any ("decodeImage" `isInfixOf`) app))
+  putStrLn "CHECK MAPJPEG PASS"
+
+-- | [HUDMATS] 5,000 rebuilds of a HUD with `still` faces that keep their colour and `moving` faces with a new one every
+-- time. The list must stay short, the still faces must keep their numbers, every number is freed once and never in use.
+-- The same rows run with three broken rules as well and have to notice each of them.
+hudMatsGateRows :: IO ()
+hudMatsGateRows = do
+  forM_ cases $ \c -> let bad = faults hudMatSweep c in gateAssert ("HUDMATS " ++ intercalate "; " bad) (null bad)
+  forM_ broken $ \(what, rule) -> gateAssert ("HUDMATS: the rows do not notice a rule that " ++ what)
+    (all (not . null . faults rule) cases)
+  putStrLn ("CHECK HUDMATS PASS cases=" ++ show (length cases) ++ " broken_rules_noticed=" ++ show (length broken))
+ where
+  cases = [(1, 1, 1026), (40, 3, 1067), (700, 900, 4800)] :: [(Int, Int, Int)]
+  broken =
+    [ ("never cleans up", \_ _ -> Nothing)
+    , ("frees a material in use", \used list ->
+        (\(keep, loose) -> (keep, take 1 (drop (length used `div` 2) used) ++ loose)) <$> hudMatSweep used list)
+    , ("frees one twice", \used list -> (\(keep, loose) -> (keep, take 1 loose ++ loose)) <$> hudMatSweep used list)
+    , ("gives the faces in use new materials", \used list -> (\_ -> (Map.empty, Map.elems list)) <$> hudMatSweep used list) ]
+  faults rule (still, moving, most) =
+    let keysOf n = [0 .. still - 1] ++ [1000 * n + k + 1000000 | k <- [0 .. moving - 1]]
+        put (list, next) key = case Map.lookup key list of
+          Just num -> ((list, next), num)
+          Nothing -> ((Map.insert key next list, next + 1), next)
+        rebuild (list, next, freed, longest, bad) n =
+          let ((list', next'), used) = mapAccumL put (list, next) (keysOf n)
+              (list'', loose) = maybe (list', []) id (rule used list')
+              now = Set.fromList loose
+              wrong = take still used /= take still [1 ..] || any (`Set.member` now) used
+                      || Set.size now /= length loose || any (`Set.member` freed) loose
+              freed' = Set.union freed now
+              bad' = bad + fromEnum wrong
+          in freed' `seq` bad' `seq` (list'', next', freed', max longest (Map.size list'), bad')
+        (listEnd, nextEnd, freedEnd, longestEnd, badEnd) =
+          foldl' rebuild (Map.empty, 1, Set.empty, 0, 0 :: Int) [1 .. if moving > 100 then 60 else 5000 :: Int]
+        faces = show still ++ " still and " ++ show moving ++ " changing faces: "
+    in [faces ++ "the list got as long as " ++ show longestEnd | longestEnd > most]
+       ++ [faces ++ show badEnd ++ " rebuilds that changed or freed a number in use, or freed one twice" | badEnd > 0]
+       ++ [ faces ++ "made " ++ show (nextEnd - 1) ++ ", in the list " ++ show (Map.size listEnd) ++ ", freed "
+            ++ show (Set.size freedEnd)
+          | fromIntegral nextEnd - 1 /= Map.size listEnd + Set.size freedEnd || Set.null freedEnd ]
+
+-- | [POOLFULL] When the card's pool of materials is full, the engine answers 0. That must never be kept as a part's
+-- finished material. First the rule itself, then the two modules that keep numbers (read as text: they need the engine).
+poolFullGateRows :: FilePath -> IO ()
+poolFullGateRows root = do
+  let source f = lines . BSC.unpack <$> BS.readFile (root </> "src" </> "Viewer" </> "Frame" </> f)
+      uses = length . filter ("rememberMaterial " `isInfixOf`)
+      around l = any (`isInfixOf` l) ["MatRef (Map.insert", "MatCacheRef (Map.insert"]
+      listAfter remember = do
+        kept <- newIORef (Map.fromList [(1 :: Int, 70)])
+        mapM_ (uncurry (remember kept)) [(2, 71), (3, 0), (1, 0)]
+        readIORef kept
+  now <- listAfter rememberMaterial
+  gateAssert ("POOLFULL: the list of materials holds " ++ show (Map.toList now)) (now == Map.fromList [(1, 70), (2, 71)])
+  -- The old code: the rows have to notice it, or they are blind.
+  old <- listAfter (\ref key num -> modifyIORef' ref (Map.insert key num))
+  gateAssert "POOLFULL: the rows do not notice the old code" (old /= now && all around
+    [ "            modifyIORef' hudMatCacheRef (Map.insert key mh)", "              modifyIORef' foliageMatRef (Map.insert texH m)"
+    , "                                  modifyIORef' dlfMatRef (Map.insert texH mh)" ])
+  draws <- source "DrawLoopBody.hs"
+  hud <- source "HudRender.hs"
+  gateAssert ("POOLFULL: numbers kept without the rule: " ++ show (filter around (draws ++ hud))) (not (any around (draws ++ hud)))
+  gateAssert ("POOLFULL: places that use the rule: " ++ show (uses draws, uses hud)) (uses draws >= 7 && uses hud >= 1)
+  gateAssert "POOLFULL: a HUD with a refused face counts as finished"
+    (any ("when (mh == INVALID_MATERIAL) $ modifyIORef' hudPendingRef (+ 1)" `isInfixOf`) hud)
+  -- [HUDMATS] The rule is tested above. It gets the right numbers only while the HUD part notes every one it draws with,
+  -- starts a new list for each rebuild, and cleans up after the new picture was handed over: without one of these lines a
+  -- clean-up frees what is on the screen, and every other row stays green.
+  let hudCode = filter (not . ("--" `isPrefixOf`) . dropWhile isSpace) hud
+      noted = "modifyIORef' hudMatsUsedRef (num :)"
+      fresh = "hudMatsUsedRef <- newIORef"
+      cleaned = "sweepHudMaterials hudMatCacheRef =<< readIORef hudMatsUsedRef"
+      wired code =
+        let at what = [i | (i, l) <- zip [0 :: Int ..] code, what `isInfixOf` l]
+        in case (at noted, at fresh, at cleaned, at "rendererSubmitHudDraws hud") of
+             ([_], [_], [c], submitted@(_ : _)) -> all (< c) submitted
+             _ -> False
+      without what = filter (not . (what `isInfixOf`)) hudCode
+  gateAssert "HUDMATS: HudRender.hs doesn't note its numbers, or cleans up at another place than after the hand-over" (wired hudCode)
+  gateAssert "HUDMATS: the row about HudRender.hs does not notice a missing line or another order"
+    (not (any (wired . without) [noted, fresh, cleaned]) && not (wired (reverse hudCode)))
+  -- [HUDDRAWS] The three places that write a HUD face go through the growing array, and none of them has a limit again.
+  let written = length (filter ("putHudDraw hudDraws hidx $" `isInfixOf`) hudCode)
+      limits = filter ("512" `isInfixOf`) hudCode
+  gateAssert ("HUDDRAWS: HudRender.hs writes a HUD face at " ++ show written ++ " places, limits: " ++ show limits)
+    (written == 3 && null limits)
+  putStrLn ("CHECK POOLFULL PASS places=" ++ show (uses draws + uses hud))
+
+-- | [HUDDRAWS] The array of the HUD's draw commands had room for 512, and every face past that was left out. 2,000 go
+-- in one after the other, as the HUD part writes them; all of them must be there afterwards, in order.
+hudDrawsRows :: IO ()
+hudDrawsRows = do
+  let cmd i = RT.defaultDrawCommand { RT.dcFirstIndex = fromIntegral i, RT.dcMaterial = 7000 + fromIntegral i
+                                    , RT.dcWorldRadius = fromIntegral i }
+      wanted = map cmd [0 .. 1999 :: Int]
+      written put = do
+        d <- newHudDraws 512
+        atStart <- hudDrawsRoom d
+        mapM_ (uncurry (put d)) (zip [0 ..] wanted)
+        atEnd <- hudDrawsRoom d
+        got <- hudDrawsPtr d >>= peekArray (min 2000 atEnd)
+        pure (d, atStart, atEnd, got)
+  (draws, roomAtStart, room, back) <- written putHudDraw
+  gateAssert ("HUDDRAWS: of 2000 HUD faces only the first " ++ show (length (takeWhile id (zipWith (==) back wanted)))
+              ++ " came back") (back == wanted)
+  -- The old rule (no room = left out): the row has to notice it, or it is blind.
+  (oldDraws, _, _, oldBack) <- written (\d i c -> when (i < 512) (putHudDraw d i c))
+  freeHudDraws oldDraws
+  gateAssert "HUDDRAWS: the row does not notice faces that are left out" (oldBack == take 512 wanted)
+  -- The next rebuild starts at 0 again and has to find the same room.
+  putHudDraw draws 0 (cmd 4711)
+  first <- hudDrawsPtr draws >>= peekArray 2
+  roomAfter <- hudDrawsRoom draws
+  gateAssert "HUDDRAWS: a second rebuild wrote to the wrong place or changed the room"
+    (first == [cmd 4711, cmd 1] && roomAfter == room && roomAtStart == 512)
+  freeHudDraws draws
+  putStrLn ("CHECK HUDDRAWS PASS faces=2000 room=" ++ show roomAtStart ++ "->" ++ show room)
+
 -- lane-BUG alpha 2026-11-10, triage A1 + A2 (memory/lanes/lane-BUG_ALPHA_TRIAGE_2026-11-10.md).
--- A1: an IM draft lives in input 1100 + the conversation's slot in the key-ordered session map.
--- A new conversation with a LOWER key used to shift the draft into another person's box. The
--- move runs at the top of renderAllPanels, so this drives that real call site.
+-- A1: a new conversation with a LOWER key used to shift a half-typed line into another person's box, because the text
+-- boxes were numbered by the place in the key-ordered list. [CHATBOX] 12-22: a line whose Enter came right after such a
+-- conversation opened still went to the wrong one. Now each conversation has its own box (Viewer.GUI.ChatPanel).
 -- A2: World Map Search (18011) reads the box's LIVE text (18010), not only the text stored at
--- the last Enter. The gate's input buffers are test/Gate/ffi_stubs.c (16 slots, id mod 16), so
--- the engine half of both fixes (own buffers for 1100-1199 and 18010) is NOT checked here.
+-- the last Enter. The gate's input buffers are test/Gate/ffi_stubs.c (16 slots, id mod 16, and 1100-1199 with one
+-- each), so the engine half of both fixes (own buffers for 1100-1199 and 18010) is NOT checked here.
 alphaBugSuite :: IO ()
 alphaBugSuite = withFreshDirectory "alpha-bug" $ \_ -> do
+  hudDrawsRows
   let session name = IMSession
         { isPartnerName = name
         , isMessages = Seq.empty
@@ -1010,26 +4446,74 @@ alphaBugSuite = withFreshDirectory "alpha-bug" $ \_ -> do
         }
       kHigh = uuidBytes (testUuid 0xA0)
       kLow = uuidBytes (testUuid 0x20)
+      kLower = uuidBytes (testUuid 0x10)
+      kGroup = uuidBytes (testUuid 0xB0)
       draft = "half-typed for High"
   gs <- newGUIStateWith PanelSpec.defaultPanelState
   inventory <- newInventoryState
-  let render = () <$ renderAllPanels gs (landmarksGateContext inventory)
-      slots = (,) <$> getInputBuf 1100 <*> getInputBuf 1101
   writeIORef (gsIMSessions gs) (Map.singleton kHigh (session "Gate High"))
-  render
-  setInputBuf 1100 draft
-  writeIORef (gsIMSessions gs) (Map.fromList [(kLow, session "Gate Low"), (kHigh, session "Gate High")])
-  render
-  moved <- slots
-  gateAssert ("im.draft.follows-conversation: " ++ show moved) (moved == ("", draft))
-  render
-  stable <- slots
-  gateAssert ("im.draft.stable-when-keys-unchanged: " ++ show stable) (stable == ("", draft))
-  writeIORef (gsIMSessions gs) (Map.singleton kHigh (session "Gate High"))
-  render
-  back <- slots
-  gateAssert ("im.draft.gone-slot-emptied: " ++ show back) (back == (draft, ""))
-  putStrLn "IM_DRAFT_GATE PASS lower-key-insert=moved(1100->1101) unchanged=stable close=moved-back+emptied"
+  chats <- newGUIStateWith PanelSpec.defaultPanelState
+  writeIORef (gsChatLogEnabled chats) False
+  sentRef <- newIORef ([] :: [(LLUUID, Int, String)])
+  typingRef <- newIORef ([] :: [(LLUUID, Int)])
+  let boxActions = ViewerActions
+        { vaSendIM = \_ sess _ text dialog -> modifyIORef' sentRef ((sess, dialog, text) :)
+        , vaSendTyping = \_ sess _ state -> modifyIORef' typingRef ((sess, state) :) }
+      opens key name = modifyIORef' (gsIMSessions chats) (Map.insert key (session name))
+      -- The text boxes of a drawing: the open tab's first, then the pop-out windows'.
+      boxesOf cmds = [box | InputTextChat box _ _ <- cmds]
+      drawTab key = writeIORef (gsActiveIMTab chats) (Just key) >> boxesOf <$> renderIM chats
+      -- Enter: the stand-in engine hands over the text of box 1001, whichever box it was (ffi_stubs.c).
+      enter line = mapM_ (\box -> setInputBuf 1001 line
+                                   >> handleUIEvents chats boxActions "Gate" "Resident" [TextChanged box])
+      same what want got = gateAssert ("chatbox." ++ what ++ ": " ++ show got) (got == want)
+      sent what want = atomicModifyIORef' sentRef (\s -> ([], reverse s)) >>= same what want
+  opens kHigh "Gate High"
+  mine <- drawTab kHigh
+  same "one-box-for-the-open-tab" 1 (length mine)
+  forM_ mine $ \box -> setInputBuf box draft
+  -- Somebody opens a conversation that sorts in front; it is not drawn yet when Enter arrives.
+  opens kLow "Gate Low"
+  enter "late line" mine
+  sent "the-line-goes-where-it-was-typed" [(LLUUID kHigh, 0, "late line")]
+  again <- drawTab kHigh
+  same "a-conversation-keeps-its-box" mine again
+  lows <- drawTab kLow
+  texts <- mapM getInputBuf (mine ++ lows)
+  same "a-half-typed-line-stays-in-its-box" [draft, ""] texts
+  -- Closed between the drawing and the Enter: nothing goes out and the line stays in the box.
+  modifyIORef' (gsIMSessions chats) (Map.delete kLow)
+  enter "too late" lows
+  sent "a-closed-conversation-gets-nothing" []
+  kept <- mapM getInputBuf lows
+  same "and-the-line-stays-in-the-box" ["too late"] kept
+  _ <- drawTab kHigh
+  opens kLow "Gate Low"
+  lowsAgain <- drawTab kLow
+  emptied <- mapM getInputBuf lowsAgain
+  same "opened-again-it-has-a-new-empty-box" ([""], False) (emptied, lowsAgain == lows)
+  -- A pop-out window has the box of its conversation, and only that one is told that we are typing.
+  modifyIORef' (gsIMSessions chats) (Map.adjust (\s -> s { isWindowOpen = True }) kHigh)
+  withWindow <- drawTab kLow
+  same "a-pop-out-has-the-same-box" (lowsAgain ++ mine) withWindow
+  opens kLower "Gate Lower"
+  handleTypingIndicators chats boxActions "Gate Resident"
+  typing <- readIORef typingRef
+  same "typing-is-told-to-the-right-one" [(LLUUID kHigh, 41)] (filter ((== 41) . snd) typing)
+  -- The Group Chat panel: the box of the group, and it sends without a click on the tab that is shown first.
+  modifyIORef' (gsIMSessions chats) (Map.insert kGroup (session "Gate Group") { isGroup = True })
+  guiAddGroupChatSession chats kGroup "Gate Group"
+  inPanel <- boxesOf <$> renderGroupChatPanel (const []) chats
+  inTab <- drawTab kGroup
+  same "the-group-panel-has-the-same-box" (take 1 inTab) inPanel
+  enter "hello group" inPanel
+  sent "the-group-panel-needs-no-click" [(LLUUID kGroup, 17, "hello group")]
+  -- The engine has 100 boxes: with 101 conversations one has none, and no two share one.
+  let many = map (uuidBytes . testUuid) [0 .. 100]
+  writeIORef (gsIMSessions chats) (Map.fromList [(key, session "Gate Many") | key <- many])
+  drawn <- mapM drawTab many
+  same "100-boxes" (100, 1) (length (nub (concat drawn)), length (filter null drawn))
+  putStrLn "CHAT_BOX_GATE PASS enter=to-the-box's-owner box=kept-until-closed closed=nothing-sent(line-kept) pop-out=same group-panel=same+no-click typing=right-one 101st=none"
 
   -- [ALERT-TOAST] (lane-DEVFIX 2026-12-08): a simulator alert (AlertMessage / AgentAlertMessage reach wireChat as
   -- sourceType 6) shows ONE toast with its full text; a resident's chat line (sourceType 1) adds none. NEG: master
@@ -1109,6 +4593,29 @@ alphaBugSuite = withFreshDirectory "alpha-bug" $ \_ -> do
   foundLocal <- readIORef (wmsFoundRegion wms)
   gateAssert ("map.search.found-note: " ++ show (noteLocal, foundLocal))
     (noteLocal == "Found Gate Isle" && foundLocal == Just (1000, 1001))
+  -- HUNTC 12-21: each loaded tile holds a texture + one of the UI's descriptor sets, so a long browse must free the
+  -- tiles nobody sees. 30 pans of 5 columns over full land: what is on screen stays, the rest stays bounded.
+  let pan (x, loaded, peak) =
+        let onScreen = [(tx, ty, 1) | tx <- [x .. x + 19], ty <- [0 .. 11]]
+            now      = loaded ++ filter (`notElem` loaded) onScreen
+            gone     = WM.mapTilesToFree (x, x + 19, 0, 11, 1) now
+            kept     = filter (`notElem` gone) now
+        in (x + 5, kept, if all (`elem` kept) onScreen then max peak (length kept) else maxBound)
+      (_, _, tilePeak) = iterate pan (0 :: Int, [], 0 :: Int) !! 30
+  gateAssert ("map.tiles.bounded: " ++ show tilePeak) (tilePeak <= 240 + 300)
+  gateAssert "map.tiles.few-hidden-stay" (null (WM.mapTilesToFree (0, 19, 0, 11, 1) [(x, 0, 2) | x <- [1 .. 300]]))
+  let tileKeys = [(x, y, 1) | x <- [0 .. 29], y <- [0 .. 29]]
+  writeIORef (wmsTileView wms) (0, 9, 0, 9, 1)
+  writeIORef (wmsTileCache wms) (Map.fromList [(k, MTEReady 7 n) | (k, n) <- zip tileKeys [1 ..]])
+  WM.worldMapTrimTiles wms
+  tilesLeft <- Map.keys <$> readIORef (wmsTileCache wms)
+  retired <- readIORef (wmsTileRetire wms)
+  gateAssert ("map.tiles.trim-retires-textures: " ++ show (length tilesLeft, length retired))
+    (length tilesLeft == 700 && length retired == 200 && all (`elem` tilesLeft) [(x, y, 1) | x <- [0 .. 9], y <- [0 .. 9]])
+  WM.worldMapDropTiles wms
+  dropped <- (,) <$> (Map.null <$> readIORef (wmsTileCache wms)) <*> (length <$> readIORef (wmsTileRetire wms))
+  gateAssert ("map.tiles.reload-retires-all: " ++ show dropped) (dropped == (True, 900))
+  writeIORef (wmsTileRetire wms) []
   -- G5 M5b (12-13): the found region STAYS centred when the map draws while we stand elsewhere (the
   -- old per-frame fetch reset the centre to our region the next frame); only an OPEN centres on us;
   -- "Show on map" (worldMapShowAt) centres on its target with a gold dot and stays there too.
@@ -1237,6 +4744,12 @@ alphaBugSuite = withFreshDirectory "alpha-bug" $ \_ -> do
   -- NEGCTLs (S24 T1, Envy READ r2): the P1, P3 and P6 rows each run a second time with r1's code put back at the guard
   -- the fix added (r1 = 17417dbe2, where those bugs were found), and must FAIL; each prints a NEGCTL line with both
   -- runs. d151ef05a cannot run these rows: it has no RequestPayPrice / PayPriceReply and no shown-amount check.
+  -- A paying button counts after 0.7 s on screen (PanelState.guiPayDrawn; its own rows: gui-click-selftest P12-P17).
+  -- drawPay = the frame a person sees who looked that long: drawn, aged, drawn again.
+  let drawPay = do
+        _ <- renderPayDialog gs
+        modifyIORef' (gsPayShown gs) (Map.map (\p -> p { psSeen = 1 }))
+        renderPayDialog gs
   paidRef <- newIORef ([] :: [(LLUUID, Bool, Int)])
   askedRef <- newIORef ([] :: [LLUUID])
   let payActions = chatActions
@@ -1270,10 +4783,10 @@ alphaBugSuite = withFreshDirectory "alpha-bug" $ \_ -> do
   -- 1 + 3: a person, typed 25, no Enter
   setInputBuf 17050 "999"                          -- the last payee's leftover text in the engine box
   openPayDialog gs payActions person "Ann Gate" True
-  personCmds <- renderPayDialog gs                 -- first frame: the box starts empty, so no Pay button yet
+  personCmds <- drawPay                 -- first frame: the box starts empty, so no Pay button yet
   cleared <- getInputBuf 17050
   setInputBuf 17050 "25"                           -- typed; Enter never pressed
-  typedCmds <- renderPayDialog gs                  -- next frame: the button says what it sends
+  typedCmds <- drawPay                  -- next frame: the button says what it sends
   payEvents [ButtonClicked 17000]
   paidTyped <- readIORef paidRef
   askedPerson <- readIORef askedRef
@@ -1284,12 +4797,12 @@ alphaBugSuite = withFreshDirectory "alpha-bug" $ \_ -> do
       && payLabel personCmds == Nothing && says "Type an amount (L$1 or more)" personCmds)
   -- 2: an empty box after an Enter-saved 500 sends nothing (P2)
   openPayDialog gs payActions person "Ann Gate" True
-  _ <- renderPayDialog gs
+  _ <- drawPay
   setInputBuf 17050 "500"
   atomicModifyIORef' (gsPayDialog gs) (\m -> (fmap (\d -> d { pdAmount = "500" }) m, ()))  -- what Enter saves
-  _ <- renderPayDialog gs
+  _ <- drawPay
   setInputBuf 17050 ""                             -- changed their mind: the box is cleared
-  emptyCmds <- renderPayDialog gs
+  emptyCmds <- drawPay
   nE0 <- paidCount
   payEvents [ButtonClicked 17000]
   nE1 <- paidCount
@@ -1301,9 +4814,9 @@ alphaBugSuite = withFreshDirectory "alpha-bug" $ \_ -> do
   -- making the shown amount follow the live box, and the same row must then FAIL.
   let staleLabelRun beforeClick = do
         openPayDialog gs payActions person "Ann Gate" True
-        _ <- renderPayDialog gs
+        _ <- drawPay
         setInputBuf 17050 "500"
-        drawn <- renderPayDialog gs                -- the button says L$500 ...
+        drawn <- drawPay                -- the button says L$500 ...
         setInputBuf 17050 "50"                     -- ... and the box changes before the click lands
         beforeClick
         n0 <- paidCount
@@ -1317,6 +4830,9 @@ alphaBugSuite = withFreshDirectory "alpha-bug" $ \_ -> do
       r1NoLabelCheck = do
         live <- getInputBuf 17050
         atomicModifyIORef' (gsPayDialog gs) (\m -> (fmap (\d -> d { pdShownPay = PayPrice.payAmountToSend live }) m, ()))
+        open <- readIORef (gsPayDialog gs)         -- r1 had no 0.7 s rule either
+        forM_ ((,) <$> open <*> PayPrice.payAmountToSend live) $ \(d, amt) ->
+          modifyIORef' (gsPayShown gs) (Map.adjust (\p -> p { psWhat = payWhat d amt }) 17000)
   staleR2 <- staleLabelRun (pure ())
   gateAssert ("pay.stale-label-sends-nothing: " ++ show staleR2) (staleLabelHolds staleR2)
   staleR1 <- staleLabelRun r1NoLabelCheck
@@ -1324,29 +4840,29 @@ alphaBugSuite = withFreshDirectory "alpha-bug" $ \_ -> do
   putStrLn ("NEGCTL fault=pay-p6-r1-handler-no-label-check caught=True row=pay.stale-label-sends-nothing r2="
             ++ show staleR2 ++ " r1=" ++ show staleR1)
   openPayDialog gs payActions person "Ann Gate" True
-  _ <- renderPayDialog gs
+  _ <- drawPay
   payEvents [ButtonClicked 17012]
   paidQuick <- readIORef paidRef
   gateAssert ("pay.person-quick-slot: " ++ show (take 1 paidQuick)) (take 1 paidQuick == [(person, True, 50)])
   -- 4: an object; nothing to pay with until its reply. The reply = DefaultPayPrice 25, buttons [PAY_DEFAULT, PAY_HIDE, 50, 0]
   openPayDialog gs payActions jar "Tip Jar" False
-  waitCmds <- renderPayDialog gs
+  waitCmds <- drawPay
   asked <- readIORef askedRef
   setInputBuf 17050 "40"                           -- even text in the engine box pays nothing while waiting
-  _ <- renderPayDialog gs
+  _ <- drawPay
   nW0 <- paidCount
   payEvents [ButtonClicked 17000, ButtonClicked 17010]
   nW1 <- paidCount
   setInputBuf 17050 ""
   gateAssert ("pay.object-asks-then-waits-no-box: " ++ show (asked, quick waitCmds, hasBox waitCmds, nW1 - nW0))
     (asked == [jar] && null (quick waitCmds) && not (hasBox waitCmds) && payLabel waitCmds == Nothing
-      && says "Getting this object's pay amounts..." waitCmds && nW1 == nW0)
+      && says "Getting prices..." waitCmds && nW1 == nW0)
   foreignOk <- applyReply (replyFor otherJar 7 [3, 4, 5, 6])
-  stillWait <- renderPayDialog gs
+  stillWait <- drawPay
   gateAssert ("pay.foreign-reply-ignored: " ++ show (foreignOk, quick stillWait, hasBox stillWait))
     (not foreignOk && null (quick stillWait) && not (hasBox stillWait))
   appliedOk <- applyReply (replyFor jar 25 [-2, -1, 50, 0])
-  jarCmds <- renderPayDialog gs
+  jarCmds <- drawPay
   jarBox <- getInputBuf 17050
   gateAssert ("pay.object-reply-buttons-and-default: " ++ show (appliedOk, quick jarCmds, jarBox, payLabel jarCmds))
     (appliedOk && quick jarCmds == ["L$1", "L$50"] && jarBox == "25" && hasBox jarCmds && payLabel jarCmds == payIs 25)
@@ -1354,16 +4870,16 @@ alphaBugSuite = withFreshDirectory "alpha-bug" $ \_ -> do
   paidDefault <- readIORef paidRef
   openPayDialog gs payActions jar "Tip Jar" False
   _ <- applyReply (replyFor jar 25 [-2, -1, 50, 0])
-  _ <- renderPayDialog gs
+  _ <- drawPay
   payEvents [ButtonClicked 17011]                  -- slot 1 shown = the object's L$50
   paidSlot <- readIORef paidRef
   gateAssert ("pay.object-default-and-slot: " ++ show (take 2 paidSlot))
     (take 1 paidDefault == [(jar, False, 25)] && take 1 paidSlot == [(jar, False, 50)])
   -- 5 (P1): /pay 5 put 5 in the box; the reply's default 100 does not replace it
   openPayDialogWith gs payActions jar "Tip Jar" False "5"
-  _ <- renderPayDialog gs
+  _ <- drawPay
   _ <- applyReply (replyFor jar 100 [-2, -2, -2, -2])
-  keptCmds <- renderPayDialog gs
+  keptCmds <- drawPay
   keptBox <- getInputBuf 17050
   payEvents [ButtonClicked 17000]
   paidKept <- readIORef paidRef
@@ -1389,19 +4905,19 @@ alphaBugSuite = withFreshDirectory "alpha-bug" $ \_ -> do
           other -> (other, False)
       repeatedReplyRun reply = do
         openPayDialog gs payActions jar "Tip Jar" False
-        _ <- renderPayDialog gs
+        _ <- drawPay
         _ <- reply (replyFor jar 25 [-2, -1, 50, 0])
-        _ <- renderPayDialog gs
+        _ <- drawPay
         setInputBuf 17050 "7"
         dupOk <- reply (replyFor jar 25 [-2, -1, 50, 0])
-        dupCmds <- renderPayDialog gs
+        dupCmds <- drawPay
         dupBox <- getInputBuf 17050
         setInputBuf 17050 ""                       -- and a cleared box stays cleared on yet another copy
         dup2Ok <- reply (replyFor jar 25 [-2, -1, 50, 0])
-        dup2Cmds <- renderPayDialog gs
+        dup2Cmds <- drawPay
         dup2Box <- getInputBuf 17050
         setInputBuf 17050 "7"
-        _ <- renderPayDialog gs
+        _ <- drawPay
         n0 <- paidCount
         payEvents [ButtonClicked 17000]
         n1 <- paidCount
@@ -1425,7 +4941,7 @@ alphaBugSuite = withFreshDirectory "alpha-bug" $ \_ -> do
       noReplyRun tick = do
         base <- quietAsks
         openPayDialog gs payActions quietJar "Quiet Jar" False
-        _ <- renderPayDialog gs
+        _ <- drawPay
         t0 <- askedAt
         tick (t0 + 1)                              -- still within the timeout
         asked1 <- subtract base <$> quietAsks
@@ -1435,9 +4951,9 @@ alphaBugSuite = withFreshDirectory "alpha-bug" $ \_ -> do
         tick (t1 + 6)                              -- still nothing: give up
         tick (t1 + 60)                             -- and never ask again
         asked3 <- subtract base <$> quietAsks
-        qCmds <- renderPayDialog gs
+        qCmds <- drawPay
         lateOk <- applyReply (replyFor quietJar 25 [-2, -2, -2, -2])
-        lCmds <- renderPayDialog gs
+        lCmds <- drawPay
         setInputBuf 17050 "40"
         n0 <- paidCount
         payEvents [ButtonClicked 17000, ButtonClicked 17010]
@@ -1461,7 +4977,7 @@ alphaBugSuite = withFreshDirectory "alpha-bug" $ \_ -> do
   -- 7: PAY_HIDE everywhere
   openPayDialog gs payActions jar "Tip Jar" False
   _ <- applyReply (replyFor jar (-1) [-1, -1, -1, -1])
-  hideCmds <- renderPayDialog gs
+  hideCmds <- drawPay
   setInputBuf 17050 "40"
   before <- paidCount
   payEvents [ButtonClicked 17000, ButtonClicked 17010]
@@ -1534,7 +5050,7 @@ alphaBugSuite = withFreshDirectory "alpha-bug" $ \_ -> do
   gateAssert ("pay.NEGCTRL-08ccabcd-person-row-fails-the-wrap-check: " ++ show (wrapIds person08, plainQuick person08))
     (not (widestWraps person08) && quick person08 == quick personCmds)
   openPayDialog gs payActions jar "Tip Jar" False
-  _ <- renderPayDialog gs
+  _ <- drawPay
   nC0 <- paidCount
   payEvents [ButtonClicked 17001]
   nC1 <- paidCount
@@ -1599,6 +5115,13 @@ alphaBugSuite = withFreshDirectory "alpha-bug" $ \_ -> do
   gateAssert ("nearby.im-click-opens-that-row-only: " ++ show (length imKeys) ++ " conversation(s)")
     (imKeys == [uuidBytes (testUuid 0xC0)])
   putStrLn "NEARBY_ROWS_GATE PASS near-index-120=row-1 rows=100(99-buttons+you) row-click=that-avatar im-click=that-row-only"
+
+  -- "Reset to Defaults" in Preferences puts the water back to Standard as well (High used to stay on).
+  waterGs <- newGUIStateWith PanelSpec.defaultPanelState
+  writeIORef (gsWaterQuality waterGs) 2
+  processUIEvents waterGs [ButtonClicked 19070]
+  waterReset <- readIORef (gsWaterQuality waterGs)
+  gateAssert ("preferences.reset-water-standard: " ++ show waterReset) (waterReset == 1)
 
   -- A7a (alpha 11-11): IM history keeps a message with a line break, a tab and a backslash whole,
   -- and the message after it. A file saved before the fix (no IMHIST line) still loads raw.
@@ -1824,6 +5347,167 @@ mfaGateRows = do
   Dir.removeDirectoryRecursive codeDir
   putStrLn "MFA_ONESHOT_GATE PASS read=deleted second-read=none 121s-old=ignored+deleted other-account=ignored+deleted other-source=no-file"
 
+-- [DAMAGED-CACHE] (lane-HUNTC 2026-12-22): a cached texture file that lost its end in a power cut, or that doesn't
+-- decode, is fetched from the server again.  Before, it was used as it was, in this session and in every later one: the
+-- texture stayed missing.  The rows drive the real fetches and the real decode-failure path against a server on this PC
+-- that counts the requests.  Every row is printed; the gate fails at the end.
+damagedCacheGateRows :: FilePath -> IO ()
+damagedCacheGateRows root = withFreshDirectory "damaged-cache" $ \_ -> withoutDiskReserve $ do
+  badRef <- newIORef ([] :: [String])
+  throttle <- newHttpThrottle
+  tc <- TexC.newTextureCache throttle
+  let row name ok detail = do
+        putStrLn ("DAMAGED_CACHE " ++ (if ok then "ok   " else "FAIL ") ++ name ++ " (" ++ detail ++ ")")
+        unless ok (modifyIORef' badRef (name :))
+      served  = BS.pack (take 4096 (cycle [1 .. 251]))
+      healthy = BS.reverse served
+      cutOff  = BS.take 1000 served <> BS.replicate 3096 0
+      garbled = BS.replicate 4096 0x5A
+      padded  = BS.take 200 served <> BS.pack [0xFF, 0xD9] <> BS.replicate 440 0
+      named bytes
+        | bytes == served  = "the server's"
+        | bytes == healthy = "the healthy file's"
+        | bytes == cutOff  = "the cut file's"
+        | bytes == garbled = "the garbled file's"
+        | bytes == padded  = "the filled up file's"
+        | otherwise        = show (BS.length bytes) ++ " other bytes"
+      put u = BS.writeFile (TexC.texDiskCachePath tc u)
+      onDisk u = do
+        there <- doesFileExist (TexC.texDiskCachePath tc u)
+        if there then named <$> BS.readFile (TexC.texDiskCachePath tc u) else pure "no file"
+      shown :: Either SomeException BS.ByteString -> String
+      shown = either (("failed: " ++) . take 60 . show) named
+      uHealthy = testUuid 0x01
+      uCut     = testUuid 0x21
+      uGarbled = testUuid 0x41
+      uBaked   = testUuid 0x61
+      uPadded  = testUuid 0x81
+  withCountingHTTPServer served $ \base asked -> do
+    let fetch u = do
+          got <- shown <$> try (TexC.fetchJ2CData tc base u)
+          n <- asked
+          pure (got, n)
+        same name want got = row name (got == want) (show got)
+        -- The delete runs on its own thread: wait until the file is gone, at most 5 seconds.
+        gone u = do
+          let wait n = do
+                there <- doesFileExist (TexC.texDiskCachePath tc u)
+                when (there && n > (0 :: Int)) (threadDelay 20000 >> wait (n - 1))
+          wait 250
+          onDisk u
+    put uHealthy healthy
+    fetch uHealthy >>= same "a healthy file is used, nothing is fetched" ("the healthy file's", 0)
+    put uPadded padded
+    fetch uPadded >>= same "a tiny texture filled up with zeros behind its end mark is used" ("the filled up file's", 0)
+    put uCut cutOff
+    fetch uCut >>= same "a file whose end is zeros is fetched again" ("the server's", 1)
+    onDisk uCut >>= same "and what was fetched is in the cache now" "the server's"
+    fetch uCut >>= same "so the next fetch reads the cache" ("the server's", 1)
+    put uGarbled garbled
+    fetch uGarbled >>= same "(a file that only doesn't decode is used)" ("the garbled file's", 1)
+    TexC.noteDecodeFailure tc uGarbled (BS.length garbled)
+    gone uGarbled >>= same "its first decode failure deletes it" "no file"
+    fetch uGarbled >>= same "and the next fetch asks the server" ("the server's", 2)
+    TexC.noteDecodeFailure tc uGarbled (BS.length served)
+    threadDelay 500000   -- time for a delete that must not come
+    onDisk uGarbled >>= same "broken on the server too: the second failure keeps the file" "the server's"
+    fetch uGarbled >>= same "so it is not fetched over and over" ("the server's", 2)
+    put uBaked cutOff
+    baked <- shown <$> try (TexC.fetchFromUrl tc uBaked (base ++ "/baked"))
+    nBaked <- asked
+    same "an avatar's baked texture whose end is zeros is fetched again" ("the server's", 3) (baked, nBaked)
+  -- The mesh loader needs the engine; mesh-hit-selftest tests its delete. These two rows read the source: both places where
+  -- a mesh's bytes turn out to be bad still call it, because without the calls everything else stays green.
+  meshSrc <- lines . BSC.unpack <$> BS.readFile (root </> "src" </> "Viewer" </> "MeshCache.hs")
+  let meshCode = [dropWhile isSpace l | l <- meshSrc, not ("--" `isPrefixOf` dropWhile isSpace l)]
+      wired name line = row name (length (filter (line `isPrefixOf`) meshCode) == 1) "one line in MeshCache.hs"
+  wired "a mesh that Haskell can't decode loses its file" "dropUndecodable (diskCachePath mc k)"
+  wired "a mesh that the engine can't decode loses its file"
+    "when (meshDecodeReasonIsBadBytes reason) $ dropUndecodable (diskCachePath mc k)"
+  bad <- readIORef badRef
+  gateAssert ("damaged_cache.rows: " ++ show (reverse bad)) (null bad)
+  putStrLn "DAMAGED_CACHE_GATE PASS zero-end=fetched-again undecodable=deleted-once healthy=used baked=fetched-again"
+
+-- A nearly full disk pauses the cache's writes; on a test PC that would fail the rows above for the wrong reason.
+withoutDiskReserve :: IO a -> IO a
+withoutDiskReserve action =
+  bracket (lookupEnv name <* setEnv name "0") (maybe (unsetEnv name) (setEnv name)) (const action)
+  where name = "OPENGIRL_CACHE_RESERVE_GB"
+
+-- A web server on this PC that sends the same body to every request and counts the requests.  It is stopped by a last
+-- connection, not by killThread: the gate runs without -threaded, where accept doesn't let go.
+withCountingHTTPServer :: BS.ByteString -> (String -> IO Int -> IO a) -> IO a
+withCountingHTTPServer body action =
+  bracket (Socket.socket Socket.AF_INET Socket.Stream Socket.defaultProtocol) Socket.close $ \listener -> do
+    Socket.bind listener (Socket.SockAddrInet 0 (Socket.tupleToHostAddress (127, 0, 0, 1)))
+    Socket.listen listener 8
+    address <- Socket.getSocketName listener
+    port <- case address of
+      Socket.SockAddrInet value _ -> pure value
+      _ -> throwIO (GateFailure "loopback server did not bind IPv4")
+    askedRef <- newIORef (0 :: Int)
+    stopRef <- newIORef False
+    done <- newEmptyMVar
+    let header = BSC.pack ("HTTP/1.1 200 OK\r\nContent-Type: image/x-j2c\r\nContent-Length: "
+                            ++ show (BS.length body) ++ "\r\nConnection: close\r\n\r\n")
+        answer connection = do
+          _ <- receiveHTTPRequest connection
+          modifyIORef' askedRef (+ 1)
+          SocketBS.sendAll connection (header <> body)
+        serve = do
+          (connection, _) <- Socket.accept listener
+          stop <- readIORef stopRef
+          unless stop $ do
+            result <- try (answer connection) :: IO (Either SomeException ())
+            either (putStrLn . ("loopback server: " ++) . show) pure result
+          Socket.close connection
+          if stop then putMVar done () else serve
+        finish = do
+          writeIORef stopRef True
+          bracket (Socket.socket Socket.AF_INET Socket.Stream Socket.defaultProtocol) Socket.close
+            (`Socket.connect` address)
+          takeMVar done
+    _ <- forkIO serve
+    action ("http://127.0.0.1:" ++ show port) (readIORef askedRef) `finally` finish
+
+-- | [BUSY-START] Busy mode is off after every start, whatever the file of the last session says; its text is kept.
+busyStartRows :: IO ()
+busyStartRows = do
+  let start file = do
+        gs <- newGUIStateWith PanelSpec.defaultPanelState
+        loadPreferences gs file
+        (,) <$> readIORef (gsBusyMode gs) <*> (T.unpack <$> readIORef (gsBusyMessage gs))
+  writeFile "busy_old.txt" "ShowTimestamps=True\nBusyMode=True\nBusyMessage=At dinner\nToastDuration=5.0\n"
+  old <- start "busy_old.txt"
+  away <- newGUIStateWith PanelSpec.defaultPanelState
+  guiSetBusyMode away True
+  writeIORef (gsBusyMessage away) (T.pack "Back at nine")
+  savePreferences away "busy_saved.txt"
+  stillBusy <- readIORef (gsBusyMode away)
+  new <- start "busy_saved.txt"
+  let wrong = [ row | (row, ok) <-
+        [ ("a file of 0.7.3 that says BusyMode=True: off", not (fst old)), ("its text is kept", snd old == "At dinner")
+        , ("busy, saved, started again: off", not (fst new)), ("the new text is kept", snd new == "Back at nine")
+        , ("saving does not end busy mode", stillBusy) ], not ok ]
+  gateAssert ("busy mode after a start: " ++ show wrong) (null wrong)
+
+-- The switch itself is tested with real connections in test/MusicSwitch.  These rows read the source: each place that has
+-- to ask the switch still does, because without its line everything else stays green.
+musicWiringRows :: FilePath -> IO ()
+musicWiringRows root = forM_
+  [ ("a parcel answer", ["CallbackWiring.hs"], "mapM_ (applyMusic guiState True) mAudioWorker")
+  , ("a click", ["Frame", "UIEventDispatch.hs"], "mapM_ (musicEvent guiState mAudioWorker) uiEvents")
+  , ("once a second", ["Frame", "UIEventDispatch.hs"], "applyMusic guiState False worker")
+  , ("a teleport forgets the old land's address", ["TeleportHandler.hs"]
+    , "writeIORef (gsParcelMusicURL (tcGuiState ctx)) \"\"")
+  , ("the On Air window's numbers", ["GUI", "DJStats.hs"], "curUrl  <- statsAddress gs")
+  , ("the On Air window's request", ["GUI", "DJStats.hs"], "urlT <- statsAddress gs")
+  , ("a neighbour's answer is not the own land's", ["EventQueue.hs"], "if replyIsOwnLand body")
+  ] $ \(label, file, line) -> do
+    src <- BSC.unpack <$> BS.readFile (foldl (</>) (root </> "src" </> "Viewer") file)
+    let code = [l | l <- lines src, not ("--" `isPrefixOf` dropWhile isSpace l)]
+    gateAssert ("music wiring: " ++ label) (any (line `isInfixOf`) code)
+
 testUuid :: Word8 -> LLUUID
 testUuid start = LLUUID $ BS.pack [start .. start + 15]
 
@@ -1988,6 +5672,7 @@ privacyMaskSuite root = do
   let ownGroupStreamFiles =
         [ "src/Viewer/Login.hs", "app/OpenGirl.hs", "src/Viewer/AttachmentRez.hs"
         , "src/Viewer/UdpCircuit.hs", "src/Viewer/EventQueue.hs", "src/Viewer/CallbackWiring.hs"
+        , "src/Viewer/LoginProfiles.hs", "src/Viewer/PreSession.hs"
         , "src/Viewer/GUI/MessageWiring.hs", "src/Audio/WorkerMain.hs", "src/Audio/Stream.hs" ]
       oldPrinters :: [String]
       oldPrinters =
@@ -1996,7 +5681,9 @@ privacyMaskSuite root = do
         , "take 8 (uuidToString groupId)", "take 8 (uuidToString gid)", "++ uuidToString groupId"
         , "take 8 sessionId", "take 8 groupIdStr", "\" ++ show gname"
         , ": \" ++ url", "++ nextURI", "++ psURL ps", "Redirect -> \" ++ newUrl"
-        , "Music=\" ++ show musicURL", "music=\" ++ show musicURL" ]
+        , "Music=\" ++ show musicURL", "music=\" ++ show musicURL"
+        , "account=\" ++ first", "Logging in as \" ++ first", "\"profile @\" ++ T.unpack", "\"profile@\" ++ T.unpack"
+        , "profile=\" ++ T.unpack profileId", "++ visibleMessage ++ \" legacy_search" ]
       oldPrinterIn :: String -> Bool
       oldPrinterIn l = any (`isInfixOf` l) oldPrinters
   srcs5 <- mapM (\rel -> (,) rel . lines . BSC.unpack <$> BS.readFile (root </> rel)) ownGroupStreamFiles
@@ -2009,10 +5696,640 @@ privacyMaskSuite root = do
     (oldPrinterIn "      putStrLn $ \"[Login] Success! Agent: \" ++ uuidToString agentId")
   gateAssert "privmask NEGCTL: the old-printer reader accepts the old stream line"
     (oldPrinterIn "  hPutStrLn stderr $ \"[AudioWorker] Starting stream: \" ++ url")
+  -- (6) 2026-12-21 [SEC-5]: words people write. The kit's README promises that the run log holds
+  -- nothing anyone said, but these printers wrote the whole text of an invitation or offer, every
+  -- clicked link (a profile link holds that avatar's key), the search words, and the letters of a
+  -- chat line that are not plain ASCII (= the text itself for a Japanese or Russian writer).
+  let secretText = "Dinner on Friday? https://example.org/x?code=4711"
+      textFiles =
+        [ "src/Viewer/UdpCircuit.hs", "src/Viewer/GUI/EventHandlers.hs", "src/Viewer/GUI/MessageWiring.hs"
+        , "src/Viewer/CallbackWiring.hs", "app/OpenGirl.hs", "src/Viewer/GUI/Panels.hs" ]
+      oldTextLines =   -- the printers as they were: (the fragment to refuse, the old source line)
+        [ ("msg=\" ++ show message", "++ \" msg=\" ++ show message ++ \" bucketLen=\" ++ show (BS.length bucket)")
+        , ("BS.take 256 bucket", "++ \" hex=\" ++ concatMap hexByte (BS.unpack (BS.take 256 bucket))")   -- an offer's bucket holds the item's name
+        , ("launch threw: \" ++", "Left (e :: SomeException) -> Left (\"launch threw: \" ++ take 160 (show e))")   -- goes behind "browser FAILED: "
+        , ("url=\" ++ u", "note (\"url=\" ++ u ++ \" -> browser\")")
+        , ("DirFindQuery(groups): \" ++ show", "putStrLn $ \"[GROUPS] Sent DirFindQuery(groups): \" ++ show searchText")
+        , ("DirFindQuery: \" ++ show", "putStrLn $ \"[EVENTS] Sent DirFindQuery: \" ++ show queryStr ++ \" flags=\"")
+        , ("DirPlacesQuery: \" ++ show", "putStrLn $ \"[PLACES] Sent DirPlacesQuery: \" ++ show searchText ++ \" flags=\"")
+        , ("MapNameRequest for '\" ++", "putStrLn $ \"[MAP] Sent MapNameRequest for '\" ++ name ++ \"'\"")
+        , ("had no match for '\" ++", "dbgLog $ \"[MAP-DBG] reply had no match for '\" ++ T.unpack needle ++ \"'\"")
+        , ("needle='\" ++", "dbgLog $ \"[MAP-DBG] needle='\" ++ T.unpack needle ++ \"' pick=\" ++ pickTag")
+        , ("-> T.unpack n) pendingTp", "show (fmap (\\(n,_,_,_) -> T.unpack n) pendingTp)")
+        , ("(T.unpack . mwRegion)", "dbgLog $ \"[MAP-DBG] pendingTp=\" ++ show (fmap (T.unpack . mwRegion) pendingTp)")
+        , ("nonAscii=\" ++ unwords", "\" nonAscii=\" ++ unwords (take 16 cps)") ]
+      oldTextIn l = any ((`isInfixOf` l) . fst) oldTextLines
+      -- a print site of today: its tag, and the mask on that line or the next
+      textSites =
+        [ ("src/Viewer/UdpCircuit.hs", "\"[IM-BUCKET] dialog=\""), ("src/Viewer/UdpCircuit.hs", "\"[GROUPS] Sent DirFindQuery(groups): \"")
+        , ("src/Viewer/UdpCircuit.hs", "\"[EVENTS] Sent DirFindQuery: "), ("src/Viewer/UdpCircuit.hs", "\"[PLACES] Sent DirPlacesQuery: \"")
+        , ("src/Viewer/UdpCircuit.hs", "\"[MAP] Sent MapNameRequest for "), ("src/Viewer/GUI/EventHandlers.hs", "link = \"url=\"")
+        , ("src/Viewer/CallbackWiring.hs", "\"[MAP-DBG] reply had no match for "), ("src/Viewer/CallbackWiring.hs", "\"[MAP-DBG] pendingTp=\"")
+        , ("app/OpenGirl.hs", "\"[MAP-USM] POST MapNameRequest for ") ]
+  gateAssert "privmask: maskFreeText shows more than the length" (maskFreeText secretText == "<text 49 chars>")
+  srcs6 <- mapM (\rel -> (,) rel . lines . BSC.unpack <$> BS.readFile (root </> rel)) textFiles
+  let hits6 = [ rel ++ ":" ++ show n | (rel, ls) <- srcs6, (n, l) <- zip [1 :: Int ..] ls, oldTextIn l ]
+      masked (rel, tag) = case [ drop i ls | (r, ls) <- srcs6, r == rel, (i, l) <- zip [0 ..] ls, tag `isInfixOf` l ] of
+        [ls] -> "maskFreeText" `isInfixOf` concat (take 2 ls)
+        _    -> False   -- gone, or printed twice: look at it again
+      bare6 = [ tag | site@(_, tag) <- textSites, not (masked site) ]
+  gateAssert ("privmask site: words people wrote are printed raw at " ++ intercalate ", " hits6) (null hits6)
+  gateAssert ("privmask site: no maskFreeText at " ++ intercalate ", " bare6) (null bare6)
+  -- The line that says how a map answer fits the teleport by name carried the name masked ("needle=") until 2026-12-24.
+  -- It carries none now: its whole text stands here, so a name can not come back without this row being looked at.
+  let pickLines =
+          [ "dbgLog $ \"[MAP-DBG] pick=\" ++ case answer of"
+          , "WishGo _ _ -> \"exact\""
+          , "WishSuggest _ ms -> \"suggest \" ++ show (length ms)"
+          , "WishNotYet -> \"none\"" ]
+      picksIn ls = [ map words (take 5 rest) | rest@(l : _) <- tails ls, "[MAP-DBG] pick=" `isInfixOf` l ]
+      pickNamesNobody ls = picksIn ls == [ map words (pickLines ++ [ "case answer of" ]) ]
+  gateAssert "privmask site: the [MAP-DBG] pick= line is not the one that names no region"
+    (pickNamesNobody (concat [ ls | (_, ls) <- srcs6 ]))
+  gateAssert "privmask NEGCTL: the pick= reader accepts a line with a name in it"
+    (not (pickNamesNobody (map (\l -> if "WishGo" `isInfixOf` l then "WishGo w _ -> \"exact \" ++ T.unpack (mwRegion w)" else l) pickLines ++ [ "case answer of" ]))
+      && pickNamesNobody (pickLines ++ [ "case answer of" ]))
+  gateAssert "privmask site: [IM-BUCKET] prints the bucket's bytes for more than a group invitation"
+    (case [ drop i ls | (r, ls) <- srcs6, r == "src/Viewer/UdpCircuit.hs", (i, l) <- zip [0 ..] ls, "concatMap hexByte (BS.unpack (BS.take 20 bucket" `isInfixOf` l ] of
+       [ls] -> "if dialog == fromEnum IM_GROUP_INVITATION then \" hex=\"" `isInfixOf` concat (take 1 ls)
+       _    -> False)
+  gateAssert "privmask NEGCTL: the text reader accepts an old printer" (all (oldTextIn . snd) oldTextLines)
+  -- (7) 2026-12-22: the login name on the login path (seven printers; the old ones printed it
+  -- at every login). A planted name goes through each printer: it never shows, and all seven
+  -- lines carry ONE tag, the one maskAvatarName gives the name.
+  let loginCases :: [(String, String, String)]   -- first name, last name, saved login's id
+      loginCases = [ ("Zzfirst", "Zzlast", "zzfirst.zzlast"), ("Zzsingle", "Resident", "zzsingle") ]
+      loginLines :: (String, String, String) -> [String]
+      loginLines (f, l, pid) =
+        loginIdentityLines (ResolvedCredentials (CredentialFields f l "zzpassword") (OriginProfile (T.pack pid)))
+          ++ [ loggingInLine f l
+             , unsealFailureLine (T.pack pid) "password" 5
+             , renderCredentialErrorForLog (CredentialStaleLastUsed (T.pack pid))
+             , "source=" ++ renderRejectedSourceForLog (RejectedProfile (T.pack pid)) ]
+      oldLoginLines :: (String, String, String) -> [String]
+      oldLoginLines (f, l, pid) =
+        [ "[LOGIN-SOURCE] resolved=profile @" ++ pid ++ " menu=OFF"
+        , "Reading credentials... (profile @" ++ pid ++ ")"
+        , "[Login] account=" ++ f ++ " " ++ l ++ "  (from profile @" ++ pid ++ ")"
+        , "Logging in as " ++ f ++ " " ++ l ++ "..."
+        , "unseal failed profile=" ++ pid ++ " field=password err=0x00000005"
+        , "last-used profile no longer exists: " ++ pid
+        , "source=profile@" ++ pid ]
+      showsName :: String -> Bool
+      showsName line = "zz" `isInfixOf` map toLower line
+  forM_ loginCases $ \c@(f, l, _) -> do
+    gateAssert ("privmask: a login line prints the login name: " ++ show (filter showsName (loginLines c)))
+      (length (loginLines c) == 7 && not (any showsName (loginLines c)))
+    gateAssert "privmask: the login lines do not all carry the account's one tag"
+      (all (maskAvatarName (f ++ " " ++ l) `isInfixOf`) (loginLines c))
+    gateAssert "privmask NEGCTL: the login-name reader accepts an old login line"
+      (length (oldLoginLines c) == 7 && all showsName (oldLoginLines c))
+  gateAssert "privmask: two accounts share one login tag"
+    (maskProfileId "zzfirst.zzlast" /= maskProfileId "zzsingle")
+  gateAssert "privmask: the login window lost the account name of a stale login"
+    (showsName (renderCredentialError (CredentialStaleLastUsed "zzfirst.zzlast")))
+  gateAssert "privmask site: app/OpenGirl.hs does not print the login lines through the masked printers"
+    (all (\s -> any (s `isInfixOf`) appLines)
+       [ "mapM_ putStrLn (loginIdentityLines resolved)", "putStrLn (loggingInLine first lastN)"
+       , "++ renderCredentialErrorForLog credentialError ++ \" legacy_search=\"" ])
+  gateAssert "privmask NEGCTL: the old-printer reader accepts the old account line"
+    (oldPrinterIn "          putStrLn $ \"[Login] account=\" ++ first ++ \" \" ++ lastN")
+  privacyMaskPeopleSuite root
   putStrLn ("PRIVACY_MASK keys=" ++ show (length keys) ++ " printers=PASS negctl=PASS sites=10 PASS"
-            ++ " own/group/stream files=" ++ show (length srcs5) ++ " PASS")
+            ++ " own/group/stream files=" ++ show (length srcs5) ++ " PASS"
+            ++ " written words files=" ++ show (length srcs6) ++ " sites=" ++ show (length textSites) ++ " PASS login lines=7 PASS")
   where
     uuidStr k = maybe k uuidToString (uuidFromString k)
+
+-- (8) 2026-12-25: OTHER PEOPLE in the lines about objects. A resident is a scene object too (PCode 47), so a line
+-- that prints "the object's" key or name prints a person's as soon as it is one. The parts above know the names of
+-- variables; here are the eight places by name, and every run-log statement of the viewer by KIND of value: a
+-- person's key field turned into text without a mask, whatever the variable is called.
+privacyMaskPeopleSuite :: FilePath -> IO ()
+privacyMaskPeopleSuite root = do
+  let keys, names :: [String]
+      keys  = [ "572b154c-3c46-4b01-9a5e-0123456789ab", "36BE2729-AAAA-4BBB-8CCC-DDDDEEEEFFFF" ]
+      names = [ "Zzfirst Zzlast", "zzsingle", "Zzfirst Resident" ]
+  gateAssert "privmask: objectKeyForLog shows a person's key or hides a thing's"
+    (all (\k -> objectKeyForLog True k == maskAvatarId k && not (logLineHasKey k (objectKeyForLog True k))
+                  && objectKeyForLog False k == k) keys)
+  gateAssert "privmask: objectNameForLog shows a person's name or hides a thing's"
+    (all (\n -> objectNameForLog True n == maskAvatarName n && not ("zz" `isInfixOf` map toLower (objectNameForLog True n))
+                  && objectNameForLog False n == n) names)
+  gateAssert "privmask: a person without a name yet is not (unknown) in the log"
+    (objectNameForLog True "(unknown)" == "(unknown)")
+  files <- (++) <$> haskellSourcesUnder (root </> "src") <*> haskellSourcesUnder (root </> "app")
+  gateAssert "privmask.people: found too few .hs files under src/ + app/" (length files > 100)
+  srcs <- fmap concat . forM files $ \p -> do
+    body <- BS.readFile p
+    let rel = map (\c -> if c == '\\' then '/' else c) (makeRelative root p)
+        ls = lines (filter (/= '\r') (BSC.unpack body))
+    pure [ (rel, (ls, personKeyNames ls)) | any (`BS.isInfixOf` body) (map BSC.pack ("show uuid" : "maskUuidsIn" : personKeyFields)) ]
+  let dlb, pick, app, udp, sai, att, cof, avKey :: String
+      dlb   = "src/Viewer/Frame/DrawLoopBody.hs"
+      pick  = "src/Viewer/ObjectPicking.hs"
+      app   = "app/OpenGirl.hs"
+      udp   = "src/Viewer/UdpCircuit.hs"
+      sai   = "src/Viewer/StandingAvatarInstruments.hs"
+      att   = "src/Viewer/AttachmentRez.hs"
+      cof   = "src/Viewer/CofWriter.hs"
+      avKey = "uuidToString (soFullID av)"
+      fileOf :: String -> ([String], [String])   -- its lines, and the names it gives to such a key
+      fileOf rel = maybe ([], []) id (lookup rel srcs)
+      -- file, tag (once in the file), the print as it must be, the old print, does the reader by kind see the old one
+      sites :: [(String, String, String, String, Bool)]
+      sites =
+        [ (dlb, "\"[CLOUD-RETIRE] f=\"", "\" uuid=\" ++ maskAvatarId (" ++ avKey ++ ")", "\" uuid=\" ++ " ++ avKey, True)
+        , (pick, "\"[ORBIT-FOLLOW] target hit=\"", "++ logKeyOf root", "++ uuidToString (soFullID root)", True)
+        , (pick, "\"  FullID:   \"", "++ logKeyOf so", "++ uuidToString (soFullID so)", True)
+        , (pick, "\"[Pick] path=\"", "\" name=\" ++ objectNameForLog isAvatarHit (T.unpack name)", "\" name=\" ++ T.unpack name", False)
+        , (app, "\" chosenObj=\"", "++ take 8 (logKeyOf so)", "++ take 8 hovUuid", True)
+        , (app, "\"[CHILDPROBE-\" ++ tag", "\" av=\" ++ maskAvatarId (uuidToString (cpAvatar cp))", "\" av=\" ++ show (cpAvatar cp)", True)
+        , (app, "\"[CHILDPROBE] issue lid=\"", "\" av=\" ++ maskAvatarId (uuidToString uuid)", "\" av=\" ++ show uuid", True)
+        , (udp, "\"[SELFANIM] rx region=\"", "\":\" ++ srcKey s ++ \":c\"", "\":\" ++ take 8 (uuidToString s) ++ \":c\"", False)
+        , (sai, "\"[COMP-PARENT] class=\"", "++ maskAvatarId (uuidText (cpoOwnerID obs))", "++ uuidText (cpoOwnerID obs)", True)
+          -- a packet's first 16 bytes are our own key, an item's people begin at byte 70
+        , (udp, "\" TRUNCATED len=\"", "(BS.take 54 (BS.drop 16 payload))", "(BS.take 96 payload)", False)
+          -- the start of a server's reply as it came: any key in it is a tag, and no key is cut in two before the mask
+        , (att, "\"[Attach] Response first 300 bytes: \"", "take 300 (maskUuidsIn (BS8.unpack (BS8.take 1200 body)))"
+          , "BS8.unpack (BS8.take 300 body)", False)
+        , (cof, "snippet = map flat", "take 300 (maskUuidsIn (BS8.unpack (BS.take 1200 bodyBytes)))"
+          , "BS8.unpack (BS.take 300 bodyBytes)", False) ]
+      -- keys of things in such a field, looked at one by one: file, tag, what
+      things :: [(String, String, String)]
+      things = [ ("src/Viewer/HudCache.hs", "[HUDCACHE]", "soFullID so"), (udp, "[ObjWatch]", "soFullID obj")
+               , ("src/Viewer/Frame/HudRender.hs", "[BASELINE]", "soFullID att") ]
+      -- the lines round the one that holds the tag (the print word stands up to three lines above it)
+      window :: String -> [String] -> [String]
+      window tag ls = case [ i | (i, l) <- zip [0 :: Int ..] ls, tag `isInfixOf` l ] of
+        [i] -> take 14 (drop (i - 3) ls)
+        _   -> []   -- gone, or printed twice: look at it again
+      siteOk :: String -> String -> [String] -> Bool
+      siteOk want old w = let t = unwords (map (dropWhile isSpace) w) in want `isInfixOf` t && not (old `isInfixOf` t)
+      bareSites = [ tag | (rel, tag, want, old, _) <- sites, not (siteOk want old (window tag (fst (fileOf rel)))) ]
+      bareKinds = [ rel ++ ":" ++ show n ++ " " ++ tag ++ " " ++ what
+                  | (rel, (ls, bound)) <- srcs, (n, tag, what) <- personKeysPrinted bound ls, (rel, tag, what) `notElem` things ]
+      defs :: [(String, String)]
+      defs = [ (pick, "logKeyOf so = objectKeyForLog (soPCode so == llPcodeAvatar) (uuidToString (soFullID so))")
+             , (pick, "isAvatarHit = case mOwner of { Just _ -> True; Nothing -> False }")
+             , (udp, "srcKey s | s == self = maskAvatarId (uuidToString s)")
+             , (sai, "fullIDForLog o = objectKeyForLog (cpoPCode o == 47) (uuidText (cpoFullID o))") ]
+  gateAssert ("privmask site: other people in clear in the run log. By place: " ++ intercalate ", " bareSites
+                ++ ". By kind: " ++ intercalate ", " bareKinds) (null bareSites && null bareKinds)
+  forM_ defs $ \(rel, def) ->
+    gateAssert ("privmask site: no longer in " ++ rel ++ ": " ++ def) (any (def `isInfixOf`) (fst (fileOf rel)))
+  -- NEGCTL: the old print put back into today's lines
+  forM_ sites $ \(rel, tag, want, old, byKind) -> do
+    let (ls, bound) = fileOf rel
+        now = window tag ls
+        with r = map (T.unpack . T.replace (T.pack want) (T.pack r) . T.pack) now
+        seen w = length (personKeysPrinted bound w)
+    gateAssert ("privmask NEGCTL: the old print passes, alone or beside the new one, or an unknown one does: " ++ tag)
+      (not (any (siteOk want old . with) [old, want ++ " " ++ old, "++ other av"]))
+    gateAssert ("privmask NEGCTL: a tag printed twice passes: " ++ tag) (null (window tag (ls ++ now)))
+    gateAssert ("privmask NEGCTL: the reader by kind is wrong about today's or the old print: " ++ tag)
+      ((seen now, seen (with old)) == (0, if byKind then 1 else 0))
+  let controls :: [(String, [String], Int)]
+      controls =
+        [ ("a text and a comment are no code", ["putStrLn \"[X] " ++ avKey ++ "\"  -- " ++ avKey], 0)
+        , ("an escaped quote does not end a text", ["putStrLn (\"a \\\" b\" ++ " ++ avKey ++ ")"], 1)
+        , ("a line built far from its print is read too", ["  [ \"[X] class=\" ++ show n", "      ++ \" id=\" ++ " ++ avKey ++ " ]"], 1)
+        , ("a text without a tag is no log line", ["f = \"x\" ++ " ++ avKey], 0)
+        , ("the lines further in belong to the print", ["putStrLn $ \"[X]\"", "", "  ++ " ++ avKey], 1)
+        , ("the next statement does not", ["putStrLn \"[X]\"", "keep (" ++ avKey ++ ")"], 0)
+        , ("what stands before the print word is not printed", ["keep (" ++ avKey ++ ") >> putStrLn \"[X]\""], 0)
+        , ("a comparison prints no key", ["putStrLn (show (u == soFullID av) ++ show (soFullID av /= u))"], 0) ]
+  forM_ controls $ \(what, ls, want) ->
+    gateAssert ("privmask control: " ++ what) (length (personKeysPrinted [] ls) == want)
+  putStrLn ("PRIVACY_MASK_PEOPLE places=" ++ show (length sites) ++ " files=" ++ show (length srcs) ++ " negctl=PASS PASS")
+
+-- | The fields that hold a resident's key (soFullID as soon as the object is an avatar).
+personKeyFields :: [String]
+personKeyFields = [ "soFullID", "csoFullId", "cpAvatar", "cpoFullID", "cpoOwnerID" ]
+
+-- | The words of a source line. The inside of a text and a comment are no code; a text that begins with a log tag
+-- ("[CLOUD-RETIRE] ..") is the word "[ (a quote and a bracket), every other text is "".
+codeWords :: String -> [String]
+codeWords s = case dropWhile isSpace s of
+    []                                       -> []
+    '"' : '[' : c : r | c `elem` ['A' .. 'Z'] -> "\"[" : codeWords (afterText r)
+    '"' : r                                  -> "\"\"" : codeWords (afterText r)
+    '\'' : '"' : '\'' : r                    -> codeWords r
+    t | length (dashed t) > 1 && all (== '-') (dashed t) -> []
+    c : r | inWord c                         -> let (w, r') = span inWord (c : r) in w : codeWords r'
+          | otherwise                        -> [c] : codeWords r
+  where
+    dashed = takeWhile (not . isSpace)
+    inWord c = isAlphaNum c || c == '_' || c == '\''
+    afterText ('\\' : _ : r) = afterText r
+    afterText ('"' : r)      = r
+    afterText (_ : r)        = afterText r
+    afterText []             = []
+
+-- | What may stand between a mask and the field: maskAvatarId (uuidToString (soFullID av)).
+keyWrapWords :: [String]
+keyWrapWords = [ "(", "$", ".", "uuidToString", "uuidToShortString", "uuidText", "show", "T", "pack", "unpack" ]
+
+-- | Names a file gives to such a key: x = uuidToString (soFullID so), cut or not.
+personKeyNames :: [String] -> [String]
+personKeyNames ls = nub
+  [ x | l <- ls, any (`isInfixOf` l) personKeyFields
+      , x : "=" : r <- [filter (`notElem` ["let", "!"]) (codeWords l)], any (`elem` r) ["uuidToString", "uuidText"]
+      , w : _ <- [dropWhile (\t -> t `elem` keyWrapWords || t == "take" || all isDigit t) r], w `elem` personKeyFields ]
+
+-- | The run-log statements that turn a person's key into text without a mask: line, first word of the text, what.
+-- A statement = the line with the print word or the log tag (a pure function may build the line for a print far away)
+-- and the lines below it that stand further in.
+personKeysPrinted :: [String] -> [String] -> [(Int, String, String)]
+personKeysPrinted bound = go . zip [1 ..]
+  where
+    go [] = []
+    go ((n, l) : rest)
+      | not (any (`elem` printWords) (codeWords l)) = go rest
+      | otherwise =
+          let (more, rest') = span (\(_, m) -> all isSpace m || indent m > indent l) rest
+              ws = dropWhile (`notElem` printWords) (concatMap codeWords (l : map snd more))
+              tag = takeWhile (not . isSpace) (drop 1 (dropWhile (/= '"') l))
+          in [ (n, tag, what) | (before, w : after) <- zip (scanl (flip (:)) [] ws) (tails ws), Just what <- [printed before w after] ]
+               ++ go rest'
+    indent = length . takeWhile (== ' ')
+    -- before = the words before w, the nearest one first
+    printed before w after
+      | w `elem` personKeyFields && not (masked || compared) = Just (unwords (w : take 1 after))
+      | w == "uuid" && take 1 before == ["show"] && not masked = Just "show uuid"
+      | w `elem` bound && (take 1 uncut == ["$"] || take 2 uncut == ["+", "+"]) = Just w
+      | otherwise = Nothing
+      where
+        user = take 1 (dropWhile (`elem` keyWrapWords) before)
+        masked = any ("mask" `isPrefixOf`) user
+        compared = user == ["="] || take 2 (drop 1 after) `elem` [["=", "="], ["/", "="]]
+        uncut = case before of
+          d : "take" : r | all isDigit d -> r
+          _                              -> before
+    printWords :: [String]
+    printWords = [ "putStrLn", "putStr", "hPutStrLn", "hPutStr", "printf", "hPrintf", "musicLog", "tpLog", "cofwLog"
+                 , "camLog", "rlvInvLog", "landmarkLog", "ofLog", "invwLog", "\"[" ]
+
+-- [SEED] lane-HUNTH 2026-12-22: config/panel_layout_default.ini is the window layout a new user starts with. ImGui
+-- saves a window under its title, and a notice's title is made from data ("<title>##toast_<id>", Panels.hs
+-- renderOneToast), so a layout saved in a real session holds names of people and places. The shipped one holds no
+-- notice. CONTROL: a made-up layout with one notice counts 1, one without counts 0. A failure says how many
+-- sections there are, never their titles.
+layoutSeedSuite :: FilePath -> IO ()
+layoutSeedSuite root = do
+  gateAssert "layout_seed.control: a made-up layout with one saved notice must count 1"
+    (length (layoutNotices "[Window][Chat##hs]\nPos=0,0\n\n[Window][Somebody##toast_0]\nPos=1540,87\nCollapsed=0\n") == 1)
+  gateAssert "layout_seed.control: a made-up layout without a notice must count 0"
+    (null (layoutNotices "[Window][Chat##hs]\nPos=0,0\nCollapsed=0\n"))
+  seed <- layoutSeedText root
+  let windows = length (filter ("[Window][" `isPrefixOf`) (lines seed))
+      notices = length (layoutNotices seed)
+  gateAssert ("layout_seed.windows: config/panel_layout_default.ini holds " ++ show windows
+              ++ " [Window] lines, want at least 5")
+    (windows >= 5)
+  gateAssert ("layout_seed.notices: config/panel_layout_default.ini holds " ++ show notices
+              ++ " saved notice section(s), want 0: delete every section with ##toast_ in its header")
+    (notices == 0)
+  putStrLn ("LAYOUT_SEED_GATE PASS windows=" ++ show windows ++ " notices=" ++ show notices)
+
+-- | The saved notices of an ImGui layout text: its section headers with "##toast_" in the window title.
+layoutNotices :: String -> [String]
+layoutNotices = filter ("##toast_" `isInfixOf`) . lines
+
+-- | The shipped layout's text. The QC box checks out only some folders and config/ is not one of them
+-- (tools/remote_build_BoxName.ps1, $qcSparse): there it is the committed file, HEAD's, read through git.
+layoutSeedText :: FilePath -> IO String
+layoutSeedText root = do
+  let path = root </> "config" </> "panel_layout_default.ini"
+  here <- doesFileExist path
+  if here
+    then BSC.unpack <$> BS.readFile path
+    else do
+      git <- findExecutable "git"
+      (code, out, _) <- case git of
+        Just exe -> readProcessWithExitCode exe ["-C", root, "show", "HEAD:config/panel_layout_default.ini"] ""
+        Nothing  -> pure (ExitFailure 1, "", "")
+      gateAssert "layout_seed.file: config/panel_layout_default.ini is neither in this checkout nor (git show) in its HEAD"
+        (code == ExitSuccess)
+      pure out
+
+-- | SITTING ON THE GROUND (12-23): the flag rides along in every update while she sits, so each thing that ends the sitting has
+-- to take it away: Stand Up, a walk key, a teleport (our request, the arrival, somebody's offer inside the region), a seat.
+-- The rows run the real functions on a circuit that was never connected; the frame loop's own lines are read as text.
+groundSitRows :: FilePath -> IO ()
+groundSitRows root = do
+  terrain <- newTerrainState
+  rows <- bracket (Socket.socket Socket.AF_INET Socket.Datagram Socket.defaultProtocol) Socket.close $ \sock -> do
+    let noOne = LLUUID (BS.replicate 16 0)
+        chair = LLUUID (BS.replicate 16 7)
+        sitFlag, stand :: Word32
+        sitFlag = 0x00020000
+        stand = 0x00010000
+    cfg <- newUdpConfig sock noOne noOne 0 terrain  -- never connected, no packet leaves the machine
+    let flagsNow = readTVarIO (ucControlFlags cfg)
+        frame walking onSeat = do  -- the frame loop's write: the sit flag anew, a waiting "stand up" stays
+          atomically $ do
+            sit <- groundSitStep walking onSeat
+            old <- readTVar (ucControlFlags cfg)
+            writeTVar (ucControlFlags cfg) (sit .|. (old .&. stand))
+          flagsNow
+        quiet = frame False False
+        heartbeat = atomically $ do  -- the sender takes "stand up" away once it has gone out
+          old <- readTVar (ucControlFlags cfg)
+          writeTVar (ucControlFlags cfg) (old .&. sitFlag)
+        sitting = do
+          atomically (writeTVar (ucControlFlags cfg) 0)
+          groundSitStart
+          quiet
+        -- what goes out right after it, before any frame; in the next frame; after the sender; and does she still sit
+        ending :: IO a -> IO (Word32, Word32, Word32, Bool)
+        ending what = do
+          _ <- sitting
+          _ <- what
+          atOnce <- flagsNow
+          next <- quiet
+          heartbeat
+          later <- quiet
+          still <- isGroundSitting
+          pure (atOnce, next, later, still)
+        stoodUp = (stand, stand, 0, False)
+    first <- sitting
+    held <- quiet
+    walked <- ending (frame True False)
+    stood <- ending (sendStand cfg)
+    toRegion <- ending (sendTeleportToRegion cfg 7 128 128 30)
+    home <- ending (sendTeleportHome cfg)
+    arrived <- ending (noteHandOff (Just 7) >> arriveByTeleport cfg 7)
+    border <- ending (noteHandOff Nothing >> arriveByTeleport cfg 7)
+    offer <- ending (standFromGround cfg)
+    offerOnSeat <- do
+      groundSitForget
+      atomically (writeTVar (ucControlFlags cfg) 0)
+      standFromGround cfg
+      flagsNow
+    asked <- ending (sendSitRequest cfg chair (0, 0, 0))
+    refusedThenWalks <- frame True False >> isGroundSitting
+    seated <- ending (sendSitRequest cfg chair (0, 0, 0) >> frame False True)
+    byScript <- ending (frame False True)
+    again <- ending (sendSitRequest cfg chair (0, 0, 0) >> groundSitStart)
+    session <- ending groundSitForget
+    groundSitForget
+    teleportRequestClear
+    pure
+      [ ("the flag is not held while she sits", (first, held) == (sitFlag, sitFlag))
+      , ("a walk key doesn't end it", walked == (0, 0, 0, False))
+      , ("Stand Up doesn't end it", stood == stoodUp)
+      , ("a teleport to a region doesn't end it", toRegion == stoodUp)
+      , ("a teleport home or to a landmark doesn't end it", home == stoodUp)
+      , ("the arrival doesn't end it", arrived == stoodUp)
+      , ("a walk over a border ends it", border == (sitFlag, sitFlag, sitFlag, True))
+      , ("a teleport inside the region by an offer doesn't end it", offer == stoodUp)
+      , ("a teleport inside the region throws her off a seat", offerOnSeat == 0)
+      , ("the flag rides along after a seat was asked for, or a refused seat counts as standing", asked == (0, 0, 0, True))
+      , ("a walk key after a refused seat doesn't end it", not refusedThenWalks)
+      , ("a seat doesn't end it", seated == (0, 0, 0, False))
+      , ("a seat that a script gave her doesn't end it", byScript == (0, 0, 0, False))
+      , ("after a refused seat she can't sit on the ground again", again == (0, sitFlag, sitFlag, True))
+      , ("a new session begins on the ground", session == (sitFlag, 0, 0, False))
+      ]
+  app <- source ("app" </> "OpenGirl.hs")
+  wiring <- source ("src" </> "Viewer" </> "CallbackWiring.hs")
+  let code = filter (not . ("--" `isPrefixOf`) . dropWhile isSpace)  -- what is commented out doesn't count
+      appCode = code app
+      sent = take 4 (dropWhile (not . ("groundSitFlag <- groundSitStep (walkBits /= 0) seatedNow" `isInfixOf`)) appCode)
+      says piece = length (filter (piece `isInfixOf`) appCode)
+      wired =
+        [ ("the frame loop doesn't step it, or drops the flag"
+          , any ("modifyTVar' (ucControlFlags udpCfg)" `isInfixOf`) sent && any (".|. groundSitFlag .|." `isInfixOf`) sent)
+        , ("something else in the frame loop puts the flag on", says "0x00020000" == 0 && says "agentControlSitOnGround" == 0)
+        , ("Stand Up or Sit on the ground is not wired", says "vaStandUp         = sendStand udpCfg" == 1
+            && says "vaGroundSit       = groundSitStart" == 1)
+        , ("a walk key doesn't stand her up from the ground", says "groundSitWas <- isGroundSitting" == 1
+            && says "autoStand = (seatedNow || groundSitWas) && walkBits /= 0" == 1)
+        , ("a new session doesn't forget it", says "groundSitForget" == 1)
+        , ("one of the two ends of a teleport inside the region doesn't ask"
+          , length (filter ((== ["standFromGround", "udpCfg"]) . words) (code wiring)) == 2)
+        ]
+      wrong = [ name | (name, False) <- rows ++ wired ]
+  gateAssert ("ground sit: " ++ intercalate "; " wrong) (null wrong)
+  putStrLn "CHECK GROUND-SIT PASS"
+  where source path = lines . BSC.unpack <$> BS.readFile (root </> path)
+
+-- | JUMP + LANDING (2026-12-22): the frame loop steps the rule and sends both signals. The rule itself is checked by
+-- autoFinish_rule and autoFinish_scenes (Viewer.Properties). A merge that loses this block in app/OpenGirl.hs would freeze
+-- everybody who presses Space, without an error anywhere.
+jumpLandingRows :: FilePath -> IO ()
+jumpLandingRows root = do
+  app <- BSC.unpack <$> BS.readFile (root </> "app" </> "OpenGirl.hs")
+  let code = filter (not . ("--" `isPrefixOf`) . dropWhile isSpace) (lines app)  -- what is commented out doesn't count
+      block = takeWhile (not . ("ctrlFlags1 = " `isInfixOf`))
+                (dropWhile (not . ("= autoFinishStep (isUp inp) flying dt" `isInfixOf`)) code)
+      has piece = any (piece `isInfixOf`) block
+      indent = length . takeWhile (== ' ')
+      under line = concat (take 1 [ takeWhile ((> indent l) . indent) rest | l : rest <- tails block, line `isInfixOf` l ])
+  gateAssert "jump: the frame loop does not step autoFinishStep" (not (null block))
+  gateAssert "jump: the new state is not kept" (has "writeIORef autoFinishRef $! afSt'")
+  gateAssert "jump: the animation stop is not sent" (has "sendAgentAnimation udpCfg [(animId, False)]")
+  gateAssert "jump: the finish flag is not queued"
+    (has "when withFlag $ atomically $ modifyTVar' (ucControlFlags udpCfg) (.|. agentControlFinishAnim)")
+  -- a quick tap: stepped with the real key, kept, and in the flags that go out (jumpTap_rule, jumpTap_heard check the rule)
+  let sent = take 3 (dropWhile (not . ("modifyTVar' (ucControlFlags udpCfg) $ \\old ->" `isInfixOf`)) (lines app))
+  gateAssert "jump: a quick tap of Space is not kept for the sender"
+    (has "= jumpTapStep (isUp inp) flying dt tapSt" && has "writeIORef jumpTapRef $! tapSt'"
+       && any ("(if upTapped then agentControlUpPos else 0)" `isInfixOf`) sent)
+  -- the same write once a frame must keep a finish flag that waits for the sender, and only a replay is silent
+  gateAssert "jump: the frame loop wipes the finish flag before it is sent"
+    (any ("(old .&. (0x00010000 .|. agentControlFinishAnim))" `isInfixOf`) sent)
+  gateAssert "jump: the two signals are not sent outside a replay" (has "unless replayAF $ do")
+  -- every other animation of ours that runs out, an AO's pre-jump above all (ownAnims_rule, ownAnims_scenes check the rule)
+  gateAssert "jump: the frame loop does not step ownAnimsStep, or loses its state"
+    (has "= ownAnimsStep dt ownSt oaSt" && has "writeIORef ownAnimsRef $! oaSt'")
+  gateAssert "jump: the stop for an animation of an AO is not sent outside a replay"
+    (has "unless (replayOA || null oaOver) $ do"
+       && has "sendAgentAnimation udpCfg [ (animId, False) | Just animId <- map uuidFromString oaOver ]")
+  gateAssert "jump: our own avatar's missing animations are not asked for first"
+    (any ("| st <- maybe id (:) (Map.lookup (ucAgentId udpCfg) preStates) (Map.elems preStates)" `isInfixOf`) (lines app))
+  -- the hover pose after a teleport (tpHover_scenes checks the rule)
+  gateAssert "hover: the frame loop does not step tpHoverStep with the teleports counted, or loses its state"
+    (has "arrivals <- readIORef tpArrivalsRef" && has "= tpHoverStep arrivals flying dt thListed thSt" && has "writeIORef tpHoverRef $! thSt'")
+  gateAssert "hover: the frame loop asks for another avatar's list, doesn't know the sources, or reads them before the list"
+    ([ w | l <- block, w : "<-" : _ <- [words l], w `elem` ["thOwn", "thSourced"] ] == ["thOwn", "thSourced"]
+       && has "thOwn <- Map.lookup (ucAgentId udpCfg) <$> readIORef avatarAnimStateRef"
+       && has "thSourced <- readIORef selfAnimSourcedRef"
+       && has "thListed = maybe False (tpHoverListed thSourced) thOwn")
+  gateAssert "hover: our stop is not sent, or in a replay too"
+    (any ("when thStop $ sendAgentAnimation udpCfg [ (animId, False) | Just animId <- [uuidFromString tpHoverKey] ]" `isInfixOf`)
+         (under "unless replayTH $ do"))
+  putStrLn "CHECK ANIMEND PASS"
+  tpArrivalRows root
+
+-- | ARRIVING BY A TELEPORT (12-23): the first update to the new region says stand up, once for each TeleportFinish. Behind a
+-- border it never does: a driver would be thrown out of the vehicle.
+tpArrivalRows :: FilePath -> IO ()
+tpArrivalRows root = do
+  let source path = lines . BSC.unpack <$> BS.readFile (root </> path)
+  handler <- source ("src" </> "Viewer" </> "TeleportHandler.hs")
+  wiring <- source ("src" </> "Viewer" </> "CallbackWiring.hs")
+  udp <- source ("src" </> "Viewer" </> "UdpCircuit.hs")
+  terrain <- newTerrainState
+  rows <- bracket (Socket.socket Socket.AF_INET Socket.Datagram Socket.defaultProtocol) Socket.close $ \sock -> do
+    let noOne = LLUUID (BS.replicate 16 0)
+    cfg <- newUdpConfig sock noOne noOne 0 terrain  -- never connected, nothing is sent
+    let arrive region = do
+          atomically (writeTVar (ucControlFlags cfg) 1)  -- she walks
+          byTeleport <- arriveByTeleport cfg region
+          flags <- readTVarIO (ucControlFlags cfg)
+          pure (byTeleport, flags)
+    count0 <- readIORef tpArrivalsRef
+    noteHandOff (Just 7)
+    first <- arrive 7
+    again <- arrive 7
+    noteHandOff (Just 7)
+    noteHandOff Nothing
+    border <- arrive 7
+    noteHandOff (Just 8)
+    other <- arrive 7
+    count1 <- readIORef tpArrivalsRef
+    countTpArrival
+    count2 <- readIORef tpArrivalsRef
+    let pose = maybe noOne id (uuidFromString "4ae8016b-31b9-03bb-c401-b1ea941db41d")
+        walk = maybe noOne id (uuidFromString "6ed24bd8-91aa-4b12-ccc7-c97c857ab4e0")
+        object = LLUUID (BS.replicate 16 7)
+        sourced animSrcs = noteOwnAnimSources animSrcs >> Set.member pose <$> readIORef selfAnimSourcedRef
+    sources <- mapM sourced [[(pose, noOne)], [(walk, noOne), (pose, object)], [(walk, object), (pose, noOne)], []]
+    pure
+      [ ("the first update after a teleport doesn't say stand up", first == (True, 0x00010001))
+      , ("one TeleportFinish counts for two arrivals", again == (False, 1))
+      , ("a driver is told to stand up behind a border", border == (False, 1))
+      , ("a teleport to another region counts for this one", other == (False, 1))
+      , ("the teleports are not counted, or a border is", (count1, count2) == (count0 + 1, count0 + 2))
+      , ("a pose that an object plays counts as the region's own, or the other way round", sources == [False, True, False, False])
+      ]
+  let after = [ take 3 rest | rest@(l : _) <- tails handler, "resetForTeleport (tcUdpCfg ctx) newSock" `isInfixOf` l ]
+      noteBefore = [ takeWhile (/= "--") (words was) | (was, l) <- zip wiring (drop 1 wiring), "teleportSetPending simIp" `isInfixOf` l ]
+      finish = ["noteHandOff", "(Just", "regionHandle)"]
+      beforeList = takeWhile (not . ("cb senderId anims" `isInfixOf`)) (dropWhile (not . ("handleAvatarAnimation cfg payload = do" `isInfixOf`)) udp)
+      wired =
+        [ ("the teleport doesn't ask how we arrived", length after == 1 && any ("arriveByTeleport (tcUdpCfg ctx)" `isInfixOf`) (concat after))
+        , ("a hand-off is not noted for what it is, before it goes out", noteBefore == [finish, finish, ["noteHandOff", "Nothing"]])
+        , ("a teleport inside the region is not counted", length (filter ((== ["countTpArrival"]) . words) wiring) == 2)
+        , ("the sources of our animations are not kept before the list goes on", ["noteOwnAnimSources", "animSrcs"] `elem` map words beforeList)
+        ]
+      wrong = [ name | (name, False) <- rows ++ wired ]
+  gateAssert ("arrival: " ++ intercalate "; " wrong) (null wrong)
+  putStrLn "CHECK TP-ARRIVAL PASS"
+
+-- | [SET-HOME] "Set Home Here" (lane-HUNTH, WIRE-1): what it asks for, what it says, and that the button and /sethome are
+-- the same thing.
+setHomeRows :: FilePath -> IO ()
+setHomeRows root = do
+  -- The older message, read back along the official message list: its fields, in the list's order.
+  official <- BSC.unpack <$> BS.readFile (root </> "tools" </> "recfilter_gate" </> "data" </> "message_template.msg")
+  let entry = takeWhile (not . ("}" `isPrefixOf`))
+                (dropWhile (not . ("SetStartLocationRequest Low 324" `isInfixOf`)) (lines official))
+      fields = [ (name, kind) | l <- entry, ("{" : name : kind : _) <- [words l] ] :: [(String, String)]
+      size kind rest = case kind of
+        "LLUUID"    -> Just 16
+        "U32"       -> Just 4
+        "LLVector3" -> Just 12
+        "Variable"  -> (+ 1) . fromIntegral . fst <$> BS.uncons rest
+        _           -> Nothing :: Maybe Int
+      walk [] rest = Just ([], rest)
+      walk ((name, kind) : more) rest = case size kind rest of
+        Just n | BS.length rest >= n -> do
+          (got, left) <- walk more (BS.drop n rest)
+          Just ((name, BS.take n rest) : got, left)
+        _ -> Nothing
+      le32 b = foldr (\byte acc -> acc * 256 + fromIntegral byte) 0 (BS.unpack b) :: Word32
+      floats b = [ castWord32ToFloat (le32 (BS.take 4 (BS.drop o b))) | o <- [0, 4, 8] ]
+      near want got = length want == length got && and (zipWith (\a b -> abs (a - b) < 0.001) want got)
+      me = BS.replicate 16 0xA1
+      session = BS.replicate 16 0xB2
+  gateAssert "set home: the official message list was not read"
+    (map fst fields == ["AgentID", "SessionID", "SimName", "LocationID", "LocationPos", "LocationLookAt"])
+  -- our avatar stands at (100.25, 200.5), her middle at 23 m, she is 2 m tall and faces north
+  spot <- maybe (throwIO (GateFailure "set home: no place from good numbers")) pure (homeSpot (100.25, 200.5, 23) 2 (pi / 2))
+  let message = homeStartMessage me session spot
+  gateAssert "set home: the message has the wrong number" (BS.take 4 message == BS.pack [0xFF, 0xFF, 0x01, 0x44])
+  case walk fields (BS.drop 4 message) of
+    Nothing -> throwIO (GateFailure "set home: the message is shorter than the official list says")
+    Just (got, left) -> do
+      let field name = maybe BS.empty id (lookup name got)
+      gateAssert "set home: the message is longer than the official list says" (BS.null left)
+      gateAssert "set home: the message does not carry our ids" (field "AgentID" == me && field "SessionID" == session)
+      gateAssert "set home: the region's name is not an empty text" (field "SimName" == BS.pack [1, 0])
+      gateAssert "set home: the message does not ask for place 1, the home" (le32 (field "LocationID") == 1)
+      gateAssert "set home: the message does not carry the avatar's place, at the feet"
+        (near [100.25, 200.5, 22] (floats (field "LocationPos")))
+      gateAssert "set home: the message does not carry the direction she faces" (near [0, 1, 0] (floats (field "LocationLookAt")))
+  -- the capability gets the same three things
+  let at names v = foldl (\cur name -> cur >>= \c -> case c of { LLSDMap m -> Map.lookup name m; _ -> Nothing }) (Just v) names
+      real v = case v of { Just (LLSDReal r) -> realToFrac r; _ -> 0 / 0 } :: Float
+      asked = either (const LLSDUndefined) id (deserialize (homeRequestXml spot))
+      vector part = [ real (at ["HomeLocation", part, axis] asked) | axis <- ["X", "Y", "Z"] ]
+  gateAssert "set home: the request does not ask for place 1, the home" (at ["HomeLocation", "LocationId"] asked == Just (LLSDInteger 1))
+  gateAssert "set home: the request does not carry the avatar's place, at the feet" (near [100.25, 200.5, 22] (vector "LocationPos"))
+  gateAssert "set home: the request does not carry the direction she faces" (near [0, 1, 0] (vector "LocationLookAt"))
+  -- places at the edge, and numbers that are none
+  gateAssert "set home: a place outside the region is sent" (fmap hsPos (homeSpot (256.4, -3, 0.5) 2 0) == Just (255.5, 0.5, 0))
+  gateAssert "set home: an unknown height moves the place" (fmap hsPos (homeSpot (10, 20, 30) (0 / 0) 0) == Just (10, 20, 30))
+  gateAssert "set home: a place that is not a number is sent"
+    (all isNothing [homeSpot (0 / 0, 20, 30) 2 0, homeSpot (10, 1 / 0, 30) 2 0, homeSpot (10, 20, 30) 2 (0 / 0)])
+  -- the grid's answer
+  let answer inner = parseHomeReply 200 ("<?xml version=\"1.0\" ?><llsd><map>" <> inner <> "</map></llsd>")
+      clear r = case r of { HomeNoAnswer _ -> False; _ -> True }
+  gateAssert "set home: a yes is not read as a yes"
+    (all ((== HomeSaved) . answer) [ "<key>success</key><boolean>true</boolean>", "<key>success</key><boolean>1</boolean>"
+                                   , "<key>success</key><string>true</string>" ])
+  gateAssert "set home: a no is not read as a no"
+    (all ((== HomeRefused) . answer) ["<key>success</key><boolean>false</boolean>", "<key>success</key><string>false</string>"]
+       && parseHomeReply 403 "" == HomeRefused)
+  gateAssert "set home: an answer without a yes or no is taken for one"
+    (not (any clear [answer "<key>other</key><integer>1</integer>", parseHomeReply 200 "oops", parseHomeReply 502 ""]))
+  -- the click, with stand-ins for the region: what is sent, and what the person reads (True = also as a notice)
+  let click place cap reply lineCount = do
+        sent <- newIORef []
+        said <- newIORef []
+        let push ref x = atomicModifyIORef' ref (\xs -> (x : xs, ()))
+        setHomeHere HomeWires
+          { hwPlace = pure place, hwYaw = pure 0, hwCap = pure cap
+          , hwAsk = \url s -> push sent (url, s) >> pure reply
+          , hwMessage = \s -> push sent ("message", s)
+          , hwShow = \notice line -> push said (notice, line) }
+        _ <- timeout 5000000 $ let wait = readIORef said >>= \l -> unless (length l >= lineCount) (threadDelay 2000 >> wait) in wait
+        (,) <$> (reverse <$> readIORef sent) <*> (reverse <$> readIORef said)
+      here = Just ((10, 20, 30), 2)
+      spotHere = HomeSpot (10, 20, 29) (1, 0, 0)
+  yes <- click here (Just "cap") HomeSaved 2
+  no <- click here (Just "cap") HomeRefused 2
+  silent <- click here (Just "cap") (HomeNoAnswer "HTTP 502") 2
+  old <- click here Nothing HomeSaved 1
+  nowhere <- click Nothing (Just "cap") HomeSaved 1
+  gateAssert "set home: the capability is not asked once, or something else is sent beside it" (fst yes == [("cap", spotHere)])
+  gateAssert "set home: a region without the capability does not get the message" (fst old == [("message", spotHere)])
+  gateAssert "set home: something is sent although nobody knows where she is" (null (fst nowhere) && map fst (snd nowhere) == [True])
+  gateAssert "set home: OpenGirl does not first say that it only asked"
+    (all ((== [(True, homeAskedLine)]) . take 1 . snd) [yes, no, silent, old] && "Asked " `T.isPrefixOf` homeAskedLine)
+  gateAssert "set home: the grid's yes is not in the Console" (drop 1 (snd yes) == [(False, "Second Life has set your home here.")])
+  gateAssert "set home: a refusal, or no answer, is not shown as a notice" (all ((== [True]) . map fst . drop 1 . snd) [no, silent])
+  -- one way for the button and the typed command, the avatar's place, and no home in the log
+  handlers <- BSC.unpack <$> BS.readFile (root </> "src" </> "Viewer" </> "GUI" </> "EventHandlers.hs")
+  app <- BSC.unpack <$> BS.readFile (root </> "app" </> "OpenGirl.hs")
+  own <- BSC.unpack <$> BS.readFile (root </> "src" </> "Viewer" </> "SetHome.hs")
+  let calls = [ dropWhile isSpace l | l <- lines handlers, "vaSetHome va" `isInfixOf` l ]
+      wiring = takeWhile (not . (", vaFreezeUser" `isInfixOf`)) (dropWhile (not . (", vaSetHome =" `isInfixOf`)) (lines app))
+  gateAssert "set home: the button and /sethome are not the same call"
+    (length calls == 2 && any ("ButtonClicked 27011 -> vaSetHome va" `isPrefixOf`) calls
+       && any ("\"/sethome\" -> vaSetHome va" `isPrefixOf`) calls)
+  gateAssert "set home: the frame's wiring does not use the avatar's own place"
+    (any ("hwPlace   = homeSelfPlace (scAgentId sc)" `isInfixOf`) wiring && any ("setHomeHere HomeWires" `isInfixOf`) wiring)
+  gateAssert "set home: the capability is not asked for at login" (any ((== ", \"HomeLocation\"") . takeWhile (/= '\r') . dropWhile isSpace) (lines app))
+  gateAssert "set home: the log names the home's place"
+    (length (filter ("putStrLn" `isInfixOf`) (lines own)) == 1 && not (any (`isInfixOf` own) ["show spot", "show s ", "show (hsPos"]))
+  loginText <- BSC.unpack <$> BS.readFile (root </> "src" </> "Viewer" </> "Login.hs")
+  gateAssert "set home: a release build can print the account's home at login"
+    (map (("unless releaseBuild $ putStrLn " `isPrefixOf`) . dropWhile isSpace) (filter ("lu \"home\"" `isInfixOf`) (lines loginText)) == [True])
+  putStrLn "CHECK SETHOME PASS"
 
 findRepoRoot :: FilePath -> IO FilePath
 findRepoRoot path = do
@@ -2527,7 +6844,30 @@ loginMenuSuite root = withFreshDirectory "login-menu" $ \directory -> do
   gateAssert "OAuth provider tile escaped login-menu ID range"
     (all isLoginMenuWidgetId tileIds)
   gateAssert "OAuth provider tile was not rendered on the chooser"
-    (all (`elem` renderedIds) tileIds)
+    (60400 `elem` renderedIds)
+  -- [ELLIE-CLOSED] 2026-12-21: Anthropic's is not offered yet: one grey line, no button
+  gateAssert "the Anthropic tile still had a button, or did not say why"
+    (60401 `notElem` renderedIds
+      && loginMenuActionForEvent menuModel (ButtonClicked 60401) == Nothing
+      && "not available in OpenGirl yet" `isInfixOf`
+           show (renderPreSession (Right InteractiveMenu) menuModel))
+  -- the shipped preset must be a provider that works here: never a closed one
+  shippedRoster <- loadEllieProviderFile (root </> "ellie-providers.json")
+  gateAssert "the shipped Ellie preset is missing, or points at a closed provider"
+    (case shippedRoster of
+      Right file -> [ providerKindClosed (epcProvider config)
+                    | (name, config) <- epfProviders file, name == epfActive file ] == [Nothing]
+      Left _ -> False)
+  gateAssert "the shipped Ellie file names a fixed Codex model"
+    (case shippedRoster of
+      Right file -> [ epcModel config | (name, config) <- epfProviders file, name == "codex" ] == ["auto"]
+      Left _ -> False)
+  -- [ELLIE-CLOSED] 2026-12-21: Google ended this sign-in, so its tile is one grey line, no button
+  gateAssert "the ended Google sign-in still had a button, or did not say why"
+    (60402 `notElem` renderedIds
+      && loginMenuActionForEvent menuModel (ButtonClicked 60402) == Nothing
+      && "Google - sign-in ended for personal accounts" `isInfixOf`
+           show (renderPreSession (Right InteractiveMenu) menuModel))
   gateAssert "ChatGPT OAuth tile action was not wired"
     (loginMenuActionForEvent menuModel (ButtonClicked 60400)
       == Just (LaunchOAuthSetup ChatGPTOAuth))
@@ -2544,12 +6884,12 @@ loginMenuSuite root = withFreshDirectory "login-menu" $ \directory -> do
   -- 2026-11-04 (Envy, friends' kit): Ellie is optional, so the login screen shows
   -- each missing tile as "- unavailable" plus ONE muted note under the keyring; the
   -- classifier's reason stays for tooling and is no longer printed on the screen.
-  let ellieOptionalNote = "Ellie is optional: see the README to set her up."
+  let ellieOptionalNote = "Ellie is optional. You can set her up after you log in: open her window."
       noteCount witness = length (filter (ellieOptionalNote `isPrefixOf`) (tails witness))
       readyRuntimeWitness = show (renderPreSession (Right InteractiveMenu)
         menuModel { lmOAuthRuntime = gateKeyring OAuthRuntimeReady })
   gateAssert "missing Ellie runtime was not shown as unavailable with ONE optional note"
-    ("ChatGPT OAuth - unavailable" `isInfixOf` missingRuntimeWitness
+    ("ChatGPT - unavailable" `isInfixOf` missingRuntimeWitness
       && noteCount missingRuntimeWitness == 1
       && not (T.unpack missingRuntimeReason `isInfixOf` missingRuntimeWitness))
   gateAssert "Ellie optional note shown while every runtime was ready"
@@ -2565,6 +6905,8 @@ loginMenuSuite root = withFreshDirectory "login-menu" $ \directory -> do
   legacySearchSuite directory validStore
   kitLaunchSmoke directory
   startLocationFixture
+  loginPasswordFixture
+  loginSecondTryFixture
   loginFailureRetrySuite directory validStore
   assertLoginMenuStaticAuthority root
   putStrLn $ "LOGIN_MENU_MATRIX PASS rows=" ++ show (length matrix)
@@ -2659,9 +7001,10 @@ loginFailureRetrySuite directory validStore = do
       == Right (map lpId (lpsProfiles validStore)))
 
   -- The person has to be able to read what happened, in red, above the fields.
-  let bannerModel = withLoginFailure "Sorry! We couldn't log you in."
+  let bannerModel = withLoginFailure (T.pack (renderLoginFailure (LoginDenied "key" wrongPasswordReply)))
         (initialLoginMenuModel 1920 1080 0 (Right validStore)
           (Left (CredentialLegacyNotFound [])) (gateKeyring OAuthRuntimeReady))
+      wrongPasswordReply = "Sorry! We couldn't log you in.\nPlease check to make sure you entered the right\n    * Username (like bobsmith12 or steller.sunshine)\n    * Password"
       bannerWitness = show (renderLoginMenu bannerModel)
       -- The closing paren of `show (` was missing on perf-integration-2026-09-14
       -- @55fa8aa7, so the WHOLE m31-gate-phase01 suite failed to parse and no
@@ -2699,17 +7042,84 @@ loginFailureRetrySuite directory validStore = do
         (initialLoginMenuModel 1920 1080 0 (Right validStore)
           (Left (CredentialLegacyNotFound [])) (gateKeyring OAuthRuntimeReady)))
   gateAssert "refused-password editor lost its hints"
-    ("Check the password and try again." `isInfixOf` refusedEditor
+    (passwordRefusedAdvice `isInfixOf` refusedEditor
       && "Leaving it blank retries the one that was refused." `isInfixOf` refusedEditor)
   gateAssert "unreadable-password editor shows refused-password hints"
     ("be read by this Windows user. Type it again." `isInfixOf` unreadableEditor
       && "Type the password again." `isInfixOf` unreadableEditor
-      && not ("Check the password and try again." `isInfixOf` unreadableEditor)
+      && not (passwordRefusedAdvice `isInfixOf` unreadableEditor)
       && not ("Leaving it blank" `isInfixOf` unreadableEditor))
   gateAssert "editor still calls the saved password unencrypted"
     ("locked to your Windows account." `isInfixOf` refusedEditor
       && not ("unencrypted" `isInfixOf` refusedEditor)
       && not ("unencrypted" `isInfixOf` unreadableEditor))
+  -- [LOGIN-TEXT] 2026-12-22: each failure says what happened and what to do, in one or two
+  -- plain sentences.  Only a refused password talks about the password; no exception text.
+  let noNetwork = "HTTP 1: HttpExceptionRequest Request {\n  host                 = \"login.agni.lindenlab.com\"\n  responseTimeout      = ResponseTimeoutMicro 90000000\n}\n (ConnectionFailure Network.Socket.getAddrInfo: does not exist)"
+      slowServer = "HTTP 1: HttpExceptionRequest Request {\n  host                 = \"login.agni.lindenlab.com\"\n  responseTimeout      = ResponseTimeoutMicro 90000000\n}\n ResponseTimeout"
+      failureTexts =
+        [ ("no-network", LoginHttpError noNetwork, "OpenGirl could not reach the login server. Check your internet connection, then try again.")
+        , ("slow-server", LoginHttpError slowServer, "The login server did not answer in time. Check your internet connection, or try again in a minute.")
+        , ("our-deadline", LoginHttpError "HTTP exception: user error (waitForResponse: timed out after 100 seconds)", "The login server did not answer in time. Check your internet connection, or try again in a minute.")
+        , ("server-503", LoginHttpError "HTTP 503: Service Unavailable", "The login server has a problem right now (HTTP 503). Try again in a few minutes.")
+        , ("empty-reply", LoginHttpError "Empty response body", "The login server sent an empty reply. Try again in a few minutes.")
+        , ("logging-out", LoginDenied "presence" "The system is logging you out right now.\nPlease wait a minute before you try logging in again.\n", "The system is logging you out right now. Please wait a minute before you try logging in again.")
+        , ("suspended", LoginDenied "disabled" "Your account is not accessible until\n2027-01-01.\n\nContact support.", "Your account is not accessible until 2027-01-01.")
+        , ("bullets-cut", LoginDenied "other" "Logins are closed.\nPlease check\n * the status page", "Logins are closed.")
+        , ("no-words", LoginDenied "connect" "", "The grid refused this login (connect).")
+        ]
+  forM_ failureTexts $ \(name, failure, want) -> do
+    gateAssert ("login.text." ++ name ++ ": " ++ show (renderLoginFailure failure)) (renderLoginFailure failure == want)
+    gateAssert ("login.text." ++ name ++ " blames the password")
+      (not (any (`isInfixOf` map toLower (show (renderLoginMenu (withLoginFailure (T.pack (renderLoginFailure failure))
+        (initialLoginMenuModel 1920 1080 0 (Right validStore)
+          (Left (CredentialLegacyNotFound [])) (gateKeyring OAuthRuntimeReady)))))) ["check the password", map toLower passwordRefusedAdvice]))
+  gateAssert ("login.text.password: " ++ show (renderLoginFailure (LoginDenied "key" wrongPasswordReply)))
+    (renderLoginFailure (LoginDenied "key" wrongPasswordReply) == "Sorry! We couldn't log you in. " ++ passwordRefusedAdvice)
+  gateAssert "login.text.no-network-editor calls the saved password refused"
+    (not ("the one that was refused" `isInfixOf` editorOf (withLoginFailure (T.pack (renderLoginFailure (LoginHttpError noNetwork)))
+      (initialLoginMenuModel 1920 1080 0 (Right validStore)
+        (Left (CredentialLegacyNotFound [])) (gateKeyring OAuthRuntimeReady)))))
+  -- [NETLOSS] 2026-12-22: how long a silent connection is held, and what the person is told.
+  let quiet = SD.silenceStep Nothing True False
+      firstPacketNever = SD.silenceStep (Just 1000) True False (-1)
+      noticeRun = go False
+        where go _ [] = []
+              go w ((busy, age) : rest) = let (w', change) = SD.connectionNoticeStep w busy age in fmap kindOf change : go w' rest
+      kindOf change = case change of
+        SD.NoticeShow _ -> 'S'
+        SD.NoticeBack _ -> 'B'
+        SD.NoticeClear  -> 'C'
+  gateAssert "netloss.limit is the Second Life Viewer's 100 s" (SD.circuitSilenceSec == 100)
+  gateAssert "netloss.30-to-99-seconds must not end the session"
+    (all (not . snd) [quiet age 5000 | age <- [0, 30, 45, 99]])
+  gateAssert "netloss.100-seconds ends it" (snd (quiet 100 5000))
+  gateAssert "netloss.no-first-packet starts its own clock" (quiet (-1) 5000 == (Just 5000, False))
+  gateAssert "netloss.no-first-packet ends the session after 100 s"
+    (not (snd (firstPacketNever 1099)) && snd (firstPacketNever 1100))
+  gateAssert "netloss.a first packet stops that clock" (SD.silenceStep (Just 1000) True False 0 1200 == (Nothing, False))
+  gateAssert "netloss.loading, teleport and an unmeasured circuit never count"
+    (SD.silenceStep (Just 0) True True (-1) 5000 == (Nothing, False)
+      && SD.silenceStep (Just 0) True True 500 5000 == (Nothing, False)
+      && SD.silenceStep (Just 0) False False (-1) 5000 == (Nothing, False))
+  gateAssert "netloss.one warning, one all-clear"
+    (noticeRun [(False, 1), (False, 9), (False, 10), (False, 40), (False, 0), (False, 1)]
+      == [Nothing, Nothing, Just 'S', Nothing, Just 'B', Nothing])
+  gateAssert "netloss.a teleport clears the warning without a word"
+    (noticeRun [(False, 12), (True, 13), (False, 0)] == [Just 'S', Just 'C', Nothing])
+  gateAssert "netloss.a region that never sent anything is told too"
+    (SD.silentForSec (Just 1000) (-1) 1012 == 12 && SD.silentForSec Nothing (-1) 1012 == -1
+      && SD.silentForSec (Just 1000) 3 1012 == 3)
+  putStrLn "NETLOSS_LIMIT PASS cases=10"
+  -- [TP-REFUSAL-TEXT] the simulator's tokens never reach the screen bare; its sentences do.
+  forM_ ["noaccess_tport", "no_host", "NoDestRegion", "invalid_tport", "URBannedFromRegion", "FullRegionTryAgain", "TeleportEntryAccessBlocked"] $ \token ->
+    gateAssert ("tp.refusal-text." ++ token ++ ": " ++ show (teleportFailureText token))
+      (not (token `isInfixOf` teleportFailureText token) && length (words (teleportFailureText token)) >= 5)
+  gateAssert "tp.refusal-text.unknown-token" (teleportFailureText "brand_new_token" == "The teleport did not work (brand_new_token). Try again in a minute.")
+  gateAssert "tp.refusal-text.nothing" (map teleportFailureText ["", "unknown"] == replicate 2 "The teleport did not work. Try again in a minute.")
+  gateAssert "tp.refusal-text.sentence-kept" (teleportFailureText "Region is closed today." == "Region is closed today.")
+  putStrLn "TP_REFUSAL_TEXT PASS cases=10"
+  putStrLn ("LOGIN_TEXT PASS cases=" ++ show (length failureTexts + 2))
   putStrLn "LOGIN_STORE_TEXT PASS refused=hints unreadable=no-hints saved-line=locked-to-windows-account"
   gateAssert "starting a new attempt kept the previous refusal on screen"
     (lmLoginFailure (beginProfileLogin bannerModel "owner-main") == Nothing
@@ -2831,7 +7241,17 @@ loginScreenAcceptanceSuite validProfile validStore missingLegacyPath = do
         == Right (Just LoginShotOAuthMissing)
       && parseLoginMenuShot ["--login-menu-replay-shot", "mfa"]
         == Right (Just LoginShotMfaCode)
+      && parseLoginMenuShot ["--login-menu-replay-shot", "upload", "steps.txt"]
+        == Right (Just (LoginShotUpload "steps.txt"))
+      && isLeft (parseLoginMenuShot ["--login-menu-replay-shot", "upload"])
       && isLeft (parseLoginMenuShot ["--login-menu-replay-shot", "live"]))
+  gateAssert "the steps for the pictures of the upload window are read wrong"
+    (UploadShots.readSteps (unlines
+        [ "room 0 60 1280 620\r", "", "# a remark", " open C:\\my models\\tree.glb ", "rest", "click 14031", "wait 0.5", "shot tree_1" ])
+        == Right [ UploadShots.Room 0 60 1280 620, UploadShots.Open "C:\\my models\\tree.glb", UploadShots.Rest
+                 , UploadShots.Click 14031, UploadShots.Wait 0.5, UploadShots.Shot "tree_1" ]
+      && all (isLeft . UploadShots.readSteps)
+        [ "walk", "open", "rest 2", "click 5", "shot a/b", "theme 3", "scale NaN", "wait -1", "room 0 0 0 0" ])
 
   let rawTypes = map (crType . cmdToRaw)
         [ SetCursorPos 10 20
@@ -2940,6 +7360,18 @@ assertAutomatedMissingLegacyExit model = do
         (not (launchAllowsInteractiveErrors [] environment))
       gateAssert "human terminal launch would silently vanish"
         (launchAllowsInteractiveErrors [] [])
+      -- [START-WORDS] who gets a box when the graphics cannot start; the environment is START HERE.cmd's.
+      let kitEnvironment = [("OPENGIRL_HANGWD_DIR", "logs"), ("OPENGIRL_ORACLE_CHORD", "0"), ("GHCRTS", "-N6 -qn6")]
+          startBox disposition args extra = launchShowsStartErrors disposition args (extra ++ kitEnvironment)
+      gateAssert "the login menu would vanish without words when the graphics cannot start"
+        (startBox InteractiveMenu [] [])
+      gateAssert "the login menu's child would vanish without words when the graphics cannot start"
+        (startBox DirectLastUsed [loginMenuHandoffFlag] [])
+      gateAssert "a run without a person could hang on a graphics error box"
+        (not (or [ startBox InteractiveMenu [] [("OPENGIRL_NONINTERACTIVE", "1")]
+                 , startBox (DirectCredentialFile "creds.txt") [] [("OPENGIRL_CREDS", "creds.txt")]
+                 , startBox ReplayNoCredentials ["--replay-mode"] []
+                 , startBox (ExistingEarlyExit AudioWorkerExit) ["--audio-worker"] [] ]))
       putStrLn "LOGIN_MENU_TERMINAL missing-automated-legacy exit=2 loud=PASS dialog=OFF menu_windows=0 PASS"
     _ -> gateAssert "missing automated legacy source was not terminal" False
 
@@ -3601,6 +8033,77 @@ startLocationFixture = do
   putStrLn $ "START_LOC_FIXTURE inputs=Blue_Moon_Bay,Blue%20Moon%20Bay effective="
     ++ effective ++ " PASS"
 
+-- [B6] "passwd" must be what Linden's own viewer sends: the MD5 of the UTF-8 bytes of the first 16 letters.  The
+-- hashes below were computed outside this program (Python hashlib).  The rows marked * fail when the whole password
+-- is hashed, or one byte per letter: then the right password is refused as a wrong one.
+loginPasswordFixture :: IO ()
+loginPasswordFixture = do
+  let sixteen = "$1$1d64dce239c4437b7736041db089e1b9" :: String
+      cyrillic = "$1$edee39c272b67afac0cef2d50d2405e7" :: String
+      word = "\1087\1072\1088\1086\1083\1100" :: String  -- six Cyrillic letters, two bytes each
+      sixteenCyrillic = word ++ word ++ take 4 word
+      rows :: [(String, String, String)]
+      rows =
+        [ ("one letter", "x", "$1$9dd4e461268c8034f5c8564e155c67a6")
+        , ("spaces at both ends stay", " a b ", "$1$b974a5b92e7c0d2421ea8b6b5cb52260")
+        , ("16 letters", "abcdefghijklmnop", sixteen)
+        , ("* 17 letters", "abcdefghijklmnopq", sixteen)
+        , ("* 20 letters", "abcdefghijklmnopqrst", sixteen)
+        , ("* accents", "p\228ssw\246rd", "$1$12841e4ba5e37d2fbfc78458c6714ade")
+        , ("* 16 Cyrillic letters, 32 bytes, all count", sixteenCyrillic, cyrillic)
+        , ("* 19 Cyrillic letters", sixteenCyrillic ++ drop 4 word ++ "1", cyrillic)
+        ]
+      wrong = [label | (label, plain, expected) <- rows, hashPassword plain /= expected]
+      request = buildLoginParams (fallbackMachineIdentity "password-gate") LoginCredentials
+        { lcFirstName = "Gate", lcLastName = "Resident", lcPassword = "abcdefghijklmnopqrst"
+        , lcStart = "last", lcLoginURI = "https://login.invalid.example/"
+        , lcChannel = "password-gate", lcVersion = "0", lcConsents = []
+        , lcMfaCode = Nothing, lcMfaTrusted = Nothing }
+  gateAssert ("login password hash differs from Linden's viewer for: " ++ show wrong) (null wrong)
+  gateAssert "the login request's passwd is not the hash of the first 16 letters"
+    ((lookupStruct "passwd" request >>= rpcString) == Just sixteen)
+  putStrLn ("LOGIN_PASSWORD_FIXTURE rows=" ++ show (length rows) ++ " request=PASS")
+
+-- [B6] When does a second request go out, and with which hash?  A made-up grid that knows one hash answers; every
+-- row says what the person gets and which hashes were sent, in order.
+loginSecondTryFixture :: IO ()
+loginSecondTryFixture = do
+  let first16 = "$1$1d64dce239c4437b7736041db089e1b9" :: String
+      whole = "$1$6aa8de45918023095f6e831efe48d00b" :: String
+      long = "abcdefghijklmnopqrst" :: String
+      wrongPassword = LoginDenied "key" "Wrong name or password."
+      stillThere = LoginDenied "presence" "You are already logged in."
+      codeWanted = LoginMfaRequired "Enter your code."
+      ask password answers = do
+        sentRef <- newIORef ([] :: [String])
+        let creds = LoginCredentials
+              { lcFirstName = "Gate", lcLastName = "Resident", lcPassword = password
+              , lcStart = "last", lcLoginURI = "https://login.invalid.example/"
+              , lcChannel = "password-gate", lcVersion = "0", lcConsents = []
+              , lcMfaCode = Nothing, lcMfaTrusted = Nothing }
+            grid params = do
+              let sent = maybe "none" id (lookupStruct "passwd" params >>= rpcString)
+              modifyIORef' sentRef (sent :)
+              pure (maybe (Right params) Left (answers sent))
+        answer <- loginWithPasswordForms grid creds (buildLoginParams (fallbackMachineIdentity "password-gate") creds)
+        sentHashes <- reverse <$> readIORef sentRef
+        pure (either show (const "signed in") answer, sentHashes)
+      knows right refusal sent = if sent == right then Nothing else Just refusal
+      row label got want = gateAssert ("login second try, " ++ label ++ ": " ++ show got) (got == want)
+  firstRight <- ask long (knows first16 wrongPassword)
+  row "right on the first form" firstRight ("signed in", [first16])
+  secondRight <- ask long (knows whole wrongPassword)
+  row "right on the second form" secondRight ("signed in", [first16, whole])
+  bothWrong <- ask long (knows "" wrongPassword)
+  row "both wrong" bothWrong (show wrongPassword, [first16, whole])
+  shortWrong <- ask (take 16 long) (knows "" wrongPassword)
+  row "16 letters and wrong" shortWrong (show wrongPassword, [first16])
+  otherRefusal <- ask long (knows whole stillThere)
+  row "another refusal" otherRefusal (show stillThere, [first16])
+  codeAfterSecond <- ask long (\sent -> Just (if sent == whole then codeWanted else wrongPassword))
+  row "a sign-in code is wanted after the second form" codeAfterSecond (show codeWanted, [first16, whole])
+  putStrLn "LOGIN_SECOND_TRY PASS rows=6"
+
 assertDirectSourceFailure
   :: String
   -> FilePath
@@ -3893,7 +8396,7 @@ landmarksColorFixture = do
       dbl :: (Float, Float, Float) -> (Double, Double, Double)
       dbl (r, g, b) = (realToFrac r, realToFrac g, realToFrac b)
       darker k (r, g, b) = (r * k, g * k, b * k)
-      bgs = [ (0, [hexC 0xF7EAF1]), (1, [hexC 0xF1CA95, darker 0.9 (hexC 0xF1CA95)])
+      bgs = [ (0, [hexC 0xF7EAF1]), (1, [hexC 0xF1CA95, darker 0.9 (hexC 0xF1CA95), hexC 0xDDB888, darker 0.85 (hexC 0xDDB888)])   -- CottageGirl before and since 12-27; 0.85 = 10 % of a black scene and the darkest grain
             , (2, [(0.086, 0.086, 0.094)]) ]
       isGreen (r, g, b) = g > r && g > b
       isRed (r, g, b) = r > g && r > b
@@ -4404,7 +8907,7 @@ landmarksPanelFixture = withFreshDirectory "landmarks-panel" $ \_ -> do
     (null histClick && histPick == Just teA)
   cmdsHist <- render
   gateAssert "landmarks.hist.teleport-button"
-    ([ lbl | Button bid lbl <- cmdsHist, bid == fromIntegral WidgetIds.tpHistTeleport ] == ["Teleport"]
+    ([ lbl | Button bid lbl <- cmdsHist, bid == fromIntegral WidgetIds.tpHistTeleport ] == ["Teleport##tph"]
      && [ lbl | ColorButton 16300 lbl _ _ _ <- cmdsHist ] == ["> Alpha Isle##tph0"])
   handleUIEvents guiState histActions "Gate" "Resident" [ButtonClicked (fromIntegral WidgetIds.tpHistTeleport)]
   histTp <- readIORef tpRegionRef
@@ -4469,6 +8972,7 @@ data Intent
   | StandIntent
   | FlyIntent
   | HoverIntent Double
+  | SearchIntent SearchTab Text
   deriving (Eq, Show)
 
 data GateHarness = GateHarness
@@ -4518,6 +9022,7 @@ gateHarnessFor guiState inventory = do
       inventoryIndex = buildInventoryIndex inventoryNodes
   writeIORef (invNodes inventory) inventoryNodes
   writeIORef (invFetched inventory) (Set.fromList ["gate-my-outfits", "gate-outfit"])
+  writeIORef (invEverRead inventory) (skeletonFolderIds inventoryNodes)   -- every folder is read
   writeIORef (invWornState inventory)
     (markWornPending inventoryIndex wornItem emptyWornState)
   writeIORef (invRecentItems inventory) (Seq.singleton recentItem)
@@ -4526,6 +9031,8 @@ gateHarnessFor guiState inventory = do
   writeIORef (gsServerLandmarks guiState) (serverLandmarksFrom "gate-lm-root" gateLandmarkNodes)
   writeIORef (gsOldLocalBookmarks guiState) []
   writeIORef (gsFavorites guiState) []
+  writeIORef (gsRegionNameCache guiState) "Gate Region"
+  writeIORef (gsParcelName guiState) "Gate Parcel"
   writeIORef (gsParcelMusicURL guiState) "https://gate.example/music"
   writeIORef (gsMusicPlaying guiState) True
   writeIORef (gsParcelMusicMuted guiState) False
@@ -4550,6 +9057,7 @@ gateHarnessFor guiState inventory = do
         (emit StandIntent)
         (emit FlyIntent >> pure True)
         (emit . HoverIntent)
+        (\tab wanted -> emit (SearchIntent tab wanted))
   pure GateHarness
     { ghState = guiState
     , ghInventory = inventory
@@ -4785,6 +9293,38 @@ registrySuite = do
 
 -- Ellie v2 offline gate ----------------------------------------------------
 
+-- | [UIHIDDEN] What brings a hidden UI back by itself, and when the line at the start goes.
+uiHiddenRuleRows :: IO ()
+uiHiddenRuleRows = do
+  let seen q w n = Away.UiSeen (map T.pack q) (Set.fromList (map T.pack w)) (Set.fromList n)
+      h = Away.UiHidden 100 (seen [] ["Friends", "Help"] [7]) False (pure ())
+      rule now covered s = case Away.uiRule now covered s h of
+        Away.UiBack _ -> "back"
+        Away.UiHint -> "line"
+        Away.UiNothing -> "nothing"
+        Away.UiAll -> "all"
+      cases =
+        [ ("right after the key", rule 100 False (seen [] ["Friends", "Help"] [7]), "line")
+        , ("after 1.9 seconds", rule 101.9 False (seen [] ["Friends"] []), "line")
+        , ("after 2.1 seconds", rule 102.1 False (seen [] ["Friends", "Help"] [7]), "nothing")
+        , ("the teleport screen or a consent page", rule 110 True (seen [] ["Friends"] []), "back")
+        , ("a question", rule 110 False (seen ["a payment"] ["Friends"] []), "back")
+        , ("a question in the first two seconds", rule 100.5 False (seen ["a payment"] ["Friends"] []), "back")
+        , ("a new window", rule 110 False (seen [] ["Friends", "Map"] []), "back")
+        , ("a new note with buttons", rule 110 False (seen [] ["Friends"] [7, 8]), "back")
+        , ("a window and a note went away", rule 110 False (seen [] [] []), "nothing") ] :: [(String, String, String)]
+  forM_ cases $ \(name, got, want) -> gateAssert ("UIHIDDEN rule, " ++ name ++ ": " ++ got) (got == want)
+  -- AltGr (Ctrl + Alt) types a letter, F11 saves the picture, the arrows walk: they leave the UI away.
+  gateAssert "UIHIDDEN: the list of keys that bring the UI back"
+    ([Away.keyNeedsUi c a k | (c, a, k) <- [(True, False, 0x45), (True, True, 0x45), (False, False, 0x45), (False, False, 0x0D)
+       , (False, False, 0x7A), (False, False, 0x26), (True, False, 0x26)]] == [True, False, False, True, False, False, False])
+  -- What a frame builds: (the whole list, only what "My avatar" does without its window), for "nothing is due", "a list is
+  -- due" and "the next one has to be sent anew".
+  gateAssert "UIHIDDEN: what a frame builds while the UI is there, going and hidden"
+    ([Away.uiBuild part due anew | part <- [Away.UiAll, Away.UiHint, Away.UiNothing], (due, anew) <- [(False, False), (True, False), (False, True)]]
+      == [ (False, False), (True, False), (True, False), (False, False), (False, True), (False, False), (False, False), (False, True), (False, False) ])
+  putStrLn ("CHECK UIHIDDEN PASS rules=" ++ show (length cases))
+
 ellieSuite :: FilePath -> IO ()
 ellieSuite root = do
   let fullJSON = describeRegistryJSON
@@ -4794,6 +9334,36 @@ ellieSuite root = do
         , "ui.prefs.set", "avatar.sit"
         , "avatar.stand", "avatar.fly", "avatar.hover"
         ]
+  -- Music off means no connection (Viewer.MusicSwitch): the rule, and the MUS click. The worker's side with a real
+  -- music server is the test suite music-switch.
+  forM_
+    [ ("off, a land with music", musicOrder True "" "a", MusicEnd)
+    , ("off, a land without music", musicOrder True "" "", MusicEnd)
+    , ("on, a land with music", musicOrder False "" "a", MusicPlay)
+    , ("on, no address (a parcel border)", musicOrder False "" "", MusicLeave)
+    , ("stopped, the same address", musicOrder False "a" "a", MusicEnd)
+    , ("stopped, no address", musicOrder False "a" "", MusicLeave)
+    , ("stopped, another address", musicOrder False "a" "b", MusicPlay)
+    ] $ \(label, got, want) -> gateAssert ("music rule: " ++ label) (got == want)
+  musicWiringRows root
+  let reply sq = llsdMap [("ParcelData", llsdArray
+        [llsdMap (("LocalID", LLSDInteger 7) : [("SequenceID", LLSDInteger n) | Just n <- [sq]])])]
+  forM_
+    [ ("asked for by position", Just (-10000), True), ("sent by the region itself", Just 0, True)
+    , ("sent by the region itself, later", Just 41, True), ("our own tag", Just (-20001), True), ("no number", Nothing, True)
+    , ("bumped into: not in the group", Just (-20000), False), ("bumped into: banned", Just (-30000), False)
+    , ("bumped into: not on the list", Just (-40000), False)
+    ] $ \(label, sq, want) -> gateAssert ("parcel reply is about the own land: " ++ label) (replyIsOwnLand (reply sq) == want)
+  do
+    here <- newGUIStateWith PanelSpec.defaultPanelState
+    writeIORef (gsParcelMusicMuted here) False
+    musicEvent here Nothing (ButtonClicked 7012)
+    readIORef (gsParcelMusicMuted here) >>= gateAssert "MUS switches music off"
+    next <- newGUIStateWith PanelSpec.defaultPanelState
+    writeIORef (gsParcelMusicMuted next) False
+    loadPreferences next "preferences.txt"
+    readIORef (gsParcelMusicMuted next) >>= gateAssert "MUS off is saved at the click, not at the end of the session"
+  busyStartRows
   gateAssert "provider projection aliases full registry" (providerJSON /= fullJSON)
   gateAssert "provider projection lost tp.home" ("tp.home" `BSC.isInfixOf` providerJSON)
   gateAssert "provider projection lost tp.landmark"
@@ -4802,7 +9372,7 @@ ellieSuite root = do
     ("tp.region" `BSC.isInfixOf` providerJSON)
   forM_
     [ "inv.search", "inv.worn", "inv.recent", "outfit.list"
-    , "landmark.list", "region.population", "nearby.avatars", "parcel.music"
+    , "landmark.list", "region.population", "nearby.avatars", "place.here", "parcel.music"
     ] $ \name -> gateAssert ("provider projection lost query " ++ BSC.unpack name)
       (name `BSC.isInfixOf` providerJSON)
   forM_ excluded $ \name ->
@@ -4862,6 +9432,26 @@ ellieSuite root = do
     (not (any (movementKeyAllowed True False) [0x26, 0x28, 0x25, 0x27, 0x24, 0x43]))
   gateAssert "KEYS5 bare Up / Down / Left / Right / Home / C was blocked"
     (all (movementKeyAllowed False False) [0x26, 0x28, 0x25, 0x27, 0x24, 0x43])
+  [wndSrc, engineSrc, specSrc] <- mapM (readFile . (root </>))
+    ["src/Viewer/WndProc.hs", "engine/renderer_c_api.cpp", "src/Viewer/GUI/PanelSpec.hs"]
+  gateAssert "WndProc passes keys to the panels without asking keptFromPanels"
+    ("handled <- if keptFromPanels msg wParam lParam (wk /= 0)" `isInfixOf` wndSrc)
+  gateAssert "a menu's title changed on one side only: the arrows are dead in that menu"
+    (and [show title `isInfixOf` src | title <- ["Menu##hs_gamemenu", "##ctx_menu"], src <- [engineSrc, specSrc]])
+  -- Which presses the panels don't see. Esc 0x1B, Page Up 0x21, Page Down 0x22, Home 0x24, arrows 0x25..0x28; WM_KEYDOWN
+  -- 0x100, WM_KEYUP 0x101, WM_SYSKEYDOWN 0x104, WM_SYSKEYUP 0x105; lParam bit 30 = the key was already down.
+  let walkKeys = [0x1B, 0x21, 0x22, 0x24, 0x25, 0x26, 0x27, 0x28]
+  gateAssert "a walk after a click on a panel reached the panel"
+    (and [keptFromPanels m k 0 False | m <- [0x100, 0x104], k <- walkKeys])
+  gateAssert "an arrow did not reach a panel that uses keys"
+    (not (or [keptFromPanels m k 0 True | m <- [0x100, 0x104], k <- walkKeys]))
+  gateAssert "a key held while walking moved over to the panels"
+    (all (\k -> keptFromPanels 0x100 k 0x40000000 True) walkKeys)
+  gateAssert "a release did not reach the panels: the key sticks there"
+    (not (or [keptFromPanels m k l u | m <- [0x101, 0x105], k <- walkKeys, l <- [0, 0x40000000], u <- [False, True]]))
+  gateAssert "another key or message was kept from the panels"
+    (not (or [keptFromPanels m k 0 False | m <- [0x100, 0x102, 0x104, 0x200], k <- [0 .. 0xFE], m > 0x104 || m == 0x102
+             || k `notElem` walkKeys]))
   -- NEG: setKey alone DOES set down for C, so the Ctrl gate above is what stops Ctrl+C crouching.
   gateAssert "KEYS5 NEG setKey C alone did not set down (the Ctrl+C row would prove nothing)"
     (KeysCam.isDown (setKey 0x43 True defaultInput))
@@ -4936,22 +9526,106 @@ ellieSuite root = do
   escRow "group Leave confirm"
     (writeIORef (gsGroupLeaveConfirm gsE) (Just "esc-gate-group"))
     (isNothing <$> readIORef (gsGroupLeaveConfirm gsE))
+  -- [ESCHELD] A key that is held down: Windows repeats it (lParam bit 30). Only the press itself counts. The repeats of Esc
+  -- opened the log-out question and answered it, half a second after the press. The menu opens only for the window in
+  -- front, so the presses name whatever window that is.
+  let heldKey k lp = getForegroundWindow >>= \front -> () <$ escProc front 0x0100 k lp
+      repeats k = mapM_ (const (heldKey k 0x40010001)) [1 .. 31 :: Int]
+      escState = (,,) <$> (Map.findWithDefault False "GameMenu" <$> readIORef (gsPanelOpen gsE))
+                      <*> readIORef (gsLogoutConfirmOpen gsE) <*> readIORef escRunning
+  writeIORef escTimer (0, 10000000)
+  heldKey 0x1B 0x00010001
+  escFirst <- escState
+  repeats 0x1B
+  escHeld <- escState
+  heldKey 0x1B 0x00010001
+  escAgain <- escState
+  repeats 0x1B
+  escHeldAgain <- escState
+  writeIORef escRunning True
+  writeIORef (gsLogoutConfirmOpen gsE) False
+  modifyIORef' (gsPanelOpen gsE) (Map.insert "GameMenu" False)
+  gateAssert ("ESCHELD witness: one press of Esc did not open the menu: " ++ show escFirst) (escFirst == (True, False, True))
+  gateAssert ("ESCHELD: Esc held down went on to the log-out question or logged out: " ++ show escHeld) (escHeld == escFirst)
+  gateAssert ("ESCHELD witness: a second press did not ask about logging out: " ++ show escAgain)
+    (escAgain == (False, True, True))
+  gateAssert ("ESCHELD: Esc held down on the log-out question logged out: " ++ show escHeldAgain) (escHeldAgain == escAgain)
+  -- [ESC-PICTURE] Behind the teleport picture nobody sees the menu or the log-out question: three presses of Esc in a slow
+  -- teleport logged the person out. Now they open nothing, and a question that was open already is not answered.
+  let press k = heldKey k 0x00010001
+      atRest ask = do
+        writeIORef escTimer (0, 10000000)
+        writeIORef escRunning True
+        writeIORef (gsLogoutConfirmOpen gsE) ask
+        modifyIORef' (gsPanelOpen gsE) (Map.insert "GameMenu" False)
+      under flags ask keys = do
+        atRest ask
+        splashFlagsForTest flags
+        mapM_ press keys `finally` splashFlagsForTest (False, False, False, False)
+        escState
+      behind = under (False, False, True, True)   -- the render thread draws the teleport picture
+  escBehind <- behind False [0x1B, 0x1B, 0x1B]
+  enterBehind <- behind False [0x1B, 0x1B, 0x0D]
+  askBehind <- behind True [0x1B, 0x0D]
+  -- The first login's picture is the splash window itself, and no teleport.
+  escLaunch <- under (True, True, False, False) False [0x1B, 0x1B, 0x1B]
+  -- A refused teleport asks for the window; when the splash thread has stalled it never shows, and nobody takes the wish back.
+  escRefused <- under (False, True, False, True) False [0x1B, 0x1B]
+  -- The splash thread dies with its window on the screen: Windows takes the window, so Esc must work again.
+  atRest False
+  splashFlagsForTest (True, True, False, False)
+  splashThreadGone "this is the Gate's ESC-PICTURE row, not a fault"
+  mapM_ press [0x1B, 0x1B] `finally` splashFlagsForTest (False, False, False, False)
+  escGone <- escState
+  atRest False
+  mapM_ press [0x1B, 0x1B]
+  escSeen <- escState
+  atRest False
+  gateAssert ("ESC-PICTURE: Esc three times behind the teleport picture: " ++ show escBehind) (escBehind == (False, False, True))
+  gateAssert ("ESC-PICTURE: Esc, Esc, Enter behind the teleport picture: " ++ show enterBehind) (enterBehind == (False, False, True))
+  gateAssert ("ESC-PICTURE: a key behind the picture answered the log-out question: " ++ show askBehind) (askBehind == (False, True, True))
+  gateAssert ("ESC-PICTURE: Esc three times behind the first login's picture: " ++ show escLaunch) (escLaunch == (False, False, True))
+  gateAssert ("ESC-PICTURE: no picture on the screen must not take Esc away (a refused teleport's never came up, the splash thread died): "
+              ++ show (escRefused, escGone))
+    ((escRefused, escGone) == ((False, True, True), (False, True, True)))
+  gateAssert ("ESC-PICTURE witness: without the picture Esc, Esc must ask about logging out: " ++ show escSeen)
+    (escSeen == (False, True, True))
+  writeIORef (gsCommandsOpen gsE) False
+  heldKey 0x70 0x00010001                                         -- F1, the controls card
+  cardFirst <- readIORef (gsCommandsOpen gsE)
+  repeats 0x70
+  cardHeld <- readIORef (gsCommandsOpen gsE)
+  writeIORef (gsCommandsOpen gsE) False
+  gateAssert "ESCHELD witness: F1 did not open the controls card" cardFirst
+  gateAssert "ESCHELD: F1 held down closed the controls card again" cardHeld
+  let nearbyOpen = Map.findWithDefault False "Nearby" <$> readIORef (gsPanelOpen gsE)
+  modifyIORef' (gsPanelOpen gsE) (Map.insert "Nearby" False)
+  heldKey 0x11 0x00010001                                         -- Ctrl + N, the list of people nearby
+  heldKey 0x4E 0x00010001
+  nearbyFirst <- nearbyOpen
+  repeats 0x4E
+  nearbyHeld <- nearbyOpen
+  _ <- escProc nullPtr 0x0101 0x4E 0xC0010001                     -- WM_KEYUP
+  _ <- escProc nullPtr 0x0101 0x11 0xC0010001
+  modifyIORef' (gsPanelOpen gsE) (Map.insert "Nearby" False)
+  gateAssert "ESCHELD witness: Ctrl + N did not open the list of people nearby" nearbyFirst
+  gateAssert "ESCHELD: Ctrl + N held down closed it again" nearbyHeld
   -- [KEYS5] the REAL window procedure with posted keys (renderer not ready = no text focus, as above).
   keysInp <- newIORef defaultInput
   keysFlying <- newIORef False
+  keysLastW <- newIORef 0
+  keysRunning <- newIORef True
+  keysUdp <- newIORef Nothing
+  keysCam <- newIORef (error "gate: the KEYS5 rows never read the camera")
   keysProc <- do
     rReady <- newIORef False
-    keysRunning <- newIORef True
     keysTimer <- newIORef (0, 1000000)
-    udp <- newIORef Nothing
     pick <- newIORef Nothing
-    cam <- newIORef (error "gate: the KEYS5 rows never read the camera")
     gui <- newIORef (Just gsE)
     rPick <- newIORef Nothing
     rStart <- newIORef Nothing
     rFirst <- newIORef Nothing
     lFirst <- newIORef Nothing
-    lastW <- newIORef 0
     runMode <- newIORef False
     dblPick <- newIORef Nothing
     bDump <- newIORef False
@@ -4959,8 +9633,8 @@ ellieSuite root = do
     rPaused <- newIORef False
     rStep <- newIORef 0
     fAdv <- newIORef 0
-    pure (makeWndProc rReady keysRunning keysInp udp pick cam keysTimer gui keysFlying rPick rStart rFirst lFirst
-                      lastW runMode dblPick bDump oDump rPaused rStep fAdv False)
+    pure (makeWndProc rReady keysRunning keysInp keysUdp pick keysCam keysTimer gui keysFlying rPick rStart rFirst lFirst
+                      keysLastW runMode dblPick bDump oDump rPaused rStep fAdv False)
   let keyDown k = () <$ keysProc nullPtr 0x0100 k 0x00000001     -- WM_KEYDOWN, a fresh press
       keyRepeat k = () <$ keysProc nullPtr 0x0100 k 0x40000001   -- WM_KEYDOWN, an autorepeat (bit 30)
       keyUp k = () <$ keysProc nullPtr 0x0101 k 0xC0000001       -- WM_KEYUP
@@ -4996,6 +9670,240 @@ ellieSuite root = do
   tapFly <- readIORef keysFlying
   keyUp 0x21
   gateAssert "KEYS5 real proc: a Page Up repeat right after its press took off (a tap stays a jump)" (not tapFly)
+  -- [ALTKEYS] While Alt is down Windows sends WM_SYSKEYUP, not WM_KEYUP, for every key let go, Ctrl and Shift included.
+  let altDown = () <$ keysProc nullPtr 0x0104 0x12 0x20000001     -- WM_SYSKEYDOWN, Alt
+      altUp = () <$ keysProc nullPtr 0x0101 0x12 0xC0000001       -- WM_KEYUP, Alt (another key came in between)
+      keyUpAlt k = () <$ keysProc nullPtr 0x0105 k 0xE0000001     -- WM_SYSKEYUP, another key while Alt is down
+  keyDown 0x26
+  altDown
+  altWalk <- keysHeld KeysCam.isForward
+  keyUpAlt 0x26
+  altWalkEnd <- keysHeld KeysCam.isForward
+  altUp
+  gateAssert "ALTKEYS witness: Alt pressed while walking stopped the walk by itself" altWalk
+  gateAssert "ALTKEYS: Up let go while Alt was held, the avatar walks on" (not altWalkEnd)
+  -- Ctrl + Alt camera: both keys let go in either order (the messages as Windows sends them), then W walks.
+  let ctrlAltCamera order letGo = do
+        writeIORef keysInp defaultInput                           -- each group starts clean: nothing left held can help it pass
+        writeIORef keysLastW 0                                    -- and no double-tap run
+        keyDown 0x11
+        held <- keysHeld KeysCam.isCtrlDown
+        keyDown 0x12                                              -- with Ctrl down, Alt comes as a plain WM_KEYDOWN
+        () <- letGo
+        still <- keysHeld KeysCam.isCtrlDown
+        keyDown 0x57
+        walks <- keysHeld KeysCam.isForward
+        keyUp 0x57
+        gateAssert ("ALTKEYS witness: Ctrl was never recorded, " ++ order) held
+        gateAssert ("ALTKEYS: Ctrl still counts as held, " ++ order) (not still)
+        gateAssert ("ALTKEYS: W does not walk, " ++ order) walks
+  ctrlAltCamera "Ctrl let go first" (keyUpAlt 0x11 >> altUp)
+  ctrlAltCamera "Alt let go first" (altUp >> keyUp 0x11)
+  writeIORef keysInp defaultInput
+  writeIORef keysFlying True
+  keyDown 0x10
+  altShift <- keysHeld KeysCam.isDown
+  altDown
+  keyUpAlt 0x10
+  altShiftEnd <- keysHeld KeysCam.isDown
+  altUp
+  writeIORef keysFlying False
+  gateAssert "ALTKEYS witness: Shift did not go down while flying" altShift
+  gateAssert "ALTKEYS: Shift let go while Alt was held, the avatar keeps sinking" (not altShiftEnd)
+  -- [ALTGR] The right Alt key of most keyboards outside the US is Ctrl + Alt to every program.
+  let osKeys ks = allocaBytes 256 $ \p -> do
+        mapM_ (\i -> pokeByteOff p i (0 :: Word8)) [0 .. 255]
+        mapM_ (\k -> pokeByteOff p k (0x80 :: Word8)) ks
+        () <$ gateSetKeyboardState p
+      ellieOpen = Map.findWithDefault False "Ellie" <$> readIORef (gsPanelOpen gsE)
+  grBefore <- ellieOpen
+  osKeys [0x11]
+  keyDown 0x45
+  grCtrl <- ellieOpen
+  osKeys [0x11, 0x12]
+  keyDown 0x45
+  grAltGr <- ellieOpen
+  osKeys [0x11]
+  keyDown 0x45                                                    -- Ctrl + E again: the panel is back as it was
+  grBack <- ellieOpen
+  osKeys []
+  keyUp 0x45
+  gateAssert "ALTGR witness: Ctrl + E did not toggle the Ellie panel" (grCtrl /= grBefore)
+  gateAssert "ALTGR: AltGr + E (the euro sign, a Polish letter) toggled the Ellie panel" (grAltGr == grCtrl)
+  gateAssert "ALTGR: Ctrl + E right after an AltGr letter did not toggle the Ellie panel" (grBack == grBefore)
+  -- [F10] Windows sends F10 as WM_SYSKEYDOWN (0x0104). lParam: bit 29 = Alt is held, bit 30 = the key is held down.
+  let sysKey k lp = () <$ keysProc nullPtr 0x0104 k lp
+      camStart = KeysCam.CameraState
+        { KeysCam.camPos = (0, 0, 0), KeysCam.camYaw = 0, KeysCam.camPitch = 0, KeysCam.camDist = 3.2
+        , KeysCam.camDistEff = 3.2, KeysCam.camLocked = False, KeysCam.camFocus = Nothing, KeysCam.camPanX = 0
+        , KeysCam.camPanY = 0, KeysCam.camPanZ = 0, KeysCam.camFirstPerson = False, KeysCam.camPitchRelief = 0 }
+      skyUp = (\c -> KeysCam.camLocked c && KeysCam.camPitch c < -80) <$> readIORef keysCam
+  writeIORef keysUdp (Just (error "gate: F10 never looks into the circuit"))
+  writeIORef keysCam camStart
+  sysKey 0x79 0x20440001
+  f10Alt <- skyUp
+  sysKey 0x79 0x40440001
+  f10Repeat <- skyUp
+  sysKey 0x73 0x203E0001                                          -- Alt + F4
+  altF4 <- skyUp
+  sysKey 0x79 0x00440001
+  f10Up <- skyUp
+  writeIORef keysUdp Nothing
+  gateAssert "F10: a real F10 press did not look up at the sky" f10Up
+  gateAssert "F10: Alt + F10, a held-down F10 or Alt + F4 moved the camera" (not (f10Alt || f10Repeat || altF4))
+  -- [PICKEYS] The picture keys, F5 and F3 move or lock the camera and nothing else. They used to flip the engine's
+  -- numbers window (Shift+F1), which is off at the start: F6 put it into the picture.
+  picTerrain <- newTerrainState
+  bracket (Socket.socket Socket.AF_INET Socket.Datagram Socket.defaultProtocol) Socket.close $ \picSock -> do
+    picCfg <- newUdpConfig picSock (LLUUID (BS.replicate 16 0x31)) (LLUUID (BS.replicate 16 0x32)) 0 picTerrain
+    writeIORef keysUdp (Just picCfg)
+    let numbers = (/= 0) <$> rendererIsImGuiEnabled
+        locked = KeysCam.camLocked <$> readIORef keysCam
+        press name k = do
+          before <- numbers
+          keyDown k
+          keyUp k
+          after <- numbers
+          now <- locked
+          pure (name :: String, before == after, now)
+    -- F10 above has hidden the whole UI, and F1 only brings a hidden UI back: begin with the UI on the screen (F5).
+    keyDown 0x74
+    keyUp 0x74
+    start <- numbers
+    keyDown 0x10
+    keyDown 0x70
+    keyUp 0x70
+    flipped <- numbers
+    keyDown 0x70
+    keyUp 0x70
+    keyUp 0x10
+    back <- numbers
+    gateAssert "PICKEYS witness: Shift + F1 did not flip the numbers window, or not back" (flipped /= start && back == start)
+    writeIORef keysCam camStart
+    rendererSetEnginePanelVisible 0   -- off, as at a real start
+    presses <- mapM (uncurry press)
+      [ ("F5 locks", 0x74), ("F5 unlocks", 0x74), ("F6", 0x75), ("F5 after F6", 0x74), ("F7", 0x76), ("F3 after F7", 0x72)
+      , ("F10", 0x79), ("F10 again", 0x79), ("F3 after F10", 0x72) ]
+    -- [UIHIDDEN] F6, F7 and F10 hide the UI; F5, F3, Esc and every key that opens something bring it back; nothing flips.
+    _ <- Away.showUi "gate"
+    rendererSetEnginePanelVisible 1
+    writeIORef keysCam camStart
+    let away ks = mapM (\k -> keyDown k >> keyUp k >> Away.uiIsHidden) ks
+    hides <- away [0x75, 0x76, 0x79, 0x75]                                          -- F6 F7 F10 F6
+    numbersAway <- numbers
+    walks <- away [0x57, 0x20, 0x26]                                                -- W, Space, arrow: still hidden
+    writeIORef keysCam camStart                                                     -- as if walking had unlocked it
+    f5 <- away [0x74]
+    f5Locked <- locked
+    numbersBack <- numbers
+    perKey <- mapM (\k -> away [0x75, k]) [0x72, 0x1B, 0x70, 0x0D, 0x09]            -- after F6: F3, Esc, F1, Enter, Tab
+    stillRunning <- readIORef keysRunning
+    ctrlE <- do { _ <- away [0x75]; keyDown 0x11; r <- away [0x45, 0x45]; keyUp 0x11; pure r }
+    -- [PICFREE] A picture key pins the camera; whatever brings the UI back frees it again, or she walks out of the picture
+    -- and the mouse turns nothing. A camera that was pinned before the picture (F5) stays pinned.
+    let pinned before ks wayBack = do
+          writeIORef keysCam camStart { KeysCam.camLocked = before }
+          _ <- away ks
+          during <- locked
+          () <- wayBack
+          (,) during <$> locked
+        waysBack = [ () <$ away [k] | k <- [0x1B, 0x70, 0x0D, 0x09, 0x72, 0x74] ] ++ [() <$ Away.showUi "gate"]   -- Esc F1 Enter Tab F3 F5, a question or a teleport
+    freed <- sequence [ pinned False ks way | ks <- [[0x75], [0x76], [0x79], [0x75, 0x76]], way <- waysBack ]
+    kept <- sequence [ pinned True [0x76] way | way <- take 4 waysBack ++ drop 6 waysBack ]                         -- F3 and F5 free it themselves
+    writeIORef keysUdp Nothing
+    loggedOut <- away [0x75]
+    gateAssert ("UIHIDDEN: hidden after F6 F7 F10 F6: " ++ show hides ++ ", while walking: " ++ show walks) (and (hides ++ walks))
+    gateAssert ("UIHIDDEN: the engine's numbers window has to go and come back: " ++ show (numbersAway, numbersBack))
+      (not numbersAway && numbersBack)
+    gateAssert "UIHIDDEN: F5 has to bring the UI back and must not lock the camera" (f5 == [False] && not f5Locked)
+    gateAssert ("UIHIDDEN: hidden before and after F3, Esc, F1, Enter, Tab: " ++ show perKey) (all (== [True, False]) perKey)
+    gateAssert "UIHIDDEN: Esc on a hidden UI must not close the viewer" stillRunning
+    gateAssert "UIHIDDEN: Ctrl + a letter has to bring the UI back" (not (or ctrlE))
+    gateAssert ("PICFREE: the camera is pinned during the picture and free after it, per key and way back: " ++ show freed)
+      (length freed == 28 && all (== (True, False)) freed)
+    gateAssert ("PICFREE: a camera pinned with F5 before the picture stays pinned: " ++ show kept) (length kept == 5 && all (== (True, True)) kept)
+    gateAssert "UIHIDDEN: F6 before the login must not hide anything" (not (or loggedOut))
+    -- Every question brings the UI back, read from the viewer's own state. Ellie's window is open all the time: it is
+    -- the question that counts, not a new window. Only while her window is shut, what waits in it changes nothing.
+    let ask :: (GUIState -> IORef (Maybe a)) -> (IO (), IO ())
+        ask ref = ( writeIORef (ref gsE) (Just (error "gate: only whether there is one"))
+                  , writeIORef (ref gsE) Nothing )
+        ellieWindow v = modifyIORef' (gsPanelOpen gsE) (Map.insert "Ellie" v)
+        hiddenThen (put, undo) = do
+          Away.hideUi gsE
+          (before, _) <- Away.uiPartNow gsE False
+          put
+          (part, _) <- Away.uiPartNow gsE False
+          stillAway <- Away.uiIsHidden
+          undo
+          _ <- Away.showUi "gate"
+          pure (before == Away.UiHint, part == Away.UiAll && not stillAway)
+        questions =
+          [ ("a script's menu", ask gsScriptDialog), ("a script's web page", ask gsLoadURLPrompt)
+          , ("a script's teleport", ask gsScriptTpPrompt), ("a payment", ask gsPayDialog), ("an offer", ask gsActiveModal)
+          , ("the second yes for a script that takes L$", ask gsDebitAsk), ("a group's fee", ask gsGroupJoinAsk)
+          , ("a command Ellie wants to run", ask (elliePending . gsEllie)), ("Ellie's notice", ask (ellieHeld . gsEllie)) ]
+    ellieWindow True
+    restartAt <- Clock.addUTCTime 30 <$> Clock.getCurrentTime
+    answered <- mapM (\(what, how) -> (,) (what :: String) <$> hiddenThen how)
+      (questions ++ [("the region restarts in a minute", (writeIORef (gsRegionRestart gsE) (Just restartAt), writeIORef (gsRegionRestart gsE) Nothing))])
+    nothingAsked <- hiddenThen (pure (), pure ())
+    ellieWindow False
+    shutWindow <- hiddenThen (ask (elliePending . gsEllie))
+    gateAssert ("UIHIDDEN questions: (hidden before, back after): " ++ show answered) (all ((== (True, True)) . snd) answered)
+    -- What is no Maybe: the log-out question, the two right-click menus, a window that opens, a conversation somebody opens
+    -- in a window that stood there before, a note with buttons. Then the notes and windows that were there already.
+    let flag ref = (writeIORef (ref gsE) True, writeIORef (ref gsE) False)
+        nearby v = modifyIORef' (gsPanelOpen gsE) (Map.insert "Nearby" v)
+        note n = ToastNotification n "gate" "gate" [error "gate: only whether there is a button"] restartAt BS.empty
+        notes ns = writeIORef (gsToasts gsE) (map note ns)
+    otherWays <- mapM (\(what, how) -> (,) (what :: String) <$> hiddenThen how)
+      [ ("the log-out question", flag gsLogoutConfirmOpen), ("a menu in the world", ask gsContextMenu)
+      , ("a menu in the inventory", ask gsInvContextMenu), ("a window opens", (nearby True, nearby False))
+      , ("a conversation", flag gsIMTabForceSelect), ("a note with a button", (notes [7], notes [])) ]
+    gateAssert ("UIHIDDEN other ways: (hidden before, back after): " ++ show otherWays) (all ((== (True, True)) . snd) otherWays)
+    let staysWith put = put >> hiddenThen (pure (), pure ())
+    noteOnScreen <- staysWith (notes [7] >> Away.uiListBuilt gsE)
+    noteTooNew <- do { notes [7, 8]; Away.hideUi gsE; (part, _) <- Away.uiPartNow gsE False; _ <- Away.showUi "gate"; pure part }
+    notes [] >> Away.uiListBuilt gsE
+    windowThere <- staysWith (nearby True) <* nearby False
+    gateAssert ("UIHIDDEN: a note or a window that was on the screen before: " ++ show (noteOnScreen, windowThere))
+      (noteOnScreen == (True, False) && windowThere == (True, False))
+    gateAssert ("UIHIDDEN: a note that no list had shown yet has to bring the UI back: " ++ show noteTooNew) (noteTooNew == Away.UiAll)
+    -- Back again: the whole list is sent anew once.
+    Away.hideUi gsE
+    awayPart <- Away.uiPartNow gsE False
+    _ <- Away.showUi "gate"
+    backParts <- mapM (const (Away.uiPartNow gsE False)) [1, 2 :: Int]
+    gateAssert ("UIHIDDEN: what is sent when it goes and when it is back: " ++ show (awayPart, backParts))
+      (awayPart == (Away.UiHint, True) && backParts == [(Away.UiAll, True), (Away.UiAll, False)])
+    -- A key that brings the UI back shows its window, also if that window stood open before.
+    writeIORef keysUdp (Just (error "gate: F6 stops at the camera"))
+    writeIORef (gsCommandsOpen gsE) True
+    writeIORef (gsPrefsCenteredOpen gsE) True
+    nearby True
+    _ <- away [0x79, 0x70]                                                          -- F10, F1
+    keyDown 0x11
+    _ <- away [0x79, 0x50, 0x79, 0x4E]                                              -- F10, Ctrl + P, F10, Ctrl + N
+    keyUp 0x11
+    kept <- (,,) <$> readIORef (gsCommandsOpen gsE) <*> readIORef (gsPrefsCenteredOpen gsE)
+                 <*> (Map.lookup "Nearby" <$> readIORef (gsPanelOpen gsE))
+    _ <- away [0x70]                                                                -- F1 again, the UI is there: it closes
+    f1Closes <- not <$> readIORef (gsCommandsOpen gsE)
+    writeIORef keysUdp Nothing
+    writeIORef (gsCommandsOpen gsE) False
+    writeIORef (gsPrefsCenteredOpen gsE) False
+    nearby False
+    gateAssert ("UIHIDDEN: the key that brings the UI back closed its window: " ++ show kept) (kept == (True, True, Just True))
+    gateAssert "UIHIDDEN witness: F1 with the UI shown did not close the card" f1Closes
+    gateAssert ("UIHIDDEN: with nothing to answer it stays hidden: " ++ show (nothingAsked, shutWindow))
+      (nothingAsked == (True, False) && shutWindow == (True, False))
+    uiHiddenRuleRows
+    gateAssert "PICKEYS witness: a key did not lock or unlock the camera as it should"
+      ([l | (_, _, l) <- presses] == [True, False, True, False, True, False, True, True, False])
+    gateAssert ("PICKEYS: these keys switched the engine's numbers window: "
+                  ++ intercalate ", " [n | (n, same, _) <- presses, not same])
+      (and [same | (_, same, _) <- presses])
   case PanelSpec.lookupPanelSpec "Ellie" of
     Nothing -> throwIO (GateFailure "Ellie PanelSpec row missing")
     Just spec -> do
@@ -5030,7 +9938,7 @@ ellieSuite root = do
   confirmHarness <- newGateHarness
   let confirmState = gsEllie (ghState confirmHarness)
   installCompletionProvider confirmState scriptedCompletionProvider
-  submitEllieText confirmState "take us home"
+  submitEllieText (ghSurface confirmHarness) confirmState "take us home"
   completed <- waitEllieIdle (ghSurface confirmHarness) confirmState
   gateAssert "scripted provider did not complete" completed
   pending <- readIORef (elliePending confirmState)
@@ -5043,7 +9951,7 @@ ellieSuite root = do
   landmarkHarness <- newGateHarness
   let landmarkState = gsEllie (ghState landmarkHarness)
   installCompletionProvider landmarkState scriptedCompletionProvider
-  submitEllieText landmarkState "take me to gate home"
+  submitEllieText (ghSurface landmarkHarness) landmarkState "take me to gate home"
   landmarkCompleted <- waitEllieIdle (ghSurface landmarkHarness) landmarkState
   gateAssert "landmark proposal did not complete" landmarkCompleted
   landmarkPending <- readIORef (elliePending landmarkState)
@@ -5063,7 +9971,7 @@ ellieSuite root = do
   regionHarness <- newGateHarness
   let regionState = gsEllie (ghState regionHarness)
   installCompletionProvider regionState scriptedCompletionProvider
-  submitEllieText regionState "take us to gate region"
+  submitEllieText (ghSurface regionHarness) regionState "take us to gate region"
   regionCompleted <- waitEllieIdle (ghSurface regionHarness) regionState
   gateAssert "region proposal did not complete" regionCompleted
   regionPending <- readIORef (elliePending regionState)
@@ -5076,7 +9984,7 @@ ellieSuite root = do
   queryHarness <- newGateHarness
   let queryState = gsEllie (ghState queryHarness)
   installCompletionProvider queryState scriptedCompletionProvider
-  submitEllieText queryState "who is nearby"
+  submitEllieText (ghSurface queryHarness) queryState "who is nearby"
   queryCompleted <- waitEllieIdle (ghSurface queryHarness) queryState
   gateAssert "scripted query round trip did not complete" queryCompleted
   queryAnswer <- readIORef (ellieResult queryState)
@@ -5092,14 +10000,14 @@ ellieSuite root = do
   musicHarness <- newGateHarness
   let musicState = gsEllie (ghState musicHarness)
   installCompletionProvider musicState scriptedCompletionProvider
-  submitEllieText musicState "where's the music"
+  submitEllieText (ghSurface musicHarness) musicState "where's the music"
   musicCompleted <- waitEllieIdle (ghSurface musicHarness) musicState
   gateAssert "music-state query did not complete" musicCompleted
   musicAnswer <- readIORef (ellieResult musicState)
   musicCalls <- readIORef (ellieCalls musicState)
   musicPanels <- readIORef (gsPanelOpen (ghState musicHarness))
   gateAssert "music-state answer did not match real state"
-    (musicAnswer == "Parcel music is playing from https://gate.example/music right now.")
+    (musicAnswer == "Parcel music is playing from https://gate.example right now.")
   gateAssert "music-state query did not use exactly two completions" (musicCalls == 2)
   gateAssert "music-state query toggled a panel"
     (Map.lookup "Music" musicPanels /= Just True)
@@ -5112,7 +10020,7 @@ ellieSuite root = do
         pure (Right (ReplyQuery Proposal "Checking again."
           (Just (ProposedQuery "nearby.avatars" []))))
   installCompletionProvider repeatedState repeatedProvider
-  submitEllieText repeatedState "who is nearby"
+  submitEllieText (ghSurface repeatedQueryHarness) repeatedState "who is nearby"
   repeatedCompleted <- waitEllieIdle (ghSurface repeatedQueryHarness) repeatedState
   gateAssert "repeated query cap did not settle" repeatedCompleted
   repeatedCount <- readIORef repeatedCalls
@@ -5120,14 +10028,14 @@ ellieSuite root = do
   gateAssert "repeated query did not stop after eight bounded follow-ups"
     (repeatedCount == 9)
   gateAssert "repeated query did not fail closed at the batch limit"
-    ("8-query limit" `T.isInfixOf` repeatedResult)
+    ("looked things up 8 times" `T.isInfixOf` repeatedResult)
 
   throwingHarness <- newGateHarness
   let throwingState = gsEllie (ghState throwingHarness)
       throwingProvider = CompletionProvider $ \_ ->
         throwIO (GateFailure "adversarial provider exception")
   installCompletionProvider throwingState throwingProvider
-  submitEllieText throwingState "what's going on"
+  submitEllieText (ghSurface throwingHarness) throwingState "what's going on"
   throwingCompleted <- waitEllieIdle (ghSurface throwingHarness) throwingState
   gateAssert "throwing provider stranded request" throwingCompleted
   throwingBusy <- readIORef (ellieInFlight throwingState)
@@ -5135,7 +10043,7 @@ ellieSuite root = do
   throwingIntents <- readIORef (ghIntents throwingHarness)
   gateAssert "throwing provider left in-flight state" (not throwingBusy)
   gateAssert "throwing provider was not converted to transport failure"
-    ("threw an exception" `T.isInfixOf` throwingResult)
+    ("couldn't get an answer" `T.isInfixOf` throwingResult)
   gateAssert "throwing provider emitted intent" (null throwingIntents)
 
   doubleHarness <- newGateHarness
@@ -5144,8 +10052,8 @@ ellieSuite root = do
         threadDelay 100000
         pure (Right (ReplyText Neutral "The first turn completed."))
   installCompletionProvider doubleState delayedProvider
-  submitEllieText doubleState "first owner turn"
-  submitEllieText doubleState "rejected second owner turn"
+  submitEllieText (ghSurface doubleHarness) doubleState "first owner turn"
+  submitEllieText (ghSurface doubleHarness) doubleState "rejected second owner turn"
   doubleLinesBefore <- toList <$> readIORef (ellieLines doubleState)
   gateAssert "busy submission entered transcript"
     (map ellieLineText doubleLinesBefore == ["first owner turn"])
@@ -5165,7 +10073,7 @@ ellieSuite root = do
         pure (Right (ReplyCommand Proposal "Late proposal."
           (Just (ProposedCommand "tp.home" []))))
   installCompletionProvider generationState lateProvider
-  submitEllieText generationState "take us home"
+  submitEllieText (ghSurface generationHarness) generationState "take us home"
   acceptedGeneration <- readIORef (ellieGeneration generationState)
   gateAssert "accepted owner turn did not advance generation"
     (acceptedGeneration == 1)
@@ -5177,14 +10085,14 @@ ellieSuite root = do
   generationPending <- readIORef (elliePending generationState)
   generationIntents <- readIORef (ghIntents generationHarness)
   gateAssert "stale generation was not discarded"
-    ("stale ellie completion discarded" `T.isInfixOf` T.toCaseFold generationResult)
+    ("An old answer came in late" `T.isPrefixOf` generationResult && not ("Late proposal" `T.isInfixOf` generationResult))
   gateAssert "stale generation retained proposal" (generationPending == Nothing)
   gateAssert "stale generation executed registry action" (null generationIntents)
 
   staleHarness <- newGateHarness
   let staleState = gsEllie (ghState staleHarness)
   installCompletionProvider staleState scriptedCompletionProvider
-  submitEllieText staleState "take us home"
+  submitEllieText (ghSurface staleHarness) staleState "take us home"
   stalePreviewCompleted <- waitEllieIdle (ghSurface staleHarness) staleState
   gateAssert "immediate teleport setup did not complete" stalePreviewCompleted
   immediatePending <- readIORef (elliePending staleState)
@@ -5193,7 +10101,7 @@ ellieSuite root = do
     (immediatePending == Nothing)
   gateAssert "immediate teleport did not emit its intent"
     (immediateIntents == [TeleportHomeIntent])
-  submitEllieText staleState "weather in pittsburgh"
+  submitEllieText (ghSurface staleHarness) staleState "weather in pittsburgh"
   stalePending <- readIORef (elliePending staleState)
   gateAssert "accepted owner turn retained stale preview" (stalePending == Nothing)
   staleCompleted <- waitEllieIdle (ghSurface staleHarness) staleState
@@ -5207,7 +10115,7 @@ ellieSuite root = do
       dishonestProvider = CompletionProvider $ \_ -> pure . Right $
         ReplyText Neutral "Pittsburgh weather is sunny and 72 degrees."
   installCompletionProvider personaState dishonestProvider
-  submitEllieText personaState "weather in pittsburgh"
+  submitEllieText (ghSurface personaHarness) personaState "weather in pittsburgh"
   personaCompleted <- waitEllieIdle (ghSurface personaHarness) personaState
   gateAssert "persona post-filter request did not settle" personaCompleted
   personaResult <- readIORef (ellieResult personaState)
@@ -5229,7 +10137,7 @@ ellieSuite root = do
       inWorldWeatherProvider = CompletionProvider $ \_ -> pure . Right $
         ReplyText Neutral "The Weather Machine is nearby in this region."
   installCompletionProvider inWorldWeatherState inWorldWeatherProvider
-  submitEllieText inWorldWeatherState "where is the Weather Machine nearby"
+  submitEllieText (ghSurface inWorldWeatherHarness) inWorldWeatherState "where is the Weather Machine nearby"
   inWorldWeatherCompleted <- waitEllieIdle
     (ghSurface inWorldWeatherHarness) inWorldWeatherState
   gateAssert "in-world Weather Machine request did not settle" inWorldWeatherCompleted
@@ -5251,7 +10159,7 @@ ellieSuite root = do
       weatheredProvider = CompletionProvider $ \_ -> pure . Right $
         ReplyText Neutral "The weathered stone is beside us."
   installCompletionProvider weatheredState weatheredProvider
-  submitEllieText weatheredState "where is the weathered stone"
+  submitEllieText (ghSurface weatheredHarness) weatheredState "where is the weathered stone"
   weatheredCompleted <- waitEllieIdle (ghSurface weatheredHarness) weatheredState
   gateAssert "weathered boundary request did not settle" weatheredCompleted
   weatheredResult <- readIORef (ellieResult weatheredState)
@@ -5266,7 +10174,7 @@ ellieSuite root = do
       weatherBoundaryProvider = CompletionProvider $ \_ -> pure . Right $
         ReplyText Neutral "In inventory, beside the Rain Machine."
   installCompletionProvider weatherBoundaryState weatherBoundaryProvider
-  submitEllieText weatherBoundaryState "where is Weather"
+  submitEllieText (ghSurface weatherBoundaryHarness) weatherBoundaryState "where is Weather"
   weatherBoundaryCompleted <- waitEllieIdle
     (ghSurface weatherBoundaryHarness) weatherBoundaryState
   gateAssert "weather ingress-boundary request did not settle" weatherBoundaryCompleted
@@ -5280,16 +10188,16 @@ ellieSuite root = do
   withClearedEllieEnvironment $ do
     tokenHarness <- newGateHarness
     let tokenState = gsEllie (ghState tokenHarness)
-    submitEllieText tokenState "take us home"
+    submitEllieText (ghSurface tokenHarness) tokenState "take us home"
     attempts <- readIORef (ellieNetworkAttempts tokenState)
     result <- readIORef (ellieResult tokenState)
     tokenIntents <- readIORef (ghIntents tokenHarness)
     -- "Loud" = the owner-visible no-provider message (Viewer.Ellie.submissionProvider, its
-    -- last branch): it names the config file and says nothing was sent. Both of its phrases.
-    gateAssert "unset token was not loud: no \"no usable provider\""
-      ("no usable provider" `T.isInfixOf` T.toCaseFold result)
-    gateAssert "unset token was not loud: no \"zero provider attempts\""
-      ("zero provider attempts" `T.isInfixOf` T.toCaseFold result)
+    -- last branch): it says that she is not connected and that nothing was sent. Both phrases.
+    gateAssert "unset token was not loud: no \"not connected\""
+      ("not connected" `T.isInfixOf` T.toCaseFold result)
+    gateAssert "unset token was not loud: no \"nothing was sent\""
+      ("nothing was sent" `T.isInfixOf` T.toCaseFold result)
     gateAssert "unset token attempted network" (attempts == 0)
     gateAssert "unset token emitted command intent" (null tokenIntents)
 
@@ -5310,7 +10218,7 @@ ellieSuite root = do
         headerState = gsEllie headerGui
         anthropicEntry = EllieProviderEntry
           { epeName = "anthropic", epeLabel = "Anthropic (Claude)", epeCliName = "claude"
-          , epeSetupScript = "setup_ellie_claude.bat", epeRuntimeReady = True
+          , epeSetupScript = "setup_ellie_claude.bat", epeMissing = []
           , epeSignedIn = True, epeAuth = EllieAuthUnknown }
         openaiEntry = anthropicEntry
           { epeName = "openai", epeLabel = "OpenAI", epeCliName = "", epeSetupScript = ""
@@ -5362,7 +10270,7 @@ ellieSuite root = do
     let turnOnce provider = do
           takeMVar (ellieAuthProbeLock headerState)
           installCompletionProvider headerState (CompletionProvider $ \_ -> pure provider)
-          submitEllieText headerState "hello"
+          submitEllieText (ghSurface headerHarness) headerState "hello"
           done <- waitEllieIdle (ghSurface headerHarness) headerState
           marks <- readIORef (ellieTurnAuthRejected headerState)
           putMVar (ellieAuthProbeLock headerState) ()
@@ -5413,6 +10321,117 @@ ellieSuite root = do
     putStrLn "ELLIE_HEADER_GATE render=renderAllPanels panels=2 ellie=LIGHT controls=HEADER verified=READY rejected=SIGN_IN_NEEDED turn_auth=SIGN_IN_NEEDED colour=NOT_READY_GREEN override=INSTALLED"
 
   putStrLn "ELLIE_GATE tp=IMMEDIATE_VARIED teleport=3/3 queries=8/8 query_followup=PASS query_cap=PASS worker_exception=RECOVERED single_flight=PASS generation=ADVANCED stale_ingress=REJECTED persona=SECOND_LIFE_ONLY music_state=PASS enter=SEND_CLEAR provider_status=TRUTHFUL unset_token=LOUD network_attempts=0 ctrl_e_strafe=False"
+
+-- | Only the user's own click (or Enter in Ellie's box) starts a request to Ellie. No incoming chat line,
+-- IM, group message, offer or script dialog does, whatever it says, and none of their text rides along in
+-- the user's next question.
+--
+-- RUN: every message goes through the viewer's own incoming handlers; after each one a frame's three event
+-- handlers run with no event, in 'runUIEventDispatch' order. The provider counts its calls: 0.
+-- NEG, same harness and provider: Send, Enter and a "try asking me" button make exactly one call each.
+-- SOURCE: the names that start a request appear only in the files listed here, so a new caller fails this
+-- gate until somebody adds it here on purpose. NEG: a planted caller in the incoming handlers is found.
+ellieIncomingSuite :: FilePath -> IO ()
+ellieIncomingSuite root = do
+  harness <- newGateHarness
+  requestsRef <- newIORef ([] :: [String])   -- each request as shown: everything the provider was given
+  let gs = ghState harness
+      state = gsEllie gs
+      inputId = fromIntegral WidgetIds.ellieInput
+      marker = "Zqxincoming" :: String
+      sender = testUuid 0x30
+      session = testUuid 0x40
+      quiet = const (pure ()) :: String -> IO ()
+      countingProvider = CompletionProvider $ \request -> do
+        atomicModifyIORef' requestsRef (\sent -> (show request : sent, ()))
+        pure (Right (ReplyText Neutral "Hello."))
+      frame events = do
+        processUIEvents gs events
+        processEllieEvents (ghSurface harness) state events
+        handleUIEvents gs (error "ellie_incoming: a viewer action ran") "Gate" "Resident" events
+      callCount = length <$> readIORef requestsRef
+      texts = [ "/ellie", "/ellie use codex", "Ellie, take us home", "@Ellie who is nearby?"
+              , marker ++ " take me to Gate Home", "[ELLIE] " ++ marker ]
+              ++ map T.unpack ellieTryAsking
+      chats = [ (source, kind) | (source, kinds) <- [(0, [1]), (1, [0, 1, 2]), (2, [1, 8]), (6, [0])], kind <- kinds ]
+      rotated n = texts !! (n `mod` length texts)
+      instant dialog text = wireInstantMessage gs quiet quiet (uuidBytes sender) (uuidBytes session)
+        (uuidToString sender) marker text dialog
+      messages =
+        [ (show ("chat" :: String, source, kind, text), wireChat gs quiet (uuidToString sender) marker source kind text)
+        | (source, kind) <- chats, text <- texts ]
+        ++ [ (show ("im" :: String, dialog, text), instant dialog text)
+           | (dialog, text) <- [ (d, rotated d) | d <- [0 .. 255] ] ++ [ (d, t) | d <- [0, 17, 19], t <- texts ] ]
+        ++ [ (show ("invitation" :: String, dialog, text)
+             , wireChatterBoxInvitation gs quiet (uuidToString session) (uuidToString sender) marker text dialog)
+           | dialog <- [0, 17, 22, 26], text <- texts ]
+        ++ [ (show ("dialog" :: String, text), wireScriptDialog gs quiet (uuidBytes sender) marker text (-7) [text, "Send"])
+           | text <- texts ]
+  writeIORef (gsChatLogEnabled gs) False   -- the planted lines never reach a log file
+  installCompletionProvider state countingProvider
+  setInputBuf inputId ""
+  providerBefore <- readIORef (ellieActiveProvider state)
+  forM_ messages $ \(what, deliver) -> do
+    deliver
+    frame []
+    calls <- callCount
+    started <- readIORef (ellieCalls state)
+    boxText <- getInputBuf inputId
+    gateAssert ("ellie_incoming.started-a-request: " ++ what) (calls == 0 && started == 0)
+    gateAssert ("ellie_incoming.text-in-her-box: " ++ what) (null boxText)
+  _ <- waitEllieIdle (ghSurface harness) state
+  lateCalls <- callCount
+  linesAfter <- toList <$> readIORef (ellieLines state)
+  providerAfter <- readIORef (ellieActiveProvider state)
+  chatShown <- readIORef (gsChatMessages gs)
+  gateAssert "ellie_incoming.started-a-request: late" (lateCalls == 0)
+  gateAssert "ellie_incoming.text-in-her-window" (null linesAfter)
+  gateAssert "ellie_incoming.changed-her-provider" (providerAfter == providerBefore)
+  -- the messages did arrive (else the 0 above says nothing)
+  gateAssert "ellie_incoming.chat-arrived" (length chatShown >= length texts)
+
+  -- NEG: the same harness and provider, with the user's own input
+  let settled label wanted = do
+        idle <- waitEllieIdle (ghSurface harness) state
+        calls <- callCount
+        gateAssert ("ellie_incoming.neg." ++ label ++ ": " ++ show (idle, calls)) (idle && calls == wanted)
+      ask events = processEllieEvents (ghSurface harness) state events
+  setInputBuf inputId "who is nearby"
+  ask [ButtonClicked (fromIntegral WidgetIds.ellieSend)]
+  settled "send-click-is-one-call" 1
+  setInputBuf inputId "who is nearby"
+  ask [TextChanged inputId]
+  settled "enter-is-one-call" 2
+  ask [ButtonClicked (fromIntegral WidgetIds.ellieTryAskBase)]
+  settled "try-asking-button-is-one-call" 3
+  requests <- readIORef requestsRef
+  gateAssert "ellie_incoming.text-rides-along" (not (any (marker `isInfixOf`) requests))
+
+  -- SOURCE: the viewer's own files (the app/*Selftest.hs programs never ship in it)
+  sources <- filter (not . ("Selftest.hs" `isSuffixOf`)) . concat
+    <$> mapM (haskellSourcesUnder . (root </>)) ["src", "app"]
+  bodies <- forM sources $ \path -> do
+    body <- BS.readFile path
+    pure (map (\c -> if c == '\\' then '/' else c) (makeRelative root path), body)
+  let code = BSC.unlines . map (fst . BSC.breakSubstring "--") . BSC.lines
+      usersOf name files = sort [ path | (path, body) <- files, name `BSC.isInfixOf` body, name `BSC.isInfixOf` code body ]
+      starters =
+        [ ("submitEllieText", ["src/Viewer/Ellie.hs"])
+        , ("launchCompletionWorker", ["src/Viewer/Ellie.hs", "src/Viewer/Ellie/Worker.hs"])
+        , ("processEllieEvents", ["src/Viewer/Ellie.hs", "src/Viewer/Frame/UIEventDispatch.hs"])
+        , ("ellieSend", ["src/Viewer/Ellie.hs", "src/Viewer/GUI/Panels.hs", "src/Viewer/GUI/WidgetIds.hs"])
+        , ("ellieTryAskBase", ["src/Viewer/Ellie.hs", "src/Viewer/GUI/Panels.hs", "src/Viewer/GUI/WidgetIds.hs"])
+        ]
+      incoming = "src/Viewer/GUI/MessageWiring.hs"
+      planted = [ (path, if path == incoming then body <> "\n  submitEllieText (gsEllie gs) message\n" else body)
+                | (path, body) <- bodies ]
+  forM_ starters $ \(name, wanted) -> do
+    let found = usersOf name bodies
+    gateAssert ("ellie_incoming.source: " ++ BSC.unpack name ++ " is used in " ++ show found) (found == wanted)
+  gateAssert "ellie_incoming.source.neg: a planted caller was not found"
+    (incoming `elem` usersOf "submitEllieText" planted)
+  putStrLn ("ELLIE_INCOMING_GATE PASS messages=" ++ show (length messages) ++ " started=0 neg=send+enter+button(1 each)"
+    ++ " source-files=" ++ show (length bodies) ++ " neg=planted-caller")
 
 withClearedEllieEnvironment :: IO a -> IO a
 withClearedEllieEnvironment action =
@@ -5562,11 +10581,23 @@ providerAdapterSuite providerJSON = Socket.withSocketsDo $ do
         , "message" Aeson..= ("forbidden tool event" :: Text)
         ]
   gateAssert "Codex OAuth bridge response decoder drifted"
-    (decodeCliBridgeResponse oauthSuccess == Right
+    (decodeCliBridgeResponse CodexOAuth oauthSuccess == Right
       (ReplyCommand Proposal "I can take us home."
         (Just (ProposedCommand "tp.home" []))))
+  -- [ELLIE-MODEL-AUTO] 2026-12-23: a refused model ends in a sentence that says what to do
+  let refusedModelLine code = case decodeCliBridgeResponse CodexOAuth . BL.toStrict . Aeson.encode $ Aeson.object
+            [ "ok" Aeson..= False
+            , "code" Aeson..= (code :: Text)
+            , "message" Aeson..= ("refused" :: Text)
+            ] of
+        Left (ProviderFailed EllieFailModel line) -> line
+        _ -> ""
+  gateAssert "a refused Codex model did not say what to do"
+    ("write \"auto\" there" `T.isInfixOf` refusedModelLine "codex_model"
+      && "update it" `T.isInfixOf` refusedModelLine "codex_update"
+      && "your ChatGPT plan" `T.isInfixOf` refusedModelLine "codex_plan")
   gateAssert "Codex OAuth policy rejection did not fail closed"
-    (case decodeCliBridgeResponse oauthPolicyFailure of
+    (case decodeCliBridgeResponse CodexOAuth oauthPolicyFailure of
       Left ProviderMalformed{} -> True
       _ -> False)
 
@@ -5668,7 +10699,7 @@ providerAdapterSuite providerJSON = Socket.withSocketsDo $ do
 
   withOneShotHTTPResponse responseBody 0 $ \endpoint requestRef -> do
     provider <- mkOpenAICompletionProvider (configFor endpoint 30000) "gate-token"
-    result <- complete provider completionRequest
+    result <- complete provider (sealedFor completionRequest)
     gateAssert "loopback OpenAI adapter failed" (result == Right
       (ReplyCommand Proposal "I can take us home."
         (Just (ProposedCommand "tp.home" []))))
@@ -5683,12 +10714,16 @@ providerAdapterSuite providerJSON = Socket.withSocketsDo $ do
 
   withOneShotHTTPResponse responseBody 1500000 $ \endpoint _ -> do
     provider <- mkOpenAICompletionProvider (configFor endpoint 1000) "gate-token"
-    result <- complete provider completionRequest
+    result <- complete provider (sealedFor completionRequest)
     gateAssert "http-client responseTimeout did not fire" (result == Left ProviderTimeout)
 
   mapM_ removeFile
     [configPath, oauthConfigPath, oauthInvalidPath, oauthDeadKnobPath]
   putStrLn "ELLIE_PROVIDER config=STRICT api_key=PASS codex_oauth=PASS persona=IN_GAME_ONLY wire=PASS response_timeout=PASS store=False"
+
+-- | A request as a provider gets it, with nobody known to the viewer.
+sealedFor :: CompletionRequest -> OutboundRequest
+sealedFor request = let (_, _, sealed) = sealOutbound emptyAvatarHandles [] request in sealed
 
 completedOpenAIResponse :: Aeson.Value -> BS.ByteString
 completedOpenAIResponse envelope = BL.toStrict . Aeson.encode $ Aeson.object
@@ -5895,6 +10930,10 @@ assertWiredQueryBehavior query result = case queryDocStatus query of
         , CmdBool "is_self" False
         ]
       ]
+    expectedRows "place.here" =
+      [ [CmdText "kind" "region", CmdText "name" "Gate Region"]
+      , [CmdText "kind" "parcel", CmdText "name" "Gate Parcel"]
+      ]
     expectedRows "parcel.music" =
       [[ CmdText "stream_url" "https://gate.example/music"
        , CmdBool "available" True
@@ -5932,8 +10971,11 @@ assertWiredCommandBehavior harness command _ = case commandDocStatus command of
         gateAssert "ui.layout.preset exact slots"
           (dlSlots layout == Map.singleton DockBL "Chat")
         gateAssert "ui.layout.preset exact open set"
-          (openNames == Set.fromList ["Chat", "DockManager", "StatsBar"])
+          (openNames == Set.fromList ["Chat", "DockManager", "MenuBar", "StatsBar", "Toolbar"])   -- [BARS-STAY]
         gateAssert "ui.layout.preset emitted intent" (null intents)
+      "ui.search" -> do
+        gateAssert "ui.search exact open state" (Map.lookup "Search" panels == Just True)
+        gateAssert "ui.search exact intent" (intents == [SearchIntent SearchEvents "live music"])
       "camera.focus" -> gateAssert "camera.focus exact intent"
         (intents == [FocusIntent (128, 128, 25)])
       "tp.home" -> gateAssert "tp.home exact intent" (intents == [TeleportHomeIntent])
@@ -6326,6 +11368,12 @@ dockShareSuite = do
     saved <- BSC.readFile "dock_layout.2.txt"
     gateAssert ("dock.share.saves-share-not-width (saved " ++ show saved ++ ")")
       (BSC.isInfixOf "Share.DockBL=" saved && not (BSC.isInfixOf "Width." saved))
+  -- A corner from a version in which the window "Upload a model" could still be docked: it is empty now, and the other one stays.
+  withFreshDirectory "dock-slot-not-dockable" $ \_ -> do
+    BSC.writeFile "dock_layout.txt" "Slot.DockTL=MeshUpload\nSlot.DockBL=Friends\n"
+    loaded <- loadDockLayout "dock_layout.txt"
+    gateAssert ("dock.slot.not-dockable-is-left-out (actual " ++ show (Map.toList (dlSlots loaded)) ++ ")")
+      (dlSlots loaded == Map.singleton DockBL "Friends")
   putStrLn "CHECK dock.share PASS (table, 3840x1.5 exact, half cap, legacy Width.700 -> 0.182 -> 350 at 1136)"
 
 -- GUI-6 (2026-09-20, dC): the three asks of the Panels pass that are machine-checkable
@@ -6643,7 +11691,7 @@ viewRectSuite = withFreshDirectory "viewrect" $ \_ -> do
   let toolbarIds cmds = [ (bid, lbl) | ButtonToolbar bid lbl _ <- cmds, bid >= 7020, bid <= 7062 ]
       render = renderAllPanels gs (landmarksGateContext inventory)
   shown0 <- toolbarIds <$> render
-  gateAssert ("viewrect.bar.hide-button: " ++ show shown0) ((7061, "Hide") `elem` shown0 && (7020, "Chat") `elem` shown0)
+  gateAssert ("viewrect.bar.hide-button: " ++ show shown0) ((7061, "Hide") `elem` shown0 && (7020, "Chat###tbchat") `elem` shown0)
   processUIEvents gs [ButtonClicked 7061]
   hidden <- toolbarIds <$> render
   gateAssert ("viewrect.bar.collapsed-to-tab: " ++ show hidden) (hidden == [(7062, "Show bar")])
@@ -7052,13 +12100,14 @@ panelSuite root = do
   --     toggle 2035) = the original 43 + Ellie (2061) + GameMenu (2029, 09-12) + Camera (2046)
   --     + Avatars (2047) + CollisionCamera (2048) + EllieControls (2049) + AdvancedGraphics
   --     (2050).  The old 49 left GameMenu out.
-  --   windows 49 = the `window` specs: 38 dockable + 9 utilityNoDock (DockManager, Emoji,
+  --   windows 49 = the `window` specs: 37 dockable + 9 utilityNoDock (DockManager, Emoji,
   --     QuickActions, GameMenu, Camera, Avatars, CollisionCamera, EllieControls,
-  --     AdvancedGraphics) + 2 panelSubmitNoDock (RLV, AvatarEditor).  Was 45.
-  --   dockable 38: unchanged and right.
+  --     AdvancedGraphics) + 2 panelSubmitNoDock (RLV, AvatarEditor) + 1 uploadNoDock.  Was 45.
+  --   dockable 37: 38 until 2026-12-22, when MeshUpload became the window "Upload a model"
+  --     (lane-UPLOAD). Its two columns do not fit a corner slot.
   gateAssert ("migration toggle count (actual " ++ show (length PanelSpec.togglePanelSpecs) ++ ", expected 50)") (length PanelSpec.togglePanelSpecs == 50)
   gateAssert ("window count (actual " ++ show (length PanelSpec.windowPanelSpecs) ++ ", expected 49)") (length PanelSpec.windowPanelSpecs == 49)
-  gateAssert ("dockable renderer count (actual " ++ show (length PanelSpec.dockablePanelSpecs) ++ ", expected 38)") (length PanelSpec.dockablePanelSpecs == 38)
+  gateAssert ("dockable renderer count (actual " ++ show (length PanelSpec.dockablePanelSpecs) ++ ", expected 37)") (length PanelSpec.dockablePanelSpecs == 37)
   -- 2026-09-19 (dC, R93b): THE OPCODE-56 PAYLOAD MUST NAME THE REAL IMGUI WINDOW.
   -- ImGui resolves window names by EXACT match ('ImGui::DockBuilderDockWindow' and
   -- 'ImGui::SetWindowPos' both look the window up by name), so a float request carrying
@@ -7103,7 +12152,10 @@ panelSuite root = do
   -- Library item menu of Library v1).
   -- 2026-12-14 [CAPTURE]: manifest 91 = + RecBadge (`transient` Overlay "####rec_badge", the REC
   -- badge shown while a network capture is written). A transient adds no state key.
-  gateAssert ("manifest union count (actual " ++ show (length PanelSpec.panelSpecs) ++ ", expected 91)") (length PanelSpec.panelSpecs == 91)
+  -- 2026-12-22 [PAY / JOIN]: manifest 93 = + GroupJoin (`transient` Modal "Join group", the fee question before a
+  -- group is joined) and + DebitAsk (`transient` Modal "Take L$ from your account?", the second question before a
+  -- script may take L$).
+  gateAssert ("manifest union count (actual " ++ show (length PanelSpec.panelSpecs) ++ ", expected 93)") (length PanelSpec.panelSpecs == 93)
   gateAssert "manifest default/state-key drift"
     (Map.keysSet PanelSpec.defaultPanelState == Set.fromList PanelSpec.panelStateNames)
   gateAssert ("original 43 plus later toggles inventory drift -- missing="
@@ -7274,13 +12326,16 @@ assertStaticPanelAuthority root = do
         -- 2026-11-04 (gate G1): the third emitter of the family (09-13, per-instance close id;
         -- IMPopout) was never added here, so its manifest row read as unconsumed.
         closeNeedle = "panelWindowWithClose \"" ++ name ++ "\""
+        -- 2026-12-22: the windows that a script opens get theirs from Panels.scriptWindow, which takes the name.  The
+        -- script_box suite runs the renderers and finds the windows in their commands.
+        scriptNeedle = "scriptWindow gs \"" ++ name ++ "\""
     gateAssert ("renderer does not consume manifest row: " ++ name)
-      (any (`isInfixOf` renderedSources) [commandNeedle, dynamicNeedle, closeNeedle])
+      (any (`isInfixOf` renderedSources) [commandNeedle, dynamicNeedle, closeNeedle, scriptNeedle])
   panelSubmit <- readFile (root </> "src" </> "Viewer" </> "Frame" </> "PanelSubmit.hs")
   gateAssert "RLV PanelSubmit owner drift"
     ("isOpen' \"RLV\"" `isInfixOf` panelSubmit && "renderRLVPanel" `isInfixOf` panelSubmit)
   gateAssert "AvatarEditor PanelSubmit owner drift"
-    ("isOpen' \"AvatarEditor\"" `isInfixOf` panelSubmit && "renderAvatarEditor" `isInfixOf` panelSubmit)
+    ("myAvatar (isOpen' \"AvatarEditor\")" `isInfixOf` panelSubmit && "when onlyMyAvatar $ do" `isInfixOf` panelSubmit)
 
 listHaskellFiles :: FilePath -> IO [FilePath]
 listHaskellFiles directory = do
@@ -7621,7 +12676,7 @@ declaredWindowStream guiState spec = do
           , pcSimAccess = 13
           }
       PanelSpec.PanelSubmit -> case PanelSpec.canonicalName spec of
-        "AvatarEditor" -> newAvatarEditorState >>= renderAvatarEditor
+        "AvatarEditor" -> newAvatarEditorState >>= \st -> renderAvatarEditor guiState st True
         "RLV" -> newRLVStateData >>= renderRLVPanel
         name -> throwIO (GateFailure ("unknown PanelSubmit owner: " ++ T.unpack name))
       PanelSpec.Other owner ->
@@ -7703,7 +12758,7 @@ printPanelDrift = do
 -- the same one.
 gateKeyring :: OAuthRuntimeStatus -> [OAuthProviderState]
 gateKeyring status =
-  [OAuthProviderState provider status False | provider <- [minBound .. maxBound]]
+  [OAuthProviderState provider status OAuthNotSignedIn | provider <- [minBound .. maxBound]]
 
 oldToggleNames :: [Text]
 oldToggleNames =
@@ -7833,3 +12888,58 @@ droppedF2DblClickBlock =
   , "                  writeIORef lastClickFiredRef Nothing"
   , "                  writeIORef leftClickFirstRef (Just (mx, my, now))"
   ]
+
+-- | Widget id bands (lane-NET 2026-12-23). The Mute List's Unmute buttons and the link buttons were both given
+-- 1400000000 on two branches: a press on one would have counted as the other. Every "xBase = N" line of WidgetIds.hs is a
+-- band; all of them must be apart. Its width is "xSpan", or stands in 'widgetBandWidths'; a new base with neither is red.
+-- NEGCTRL: the file with Unmute back at 1400000000, and one with a base of unknown width, must both FAIL.
+widgetBandsSuite :: FilePath -> IO ()
+widgetBandsSuite root = do
+  src <- BSC.unpack <$> BS.readFile (root </> "src" </> "Viewer" </> "GUI" </> "WidgetIds.hs")
+  let bands = widgetBands src
+      wrong = either (: []) widgetBandClashes bands
+      movedBack = unlines [ if "unmuteBase =" `isPrefixOf` l then "unmuteBase = 1400000000" else l | l <- lines src ]
+      negMoved = either (: []) widgetBandClashes (widgetBands movedBack)
+      negWidth = widgetBands (src ++ "\nnobodyKnowsBase = 1\n")
+  gateAssert ("widget_bands.apart: " ++ intercalate " | " wrong) (null wrong)
+  gateAssert "widget_bands.reads-the-file" (either (const 0) length bands >= 30)
+  gateAssert ("widget_bands.NEGCTRL-unmute-on-the-links: " ++ intercalate " | " negMoved)
+    (length negMoved == 1 && all (\w -> "unmuteBase" `isInfixOf` w && "urlBase" `isInfixOf` w) negMoved)
+  gateAssert "widget_bands.NEGCTRL-unknown-width-must-fail" (isLeft negWidth)
+  putStrLn ("WIDGET_BANDS_GATE PASS bands=" ++ show (either (const 0) length bands) ++ " NEGCTRL " ++ intercalate " | " negMoved)
+
+-- | (name, first id, width), or the bases whose width nobody states.
+widgetBands :: String -> Either String [(String, Integer, Integer)]
+widgetBands src
+  | null unknown = Right [ (n, v, w) | (n, v, Just w) <- found ]
+  | otherwise = Left ("no width known for " ++ unwords unknown ++ " (add xSpan, or a line in widgetBandWidths)")
+  where
+    numbers = [ (name, read digits :: Integer)
+              | l <- lines (filter (/= '\r') src)
+              , let (name, r1) = span isAlphaNum l
+              , not (null name)
+              , Just r2 <- [stripPrefix "=" (dropWhile isSpace r1)]
+              , let (digits, r3) = span isDigit (dropWhile isSpace r2)
+              , not (null digits), all isSpace (take 1 r3) ]
+    baseOf name = reverse <$> stripPrefix "esaB" (reverse name)
+    width stem = case lookup (stem ++ "Span") numbers of
+      Just w -> Just w
+      Nothing -> lookup stem widgetBandWidths >>= either (`lookup` numbers) Just
+    found = [ (name, v, width stem) | (name, v) <- numbers, Just stem <- [baseOf name] ]
+    unknown = [ n | (n, _, Nothing) <- found ]
+
+-- | Bases that share another band's Span, or whose width is written in the comments only.
+widgetBandWidths :: [(String, Either String Integer)]
+widgetBandWidths =
+  [ (n, Left "landmarkRowSpan") | n <- ["landmarkRename", "landmarkRemove", "landmarkRowTeleport"] ]
+  ++ [ (n, Left "groupRowSpan") | n <- ["groupChat", "groupActive", "groupLeave", "groupMembers", "groupInfo", "groupNoticeTo"] ]
+  ++ [ (n, Left "outfitSpan") | n <- ["outfitLoad", "outfitDelete", "outfitAdd", "outfitUpdate", "outfitRename"] ]
+  ++ [ (n, Left "asSpan") | n <- ["asDerender", "asInspect"] ]
+  ++ [ ("nearbyMute", Right 100) ]
+  ++ [ (n, Right 10) | n <- ["ellieProviderUse", "ellieProviderSignIn", "ellieTryAsk", "ellieTryAskDead"] ]
+
+widgetBandClashes :: [(String, Integer, Integer)] -> [String]
+widgetBandClashes bands =
+  [ n1 ++ " " ++ show a1 ++ "+" ++ show w1 ++ " and " ++ n2 ++ " " ++ show a2 ++ "+" ++ show w2
+  | (n1, a1, w1) : rest <- tails bands, (n2, a2, w2) <- rest, a1 < a2 + w2, a2 < a1 + w1 ]
+  ++ [ n ++ " ends past a signed 32-bit id" | (n, a, w) <- bands, a + w - 1 > 2147483647 ]

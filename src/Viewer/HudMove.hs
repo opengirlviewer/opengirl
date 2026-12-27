@@ -7,6 +7,7 @@
 module Viewer.HudMove
   ( HudMaterialKey(..)
   , hudMaterialKey
+  , hudMatSweep
   , applyHudOffsetDelta
   , translateHudMatrix
   , encodeHudPositions
@@ -17,16 +18,33 @@ module Viewer.HudMove
 
 import Data.Word (Word8)
 import qualified Data.Map.Strict as Map
+import qualified Data.Set as Set
 import Linear (M44, V4(..))
 
 import LLPrimitive.TextureEntry (LLTextureEntry(..), teGetFullbright)
-import Renderer.Types (TextureHandle)
+import Renderer.Types (MaterialHandle, TextureHandle)
 
 -- Raw State bytes: nibble-swap to HUD attachment points 32 and 33. Shared by
 -- the replay fixture and pure moved/unmoved properties.
 hudMoveTargetState, hudMoveControlState :: Word8
 hudMoveTargetState = 0x02
 hudMoveControlState = 0x12
+
+-- | [HUDMATS] The clean-up of the HUD's list of materials (key -> number), asked after every rebuild with the numbers that
+-- rebuild draws with. The list only grew until the next teleport: a HUD part whose script keeps changing its colour, or
+-- keeps moving its picture (a map that follows you), adds one material per new value, out of the card's one pool.
+--
+-- Nothing = leave it alone: up to 1,024 materials, or up to twice what is in use. Otherwise (what stays: the ones in use,
+-- with their numbers; what is to be freed: all others). So the next clean-up needs at least as many new ones as are in use.
+hudMatSweep :: [MaterialHandle] -> Map.Map k MaterialHandle -> Maybe (Map.Map k MaterialHandle, [MaterialHandle])
+hudMatSweep used list
+  | Map.size list <= 1024 = Nothing
+  | Map.size list <= 2 * Set.size inUse = Nothing
+  | otherwise = Just (keep, Map.elems loose)
+  where
+    inUse = Set.fromList used
+    (keep, loose) = Map.partition (`Set.member` inUse) list
+{-# INLINE hudMatSweep #-}
 
 -- | Complete key for the material state consumed by the HUD shader.
 --

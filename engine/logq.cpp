@@ -50,6 +50,7 @@
 #include <atomic>
 #ifndef LOGQ_STANDALONE
 #include "hang_watchdog.h"   // [TERMDUMP-2] onAbort: phase + abort dump (DLL only; logq-selftest links the TU alone)
+#include "start_fail.h"      // [START-WORDS] g_flushLog
 #endif
 
 namespace {
@@ -625,6 +626,9 @@ bool installChan(Chan& c, int fd, DWORD stdId, const char* name, uint32_t pipeBy
 extern "C" {
 
 int Logq_Init(void) {
+#ifndef LOGQ_STANDALONE   // logq-selftest builds this file without start_fail.h
+    startfail::g_flushLog.store([] { Logq_EmergencyFlush(); });
+#endif
     if (g_initDone.exchange(true)) return g_installedCount.load();
     {
         char v[8];

@@ -36,6 +36,9 @@ layout(set = 0, binding = 0) uniform SceneUBO {
 // [ATM-HOIST] mirror of lighting.frag: ON reads the CPU-filled frame-uniform terms
 // instead of three atmSunTau calls per blended layer; OFF = OPENGIRL_ATM_HOIST=0.
 layout(constant_id = 34) const bool ATM_HOISTED = true;
+// [PBR-FACE-SIDE] true in the rigged pipelines (deferred_renderer.cpp). They call counter-clockwise front, as Second Life
+// does, so there gl_FrontFacing tells the back of a PBR face; for the rest see pbr_tangent_frame.glsl.
+layout(constant_id = 35) const bool RIGGED = false;
 
 layout(set = 0, binding = 1) uniform sampler2D shadowMap;
 layout(set = 0, binding = 29) uniform sampler2D farShadowMap;
@@ -333,9 +336,11 @@ void main() {
     // s * dot(N, Ng) < 0 = the camera sees the face's back = discard. A degenerate Ng gives 0 = kept.
     // Placed before the first non-uniform discard so dFdx / dFdy run in uniform control flow (s and the
     // face rule are per-draw uniforms).
+    // faceNg is also what the PBR face rule below asks (pbrBackSeen), so it is taken for every material.
     float legacyFaceSign = material.transmissionTextureFlags.w;
+    vec3 faceNg = cross(dFdx(fragWorldPos), dFdy(fragWorldPos));
     if (!fwdPbrFaceRule && legacyFaceSign != 0.0) {
-        vec3 Ng = cross(dFdx(fragWorldPos), dFdy(fragWorldPos));
+        vec3 Ng = faceNg;
         if (dot(Ng, scene.cameraPos.xyz - fragWorldPos) < 0.0) Ng = -Ng;
         if (legacyFaceSign * dot(fragNormal, Ng) < 0.0) discard;
     }
@@ -376,15 +381,15 @@ void main() {
     // lamp — a hollow two-sided translucent prim where both surfaces are drawn.
     //
     // Legacy remains oriented against the VIEW VECTOR because SL content winding is
-    // not trustworthy. G2B-B routes only PBR through gl_FrontFacing: glTF defines the
-    // front/back distinction, and a rendered PBR back face must reverse its shading
-    // normal. The default-off cull arm can then suppress that face for single-sided
-    // static material draws without changing legacy orientation.
+    // not trustworthy. PBR keeps glTF's rule (a rendered back face reverses its shading
+    // normal), but asks the face itself, not gl_FrontFacing: pbr_tangent_frame.glsl
+    // [PBR-FACE-SIDE]; only rigged things keep gl_FrontFacing. The default-off cull arm
+    // still goes by the winding.
     //
     // Costs one dot product. It is NOT the culling change that cost 4.5% GPU.
     vec3 N = normalize(fragNormal);
     vec3 Vw = normalize(scene.cameraPos.xyz - fragWorldPos);
-    bool flipFace = fwdPbrFaceRule ? !gl_FrontFacing : dot(N, Vw) < 0.0;
+    bool flipFace = !fwdPbrFaceRule ? dot(N, Vw) < 0.0 : RIGGED ? !gl_FrontFacing : pbrBackSeen(N, faceNg, Vw, fragWorldPos);
     if (flipFace) N = -N;
 
     // Normal mapping via TBN matrix. Flipping N and B together preserves the basis

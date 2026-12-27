@@ -188,8 +188,11 @@ void main() {
         }
     }
 
-    // Dither to break 8-bit quantization banding on smooth gradients
-    color += (interleavedGradientNoise(gl_FragCoord.xy) - 0.5) / 255.0;
+    // Dither to break 8-bit quantization banding on smooth gradients: up to half a step of the SHOWN value. The target is
+    // sRGB and encodes on write, so the amount follows the slope of that curve. A fixed 1/255 of linear light was six
+    // steps either way on black (grain in every dark room) and not quite half a step on white.
+    vec3 linearPerShown = max(vec3(1.0 / 12.92), 2.2749 * pow(max(color, vec3(0.0)), vec3(0.583333)));
+    color += (interleavedGradientNoise(gl_FragCoord.xy) - 0.5) * linearPerShown / 255.0;
 
     outColor = vec4(color, 1.0);
 }

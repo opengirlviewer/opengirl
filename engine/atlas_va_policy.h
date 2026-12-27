@@ -103,6 +103,16 @@ inline uint64_t growTexHeadroomMB(bool envSet, uint64_t envMB, bool smallCard, b
     *rule = smallCard ? TexRule::OptOut : TexRule::Default;
     return 0ull;
 }
+// [F4 lane-GUI 12-20, Muddy's] headroom in BYTES for the STEP-A recommit of a quarantined chunk (capacity the pool already
+// owns). A non-zero texHeadroomMB (explicit env, or the small-card govFloor rule) wins unchanged. Otherwise the governor's
+// texture floor on every card when on; off = the max(512 MB, budget/4) default, as before.
+inline uint64_t recommitHeadroomBytes(uint64_t texHeadroomMB, uint64_t budget, uint64_t govFloorMB, bool govFloorOn) {
+    const uint64_t MiBb = 1024ull * 1024ull;
+    if (texHeadroomMB) return texHeadroomMB * MiBb;
+    if (govFloorOn && govFloorMB) return govFloorMB * MiBb;
+    const uint64_t q = budget / 4ull;
+    return q > 512ull * MiBb ? q : 512ull * MiBb;
+}
 
 // The V rule. ceil32(0.3125 x vertexVa): 0.3125 = 5/16 exactly, rounded up to the index atlas's
 // 32 MB growth step (growNext). 2,048 MB -> 640 MB.

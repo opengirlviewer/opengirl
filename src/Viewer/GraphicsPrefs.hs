@@ -54,7 +54,7 @@ module Viewer.GraphicsPrefs
     -- * Ranges
   , avShadowLo, avShadowHi, objShadowLo, objShadowHi
     -- * UI
-  , advancedGraphicsOpenButton, advancedGraphicsPanelBody, handleGraphicsPrefEvent
+  , advancedGraphicsOpenButton, advancedGraphicsPanelBody, waterQualitySection, handleGraphicsPrefEvent
   , widPanel, widAvShadowDist, widObjShadowDist, widReset, widMeshDetail
     -- * Engine push
   , applyGraphicsKnobs, graphicsPrefsStartup, describeGraphicsKnobs
@@ -255,6 +255,20 @@ advancedGraphicsPanelBody shadowQual k = shadowSection ++ meshDetailSection k
       3 -> "Ultra - 8192 px"
       4 -> "Off"     -- [SHADOWS-OFF] item 4, listed first; the caller passes 4 while Off (Panels.hs)
       _ -> "(resolving...)"
+
+-- | The water choice, drawn under the sections above: 1 = Standard, 2 = High. Its state belongs to the caller; a pick arrives as
+-- ComboSelected 19047 with that number (Panels.hs).
+{-# INLINE waterQualitySection #-}
+waterQualitySection :: Int -> [UICmd]
+waterQualitySection cur =
+  [ Separator
+  , UIText "Water quality"
+  , ComboBeginPreview 19047 (label cur) cur ]
+  ++ [ ComboItem 19047 (label q) q (q == cur) | q <- [1, 2] ]
+  ++ [ ComboEnd
+     , ColorText "High: clear shallows, waves on the beach, the scene in the water. Costs frame rate." 0.5 0.5 0.5 ]
+  where
+    label q = if q == 2 then "High" else "Standard" :: T.Text
 
 -- | The "Mesh detail" section (lane M M8, 2026-10-02; owner rulings 09-21..10-02): the
 -- decimator's tiers. Near avatars (within 16 m, or any that fill a tenth of the screen

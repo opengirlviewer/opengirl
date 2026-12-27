@@ -6,7 +6,7 @@
 -- 1 s tick is the only reader that acts.
 --
 -- Definitive signals (act at once): KickUser, an unrequested LogoutReply, the
--- circuit's own 30 s no-packet death, and DisableSimulator for the agent's own
+-- circuit's own no-packet death ('circuitSilenceSec'), and DisableSimulator for the agent's own
 -- region (only when not loading/TP and the circuit then stays silent).
 -- Inferred release acts only when two signals agree: seed-cap fetches have been
 -- failing for >= 'inferredSpanSec' AND no inbound traffic for >= the same span.
@@ -23,6 +23,13 @@ module Viewer.SessionDeath
   , noteSeedFail
   , noteSeedOk
   , evaluateSessionDeath
+  , silenceStep
+  , circuitSilenceSec
+  , circuitLostText
+  , ConnectionNotice(..)
+  , connectionNotice
+  , silentForSec
+  , connectionNoticeStep
   , firedReason
   , markFired
   , inferredSpanSec
@@ -97,15 +104,79 @@ noteCircuitDead :: IO ()
 noteCircuitDead = noteDefinitive circuitLostText
 
 circuitLostText :: String
-circuitLostText = "The connection to the region was lost (no data from the grid for 30 seconds)."
+circuitLostText = "The connection to the region was lost. Check your internet connection."
 
 -- | No inbound packet for this long (not loading / TP / replay) = the session is over.
--- The receive loop's own 30 s check runs only when a recv returns, and recv has no
+-- 100 s = the Second Life Viewer's circuit_timeout (llstartup.cpp:536).  It was 30 s until
+-- 2026-12-22: a Wi-Fi drop of half a minute, or a short sleep of the PC, threw the person
+-- out of a session the grid was still holding for them.  'connectionNotice' tells them
+-- meanwhile why nothing moves.
+-- The receive loop's own check runs only when a recv returns, and recv has no
 -- timeout, so a real outage (Wi-Fi off, cable out, NAT drop) never trips it; this tick
 -- reads the receipt-time stamp instead (CircuitHealth, -1 until the first packet of an
 -- epoch, so it can't fire across a TP).
 circuitSilenceSec :: Double
-circuitSilenceSec = 30.0
+circuitSilenceSec = 100.0
+
+-- | Is the circuit silent for good?  @rxKnown@: is a receipt time measured at all (off with
+-- OPENGIRL_CIRCUIT_HEALTH=0); @rxAgeSec@ is -1 until the first packet of an epoch.  Until
+-- 2026-12-22 that -1 never counted, so a region that went silent right after the login left
+-- an empty world forever.  First argument: since when no packet has come in this epoch while
+-- not busy.  Pure.
+silenceStep :: Maybe Double -> Bool -> Bool -> Double -> Double -> (Maybe Double, Bool)
+silenceStep noRxSince rxKnown busy rxAgeSec now
+  | busy || not rxKnown = (Nothing, False)
+  | rxAgeSec >= 0 = (Nothing, rxAgeSec >= circuitSilenceSec)
+  | otherwise = case noRxSince of
+      Nothing -> (Just now, False)
+      Just t0 -> (Just t0, now - t0 >= circuitSilenceSec)
+
+{-# NOINLINE noRxSinceRef #-}
+noRxSinceRef :: IORef (Maybe Double)
+noRxSinceRef = unsafePerformIO (newIORef Nothing)
+
+-- | Silence that is worth telling the person.  A live region pings every 5 s.
+connectionNoticeSec :: Double
+connectionNoticeSec = 10.0
+
+{-# NOINLINE connectionWarnedRef #-}
+connectionWarnedRef :: IORef Bool
+connectionWarnedRef = unsafePerformIO (newIORef False)
+
+-- | What the viewer does with the outage notice now.
+data ConnectionNotice
+  = NoticeShow String   -- ^ the region went quiet: show this until told otherwise
+  | NoticeBack String   -- ^ data again: take the warning away and show this
+  | NoticeClear         -- ^ a teleport or loading took over: take the warning away, no word
+  deriving (Eq, Show)
+
+-- | How long the region has been silent: the age of its last packet, or the time waited
+-- for a first one ('silenceStep').  -1 = not counting.  Pure.
+silentForSec :: Maybe Double -> Double -> Double -> Double
+silentForSec noRxSince rxAgeSec now
+  | rxAgeSec >= 0 = rxAgeSec
+  | otherwise = maybe (-1) (now -) noRxSince
+
+-- | The change to make now, if any: the warning once when the region goes quiet, and once
+-- when it is back.  First argument and first result: is the warning out?  Pure.
+connectionNoticeStep :: Bool -> Bool -> Double -> (Bool, Maybe ConnectionNotice)
+connectionNoticeStep warned busy silentSec
+  | busy || silentSec < 0 = (False, if warned then Just NoticeClear else Nothing)
+  | not warned && silentSec >= connectionNoticeSec =
+      (True, Just (NoticeShow "No data from the region. Waiting for the connection to come back."))
+  | warned && silentSec < connectionNoticeSec = (False, Just (NoticeBack "The connection is back."))
+  | otherwise = (warned, Nothing)
+
+-- | Called from the render thread's 1 s tick, right after 'evaluateSessionDeath' (which
+-- keeps 'noRxSinceRef') and with the same arguments.
+connectionNotice :: Bool -> Double -> IO (Maybe ConnectionNotice)
+connectionNotice busy rxAgeSec = do
+  warned <- readIORef connectionWarnedRef
+  noRx <- readIORef noRxSinceRef
+  now <- getMonotonicTime
+  let (warned', change) = connectionNoticeStep warned busy (silentForSec noRx rxAgeSec now)
+  writeIORef connectionWarnedRef $! warned'
+  pure change
 
 -- | A seed-cap fetch failed (404 / HTTP error). Starts the fail span.
 noteSeedFail :: IO ()
@@ -123,10 +194,11 @@ markFired :: String -> IO ()
 markFired = writeIORef firedRef . Just
 
 -- | Called from the render thread's 1 s tick. @busy@ = loading screen, TP in
--- flight or replay; @rxAgeSec@ = seconds since the last inbound packet.
+-- flight or replay; @rxAgeSec@ = seconds since the last inbound packet (-1 = none yet);
+-- @rxKnown@ = is that measured at all.
 -- Returns the user-facing reason when the session must end now.
-evaluateSessionDeath :: Bool -> Double -> IO (Maybe String)
-evaluateSessionDeath busy rxAgeSec
+evaluateSessionDeath :: Bool -> Bool -> Double -> IO (Maybe String)
+evaluateSessionDeath rxKnown busy rxAgeSec
   | sessionDeathMode == DeathOff = pure Nothing
   | otherwise = do
       writeIORef busyNowRef busy
@@ -138,6 +210,9 @@ evaluateSessionDeath busy rxAgeSec
           defi <- readIORef definitiveRef
           dis  <- readIORef disableRef
           sf   <- readIORef seedFailSinceRef
+          noRx <- readIORef noRxSinceRef
+          let (noRx', silent) = silenceStep noRx rxKnown busy rxAgeSec now
+          writeIORef noRxSinceRef $! noRx'
           let disableOk = case dis of
                 Just (t, busyThen) | not busyThen && not busy
                                    , rxAgeSec >= disableSilenceSec
@@ -152,7 +227,7 @@ evaluateSessionDeath busy rxAgeSec
                 _ | Just why <- defi -> Just ("definitive", why)
                   | disableOk -> Just ("definitive",
                       "The grid closed your region connection.")
-                  | not busy && rxAgeSec >= circuitSilenceSec -> Just ("definitive", circuitLostText)
+                  | silent -> Just ("definitive", circuitLostText)
                   | inferredOk -> Just ("inferred",
                       "The grid no longer recognises this session (it may have been signed in elsewhere).")
                   | otherwise -> Nothing

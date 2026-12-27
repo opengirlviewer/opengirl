@@ -7,12 +7,18 @@
  */
 
 #include "renderer_c_api.h"
+#include "start_fail.h"        // [START-WORDS] renderer_allow_start_error_box
 #include "ui_components.h"
 #include "ui_window_chrome.h"
+#include "ui_unasked_window.h"
+#include "ui_docked_ids.h"
+#include "ui_mouse_only.h"
+#include "ui_toast_guard.h"
 #include "ui_frost_observe.h"
 #include "ui_input_buffers.h"
 #include "ui_text_gather.h"
 #include "ui_bottom_floor.h"
+#include "ui_upload_widgets.h"
 #include "renderer_api.h"
 #include "draw_builder.h"
 #include "particle_system.h"
@@ -133,10 +139,6 @@ static ImVec2 g_map_origin = ImVec2(0.0f, 0.0f);
 // equalizer bars to the window width. (yeuph 2026-06-21)
 static float  g_onAirContentW = 0.0f;
 
-// Window ids (BeginWindowClose ids = panel toggle ids) docked in the last
-// submit_ui frame; read at save time to persist only docked panels. Rebuilt each
-// frame in renderer_submit_ui.
-static std::unordered_set<uint32_t> g_docked_ids;
 // G2b (LEG 2 nit 2): the Panels column's rect + state (0 none, 1 floating, 2 docked) from the last
 // submit_ui frame. Written and read on the render thread only (PIN_RENDER).
 static float g_panels_rect[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -1083,6 +1085,14 @@ void renderer_terrain_set_origin(float x, float y, float z) {
     Renderer_SetTerrainOrigin(x, y, z);
 }
 
+void renderer_terrain_set_ground_mix(float s00, float s01, float s10, float s11,
+                                     float r00, float r01, float r10, float r11,
+                                     uint32_t globalX, uint32_t globalY) {
+    const float start[4] = {s00, s01, s10, s11}, range[4] = {r00, r01, r10, r11};
+    try { Renderer_SetTerrainGroundMix(start, range, globalX, globalY); }
+    FFI_CATCH_VOID("renderer_terrain_set_ground_mix")
+}
+
 void renderer_terrain_auto_submit(const float cameraPos[3]) {
     try {
         Renderer_UpdateTerrainLOD(cameraPos);
@@ -1281,6 +1291,14 @@ void renderer_set_shadow_quality(uint32_t sizeTexels) {
     Renderer_SetShadowQuality(sizeTexels);
 }
 
+void renderer_set_water_quality(uint32_t quality) {
+    Renderer_SetWaterQuality(quality);
+}
+
+uint32_t renderer_get_water_quality(void) {
+    return Renderer_GetWaterQuality();
+}
+
 void renderer_set_shadows_off(int32_t off) {
     Renderer_SetShadowsOff(off);
 }
@@ -1476,6 +1494,16 @@ uint8_t renderer_queue_texture_upload_j2c(const uint8_t uuid[16],
                                           uint32_t* outWidth, uint32_t* outHeight,
                                           uint8_t allow_downgrade) {
   try {
+    // The viewer is closing: start no decode. Nobody stops the Haskell texture workers, and one that the end of the
+    // process catches inside OpenJPEG can hold the heap's lock; what still runs at exit then waits for it for ever.
+    // "Skipped" = nothing is retried, nothing counts as failed. (Seen: "[TM-RETIRED] late upload", three in one run.)
+    const auto closing = [&] {
+        if (!::j2c::stopped()) return false;
+        if (outWidth) *outWidth = 0;
+        if (outHeight) *outHeight = 0;
+        return true;
+    };
+    if (closing()) return RENDERER_TEXUP_SKIPPED_RES;
     std::vector<uint8_t> rgba;
     uint32_t w = 0, h = 0;
     // Census hygiene: clear this thread's component-count slot BEFORE the
@@ -1517,6 +1545,7 @@ uint8_t renderer_queue_texture_upload_j2c(const uint8_t uuid[16],
         }
     }
 
+    if (closing()) return RENDERER_TEXUP_SKIPPED_RES;   // again: the look-up above reads the disk
     s_cpuDecodes.fetch_add(1, std::memory_order_relaxed);
     if (!::j2c::decodeToRGBA(j2c, (size_t)j2cLen, discardLevel, rgba, w, h)) {
         s_cpuFailed.fetch_add(1, std::memory_order_relaxed);
@@ -1723,9 +1752,21 @@ uint8_t renderer_imgui_wants_mouse(void) {
     return ImGui::GetIO().WantCaptureMouse ? 1 : 0;
 }
 
+// The two menus the viewer draws as plain windows, not as ImGui popups (PanelSpec.hs: GameMenu, ContextMenu): the arrows
+// choose in them from the moment they open. The Gate's ellie suite fails when a title changes on one side only.
+static bool nav_in_viewer_menu(const ImGuiContext& g) {
+    const char* name = g.NavWindow ? g.NavWindow->RootWindow->Name : "";
+    return strcmp(name, "Menu##hs_gamemenu") == 0 || strcmp(name, "##ctx_menu") == 0;
+}
+
+// Would the panels use a key now? io.WantCaptureKeyboard is also true for every panel that was merely clicked: Space
+// does nothing in such a panel, and the avatar didn't jump either until a click on the world. Only these use one: an
+// item held, edited or typed in, an open menu or list, or the keyboard cursor standing visibly on an item, which Space
+// presses.
 uint8_t renderer_imgui_wants_keyboard(void) {
     if (!ImGui::GetCurrentContext()) return 0;
-    return ImGui::GetIO().WantCaptureKeyboard ? 1 : 0;
+    const ImGuiContext& g = *GImGui;
+    return g.IO.NavVisible || g.ActiveId != 0 || g.OpenPopupStack.Size > 0 || nav_in_viewer_menu(g) ? 1 : 0;
 }
 
 uint8_t renderer_imgui_wants_text_input(void) {
@@ -1834,6 +1875,10 @@ void renderer_set_engine_panel_visible(uint8_t visible) {
     Renderer_SetImGuiEnabled(visible != 0);
 }
 
+void renderer_allow_start_error_box(uint8_t allow) {
+    startfail::g_box.store(allow != 0);
+}
+
 uint8_t renderer_get_engine_panel_visible(void) {
     return Renderer_IsImGuiEnabled() ? 1 : 0;
 }
@@ -1852,11 +1897,11 @@ float renderer_get_input_height(uint32_t widgetId) {
     return g_input_heights[widgetId % 16];
 }
 
-// Fill out[] with the window ids docked in the last submit_ui frame; return count.
+// Fill out[] with the window ids docked in the last list that held a window (ui_docked_ids.h); return count.
 uint32_t renderer_get_docked_ids(uint32_t* out, uint32_t max_ids) {
     if (!out || max_ids == 0) return 0;
     uint32_t n = 0;
-    for (uint32_t id : g_docked_ids) {
+    for (uint32_t id : UiDocked::ids) {
         if (n >= max_ids) break;
         out[n++] = id;
     }
@@ -1874,7 +1919,7 @@ static int s_toast_cap = -1;
  * true and sets `out` only when the theme text has poor contrast (< 3:1) against
  * `fill`; then picks near-black or near-white, whichever contrasts more. */
 static bool filled_button_label_override(const ImVec4& fill, ImVec4& out) {
-    if(UiPick::theme==1){out=UiPick::Ink(fill);return true;}
+    if(UiPick::theme==1||UiPick::lookOn){out=UiPick::Ink(fill);return true;}
     auto lin = [](float v) { return v <= 0.03928f ? v / 12.92f : powf((v + 0.055f) / 1.055f, 2.4f); };
     auto lum = [&](const ImVec4& c) { return 0.2126f * lin(c.x) + 0.7152f * lin(c.y) + 0.0722f * lin(c.z); };
     auto ratio = [](float a, float b) { return a > b ? (a + 0.05f) / (b + 0.05f) : (b + 0.05f) / (a + 0.05f); };
@@ -1887,11 +1932,58 @@ static bool filled_button_label_override(const ImVec4& fill, ImVec4& out) {
     return true;
 }
 
+// The UI_TREE_POP that belongs to the UI_TREE_PUSH at `push` (nested nodes are counted), or `push` itself when the
+// window ends first.
+static uint32_t treePopOf(const UICommand_C* cmds, uint32_t cmd_count, uint32_t push) {
+    uint32_t nested = 0;
+    for (uint32_t j = push + 1; j < cmd_count && cmds[j].type != UI_END_WINDOW; ++j) {
+        if (cmds[j].type == UI_TREE_PUSH) ++nested;
+        else if (cmds[j].type == UI_TREE_POP && nested-- == 0) return j;
+    }
+    return push;
+}
+
+// The keyboard cursor goes with its window. ImGui leaves it on when the window it stood in closes (the Esc menu, a list, a
+// panel used by keyboard) and shows it in the window that gets the focus next: Space then pressed a button of the bottom
+// bar, or of the panel below, instead of making the avatar jump. Back in a window that was there before, the cursor is
+// shown only if it was shown there the last time; a window that has just opened keeps it (Preferences chosen in the menu by
+// keyboard), and so does one reached with Ctrl+Tab from another window. A click on the world ends it for all of them,
+// and so does a UI hidden by a picture key: when it comes back, its windows appear, and Space pressed a button in the last one.
+// PIN_RENDER: once per renderer_submit_ui, after NewFrame has moved the focus.
+static void nav_cursor_goes_with_its_window(ImGuiContext& g) {
+    static ImGuiID s_before = 0;                 // the window that had the focus the last time
+    static bool s_world = false;                 // the world had it the last time
+    constexpr ImGuiID kShown = 0x4E415643;       // in a window's own storage: the cursor was shown there
+    ImGuiWindow* root = g.NavWindow ? g.NavWindow->RootWindow : nullptr;
+    if (!root) {
+        ImGui::SetNavCursorVisible(false);
+        if (!s_world)
+            for (ImGuiWindow* window : g.Windows)
+                if (window->StateStorage.GetBool(kShown)) window->StateStorage.SetBool(kShown, false);
+        s_world = true;
+        return;
+    }
+    s_world = false;
+    if (root->ID != s_before) {
+        const ImGuiWindow* before = ImGui::FindWindowByID(s_before);
+        bool gone = !before || !before->WasActive;
+        if (before && (before->Flags & ImGuiWindowFlags_Popup)) {   // a list closes while it is still being drawn
+            gone = true;
+            for (const ImGuiPopupData& popup : g.OpenPopupStack)
+                if (popup.Window == before) gone = false;
+        }
+        if (gone && !root->Appearing && !root->StateStorage.GetBool(kShown)) ImGui::SetNavCursorVisible(false);
+        s_before = root->ID;
+    }
+    root->StateStorage.SetBool(kShown, g.NavCursorVisible);
+}
+
 uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
                              UIEvent_C* events_out, uint32_t max_events) {
     if (!cmds || cmd_count == 0) return 0;
     Renderer_SetHasExternalUI(true);
-    g_docked_ids.clear();
+    nav_cursor_goes_with_its_window(*GImGui);
+    UiDocked::beginList(cmds, cmd_count);
     g_panels_state = 0;   /* G2b: set again below when the Panels column is drawn this frame */
     drawHoverTexts();   /* [HOVERTEXT] PIN_RENDER, once per ImGui frame */
     uint32_t n = 0;
@@ -1911,6 +2003,9 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
     bool tab_skip = false;  // inside an INACTIVE tab item (BeginTabItem returned false): skip its content widgets so each tab shows only its own content
     bool table_open = false;
     UiKit::Context kitContext;
+    kitContext.pieces = UiLook::HasPieces();
+    float menubar_switch_w = 0.0f;   // what they take, where the menu is a bar across the screen
+    bool menubar_switches = false;   // the buttons at the right of the menu, in a theme with floating pieces
     bool statsbar_styled = false;  // compact padding pushed for the "##statsbar" window (popped at its EndWindow)
     bool g_in_toolbar_row = false;
     float g_toolbar_btn_h = 0.0f;  // actual scaled frame height of the centered row
@@ -1926,6 +2021,7 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
     static float s_toolbar_island_w = 0.0f;
     int pushed_font_count = 0;     // defensive balance for declarative PushFont/PopFont
     std::vector<bool> child_spacing; // scoped ItemSpacing for declarative child windows
+    std::vector<bool> child_cut;     // beside it: a clip rect of our own (UiLook::WholeLines)
     bool fit_next_window = false;
     ImVec2 fit_window_pos, fit_viewport_size;
     // S3 FLOATERS (lane-ALPHA 2026-11-04): a SetWindowMinSize (UI_SET_WINDOW_SIZE f[2]=3), held for
@@ -1959,11 +2055,19 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
     std::vector<float> toast_h;
     float toast_stack_end = -1.0f, toast_y0 = -1.0f, toast_h0 = 0.0f, toast_tbh = 0.0f, toast_max_y = 0.0f;
     bool toast_pile_hidden = false;
+    // No toast button may land under a click meant for another one (ui_toast_guard.h). toast_inert: the open window's
+    // widgets are disabled, until its UI_END_WINDOW.
+    static UiToastGuard::Guard s_toast_guard;
+    {
+        const ImGuiIO& io = ImGui::GetIO();
+        s_toast_guard.beginFrame(io.MousePos, io.MouseDown[0], ImGui::GetTime(), ImGui::GetFrameCount());
+    }
+    bool toast_inert = false;
     // CaliGirl only: button/tab labels render in a deep canvas-blue instead of
     // the plum body text — the label picks up the blue canvas inside the pink
     // widgets (yeuph 2026-07-03). Returns true if a Text color was pushed.
     auto pushWidgetLabelColor = []() -> bool {
-        if(UiPick::theme==2)return false;
+        if(UiPick::theme==2&&!UiPick::lookOn)return false;
         ImGui::PushStyleColor(ImGuiCol_Text, UiPick::Ink(ImGui::GetStyleColorVec4(ImGuiCol_Button)));
         return true;
     };
@@ -1983,8 +2087,20 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
      * Frames with no CONT never touch it. Render thread only (PIN_RENDER). */
     static std::string s_text_join;
 
+    /* UI_LOOK_HINT: what is still pushed for the buttons it announced. PIN_RENDER, within this call. */
+    int hint_strip = 0; bool hint_main = false;
     for (uint32_t i = 0; i < cmd_count; i++) {
         const auto& c = cmds[i];
+        if (hint_strip > 0 || hint_main) {
+            const uint32_t was = cmds[i - 1].type;
+            const bool button = was == UI_BUTTON || was == UI_COLOR_BUTTON;
+            const bool leaves = c.type == UI_END_WINDOW || c.type == UI_BEGIN_WINDOW || c.type == UI_BEGIN_CHILD || c.type == UI_END_CHILD || c.type == UI_LOOK_HINT;
+            if (hint_main && (button || leaves)) { ImGui::PopStyleColor(4); hint_main = false; }
+            if (hint_strip > 0) {
+                hint_strip = leaves ? 0 : hint_strip - (button ? 1 : 0);
+                if (hint_strip == 0) { ImGui::PopStyleVar(); UiLook::inStrip = false; }
+            }
+        }
         // Skip widgets inside an INACTIVE tab item so each tab renders only its own
         // content (ImGui requires the caller to skip content when BeginTabItem returns
         // false; the [UICmd] stream always emits both tabs, so we gate here). Only the
@@ -2028,6 +2144,31 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
         case UI_FLOAT_WINDOW:
             renderer_apply_window_float(c.text);
             break;
+        case UI_LOOK_HINT: {
+            if (c.f[0] > 0.5f) {
+                if (!UiPick::lookOn || !UiPick::L().onTop) break;
+                const ImVec4 fill = UiPick::Hex(UiPick::P().selected);
+                for (ImGuiCol k : { ImGuiCol_Button, ImGuiCol_ButtonHovered, ImGuiCol_ButtonActive }) ImGui::PushStyleColor(k, fill);
+                ImGui::PushStyleColor(ImGuiCol_Text, UiPick::Ink(fill));
+                hint_main = true;
+                break;
+            }
+            const int want = (int)(c.f[1] + 0.5f);
+            if (!UiLook::HasTabs() || want < 1) break;
+            float width = 0; int found = 0;
+            for (uint32_t j = i + 1; j < cmd_count && found < want && cmds[j].type != UI_END_WINDOW; j++)
+                if (cmds[j].type == UI_BUTTON || cmds[j].type == UI_COLOR_BUTTON) {
+                    width += ImGui::CalcTextSize(cmds[j].text, nullptr, true).x + 2 * ImGui::GetStyle().FramePadding.x;
+                    ++found;
+                }
+            if (!found) break;
+            const bool plate = UiLook::HasStrips();   // else the tabs lie flat on the page, at their usual distance
+            if (plate) UiLook::StripPlate(width + (found - 1) * UiLook::StripGap());
+            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(plate ? UiLook::StripGap() : ImGui::GetStyle().ItemSpacing.x, ImGui::GetStyle().ItemSpacing.y));
+            UiLook::inStrip = true;
+            hint_strip = found;
+            break;
+        }
         case UI_ANCHOR_BOTTOM_FLOOR:
             next_floor_anchor = true;
             break;
@@ -2040,6 +2181,7 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
             // (yeuph 2026-06-20). Pushed before Begin, popped at the matching
             // UI_END_WINDOW. The status bar has no nested BeginWindow, so a single
             // flag is sufficient.
+            bool barPiece = false;
             bool is_toolbar_bar = (c.text[0] == '#' && c.text[1] == '#' && strcmp(c.text, "##toolbar") == 0);
             if (!kitContext.status && c.text[0] == '#' && c.text[1] == '#' &&
                 (strcmp(c.text, "##statsbar") == 0 || is_toolbar_bar)) {
@@ -2049,13 +2191,16 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
                 ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, ImVec2(1.0f, 1.0f));
                 // Bars are edge-docked strips — square corners, not floating pills
                 // (yeuph 2026-07-03).
-                ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+                // A theme with strips draws the bottom bar as one: round, its plain buttons without a line.
+                const bool barStrip = is_toolbar_bar && UiLook::HasStrips();
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, barStrip ? ImGui::GetStyle().WindowRounding : 0.0f);
                 if (is_toolbar_bar) {
                     // Bottom toolbar: BIG buttons that fill the bar top-to-bottom + a larger
                     // label font (SetWindowFontScale after Begin, below). yeuph 2026-07-03.
                     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 0.0f));  // 0 vertical: buttons touch top AND bottom
                     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,  ImVec2(12.0f, 2.0f));
-                    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,   ImVec2(8.0f, 2.0f));
+                    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,   ImVec2(barStrip ? UiLook::StripGap() : 8.0f, 2.0f));
+                    if (barStrip) barPiece = true;   // drawn after Begin, like the pieces at the top
                 } else {
                     // Top status bar: thin single-row info strip.
                     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 2.0f));
@@ -2076,6 +2221,7 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
                 // and a drop on its centre tabbed the panel into the toolbar (BH5 t0540).
                 flags |= ImGuiWindowFlags_NoDocking;
                 if (statsbar_styled) flags |= ImGuiWindowFlags_NoScrollWithMouse;
+                if (barPiece) flags |= ImGuiWindowFlags_NoBackground;
                 /* '####' prefix: also disable background + inputs.
                    Used for the annotation-mode hover-highlight overlay so the
                    draw-list rect strokes are visible without window chrome
@@ -2087,7 +2233,10 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
                           |  ImGuiWindowFlags_NoNav;
                 }
             }
+            // "Upload a model" has two columns that need their whole width. A dock node would cut off the right one.
+            if (strstr(c.text, "##mesh_upload")) flags |= ImGuiWindowFlags_NoDocking;
             if(strcmp(c.text,"##dj_live")==0)flags |= UiKit::badgeWindowFlags();
+            flags |= UiUnasked::flags(c.text);   // offers and script prompts never take the keyboard from a text box
             // [IMPORT] While the first-launch import window is up (it was submitted last frame), a
             // click on the login chooser behind it must not bring the chooser to the display front.
             // ImGui handles a click on a window's empty space at EndFrame, AFTER the import window's
@@ -2259,6 +2408,12 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
              * window out of the dock node it sits in. Last before Begin, after every SetNextWindowPos above.
              * PIN_RENDER. */
             UiChrome::keepDockedOnPos(c.text);
+            const bool statusPieces = kitContext.status && kitContext.modernStatus && kitContext.pieces;
+            if (statusPieces) {
+                flags |= ImGuiWindowFlags_NoBackground;
+                ImGui::SetNextWindowPos(ImVec2(kitContext.place.x, kitContext.place.y), ImGuiCond_Always);
+                ImGui::SetNextWindowSize(ImVec2(kitContext.place.w, 0.0f), ImGuiCond_Always);
+            }
             /* If id != 0, show a close button (X) in the title bar.
                When clicked, emit ButtonClicked with that id. */
             if (c.id != 0) {
@@ -2277,7 +2432,7 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
                 // Track docked panels (for cross-launch persistence): record the
                 // window id when it's docked into a node/tab this frame.
                 if (ImGui::IsWindowDocked()) {
-                    g_docked_ids.insert(c.id);
+                    UiDocked::ids.insert(c.id);
                 }
                 // On Air visualizer: report this panel's live content width so the
                 // Haskell side can scale the equalizer bars to the window. (yeuph)
@@ -2291,7 +2446,14 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
             } else {
                 ImGui::Begin(c.text, nullptr, flags);
             }
+            if (statusPieces) kitContext.drawPieces();
             if(strcmp(c.text,"##dj_live")==0) ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
+            UiUnasked::frontOnAppear(c.text);
+            if (fit_window && fit_is_toast
+                && s_toast_guard.inert(c.text, ImGui::GetWindowPos(), ImGui::GetWindowSize(), ImGui::GetTime(), ImGui::GetFrameCount())) {
+                ImGui::BeginDisabled();
+                toast_inert = true;
+            }
             /* G2b (lane-GUI 12-13, LEG 2 nit 2): the Panels column's live rect, read by the viewer next
              * frame (renderer_get_panels_rect) to re-fit the column only while it sits at its launch rect. */
             if (strcmp(c.text, "Panels##hs") == 0) {
@@ -2315,7 +2477,7 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
             const bool chromeTitled = !(flags & ImGuiWindowFlags_NoTitleBar);
             const float chromeTitleFs = ImGui::GetFontSize();
             const ImVec2 chromeTitlePad = ImGui::GetStyle().FramePadding;
-            const float chromeTitleW = chromeTitled ? ImGui::CalcTextSize(c.text, nullptr, true).x : 0.0f;
+            const float chromeTitleW = chromeTitled ? ImGui::CalcTextSize(c.text, UiLook::TitleEnd(c.text), true).x : 0.0f;
             if (titleFont) ImGui::PopFont();
             if(kitContext.active&&!kitContext.status)ImGui::PopStyleVar();
             /* GUI-4 (2026-09-20, dC): THE TITLE-BAR DOUBLE-CLICK RULE.
@@ -2379,8 +2541,13 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
             // GetContentRegionAvail depends on previous contents/scroll state;
             // it is not the height of a centered text-and-button row.
             if (is_toolbar_bar) {
+                if (barPiece) {
+                    const ImVec2 lo = ImGui::GetWindowPos(), size = ImGui::GetWindowSize();
+                    UiLook::Piece(ImGui::GetWindowDrawList(), lo, ImVec2(lo.x + size.x, lo.y + size.y));
+                }
                 ImGui::SetWindowFontScale(1.30f);
                 g_in_toolbar_row = true;
+                UiLook::inStrip = UiLook::HasStrips();
                 // G2c (lane-GUI 12-13, LEG 2 nit): never taller than the strip itself. The hidden bar's
                 // "Show bar" tab is a ~60-70 % strip; a full-bar-height plate ran past the screen edge and
                 // cut its label. The full bar is unchanged (its frame height fits its strip).
@@ -2388,8 +2555,8 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
                 /* CENTRED ROW (owner 12-05, voice): the bar's buttons sit in the middle of the window
                  * and stay there on resize. Measure the row from this window's own commands (up to its
                  * END): each plate button is label + 2*FramePadding.x wide, SameLine adds ItemSpacing.x.
-                 * A window too narrow for the row shrinks the LABEL font (not below 0.60 of 1.30) so it
-                 * fits; the bar and button height stay (g_toolbar_btn_h is measured above, before it).
+                 * A window too narrow for the row shrinks the LABEL font, then the room around the labels
+                 * (UiFloor::fitRow), so it fits; the bar and button height stay (g_toolbar_btn_h is measured above, before it).
                  * PIN_RENDER: one pass over this window's ~36 commands per frame. */
                 {
                     const ImGuiStyle& tbSt = ImGui::GetStyle();
@@ -2402,14 +2569,20 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
                         }
                     }
                     if (tbBtns > 0) {
-                        const float tbFixed = tbBtns * 2.0f * tbSt.FramePadding.x + (tbBtns - 1) * tbSt.ItemSpacing.x;
+                        float tbFixed = tbBtns * 2.0f * tbSt.FramePadding.x + (tbBtns - 1) * tbSt.ItemSpacing.x;
                         // Island width for the NEXT frame: the natural row (before any shrink below).
                         s_toolbar_island_w = UiFloor::islandWidth(tbBtns, tbFixed, tbText, tbSt.WindowPadding.x);
                         const float tbAvail = ImGui::GetWindowWidth() - 2.0f * tbSt.WindowPadding.x;
-                        if (tbFixed + tbText > tbAvail && tbText > 0.0f) {
-                            const float k = ImClamp((tbAvail - tbFixed) / tbText, 0.60f, 1.0f);
+                        const UiFloor::Row row = UiFloor::fitRow(tbBtns, tbText, tbAvail, tbSt.FramePadding.x, tbSt.ItemSpacing.x);
+                        if (row.k < 1.0f) {
+                            // ImGui rounds a letter size to whole pixels: round down here, or the row is wider again.
+                            const float full = ImGui::GetFontSize(), k = ImMax(1.0f, ImTrunc(full * row.k)) / full;
                             ImGui::SetWindowFontScale(1.30f * k);
                             tbText *= k;
+                            // Until this window's END, which pops both.
+                            ImGui::GetStyle().FramePadding.x = row.padX;
+                            ImGui::GetStyle().ItemSpacing.x = row.gapX;
+                            tbFixed = tbBtns * 2.0f * row.padX + (tbBtns - 1) * row.gapX;
                         }
                         ImGui::SetCursorPosX(ImMax(tbSt.WindowPadding.x, (ImGui::GetWindowWidth() - (tbFixed + tbText)) * 0.5f));
                     } else {
@@ -2431,9 +2604,11 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
         }
         case UI_END_WINDOW:
             if(kitContext.status)UiKit::statusHeight=ImMax((kitContext.modernStatus?30:40)*kitContext.s,ImGui::GetWindowHeight());
+            if (toast_inert) { ImGui::EndDisabled(); toast_inert = false; }
             ImGui::End();
             if (statsbar_styled) { ImGui::PopStyleVar(5); statsbar_styled = false; }
             g_in_toolbar_row = false;
+            UiLook::inStrip = false;
             break;
         case UI_TEXT: {
             /* LONG TEXT (2026-12-04): text over 127 B arrives as this head plus
@@ -2585,9 +2760,14 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
             /* r < 0 = use the active theme's own text colour (fixed RGB can vanish on a
              * light theme: yellow name line on beige). */
             const bool textBtnThemed = textBtn && c.f[1] < 0.0f;
+            const bool nameBtn = textBtn && !textBtnThemed && UiPick::NameInk(ImVec4(c.f[1], c.f[2], c.f[3], 1)) && OverlaySystem_GetFontSemibold();
+            if (nameBtn) ImGui::PushFont(OverlaySystem_GetFontSemibold(), 0.0f);
             if (textBtn) {
                 if (textBtnThemed) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_Text));
-                else ImGui::PushStyleColor(ImGuiCol_Text, UiPick::TextColor(ImVec4(c.f[1],c.f[2],c.f[3],1)));
+                else {
+                    const ImVec4 ink = UiPick::TextColor(ImVec4(c.f[1],c.f[2],c.f[3],1));
+                    ImGui::PushStyleColor(ImGuiCol_Text, UiLook::InkHere(ink, !nameBtn));
+                }
                 ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
                 ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0, 0, 0, 0));
                 ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0, 0, 0, 0));
@@ -2601,26 +2781,35 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
             const bool tbSel = (c.f[0] == 5.0f) && c.f[1] > 0.5f;
             ImVec4 tbAccent(0, 0, 0, 0);
             if (tbSel) {
-                tbAccent = UiPick::Hex(UiPick::P().hint);
+                tbAccent = UiPick::Hex(UiPick::lookOn ? UiPick::P().selected : UiPick::P().hint);
                 const ImGuiCol tbCols[3] = { ImGuiCol_Button, ImGuiCol_ButtonHovered, ImGuiCol_ButtonActive };
                 for (ImGuiCol col : tbCols) {
                     const ImVec4 base = ImGui::GetStyleColorVec4(col);
-                    ImVec4 mixed = ImLerp(base, tbAccent, 0.18f);
+                    ImVec4 mixed = ImLerp(base, tbAccent, UiPick::lookOn ? 1.0f : 0.18f);
                     mixed.w = base.w;
                     ImGui::PushStyleColor(col, mixed);
                 }
+                if (UiPick::lookOn) ImGui::PushStyleColor(ImGuiCol_Text, UiPick::Ink(tbAccent));
             }
-            bool btnClicked = ImGui::Button(c.text, btnSize);
+            /* f[1] = 1 on an auto-sized button -> WAITING (UITypes ButtonWaiting): greyed, same size, no click. A press
+             * that began before does not survive it either: ImGui drops the active id of a disabled item. */
+            const bool waitingBtn = c.f[0] == 0.0f && c.f[1] > 0.5f;
+            if (waitingBtn) ImGui::BeginDisabled();
+            /* f[0] = 6 -> ROW in a list (UITypes ButtonRow); f[1] = 1 = picked. Same id and events as a button; a theme
+             * without rows draws the button it always was. */
+            const bool rowBtn = c.f[0] == 6.0f && UiLook::HasRows();
+            bool btnClicked = rowBtn ? UiLook::RowButton(c.text, c.f[1] > 0.5f) : UiMouseOnly::button(c.id, c.text, btnSize);
+            if (waitingBtn) ImGui::EndDisabled();
             if (tbSel) {
-                ImGui::PopStyleColor(3);
+                ImGui::PopStyleColor(UiPick::lookOn ? 4 : 3);
                 const ImVec2 lo = ImGui::GetItemRectMin(), hi = ImGui::GetItemRectMax();
-                const float inset = ImGui::GetStyle().FramePadding.x;
-                ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(lo.x + inset, hi.y - 3.0f), ImVec2(hi.x - inset, hi.y - 1.0f),
-                                                          ImGui::ColorConvertFloat4ToU32(ImVec4(tbAccent.x, tbAccent.y, tbAccent.z, 1.0f)), 1.0f);
+                if (UiPick::lookOn) UiLook::PickedBar(ImGui::GetWindowDrawList(), lo, hi);
+                else UiLook::QuietLine(ImGui::GetWindowDrawList(), lo, hi);
             }
             if (textBtn) {
                 ImGui::PopStyleVar(2);
                 ImGui::PopStyleColor(4);
+                if (nameBtn) ImGui::PopFont();
             }
             if (compactBtn) ImGui::PopStyleVar(2);
             if (labelPushed) ImGui::PopStyleColor();
@@ -2653,6 +2842,7 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
             break;
         }
         case UI_SLIDER_FLOAT: {
+            if (c.f[3] > 2.5f) { n = UiUpload::metresSlider(c, events_out, n, max_events); break; }   // f[3]=3: metres, logarithmic
             float v = c.f[0];
             // f[3]=1 opts into a one-decimal dB readout; f[3]=2 an integer readout (ImGui rounds the value to the
             // format, so drags step by 1); zero keeps ImGui's default.
@@ -2682,7 +2872,10 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
             if (!in_menu || menu_open) ImGui::Separator();  // skip separators inside a CLOSED menu so dropdown separators don't leak into the menu bar
             break;
         case UI_TREE_PUSH: {
-            bool open = ImGui::TreeNode(c.text);
+            // The id is the command's, not the label: "Participants (12)" changes with every join, and a node
+            // named by its label would close each time.
+            const bool open = ImGui::TreeNodeEx(reinterpret_cast<const void*>(static_cast<uintptr_t>(c.id)),
+                                                ImGuiTreeNodeFlags_None, "%s", c.text);
             if (n < max_events) {
                 events_out[n] = {};
                 events_out[n].type = EVT_TREE_TOGGLED;
@@ -2690,6 +2883,9 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
                 events_out[n].f[0] = open ? 1.0f : 0.0f;
                 n++;
             }
+            // The panels always send PUSH, body, POP. A closed node pushed nothing: popping it was an ImGui error in
+            // every frame (its error box at the mouse) and moved everything below further left. Skip body and POP.
+            if (!open) i = treePopOf(cmds, cmd_count, i);
             break;
         }
         case UI_TREE_POP:
@@ -2708,6 +2904,7 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
                rendered height (incl. item spacing) is reported via g_input_heights
                so the viewer sizes the scroll child above the input next frame. */
             const int maxRows = (int)c.f[0];
+            const bool nav_cursor = GImGui->NavCursorVisible;
             bool submitted = false;
             if (maxRows >= 2) {
                 float availW = ImGui::GetContentRegionAvail().x;
@@ -2757,6 +2954,9 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
                     submitted = true;
                 }
             }
+            // A box that takes the keyboard by itself (reclaim_focus below) also gets ImGui's keyboard cursor, and once
+            // the box is left, that cursor would keep Space from the avatar. Tab and the arrows show it before this.
+            if (!nav_cursor && ImGui::IsItemActivated()) ImGui::SetNavCursorVisible(false);
             if (submitted) {
                 /* Save text for Haskell retrieval */
                 strncpy(g_last_input_text, buf, sizeof(g_last_input_text) - 1);
@@ -2812,7 +3012,13 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
             combo_open = false;
             break;
         case UI_SAME_LINE:
-            if (c.f[0] > 0.0f)
+            if (c.f[0] > 0.0f && menubar_open && !in_menu && UiLook::HasPieces()) {
+                if (!menubar_switches) UiLook::BeginSwitches();
+                menubar_switches = true;
+            } else if (c.f[0] > 0.0f && menubar_open && !in_menu && UiPick::partsOn && menubar_switch_w > 0.0f) {
+                if (!menubar_switches) UiLook::BeginBarSwitches(menubar_switch_w);
+                menubar_switches = true;
+            } else if (c.f[0] > 0.0f)
                 ImGui::SameLine(c.f[0]);
             else
                 ImGui::SameLine();
@@ -2824,6 +3030,10 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
             const bool exactColor = c.f[3] > 1.5f;
             ImVec4 col=exactColor ? ImVec4(c.f[0],c.f[1],c.f[2],1)
                                   : UiPick::WindowTextColor(ImVec4(c.f[0],c.f[1],c.f[2],1));
+            // The release line stands beside the login card, on the bar colour that fills that window.
+            if(UiPick::lookOn&&!exactColor){const ImGuiWindow* lw=ImGui::GetCurrentWindow();
+                if(!(lw->Flags&ImGuiWindowFlags_ChildWindow)&&strstr(lw->Name,"login"))col=UiPick::Hex(UiPick::L().menuInk);
+                else col=UiLook::InkHere(col);}
             /* LONG TEXT (2026-12-04): same head + UI_TEXT_CONT gather as UI_TEXT. The
              * draw is TextColored's own body (push Text colour, TextUnformatted, pop)
              * over [tbeg, tend), so a joined item never passes through a "%s" format
@@ -2833,6 +3043,8 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
             const char* tbeg = joined ? s_text_join.data() : c.text;
             const char* tend = joined ? s_text_join.data() + s_text_join.size()
                                       : c.text + UiTextGather::SlotLen(c.text);
+            const bool nameText = !exactColor && UiPick::NameInk(ImVec4(c.f[0], c.f[1], c.f[2], 1)) && OverlaySystem_GetFontSemibold();
+            if (nameText) ImGui::PushFont(OverlaySystem_GetFontSemibold(), 0.0f);
             auto drawColored = [&]() {
                 ImGui::PushStyleColor(ImGuiCol_Text, col);
                 ImGui::TextUnformatted(tbeg, tend);
@@ -2862,6 +3074,7 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
             } else {
                 drawColored();
             }
+            if (nameText) ImGui::PopFont();
             break;
         }
         case UI_PROGRESS_BAR:
@@ -2938,21 +3151,40 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
                                 ImVec2(15.0f, 7.5f));
             ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(12.0f, 9.0f));
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18.0f, 15.0f));
-            menubar_open = ImGui::BeginMainMenuBar();
+            if (UiLook::HasPieces()) {
+                // The words of this bar decide how wide its two pieces are.
+                float menus = 0, buttons = 0;
+                for (uint32_t j = i + 1; j < cmd_count && cmds[j].type != UI_MENU_BAR_END; j++) {
+                    if (cmds[j].type == UI_MENU_BEGIN) menus += UiLook::MenuWidth(cmds[j].text);
+                    if (cmds[j].type == UI_COLOR_BUTTON) buttons += UiLook::SwitchWidth(cmds[j].text, buttons == 0);
+                }
+                menubar_open = UiLook::BeginMenuPieces(menus, buttons);
+            } else {
+                menubar_switch_w = 0.0f;
+                if (UiPick::partsOn)
+                    for (uint32_t j = i + 1; j < cmd_count && cmds[j].type != UI_MENU_BAR_END; j++)
+                        if (cmds[j].type == UI_COLOR_BUTTON) menubar_switch_w += UiLook::BarSwitchWidth(cmds[j].text, menubar_switch_w == 0.0f, UiPick::Green(ImVec4(cmds[j].f[0], cmds[j].f[1], cmds[j].f[2], 1)));
+                menubar_open = ImGui::BeginMainMenuBar();
+            }
             break;
         }
         case UI_MENU_BAR_END:
+            if (menubar_switches) { UiLook::EndSwitches(); menubar_switches = false; }
             if (menubar_open) ImGui::EndMainMenuBar();
             ImGui::PopStyleVar(3);
             ImGui::PopFont();
             menubar_open = false;
             break;
-        case UI_MENU_BEGIN:
-            if(UiPick::theme==1)ImGui::PushStyleColor(ImGuiCol_Text,UiPick::Hex(UiPick::CottageCream));
+        case UI_MENU_BEGIN: {
+            const bool menuInk=UiPick::theme==1||UiPick::lookOn;
+            if(menuInk)ImGui::PushStyleColor(ImGuiCol_Text,UiPick::Hex(UiPick::lookOn?UiPick::L().menuInk:UiPick::CottageCream));
+            if(UiPick::lookOn)for(ImGuiCol col:{ImGuiCol_Header,ImGuiCol_HeaderHovered,ImGuiCol_HeaderActive})ImGui::PushStyleColor(col,UiPick::MenuHover());
             menu_open = menubar_open && ImGui::BeginMenu(c.text);
-            if(UiPick::theme==1)ImGui::PopStyleColor();
+            if(UiPick::lookOn)ImGui::PopStyleColor(3);
+            if(menuInk)ImGui::PopStyleColor();
             in_menu = true;
             break;
+        }
         case UI_MENU_END:
             if (menu_open) ImGui::EndMenu();
             menu_open = false;
@@ -2982,6 +3214,11 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
             table_open = false;
             break;
         case UI_SET_WINDOW_POS:
+            if (c.id == 2) {
+                // A toast that has to wait (ui_toast_guard.h): skip it whole, up to its UI_END_WINDOW.
+                const uint32_t end = UiToastGuard::skipTo(s_toast_guard, cmds, cmd_count, i);
+                if (end != i) { i = end; break; }
+            }
             if (c.id == 1 || c.id == 2 || c.id == 3) {   // 1 = fit (menus, DJ badge), 2 = toast fit,
                                                           // 3 = centred fit (crash consent): f[0], f[1] = its CENTRE
                 fit_next_window = true;
@@ -2991,6 +3228,10 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
                 // y < 0 = STACK: directly below the previous fit window of this submit (toast
                 // N under toast N-1, by real heights), or at -y when there is none yet.
                 fit_is_stacked = !fit_is_centred && fit_window_pos.y < 0.0f;
+                if (fit_is_toast && fit_is_stacked && toast_names.empty()) {   // the ones above it wait: it is the top toast
+                    fit_is_stacked = false;
+                    fit_window_pos.y = -fit_window_pos.y;
+                }
                 if (fit_is_stacked)
                     fit_window_pos.y = fit_stack_bottom >= 0.0f
                         ? fit_stack_bottom + ImGui::GetStyle().ItemSpacing.y
@@ -3150,7 +3391,13 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
             break;
         }
         case UI_BEGIN_CHILD: {
-            ImGui::BeginChild(c.text, ImVec2(c.f[0], c.f[1]), c.f[2] > 0.5f);
+            const bool loginCard = UiLook::HasLoginCard() && strcmp(c.text, "##login-menu-content") == 0;
+            if (loginCard) { UiLook::LoginCard(c.f[0], c.f[1]); ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0)); }
+            const ImVec2 margin = c.f[2] > 0.5f || loginCard ? ImVec2(0, 0) : UiLook::ListMargin(c.text, c.f[1]);
+            if (margin.x > 0) ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, margin);
+            ImGui::BeginChild(c.text, ImVec2(c.f[0], c.f[1]), c.f[2] > 0.5f ? ImGuiChildFlags_Borders : margin.x > 0 ? ImGuiChildFlags_AlwaysUseWindowPadding : 0);
+            if (margin.x > 0) ImGui::PopStyleVar();
+            if (loginCard) ImGui::PopStyleColor();
             // PIN_RENDER: f[3] optionally scales vertical leading, including each
             // UITextHang wrap. Zero preserves existing BeginChild commands.
             const bool spaced = c.f[3] > 0.0f && c.f[3] != 1.0f;
@@ -3160,12 +3407,23 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
                 ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,
                                    ImVec2(spacing.x, spacing.y * c.f[3]));
             }
+            float cut = UiLook::WholeLines(c.text);
+            if (cut > 0 && !UiKit::plainRows(cmds + i, cmd_count - i, ImGui::GetWindowHeight() / ImGui::GetTextLineHeight() + 2)) cut = 0;
+            child_cut.push_back(cut > 0);
+            if (cut > 0) {
+                const ImGuiWindow* cw = ImGui::GetCurrentWindow();
+                ImGui::PushClipRect(ImVec2(cw->ClipRect.Min.x, cw->InnerRect.Min.y + cut), cw->ClipRect.Max, true);
+            }
             break;
         }
         case UI_END_CHILD:
             if (!child_spacing.empty()) {
                 if (child_spacing.back()) ImGui::PopStyleVar();
                 child_spacing.pop_back();
+            }
+            if (!child_cut.empty()) {
+                if (child_cut.back()) ImGui::PopClipRect();
+                child_cut.pop_back();
             }
             ImGui::EndChild();
             break;
@@ -3177,10 +3435,13 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
             ImVec2 wp = g_map_origin_valid ? g_map_origin : ImGui::GetWindowPos();
             float x = wp.x + c.f[0], y = wp.y + c.f[1];
             uint8_t cr = (uint8_t)c.text[0], cg = (uint8_t)c.text[1], cb = (uint8_t)c.text[2];
-            if(UiPick::theme!=2 && strstr(ImGui::GetCurrentWindow()->Name,"login")){
-                ImVec4 skin=UiPick::Surface(c.f[3]<=10?UiPick::P().hint:UiPick::P().chrome);
+            const bool loginLook=UiLook::HasLogin() && strcmp(ImGui::GetCurrentWindow()->Name,"##login-menu")==0;
+            if(loginLook&&c.f[3]>200){UiLook::LoginPage(dl,ImVec2(x,y),ImVec2(x+c.f[2],y+c.f[3]));break;}
+            if((UiPick::theme!=2||UiPick::lookOn) && strstr(ImGui::GetCurrentWindow()->Name,"login")){
+                ImVec4 skin=c.f[3]<=10?UiPick::LoginTrim():UiPick::Surface(UiPick::P().chrome);
                 cr=ImU8(skin.x*255+.5f);cg=ImU8(skin.y*255+.5f);cb=ImU8(skin.z*255+.5f);
             }
+            if (UiLook::WholePlate(ImGui::GetCurrentWindow(), ImVec2(x, y), ImVec2(x + c.f[2], y + c.f[3]), IM_COL32(cr, cg, cb, 255))) break;
             dl->AddRectFilled(ImVec2(x, y), ImVec2(x + c.f[2], y + c.f[3]),
                               IM_COL32(cr, cg, cb, 255));
             break;
@@ -3189,8 +3450,10 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
             ImDrawList* dl = ImGui::GetWindowDrawList();
             ImVec2 wp = g_map_origin_valid ? g_map_origin : ImGui::GetWindowPos();
             uint8_t cr = (uint8_t)c.text[0], cg = (uint8_t)c.text[1], cb = (uint8_t)c.text[2];
-            if(UiPick::theme!=2 && strstr(ImGui::GetCurrentWindow()->Name,"login")){
-                ImVec4 skin=UiPick::Surface(c.f[3]<=10?UiPick::P().hint:UiPick::P().chrome);
+            if(UiLook::HasLogin() && strcmp(ImGui::GetCurrentWindow()->Name,"##login-menu")==0)break;   // its two dark discs
+            if((UiPick::theme!=2||UiPick::lookOn) && strstr(ImGui::GetCurrentWindow()->Name,"login")){
+                ImVec4 skin=c.f[3]<=10?UiPick::LoginTrim():UiPick::Surface(UiPick::P().chrome);
+                if(UiPick::lookOn)skin=ImLerp(UiPick::Hex(UiPick::P().chrome),UiPick::Hex(UiPick::P().accent),.12f);   // two very large discs: a quiet tone
                 cr=ImU8(skin.x*255+.5f);cg=ImU8(skin.y*255+.5f);cb=ImU8(skin.z*255+.5f);
             }
             dl->AddCircleFilled(ImVec2(wp.x + c.f[0], wp.y + c.f[1]), c.f[2],
@@ -3201,8 +3464,8 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
             ImDrawList* dl = ImGui::GetWindowDrawList();
             ImVec2 wp = g_map_origin_valid ? g_map_origin : ImGui::GetWindowPos();
             uint8_t cr = (uint8_t)c.text[0], cg = (uint8_t)c.text[1], cb = (uint8_t)c.text[2];
-            if(UiPick::theme!=2 && strstr(ImGui::GetCurrentWindow()->Name,"login")){
-                ImVec4 skin=UiPick::Surface(c.f[3]<=10?UiPick::P().hint:UiPick::P().chrome);
+            if((UiPick::theme!=2||UiPick::lookOn) && strstr(ImGui::GetCurrentWindow()->Name,"login")){
+                ImVec4 skin=c.f[3]<=10?UiPick::LoginTrim():UiPick::Surface(UiPick::P().chrome);
                 cr=ImU8(skin.x*255+.5f);cg=ImU8(skin.y*255+.5f);cb=ImU8(skin.z*255+.5f);
             }
             dl->AddLine(ImVec2(wp.x + c.f[0], wp.y + c.f[1]),
@@ -3300,7 +3563,25 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
             ImVec4 col=UiPick::Red(ImVec4(c.f[0],c.f[1],c.f[2],1)) ? UiPick::ChoicePlate(ImVec4(c.f[0],c.f[1],c.f[2],1)) : UiPick::Surface(UiPick::P().selected);
             ImVec4 colHover=col;
             ImVec4 colActive=col;
-            if(UiPick::theme==2){
+            bool pickedBar=false,quietOn=false;
+            if(UiPick::lookOn){
+                col=colActive=UiPick::ChoicePlate(ImVec4(c.f[0],c.f[1],c.f[2],1));
+                // On the bottom bar a colour is news (unread), not an open window: the tint of a picked row, not raised.
+                if(g_in_toolbar_row&&UiPick::L().rowPick&&UiLook::IsRaised(ImGui::ColorConvertFloat4ToU32(col))){
+                    col=colActive=UiPick::Hex(UiPick::L().rowPick);
+                    // A bar in a colour of its own swallows that tint: a stronger one, and a line inside the button.
+                    if(UiPick::L().bar){col=colActive=ImLerp(col,UiPick::Hex(UiPick::P().selected),.5f);quietOn=true;}
+                }
+                pickedBar=ImGui::GetColorU32(col)==ImGui::GetColorU32(UiPick::Hex(UiPick::P().selected));
+                colHover=ImGui::GetColorU32(col)==ImGui::GetColorU32(UiPick::Hex(UiPick::P().button))?UiPick::Hex(UiPick::P().hover):col;
+            }else if(UiLook::PartsOnly()&&(UiLook::inStrip||(c.id>=19090&&c.id<=19094))){
+                // 19090-19094 = the time of day (Environment, Preferences): coloured there means picked, whatever the colour.
+                // A tab: green = the picked one, any other colour = one of the others, flat like a plain button there.
+                quietOn=!UiLook::inStrip||UiPick::Green(ImVec4(c.f[0],c.f[1],c.f[2],1));
+                col=quietOn?UiLook::QuietTint(ImGuiCol_Button):ImGui::GetStyleColorVec4(ImGuiCol_Button);
+                colHover=quietOn?UiLook::QuietTint(ImGuiCol_ButtonHovered):ImGui::GetStyleColorVec4(ImGuiCol_ButtonHovered);
+                colActive=quietOn?UiLook::QuietTint(ImGuiCol_ButtonActive):ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive);
+            }else if(UiPick::theme==2){
                 col=ImVec4(c.f[0],c.f[1],c.f[2],1);
                 if(UiPick::Green(col))col=ImGui::GetStyleColorVec4(ImGuiCol_Header);
                 colHover=ImVec4(ImMin(1.f,col.x*1.2f),ImMin(1.f,col.y*1.2f),ImMin(1.f,col.z*1.2f),1);
@@ -3310,10 +3591,22 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colHover);
             ImGui::PushStyleColor(ImGuiCol_ButtonActive, colActive);
             ImVec4 lblCol;
-            const bool lblOv = filled_button_label_override(col, lblCol);
+            bool lblOv = filled_button_label_override(col, lblCol);
+            if (UiPick::lookOn && UiPick::LinkButton(ImVec4(c.f[0], c.f[1], c.f[2], 1))) { lblCol = UiPick::Hex(UiPick::L().info); lblOv = true; }
             if (lblOv) ImGui::PushStyleColor(ImGuiCol_Text, lblCol);
-            const bool cbClicked = ImGui::Button(c.text, g_in_toolbar_row ? ImVec2(0.0f, g_toolbar_btn_h) : ImVec2(0.0f, 0.0f));
+            const float dotW = menubar_switches ? UiLook::SwitchDot(UiPick::Green(ImVec4(c.f[0], c.f[1], c.f[2], 1))) : 0.0f;
+            if (dotW > 0) ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(1.0f, 0.5f));   // the words right of the dot
+            const bool cbClicked = UiMouseOnly::button(c.id, c.text, g_in_toolbar_row ? ImVec2(0.0f, g_toolbar_btn_h)
+                : ImVec2(dotW > 0 ? ImGui::CalcTextSize(c.text, nullptr, true).x + 2 * ImGui::GetStyle().FramePadding.x + dotW : 0.0f, 0.0f));
+            if (dotW > 0) {
+                ImGui::PopStyleVar();
+                const ImVec2 lo = ImGui::GetItemRectMin(), hi = ImGui::GetItemRectMax();
+                ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(lo.x + ImGui::GetStyle().FramePadding.x + UiLook::SwitchDotR, (lo.y + hi.y) * 0.5f),
+                    UiLook::SwitchDotR, ImGui::GetColorU32(UiPick::Hex(UiPick::P().accent)));
+            }
             if (lblOv) ImGui::PopStyleColor();
+            if (pickedBar) UiLook::PickedBar(ImGui::GetWindowDrawList(), ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+            if (quietOn) UiLook::QuietLine(ImGui::GetWindowDrawList(), ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
             if (cbClicked && n < max_events) {
                 events_out[n] = {};
                 events_out[n].type = EVT_BUTTON_CLICKED;
@@ -3355,8 +3648,10 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
             ImDrawList* dl = ImGui::GetWindowDrawList();
             /* MAP-1: map JPEG tiles anchor to the reserved map canvas origin. */
             ImVec2 wp = g_map_origin_valid ? g_map_origin : ImGui::GetWindowPos();
-            uint64_t imgui_tex_id;
-            memcpy(&imgui_tex_id, c.text, sizeof(imgui_tex_id));
+            uint64_t picture;
+            memcpy(&picture, c.text, sizeof(picture));
+            const uint64_t imgui_tex_id = Renderer_UiPictureSet(picture);
+            if (!imgui_tex_id) break;   /* destroyed, or no free descriptor set: binding a null set crashes the driver */
             float x = wp.x + c.f[0], y = wp.y + c.f[1];
             dl->AddImage((ImTextureID)imgui_tex_id,
                          ImVec2(x, y), ImVec2(x + c.f[2], y + c.f[3]));
@@ -3428,7 +3723,7 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
             }
             break;
         case UI_COLOR_BUTTON_SIZED: {
-            if(UiPick::theme==2){
+            if(UiPick::theme==2&&!UiPick::lookOn){
             /* RGB travels as an exactly-representable 24-bit integer in f[2],
              * leaving f[0]/f[1] for deliberate width and height. */
             uint32_t rgb = (uint32_t)(c.f[2] + 0.5f);
@@ -3492,7 +3787,7 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
             uint32_t labelRGB=labelKnown?uint32_t(c.f[3]-1.f+.5f):0;
             ImVec4 suppliedLabel=UiPick::Hex(labelRGB);
             col=UiPick::ChoicePlate(col,labelKnown,suppliedLabel);
-            colHover=ImLerp(col,UiPick::Ink(col).x>.5f?UiPick::Hex(0):UiPick::Hex(0xFFFFFF),.06f);colActive=col;
+            colHover=UiLook::IsRaised(ImGui::ColorConvertFloat4ToU32(col))?col:ImLerp(col,UiPick::Ink(col).x>.5f?UiPick::Hex(0):UiPick::Hex(0xFFFFFF),.06f);colActive=col;
             ImGui::PushStyleColor(ImGuiCol_Button,col);
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered,colHover);
             ImGui::PushStyleColor(ImGuiCol_ButtonActive,colActive);
@@ -3500,7 +3795,7 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
             // small accent underline, never a green label/fill.
             ImGui::PushStyleColor(ImGuiCol_Text,UiPick::Ink(col));
             bool clicked = ImGui::Button(c.text, ImVec2(c.f[0], c.f[1]));
-            if(labelKnown && UiPick::Green(suppliedLabel)){
+            if(labelKnown && UiPick::Green(suppliedLabel) && !UiLook::IsRaised(ImGui::ColorConvertFloat4ToU32(col))){
                 ImVec2 lo=ImGui::GetItemRectMin(),hi=ImGui::GetItemRectMax();
                 ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(lo.x+4,hi.y-3),ImVec2(hi.x-4,hi.y-1),ImGui::ColorConvertFloat4ToU32(UiPick::Hex(UiPick::P().hint)),1);
             }
@@ -3519,8 +3814,13 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
             float x = wp.x + c.f[0], y = wp.y + c.f[1];
             uint8_t cr = (uint8_t)c.text[0], cg = (uint8_t)c.text[1];
             uint8_t cb = (uint8_t)c.text[2], rounding = (uint8_t)c.text[3];
-            if(UiPick::theme!=2 && strstr(ImGui::GetCurrentWindow()->Name,"login")){
-                ImVec4 skin=UiPick::Surface(cr>240?UiPick::P().input:cr>150?UiPick::P().hint:UiPick::P().body);
+            if(UiLook::HasLogin() && strcmp(ImGui::GetCurrentWindow()->Name,"##login-menu")==0){
+                if(cr>240)UiLook::LoginPicture(dl,ImVec2(x,y),ImVec2(x+c.f[2],y+c.f[3]));   // the plate behind the picture
+                else if(cr<150)UiLook::loginCardH=c.f[3];                                     // the dark card: its size gives the scale
+                break;
+            }
+            if((UiPick::theme!=2||UiPick::lookOn) && strstr(ImGui::GetCurrentWindow()->Name,"login")){
+                ImVec4 skin=cr>240?UiPick::Surface(UiPick::P().input):cr>150?UiPick::LoginTrim():UiPick::Surface(UiPick::P().body);
                 cr=ImU8(skin.x*255+.5f);cg=ImU8(skin.y*255+.5f);cb=ImU8(skin.z*255+.5f);
             }
             dl->AddRectFilled(ImVec2(x, y), ImVec2(x + c.f[2], y + c.f[3]),
@@ -3549,6 +3849,10 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
             dl->AddText(font, sz, pos, IM_COL32(120, 255, 120, 255), c.text);
             break;
         }
+        // ui_upload_widgets.h. None of the three touches g_map_origin: what is drawn after them stays where it was.
+        case UI_DRAG_AREA:      n = UiUpload::dragArea(c, events_out, n, max_events); break;
+        case UI_PICTURE:        UiUpload::picture(c); break;
+        case UI_PICTURE_BUTTON: n = UiUpload::pictureButton(c, events_out, n, max_events); break;
         default:
             break;
         }
@@ -3589,6 +3893,7 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
             s_toast_cap = cap;
         }
     }
+    UiUnasked::frontAfterList();
     // TOAST PILE z order (PIN_RENDER): toasts never take focus on appearing, so ImGui alone would
     // leave a toast that comes back into the cap wherever it was, and a wave that arrives in ONE
     // frame in creation order, its last-submitted (oldest) toast in front. On a frame where a
@@ -3618,6 +3923,15 @@ uint32_t renderer_submit_ui(const UICommand_C* cmds, uint32_t cmd_count,
     }
 
     return n;
+}
+
+/* The viewer's own pictures (ui_upload_widgets.h). PIN_RENDER; they touch ImGui only, so no caller barrier. */
+uint8_t renderer_ui_picture_set(uint32_t slot, uint32_t width, uint32_t height, const void* rgba) {
+    return UiUpload::pictureSet(slot, width, height, rgba) ? 1 : 0;
+}
+
+void renderer_ui_picture_clear(uint32_t slot) {
+    UiUpload::pictureClear(slot);
 }
 
 /* ---- Oracle: G-buffer readback ---- */
@@ -4477,6 +4791,10 @@ uint8_t renderer_texture_try_claim(const uint8_t* uuid) {
 
 void renderer_texture_release_claim(const uint8_t* uuid) {
     Renderer_TextureReleaseClaim(uuid);
+}
+
+void renderer_demand_numeric_texture(const uint8_t* uuid) {
+    Renderer_DemandWaveTexture(uuid);
 }
 
 void renderer_texture_clear_claims(void) {

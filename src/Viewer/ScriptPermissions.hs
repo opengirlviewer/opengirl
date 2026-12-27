@@ -37,6 +37,7 @@ module Viewer.ScriptPermissions
   , scriptPermDenyAnswer
   , encodeScriptPermPayload
   , decodeScriptPermPayload
+  , scriptPermAsksDebit
   ) where
 
 import qualified Data.ByteString as BS
@@ -154,6 +155,11 @@ scriptPermLabels mask =
 {-# INLINE scriptPermDebitWarning #-}
 scriptPermDebitWarning :: String
 scriptPermDebitWarning = "WARNING: This object wants to TAKE L$ FROM YOUR ACCOUNT."
+
+-- | Does this mask let the script take L$?
+{-# INLINE scriptPermAsksDebit #-}
+scriptPermAsksDebit :: Word32 -> Bool
+scriptPermAsksDebit mask = mask .&. permissionDebit /= 0
 
 -- | The permission list part of the toast: one "- " line per asked bit.
 {-# INLINE scriptPermListLines #-}

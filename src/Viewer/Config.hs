@@ -10,6 +10,9 @@ module Viewer.Config
   , PrivacyConfig(..)
   , CrashConsent(..)
   , firstRunConsentEnv
+  , updateAnswerShown
+  , updateMayInstall
+  , saveUpdateAnswer
   , AudioConfig(..)
   , KeybindConfig(..)
   , NetworkConfig(..)
@@ -180,6 +183,29 @@ firstRunConsentEnv = do
     _               -> Nothing
 {-# INLINE firstRunConsentEnv #-}
 
+-- | [CONSENT] (Envy 2026-12-24) Through v0.7.3 the update question asked for "check and download" only; now it asks
+-- for installing too. So a saved yes from then ('ncUpdateConsent' alone) still covers checking and downloading, and
+-- the question is asked once more. A saved no is a no to all of it and is not asked again.
+updateAnswerShown :: NetworkConfig -> CrashConsent
+updateAnswerShown nc = case ncUpdateConsent nc of
+  ConsentAllowed -> ncInstallConsent nc
+  other -> other
+{-# INLINE updateAnswerShown #-}
+
+-- | May a downloaded update install by itself at the next start? Only on a saved yes to the question that named it.
+-- The argument is this process's OPENGIRL_FIRSTRUN_CONSENT answer ('firstRunConsentEnv'): declined forbids it, allowed
+-- does not permit it (scripts set it to keep the card away; none of them asks for the viewer to be replaced).
+updateMayInstall :: Maybe CrashConsent -> NetworkConfig -> Bool
+updateMayInstall env nc =
+  env /= Just ConsentDeclined && ncUpdateConsent nc == ConsentAllowed && ncInstallConsent nc == ConsentAllowed
+{-# INLINE updateMayInstall #-}
+
+-- | A yes or no on the card or the checkbox answers the whole question: check, download and install. (The card's third
+-- answer, "only check and download", saves a yes and a no: 'ncUpdateConsent' + 'ncInstallConsent'.)
+saveUpdateAnswer :: CrashConsent -> NetworkConfig -> NetworkConfig
+saveUpdateAnswer c nc = nc { ncUpdateConsent = c, ncInstallConsent = c }
+{-# INLINE saveUpdateAnswer #-}
+
 -- | Audio settings.
 data AudioConfig = AudioConfig
   { acMasterVolume :: !Float      -- ^ Master volume (0.0-1.0)
@@ -202,10 +228,12 @@ data NetworkConfig = NetworkConfig
   { ncMaxBandwidth  :: !Int       -- ^ Max UDP bandwidth in kbps (100-3000)
   , ncToastDuration :: !Float     -- ^ Toast notification duration in seconds
   , ncUpdateConsent :: !CrashConsent -- ^ [TPV-FIX2 item 4] the first-run answer to "Check opengirlviewer.com for
-                                     --   updates and download them?" (TPV 1.d). Until a yes there is no manifest
+                                     --   updates, download and install them?" (TPV 1.d). Until a yes there is no manifest
                                      --   fetch, no download and no install. Preferences > Network writes it too.
                                      --   Replaces [BETAGATE]'s "autoUpdate" (ON by default, never asked): an old
                                      --   file's "autoUpdate" is not an answer and is ignored.
+  , ncInstallConsent :: !CrashConsent -- ^ [CONSENT] the same answer's part about installing, saved with it. Absent in
+                                      --   files from v0.7.3 and older, whose question did not name installing.
   } deriving (Show, Generic)
 
 -- ToJSON instances
@@ -268,6 +296,7 @@ instance ToJSON NetworkConfig where
     [ "maxBandwidth"  .= ncMaxBandwidth nc
     , "toastDuration" .= ncToastDuration nc
     , "updateConsent" .= ncUpdateConsent nc
+    , "updateInstallConsent" .= ncInstallConsent nc
     ]
 
 -- FromJSON instances (with defaults for missing fields)
@@ -333,6 +362,7 @@ instance FromJSON NetworkConfig where
       <$> o .:? "maxBandwidth"  .!= 1500
       <*> o .:? "toastDuration" .!= 8.0
       <*> o .:? "updateConsent" .!= ConsentUnasked   -- [TPV-FIX2 item 4] absent = not asked yet
+      <*> o .:? "updateInstallConsent" .!= ConsentUnasked   -- [CONSENT] absent = installing was not asked
 
 -- | Default busy message.
 defBusyMsg :: Text
@@ -414,6 +444,7 @@ defaultNetworkConfig = NetworkConfig
   { ncMaxBandwidth  = 1500
   , ncToastDuration = 8.0
   , ncUpdateConsent = ConsentUnasked
+  , ncInstallConsent = ConsentUnasked
   }
 
 -- | Graphics preset levels.

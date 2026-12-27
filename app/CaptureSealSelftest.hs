@@ -17,17 +17,19 @@ module Main (main) where
 
 import Control.Concurrent (forkIO)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
+import Control.Exception (IOException, try)
 import Control.Monad (forM, forM_, unless)
 import Data.Bits (xor)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BSC
 import Data.Char (digitToInt)
 import Data.IORef
-import System.Directory (createDirectoryIfMissing, doesFileExist, getTemporaryDirectory, removeDirectoryRecursive)
+import System.Directory (createDirectory, createDirectoryIfMissing, doesFileExist, getTemporaryDirectory, removeDirectoryRecursive)
 import System.Environment (getArgs, setEnv)
 import System.Exit (ExitCode(..), exitWith)
 import System.FilePath ((</>))
 import System.IO (hFlush, stdout)
+import System.IO.Error (isAlreadyExistsError)
 
 import qualified Viewer.CaptureSeal as CS
 import Viewer.AssetUrlClass (isSealedAssetUrl)
@@ -62,8 +64,7 @@ main = do
   let neg = "--neg-wrong-result" `elem` args
       expect s = (if neg then flipLast else id) (unhex s)
   -- D needs the temp LOCALAPPDATA before anything reads Viewer.DevRoot.userBaseDir
-  tmpRoot <- (</> "capture_seal_selftest") <$> getTemporaryDirectory
-  createDirectoryIfMissing True tmpRoot
+  tmpRoot <- newRunDir
   setEnv "LOCALAPPDATA" tmpRoot
   passed <- newIORef (0 :: Int)
   failed <- newIORef ([] :: [String])
@@ -202,3 +203,19 @@ main = do
     exitWith (ExitFailure 1)
   putStrLn ("CAPTURE-SEAL-SELFTEST PASS " ++ show n ++ "/" ++ show n)
   hFlush stdout
+
+-- | A new folder under the temp folder, for this run only. Two builds on one box run this program at the same time with
+-- one shared temp folder; with a fixed name one run deleted the other's files (12-23, BoxName). createDirectory fails when
+-- the folder exists, so two runs never get the same one. The run removes it at its end.
+newRunDir :: IO FilePath
+newRunDir = do
+  base <- getTemporaryDirectory
+  let go :: Int -> IO FilePath
+      go n = do
+        let dir = base </> ("capture-seal-selftest-" ++ show n)
+        made <- try (createDirectory dir) :: IO (Either IOException ())
+        case made of
+          Right () -> pure dir
+          Left e | isAlreadyExistsError e && n < 1000 -> go (n + 1)
+                 | otherwise -> ioError e
+  go 1

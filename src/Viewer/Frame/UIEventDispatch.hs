@@ -74,14 +74,13 @@ module Viewer.Frame.UIEventDispatch
   ) where
 
 import Data.IORef
-import Control.Monad (when, unless, forM_)
-import Data.Text (unpack)
+import Control.Monad (when)
 import Data.Time.Clock (getCurrentTime, diffUTCTime)
 
 import Audio.WorkerClient
-  ( AudioWorker, workerPlayStream, workerStopStream, workerSetVolume
-  , workerSetMaster, workerSetSfx )
+  ( AudioWorker, workerSetVolume, workerSetMaster, workerSetSfx )
 
+import Viewer.MusicSwitch (applyMusic, musicEvent)
 import Viewer.UITypes (UIEvent(..))
 
 import Viewer.GUI.Panels (processUIEvents)
@@ -93,7 +92,7 @@ import Viewer.GUI.PanelState
   ( GUIState
   , gsLastActivity, gsAwayMode, gsAutoAfkMinutes
   , gsEllie
-  , gsParcelMusicMuted, gsParcelMusicURL, gsMusicPlaying, gsMusicVolume
+  , gsParcelMusicMuted, gsMusicVolume
   , gsMasterVolume, gsSfxVolume
   , gsGetUpRequested
   )
@@ -156,7 +155,6 @@ runUIEventDispatch UIEventDispatchCtx{..} uiEvents0 = do
   let uiEvents = [ButtonClicked 7019 | getUpKey] ++ uiEvents0
   let guiState = udGuiState
       mAudioWorker = udAudioWorker
-      parcelStreamRef = udParcelStreamRef
       uiThrottleRef = udUiThrottleRef
       avatarEditorState = udAvatarEditorState
       viewerActions = udViewerActions
@@ -168,7 +166,7 @@ runUIEventDispatch UIEventDispatchCtx{..} uiEvents0 = do
   processEllieEvents commandSurface (gsEllie guiState) uiEvents
   handleUIEvents guiState viewerActions myFirstName myLastName uiEvents
   -- Agent panel events
-  mapM_ (\ev -> handleAvatarEditorEvent avatarEditorState ev >> pure ()) uiEvents
+  mapM_ (handleAvatarEditorEvent guiState avatarEditorState) uiEvents
   udPokePhase 7  -- after event handlers
   -- Reset throttle on user interaction for responsive feedback
   when (not (null uiEvents)) $
@@ -197,84 +195,8 @@ runUIEventDispatch UIEventDispatchCtx{..} uiEvents0 = do
   -- the range it DRAWS. This block reset the map centre to our region on every fetch, so a search hit,
   -- "Show on map" or pan snapped back the next frame.)
 
-  -- Handle parcel music controls (needs audio worker)
-  forM_ uiEvents $ \evt -> case evt of
-    -- Menu-bar MUS button: PLAY/STOP toggle for parcel music. Turning ON must
-    -- actually START the stream (if a URL exists) then restore volume — just
-    -- setting the volume does nothing if no stream is running (which is why the
-    -- button looked dead). Turning OFF silences it: the worker IGNORES
-    -- STOP_STREAM (music is "sticky"), so off = drop the stream volume to 0; the
-    -- stream stays running silently (instant, no re-buffer). gsParcelMusicMuted
-    -- mirrors the off-state so the button colour (red=off/green=on) stays right,
-    -- and the periodic sync below honours it.
-    ButtonClicked 7012 -> do
-      -- ALWAYS flip the mute flag first, so the button colour responds on every
-      -- click (red=off/green=on) even when there's no playable stream. Then act:
-      -- OFF = silence (worker ignores STOP, so volume 0); ON = START the stream
-      -- (if a URL exists) and restore volume. (No audible result if the parcel's
-      -- stream URL is dead, but the toggle still works.)
-      modifyIORef' (gsParcelMusicMuted guiState) not
-      muted    <- readIORef (gsParcelMusicMuted guiState)
-      music    <- readIORef (gsMusicVolume guiState)
-      musicUrl <- readIORef (gsParcelMusicURL guiState)
-      let url = unpack musicUrl
-      case mAudioWorker of
-        Nothing -> pure ()
-        Just worker ->
-          if muted
-            then do
-              workerSetVolume worker 0.0
-              writeIORef (gsMusicPlaying guiState) False
-            else do
-              unless (null url) $ do
-                workerPlayStream worker url
-                writeIORef parcelStreamRef (Just url)
-              writeIORef (gsMusicPlaying guiState) (not (null url))
-              workerSetVolume worker music
-    -- Music player panel: Play/Stop
-    ButtonClicked 19100 -> case mAudioWorker of
-      Nothing -> pure ()
-      Just worker -> do
-        playing <- readIORef (gsMusicPlaying guiState)
-        muted <- readIORef (gsParcelMusicMuted guiState)
-        if playing && not muted
-          then do
-            workerStopStream worker
-            writeIORef parcelStreamRef Nothing
-            writeIORef (gsMusicPlaying guiState) False
-          else do
-            musicUrl <- readIORef (gsParcelMusicURL guiState)
-            let url = unpack musicUrl
-            unless (null url || muted) $ do
-              workerPlayStream worker url
-              writeIORef parcelStreamRef (Just url)
-              writeIORef (gsMusicPlaying guiState) True
-    -- Music player panel: Mute toggle
-    ButtonClicked 19102 -> case mAudioWorker of
-      Nothing -> pure ()
-      Just worker -> do
-        modifyIORef' (gsParcelMusicMuted guiState) not
-        muted <- readIORef (gsParcelMusicMuted guiState)
-        if muted
-          then do
-            workerStopStream worker
-            writeIORef parcelStreamRef Nothing
-            writeIORef (gsMusicPlaying guiState) False
-          else do
-            musicUrl <- readIORef (gsParcelMusicURL guiState)
-            let url = unpack musicUrl
-            unless (null url) $ do
-              workerPlayStream worker url
-              writeIORef parcelStreamRef (Just url)
-              writeIORef (gsMusicPlaying guiState) True
-    -- Music player panel: Volume slider
-    SliderChanged 19101 val -> case mAudioWorker of
-      Nothing -> pure ()
-      Just worker -> do
-        let vol = max 0.0 (min 1.0 val)
-        writeIORef (gsMusicVolume guiState) vol
-        workerSetVolume worker vol
-    _ -> pure ()
+  -- The land's music: MUS in the menu bar, the music player, the settings' checkbox
+  mapM_ (musicEvent guiState mAudioWorker) uiEvents
   -- Sync the three volume levels to the audio worker every ~60 frames. This
   -- picks up Preferences-panel slider changes (Master/Music/SFX) and /vol, and
   -- applies the user's saved volumes shortly after the worker spawns. Master is
@@ -290,6 +212,7 @@ runUIEventDispatch UIEventDispatchCtx{..} uiEvents0 = do
       workerSetMaster worker master
       workerSetVolume worker (if musicMuted then 0.0 else music)
       workerSetSfx worker sfx
+      applyMusic guiState False worker   -- a switch changed without a click (settings loaded), or an address that crossed a click
 -- INLINABLE (not INLINE): ~120-LOC body, 1x/frame; force-inlining into main was
 -- a build-OOM driver, ~no perf benefit. UI event dispatch, not TP-scene-resolve.
 {-# INLINABLE runUIEventDispatch #-}

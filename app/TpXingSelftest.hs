@@ -132,6 +132,7 @@ callbacks = EQCallback
   , eqOnGenericMessage = \_ -> pure ()
   , eqOnChatterBoxInvitation = \_ _ _ _ _ -> pure ()
   , eqOnChatterBoxSessionStart = \_ _ -> pure ()
+  , eqOnChatterBoxSessionEvent = \_ _ _ _ -> pure ()
   , eqOnChatterBoxAgentListUpdate = \_ _ -> pure ()
   , eqOnCrossedRegion = \simIp simPort regionHandle seedCap simAccess ->
       teleportSetPending simIp (fromIntegral simPort) regionHandle seedCap (fromIntegral simAccess) 0

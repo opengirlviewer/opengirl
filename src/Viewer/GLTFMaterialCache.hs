@@ -29,6 +29,7 @@ module Viewer.GLTFMaterialCache
   , parseGLTFSampler
   , gltfMaterialRootExtensionsSupported
   , gltfMaterialTextureInfosSupported
+  , exactIndex   -- for the Gate
   ) where
 
 import Viewer.LaunchManifest (redactCapUrl)
@@ -56,7 +57,7 @@ import qualified Data.Aeson.Key as AK
 import qualified Data.Aeson.KeyMap as AKM
 import qualified Data.Vector as V
 import qualified Data.Text as T
-import Data.Scientific (floatingOrInteger, toRealFloat)
+import Data.Scientific (toBoundedInteger, toRealFloat)
 
 import Control.DeepSeq (force)
 
@@ -528,7 +529,7 @@ fetchAndParse gmc capUrl uuid = do
     -- LLSD response (Capabilities.requestCapabilities -> httpLbsCaptured ->
     -- harvestCapsByName), so the per-material URL key matches exactly. Zero
     -- behaviour change in normal live mode (capture funcs no-op when unset).
-    withHttpSlot (gmcThrottle gmc) $ httpLbsCaptured req (gmcManager gmc)
+    withHttpSlot (gmcThrottle gmc) httpLbsCaptured req (gmcManager gmc)
   case result of
     Left e -> do
       failed <- readIORef (gmcFailed gmc)
@@ -881,8 +882,8 @@ optionalArray obj key = case AKM.lookup key obj of
   _ -> Nothing
 
 exactIndex :: A.Value -> Maybe Int
-exactIndex (A.Number n) = case floatingOrInteger n :: Either Double Integer of
-  Right i | i >= 0 && i <= fromIntegral (maxBound :: Int) -> Just (fromInteger i)
+exactIndex (A.Number n) = case toBoundedInteger n of   -- with its bound: only a small whole number is an index
+  Just i | i >= 0 -> Just i
   _ -> Nothing
 exactIndex _ = Nothing
 

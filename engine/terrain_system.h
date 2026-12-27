@@ -3,6 +3,7 @@
 #include "renderer_types.h"
 #include "vk_context.h"
 #include "resource_manager.h"
+#include "sl_ground_mix.h"
 
 #include <vector>
 #include <cstdint>
@@ -25,7 +26,7 @@ public:
     // Steady state = one acquire load + one empty(): no lock, no allocation.
     bool hasPendingWork() const {
         return _pendingFlag.load(std::memory_order_acquire) || _paramsPendingFlag.load(std::memory_order_acquire)
-            || !_retireWait.empty();
+            || _mixPendingFlag.load(std::memory_order_acquire) || !_retireWait.empty();
     }
     // Builds the newest pending heightmap (old set -> retire list) and frees retired sets whose freeAt passed.
     void applyPending(uint64_t frameNumber);
@@ -49,6 +50,12 @@ public:
     // [TERRAIN-OFFTHREAD] FREE, any caller thread: pending slot, applied in applyPending before updateLOD.
     void setTerrainOrigin(float x, float y, float z);
 
+    // [SL-GROUND] The region's ground settings (8 corner values of the RegionHandshake) + its place on the grid:
+    // from now on the four pictures lie where Second Life shows them (sl_ground_mix.h). FREE, any caller thread: the
+    // noise (once per region) is computed HERE, on the caller's thread; hs-render only takes the finished table and
+    // rebuilds the vertices in applyPending. OPENGIRL_SL_GROUND=0 = the old straight mix.
+    void setGroundMix(const slground::Region& region);
+
     // Update LOD based on camera position, emit draw commands
     void updateLOD(const float cameraPos[3]);
 
@@ -66,6 +73,9 @@ public:
 private:
     // [TERRAIN-OFFTHREAD] PIN_RENDER: writes the material (applyPending only).
     void applyTerrainParams(float startHeight, float heightRange, float detailScale);
+    // [SL-GROUND] PIN_RENDER: does the ground on the GPU carry the Second Life mix? Then write what the shader needs.
+    bool groundMixLive() const { return _mixOn && _mixSet && _gridsPerEdge == static_cast<uint32_t>(slground::kPoints); }
+    void fillMaterialParams(MaterialParams& mp) const;
 
     VulkanContext* _ctx = nullptr;
     ResourceManager* _resources = nullptr;
@@ -125,6 +135,21 @@ private:
     bool _pendingOriginSet = false;
     std::atomic<bool> _paramsPendingFlag{false};
     std::atomic<uint64_t> _paramCallsOffThread{0};   // setTerrainParams/Origin calls seen (any thread)
+
+    // [SL-GROUND] pending slot, same LEAF lock (_pendingMx), latest wins.
+    slground::Region _pendingMix;
+    std::vector<slground::Cell> _pendingCells;   // empty = the place on the grid is still the last one handed in
+    bool _pendingMixSet = false;
+    double _pendingCellsMs = 0.0;                // time the caller's thread spent on the table, for the log line
+    bool _cellsMade = false;                     // _cellsX / _cellsY hold the last place handed in
+    uint32_t _cellsX = 0, _cellsY = 0;
+    std::atomic<bool> _mixPendingFlag{false};
+    // hs-render only (PIN_RENDER): what the vertices are built from.
+    slground::Region _mix;
+    std::vector<slground::Cell> _mixCells;
+    bool _mixSet = false;
+    bool _mixInMaterial = false;                 // the material says "Second Life mix" (follows groundMixLive())
+    bool _mixOn = true;                          // OPENGIRL_SL_GROUND=0 turns it off (read once in init)
 
     // hs-render only (PIN_RENDER): retired sets wait kDeferredDestroyRing frames for in-flight frames.
     struct RetiredBuf { BufferHandle h; uint32_t bytes; uint64_t freeAt; };

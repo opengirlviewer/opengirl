@@ -4,6 +4,10 @@
 #include "pbr_tangent_frame.glsl"
 #include "legacy_specular.glsl"
 
+// [PBR-FACE-SIDE] true in the rigged pipelines (deferred_renderer.cpp). They call counter-clockwise front, as Second Life
+// does, so there gl_FrontFacing tells the back of a PBR face; for the rest see pbr_tangent_frame.glsl.
+layout(constant_id = 35) const bool RIGGED = false;
+
 // Scene UBO — declared exactly as gbuffer.vert / skinned_gbuffer.vert declare it
 // (same truncated prefix, same block name, same std140 offsets) so the two stages
 // present an identical type at set 0, binding 0. The binding already carries
@@ -183,16 +187,23 @@ void main() {
     //
     // forward.frag retired the same flip on 2026-08-17 for the same reason. This is
     // that rule ported to the deferred lane: legacy orients against the VIEW VECTOR,
-    // which is winding-independent and therefore immune to the inconsistency; PBR
-    // keeps gl_FrontFacing because glTF defines the front/back distinction and a
-    // rendered PBR back face must reverse its shading normal. On a closed opaque
-    // object the geometric normal already faces the viewer wherever it is visible,
+    // which is winding-independent and therefore immune to the inconsistency. On a closed
+    // opaque object the geometric normal already faces the viewer wherever it is visible,
     // so the legacy arm never fires there and the change is inert for that case.
     //
-    // Costs one dot product. It is NOT a culling change.
+    // PBR keeps glTF's rule: a rendered back face reverses its shading normal. Until
+    // 2026-12-24 it asked gl_FrontFacing for that, but the pipelines for unrigged things
+    // call CLOCKWISE front (deferred_renderer.cpp) while Second Life's meshes and the caps
+    // of cut prims run counter-clockwise: the OUTSIDE of every unrigged PBR mesh had its
+    // normal turned inward, so neither sun nor sky light reached it. Now the face itself
+    // is asked: N and the eye on two sides of the face's plane = the back is seen. The
+    // sign of faceNg cancels out, so no winding enters. Rigged things keep gl_FrontFacing,
+    // like the merged ones (gbuffer_xmat_*.frag): their pipelines have Second Life's winding.
+    //
+    // Costs a few dot products. It is NOT a culling change.
     vec3 N = normalize(fragNormal);
     vec3 Vw = normalize(scene.cameraPos.xyz - fragWorldPos);
-    bool flipFace = pbrMaterial ? !gl_FrontFacing : dot(N, Vw) < 0.0;
+    bool flipFace = !pbrMaterial ? dot(N, Vw) < 0.0 : RIGGED ? !gl_FrontFacing : pbrBackSeen(N, faceNg, Vw, fragWorldPos);
     if (flipFace) N = -N;
 
     // Normal mapping via TBN matrix. Flipping N and B together preserves the basis

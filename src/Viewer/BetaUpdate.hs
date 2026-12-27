@@ -8,7 +8,8 @@
 -- @duet/build-expiry-update-2026-12-06@).
 --
 -- Where it runs: ONLY the interactive login-menu process (the one a person starts). Its start step may launch a
--- verified installer that was downloaded on an earlier run, and then exits; otherwise it starts one worker that
+-- verified installer that was downloaded on an earlier run (only with the person's yes to installing), and then
+-- exits; otherwise it starts one worker that
 -- fetches the manifest and, when a newer beta exists, downloads + verifies its installer while the person logs in
 -- and plays (the menu process stays alive waiting on the world process). Nothing installs mid-session. Replay,
 -- direct-credential, resume and worker launches never call this module.
@@ -43,7 +44,7 @@ import Control.Concurrent (forkIO)
 import Control.Concurrent.MVar (MVar, newMVar, withMVar)
 import Control.DeepSeq (force)
 import Control.Exception (SomeException, evaluate, try)
-import Control.Monad (forM_, unless, void, when)
+import Control.Monad (forM_, void, when)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as LBS
 import Data.IORef
@@ -74,11 +75,13 @@ import System.Timeout (timeout)
 import qualified Network.HTTP.Client.TLS as TLS
 import qualified Network.HTTP.Types.Status as HT
 
+import Viewer.BetaDownload (FileOps (..), GetRequest (..), Transport (..), UpdateRules (..), WorkerEnv (..), gateSummary,
+                            productionRules, runUpdateWorker, startWithPermission, waitsForClick)
 import Viewer.BetaGate
-import Viewer.BetaManifest (decodeManifest)
-import Viewer.BetaVerify (CheckedFile (..), SignatureReport (..), checkInstallerFile, clearLaunchCopies, newSha256,
-                          sha256FinalHex, sha256Update, withVerifiedInstaller)
-import Viewer.Config (NetworkConfig (..), ViewerConfig (..), CrashConsent (..), firstRunConsentEnv, loadConfigJSON)
+import Viewer.BetaVerify (CheckedFile (..), SignatureReport (..), checkSignature, clearLaunchCopies,
+                          launchCopiesLeft, withVerifiedInstaller)
+import Viewer.Config (NetworkConfig (..), ViewerConfig (..), CrashConsent (..), firstRunConsentEnv, loadConfigJSON,
+                      updateMayInstall)
 import Viewer.StrictPublish (atomicWriteIORefForced)
 import Viewer.GUI.Panels (openURLInBrowser)
 import qualified Viewer.ReplayHttpClient as HC
@@ -93,24 +96,24 @@ import Viewer.UITypes (UICmd, UIEvent)
 -- The one URL the viewer asks (a plain GET, no headers of its own: no id, no version, no cookie) is
 -- Viewer.Release.Endpoints.updateManifestUrl: 'Nothing' in every source build ([OUTBOUND], owner ruling 2026-12-13).
 
--- | Whose installer signature we accept. EMPTY = accept nobody: until Envy fills in the signing certificate's
--- common name, every downloaded installer is refused and the person gets the "new beta available" line and the
--- download page instead (fail closed). Fill in from the signed installer on a Windows box:
+-- | Whose installer signature we accept: the signing certificate's common name, exactly, from the build
+-- ('Viewer.Release.Endpoints.updateSignerNames'). Every build from source has none, so it accepts nobody and its
+-- updater downloads nothing ([PINGUARD] 'autoUpdateArmed'): a newer release shows as a line and a link only. Our
+-- release build writes the names from a file kept outside every repo (tools/release_endpoints_gen.ps1, the signer
+-- file), because a certificate's name is the name of whoever holds it. To read it from a signed installer:
 --   (Get-AuthenticodeSignature .\OpenGirl-Setup.exe).SignerCertificate.Subject   -> the CN= part
 --   (Get-AuthenticodeSignature .\OpenGirl-Setup.exe).SignerCertificate.Issuer    -> check the prefix below
 -- The prefix is the issuer family of Microsoft's identity-verified code-signing certificates; change it if the
 -- certificate comes from another CA. Pin the NAME, not a thumbprint: those certificates are re-issued every few days.
 betaSignerPin :: SignerPin
 betaSignerPin = SignerPin
-  { spSignerNames = []
+  { spSignerNames = Endpoints.updateSignerNames
   , spIssuerPrefix = "Microsoft ID Verified CS"
   }
 
--- | The installer's command line. Empty = the installer's own windows (works with any installer, the person clicks
--- through). Once the release installer's kind is settled, silent flags go here (Inno Setup, for example:
--- @/SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS@). Never read from the manifest.
-installerArgs :: [String]
-installerArgs = []
+-- | The one-word file a launched installer leaves for the next start ('settleLaunch').
+resultFile :: FilePath -> FilePath
+resultFile dir = dir </> "setup_result.txt"
 
 -- | Seconds the manifest fetch may take before the menu stops caring (login never waits on it either way).
 manifestTimeoutSeconds :: Int
@@ -123,7 +126,10 @@ manifestTimeoutSeconds = 5
 data Runtime = Runtime
   { rtBuild       :: !BuildInfo
   , rtToday       :: !Day
-  , rtAuto        :: !Bool
+  , rtAuto        :: !Bool         -- ^ armed: settings say yes, the folder is usable AND a signer is pinned
+  , rtSettingsYes :: !Bool         -- ^ the person's yes to updates, and OPENGIRL_AUTOUPDATE is not 0
+  , rtMayInstall  :: !Bool         -- ^ the person said yes to installing; without it only the menu's button installs
+  , rtUsable      :: !Bool         -- ^ the updates folder could be made
   , rtPolicy      :: !UrlPolicy
   , rtDir         :: !FilePath
   , rtPin         :: !SignerPin
@@ -280,6 +286,9 @@ start = do
       let answer = fromMaybe (ncUpdateConsent (vcNetwork cfg)) envAnswer
           consented = answer == ConsentAllowed
           autoCfg = consented && not envOff
+          -- [CONSENT] (Envy 12-24) A yes from v0.7.3 or older was to "check and download" only: it goes on doing
+          -- that, and a downloaded update waits for the menu's button until the full question has its yes.
+          mayInstall = updateMayInstall envAnswer (vcNetwork cfg)
           bi = knobBuild k e
           policy = if isJust (kUrl k) then HttpsOrLoopback else HttpsOnly
           pin = case kSigner k of
@@ -295,27 +304,33 @@ start = do
           pure False
         Right () -> pure True
       -- [PINGUARD] no signer name pinned = every installer would be refused after its download: do not download.
-      let auto = autoUpdateArmed autoCfg usable pin
+      let auto = urArm productionRules autoCfg usable pin   -- = autoUpdateArmed; the worker applies the same rule
       when (autoCfg && usable && not auto) $
         logLine "no signer is pinned in this build: no update is downloaded (a newer beta shows as a line + link only)"
-      st0 <- if usable then readState dir else pure emptyUpdateState
+      stRead <- if usable then readState dir else pure emptyUpdateState
       let ours = biVersion bi
       logLine ("version=" ++ T.unpack (renderVersion ours) ++ " today=" ++ show today ++ " auto=" ++ onOff auto
+               ++ " install=" ++ onOff mayInstall
                ++ (if envOff then " (OPENGIRL_AUTOUPDATE=0)" else "") ++ " dir=" ++ maskUserPath dir
                ++ " signers=" ++ show (length (spSignerNames pin)))
-      let continueWith st justUpdated = do
+      let continueWith = continueFrom Nothing
+          -- refused = the staged file failed its checks at this start: the menu says so (and nothing else would)
+          continueFrom :: Maybe Text -> UpdateState -> Maybe Updated -> IO (Maybe ExitCode)
+          continueFrom refused st justUpdated = do
             cleanStray dir st
             -- [ITEM42 F2] the FIRST store is a forced publish too (same steps as 'publish', under publishLock): the
             -- worker forked below and the menu read this ref from other threads, so it never holds a thunk.
             withMVar publishLock $ \_ -> do
               rt0 <- evaluate Runtime
-                { rtBuild = bi, rtToday = today, rtAuto = auto, rtPolicy = policy, rtDir = dir, rtPin = pin
+                { rtBuild = bi, rtToday = today, rtAuto = auto, rtSettingsYes = autoCfg, rtUsable = usable
+                , rtMayInstall = mayInstall
+                , rtPolicy = policy, rtDir = dir, rtPin = pin
                 , rtManifest = Nothing
-                , rtProgress = maybe ProgressIdle (ProgressStaged . stVersion) (usStaged st)
+                , rtProgress = maybe (maybe ProgressIdle (ProgressStaged . stVersion) (usStaged st)) ProgressRefused refused
                 , rtState = st, rtJustUpdated = justUpdated, rtDismissed = False, rtShownSaved = False }
               _ <- evaluate (force (rtProgress rt0, rtManifest rt0, rtState rt0, rtJustUpdated rt0, rtDir rt0))
               atomicWriteIORefForced runtimeRef (Just rt0)   -- heap-checked: beta-gate-selftest HP1-HP3
-            logGate "baked" (gate BetaDates today bi Nothing)
+            logGate "baked" (gateWith BetaDates today bi Nothing (usRequired st))
             -- [OUTBOUND] one pure plan (Viewer.BetaGate.updatePlan, outbound-gate-selftest): no URL = no worker.
             case updatePlan (kArmed k) consented (kUrl k) Endpoints.updateManifestUrl of
               FetchFrom url -> void (forkIO (worker url))
@@ -329,7 +344,8 @@ start = do
             _ -> Nothing
       others <- c_otherInstances
       when (others < 0) (logLine "could not tell whether another OpenGirl is open; assuming none")
-      case decideAtStart ours auto (others > 0) st0 of
+      (st0, skipNow) <- settleLastLaunch dir ours stRead
+      case startWithPermission mayInstall (decideAtStart ours auto (others > 0) st0) of
         StartNormally -> continueWith st0 (pendingLine st0)
         StartWaitForOthers s -> do
           logLine ("update " ++ T.unpack (renderVersion (stVersion s)) ++ " waits: " ++ show others
@@ -341,34 +357,61 @@ start = do
           writeState dir st1
           logLine ("updated: now running " ++ T.unpack (renderVersion ours) ++ ", installer deleted")
           continueWith st1 (pendingLine st1)
-        StartGiveUp st1 -> do
-          forM_ (usStaged st0) (\s -> removeQuiet (dir </> stagedFileName (stVersion s)))
-          clearLaunchCopies dir
-          writeState dir st1
-          logLine ("install gave up after " ++ show maxInstallAttempts ++ " launches; that version is not fetched again")
-          continueWith st1 (pendingLine st1)
+        StartHeld s -> do
+          logLine ("update " ++ T.unpack (renderVersion (stVersion s))
+                   ++ (if stagedHeld st0 then " is held (cancelled, or it failed twice)" else " is ready (no yes to installing by itself)")
+                   ++ ": it installs only from the menu's button")
+          continueWith st0 (pendingLine st0)
+        StartRunInstaller s | skipNow -> do
+          logLine ("update " ++ T.unpack (renderVersion (stVersion s)) ++ " is not started this time; the next start tries again")
+          continueWith st0 (pendingLine st0)
         StartRunInstaller s -> do
           let path = dir </> stagedFileName (stVersion s)
-              st1 = st0 { usStaged = Just s { stAttempts = stAttempts s + 1 } }
+              st1 = st0 { usStaged = Just s { stLaunched = True } }
           -- [ITEM42 F3] checked and started from ONE held private copy: the bytes launched are the bytes checked.
           r <- withVerifiedInstaller pin False dir path (stSize s) (stSha256 s) $ \cf copy -> do
                  when (srRevocationUnknown (cfSignature cf)) $
                    logLine "staged installer: revocation unreachable (cached answers only), accepted on the signer pin"
-                 writeState dir st1
-                 launchInstaller (takeDirectory copy) copy
+                 -- The mark must be on disk before the launch: without it every start would launch again and exit.
+                 marked <- writeStateOk dir st1
+                 if marked then launchInstaller dir copy else pure False
           case r of
             Left why -> do
               logLine ("staged installer REFUSED at start (" ++ T.unpack why ++ "); deleted")
               removeQuiet path
               let st2 = st0 { usStaged = Nothing }
               writeState dir st2
-              continueWith st2 (pendingLine st2)
+              continueFrom (Just why) st2 (pendingLine st2)
             Right launched
               | launched -> do
-                  logLine ("installing " ++ T.unpack (renderVersion (stVersion s)) ++ " (attempt "
-                           ++ show (stAttempts s + 1) ++ " of " ++ show maxInstallAttempts ++ "); viewer exits")
+                  logLine ("installing " ++ T.unpack (renderVersion (stVersion s)) ++ " (failed launches before: "
+                           ++ show (stAttempts s) ++ " of " ++ show maxInstallAttempts ++ "); viewer exits")
                   pure (Just ExitSuccess)
-              | otherwise -> continueWith st1 (pendingLine st1)
+              | otherwise -> do   -- Windows did not start it: a failure, known right away
+                  let st2 = st0 { usStaged = Just s { stAttempts = stAttempts s + 1 } }
+                  writeState dir st2
+                  continueWith st2 (pendingLine st2)
+
+-- | 'settleLaunch' with its files: read the word the launched Setup left, count it, write the state, drop the file.
+-- Whether that Setup still runs shows in its private copy: Windows does not let a running program be deleted.
+settleLastLaunch :: FilePath -> Version -> UpdateState -> IO (UpdateState, Bool)
+settleLastLaunch dir ours st = case usStaged st of
+  Just s | stLaunched s && ours < stVersion s -> do
+    clearLaunchCopies dir
+    setupRuns <- launchCopiesLeft dir
+    r <- try (BS.readFile (resultFile dir))
+    let word = case r of
+          Left (_ :: SomeException) -> Nothing
+          Right bs -> Just (TE.decodeUtf8With TEE.lenientDecode (BS.take 64 bs))
+        (st1, skipNow) = settleLaunch ours setupRuns word st
+    logLine ("last launch of " ++ T.unpack (renderVersion (stVersion s)) ++ " ended: "
+             ++ (if setupRuns then "Setup still runs" else maybe "no result" (show . T.strip) word)
+             ++ "; failed launches: " ++ maybe "-" (show . stAttempts) (usStaged st1) ++ " of " ++ show maxInstallAttempts)
+    when (st1 /= st) $ do
+      writeState dir st1
+      removeQuiet (resultFile dir)
+    pure (st1, skipNow)
+  _ -> pure (st, False)
 
 onOff :: Bool -> String
 onOff b = if b then "on" else "off"
@@ -410,6 +453,12 @@ betaLaunchCheck disp = do
           ours = renderVersion (biVersion bi)
       logGate ("launch disposition=" ++ disp ++ " today=" ++ show today) g
       case gPhase g of
+        PhaseUpdateOnly (RequiredPastGrace rv lastDay) -> do
+          logLine ("REFUSED disposition=" ++ disp ++ " version=" ++ T.unpack ours ++ ": required update "
+                   ++ T.unpack (renderVersion rv) ++ " not taken within its grace, launch refused")
+          pure $ Just $ "This OpenGirl version (" ++ T.unpack ours ++ ") needs a required update ("
+            ++ T.unpack (renderVersion rv) ++ "). It stopped after " ++ T.unpack (renderDate lastDay)
+            ++ ".\n\nDownload the current version from " ++ T.unpack defaultDownloadPage ++ " and install it."
         PhaseUpdateOnly _ -> do
           logLine ("REFUSED disposition=" ++ disp ++ " version=" ++ T.unpack ours ++ ": past grace, launch refused")
           pure $ Just $ "This OpenGirl beta (version " ++ T.unpack ours ++ ") expired on "
@@ -420,16 +469,7 @@ betaLaunchCheck disp = do
 {-# INLINE betaLaunchCheck #-}
 
 logGate :: String -> Gate -> IO ()
-logGate what g = logLine ("gate(" ++ what ++ ") phase=" ++ phaseName (gPhase g) ++ " expires=" ++ show (gExpiry g)
-                          ++ " update-only-from=" ++ show (gEndDay g)
-                          ++ maybe "" (\nr -> " newer=" ++ T.unpack (renderVersion (nrVersion nr))) (gNewer g))
-  where
-    phaseName p = case p of
-      PhaseNormal -> "normal"
-      PhaseNotice -> "notice"
-      PhaseGrace -> "grace"
-      PhaseUpdateOnly (PastGrace _) -> "update-only(past-grace)"
-      PhaseUpdateOnly (BelowOldestAllowed v) -> "update-only(oldest-allowed=" ++ T.unpack (renderVersion v) ++ ")"
+logGate what g = logLine (gateSummary what g)
 
 -- | Other running processes with this exe's name (-1 = unknown). cbits/bg_installer.c.
 foreign import ccall safe "bg_other_instances" c_otherInstances :: IO CInt
@@ -442,9 +482,12 @@ foreign import ccall safe "bg_launch_installer"
 -- | The installer runs on its own and this process exits right after. Callers start the held private copy
 -- ('withVerifiedInstaller', [ITEM42 F3]): the hold only denies writers / renamers / deleters, so the image load
 -- (read + execute, read sharing) and an installer that reads its own exe still open it; it closes when this returns.
+-- @updates@ is the updates folder: an old result there is deleted first, so the next start reads this launch's.
 launchInstaller :: FilePath -> FilePath -> IO Bool
-launchInstaller dir path = do
-  r <- try $ withCWString path $ \p -> withCWString (unwords installerArgs) $ \a -> withCWString dir $ \d ->
+launchInstaller updates path = do
+  removeQuiet (resultFile updates)
+  r <- try $ withCWString path $ \p -> withCWString (installerCommandLine (resultFile updates)) $ \a ->
+         withCWString (takeDirectory path) $ \d ->
          alloca $ \errP -> do
            rc <- c_launchInstaller p a d errP
            err <- peek errP
@@ -474,14 +517,18 @@ readState dir = do
 
 -- | Write the whole file through a temp + rename, so a crash mid-write leaves the old file.
 writeState :: FilePath -> UpdateState -> IO ()
-writeState dir st = do
+writeState dir st = void (writeStateOk dir st)
+
+-- | The same, saying whether it reached the disk.
+writeStateOk :: FilePath -> UpdateState -> IO Bool
+writeStateOk dir st = do
   r <- try $ do
     let tmp = stateFile dir ++ ".tmp"
     SF.writeStrict "BetaUpdate.writeState" tmp (TE.encodeUtf8 (renderUpdateState st))
     SF.renameReplace tmp (stateFile dir)
   case r of
-    Left (e :: SomeException) -> logLine ("state file not written: " ++ take 160 (show e))
-    Right () -> pure ()
+    Left (e :: SomeException) -> logLine ("state file not written: " ++ take 160 (show e)) >> pure False
+    Right () -> pure True
 
 -- | Change the state under the lock, publish it, write it.
 modifyState :: (UpdateState -> UpdateState) -> IO ()
@@ -495,6 +542,8 @@ modifyState f = withMVar stateLock $ \_ -> do
 -- | Delete what no state line owns: any *.part, any installer that is not the staged one, a stray temp file.
 cleanStray :: FilePath -> UpdateState -> IO ()
 cleanStray dir st = do
+  -- After an update Setup opens this viewer while it is still finishing, so its private copy goes at a later start.
+  clearLaunchCopies dir
   r <- try (listDirectory dir)
   case r of
     Left (_ :: SomeException) -> pure ()
@@ -514,9 +563,13 @@ removeQuiet p = do
     Right () -> pure ()
 
 -- ---------------------------------------------------------------------------------------------------------------
--- Worker: manifest, then (maybe) the installer
+-- Worker: manifest, then (maybe) the installer. The sequence and every decision are in Viewer.BetaDownload
+-- (beta-update-selftest runs the same code against a mock server); here are only the viewer's three outside parts:
+-- http-client, Viewer.SafeFile and WinVerifyTrust.
 -- ---------------------------------------------------------------------------------------------------------------
 
+-- | PIN_SOLE_FORCER(beta-update-worker): see Viewer.BetaDownload's header. Everything this thread builds reaches
+-- the menu only through 'publish' / 'modifyState' (forced to normal form, one atomic write).
 worker :: Text -> IO ()
 worker url = do
   r <- try (workerBody url)
@@ -534,140 +587,47 @@ workerBody url = do
   forM_ mrt $ \rt0 -> do
     mgr <- HC.newManager (TLS.tlsManagerSettings
       { HC.managerResponseTimeout = HC.responseTimeoutMicro (manifestTimeoutSeconds * 1000000) })
-    let ours = biVersion (rtBuild rt0)
-    fetched <- fetchManifest mgr (rtPolicy rt0) url
-    case fetched >>= decodeManifest of
-      Left why -> logLine ("manifest: none (" ++ T.unpack why ++ "); the baked date holds")
-      Right raw -> case validateManifest (rtPolicy rt0) ours raw of
-        Left why -> logLine ("manifest ignored (" ++ T.unpack why ++ "); the baked date holds")
-        Right (m, notes) -> do
-          forM_ notes (\n -> logLine ("manifest: " ++ T.unpack n))
-          -- [ITEM42 F1] remember this manifest's extension for our version BEFORE the menu can act on it: the menu's
-          -- child is a launch away from the menu ('betaLaunchCheck'), which knows only the baked dates + this line.
-          let ext = fmap (\d -> (ours, d)) (mExtendUntil m)
-          rtx <- readIORef runtimeRef
-          when (fmap (usExtended . rtState) rtx /= Just ext) $ do
-            modifyState (\s -> s { usExtended = ext })
-            logLine ("extension remembered: " ++ maybe "none" (show . snd) ext)
-          publish (\rt -> rt { rtManifest = Just m })
-          logGate "manifest" (gate BetaDates (rtToday rt0) (rtBuild rt0) (Just m))
-          rt1 <- readIORef runtimeRef
-          let st = maybe emptyUpdateState rtState rt1
-          case decideDownload ours (rtAuto rt0) st (mNewest m) of
-            NoNewer -> logLine "up to date"
-            AutoOff -> logLine "a newer beta exists; automatic updates are off (line + link only)"
-            SkippedVersion -> do
-              logLine "a newer beta exists, but it failed to install twice; not fetched again"
-              -- the "new beta available" line + link takes over (surfaceFor shows it for a failed progress)
-              publish (\x -> x { rtProgress = ProgressFailed "failed to install twice" })
-            AlreadyStaged -> logLine "the newer beta is already downloaded and verified"
-            Fetch nr -> download mgr rt0 nr
+    let env = WorkerEnv
+          { weTransport = httpTransport mgr
+          , weFiles = safeFileOps
+          , weSignature = checkSignature True          -- full chain, revocation checked online (DESIGN sec 4)
+          , wePin = rtPin rt0
+          , wePolicy = rtPolicy rt0
+          , weBuild = rtBuild rt0
+          , weToday = rtToday rt0
+          , weSettingsYes = rtSettingsYes rt0
+          , weFolderUsable = rtUsable rt0
+          , weDir = rtDir rt0
+          , weLog = logLine
+          , weProgress = \p -> publish (\x -> x { rtProgress = p })
+          , weReadState = maybe emptyUpdateState rtState <$> readIORef runtimeRef
+          , weModifyState = modifyState
+          , wePublishManifest = \m -> publish (\x -> x { rtManifest = Just m })
+          }
+    void (runUpdateWorker env url)
 
--- | One plain GET, no headers of our own, no redirects, at most 64 KB, a hard deadline.
-fetchManifest :: HC.Manager -> UrlPolicy -> Text -> IO (Either Text BS.ByteString)
-fetchManifest mgr policy url
-  | not (isAllowedUrl policy url) = pure (Left "manifest URL refused by policy")
-  | otherwise = do
-      r <- try $ timeout ((manifestTimeoutSeconds + 1) * 1000000) $ do
-        req0 <- HC.parseRequest (T.unpack url)
-        let req = req0 { HC.redirectCount = 0, HC.requestHeaders = [] }
-        HC.withResponse req mgr $ \resp -> do
-          let status = HT.statusCode (HC.responseStatus resp)
-          if status /= 200
-            then pure (Left ("HTTP " <> T.pack (show status)))
-            else readCapped (HC.responseBody resp) maxManifestBytes
-      pure $ case r of
-        Left (e :: SomeException) -> Left ("fetch failed: " <> T.pack (take 120 (show e)))
-        Right Nothing -> Left "timed out"
-        Right (Just x) -> x
-  where
-    readCapped body cap = go 0 []
-      where go n acc = do
-              c <- HC.brRead body
-              if BS.null c then pure (Right (BS.concat (reverse acc)))
-              else if n + BS.length c > cap then pure (Left "manifest is over 64 KB")
-              else go (n + BS.length c) (c : acc)
+-- | http-client as the worker's transport: no headers of our own, the request's own redirect count, its response
+-- timeout, and (for the manifest) a hard deadline over the whole request.
+httpTransport :: HC.Manager -> Transport
+httpTransport mgr = Transport $ \gr consume -> do
+  let one = do
+        req0 <- HC.parseRequest (T.unpack (grUrl gr))
+        let req = req0 { HC.redirectCount = grMaxRedirects gr, HC.requestHeaders = []
+                       , HC.responseTimeout = HC.responseTimeoutMicro (grTimeoutMicros gr) }
+        HC.withResponse req mgr $ \resp ->
+          consume (HT.statusCode (HC.responseStatus resp)) (HC.brRead (HC.responseBody resp))
+  case grDeadlineMicros gr of
+    Nothing -> one
+    Just d -> fromMaybe (Left "timed out") <$> timeout d one
 
--- | Stream the installer to <version>.exe.part, hashing as it goes; check size + sha256; rename; check the
--- signature; only then write the state line that lets a later start run it.
-download :: HC.Manager -> Runtime -> NewestRelease -> IO ()
-download mgr rt nr = do
-  let dir = rtDir rt
-      final = dir </> stagedFileName (nrVersion nr)
-      part = final ++ ".part"
-      total = nrSize nr
-      failWith why = do
-        removeQuiet part
-        removeQuiet final
-        logLine ("download of " ++ T.unpack (renderVersion (nrVersion nr)) ++ " REFUSED: " ++ T.unpack why)
-        publish (\x -> x { rtProgress = ProgressFailed why })
-  free <- SF.driveFreeBytes dir
-  case free of
-    Just f | f < total + 64 * 1048576 ->
-      failWith ("disk full: " <> T.pack (show (f `div` 1048576)) <> " MB free, need "
-                <> T.pack (show ((total + 64 * 1048576) `div` 1048576)) <> " MB")
-    _ -> do
-      removeQuiet part
-      publish (\x -> x { rtProgress = ProgressFetching 0 total })
-      logLine ("downloading " ++ T.unpack (renderVersion (nrVersion nr)) ++ " (" ++ show total ++ " bytes)")
-      r <- try $ do
-        req0 <- HC.parseRequest (T.unpack (nrInstallerUrl nr))
-        let req = req0 { HC.redirectCount = 5, HC.requestHeaders = []
-                       , HC.responseTimeout = HC.responseTimeoutMicro (60 * 1000000) }
-        HC.withResponse req mgr $ \resp -> do
-          let status = HT.statusCode (HC.responseStatus resp)
-          if status /= 200 then pure (Left ("HTTP " <> T.pack (show status))) else do
-            ctx <- newSha256
-            let flushEvery = 4 * 1048576
-                loop got pending pendingLen lastShown = do
-                  c <- HC.brRead (HC.responseBody resp)
-                  if BS.null c
-                    then do
-                      unless (null pending) (SF.appendLazy "BetaUpdate.download" part (LBS.fromChunks (reverse pending)))
-                      pure (Right got)
-                    else do
-                      let got' = got + fromIntegral (BS.length c)
-                      if got' > total then pure (Left "server sent more bytes than the manifest's size") else do
-                        sha256Update ctx c
-                        let pending' = c : pending
-                            pendingLen' = pendingLen + BS.length c
-                        (p2, l2) <- if pendingLen' >= flushEvery
-                          then SF.appendLazy "BetaUpdate.download" part (LBS.fromChunks (reverse pending')) >> pure ([], 0)
-                          else pure (pending', pendingLen')
-                        shown <- if got' - lastShown >= 1048576 || got' == total
-                          then publish (\x -> x { rtProgress = ProgressFetching got' total }) >> pure got'
-                          else pure lastShown
-                        loop got' p2 l2 shown
-            res <- loop 0 [] 0 0
-            case res of
-              Left why -> pure (Left why)
-              Right got -> do
-                hex <- sha256FinalHex ctx
-                pure (Right (got, hex))
-      case r of
-        Left (e :: SomeException) -> failWith ("download failed: " <> T.pack (take 120 (show e)))
-        Right (Left why) -> failWith why
-        Right (Right (got, hex))
-          | got /= total -> failWith ("partial download: " <> T.pack (show got) <> " of " <> T.pack (show total) <> " bytes")
-          | hex /= nrSha256 nr -> failWith ("sha256 " <> hex <> " is not the manifest's")
-          | otherwise -> do
-              SF.renameReplace part final
-              -- Again from disk (what will run is the file, not the stream), then the signature and the pin.
-              checked <- checkInstallerFile (rtPin rt) True final total (nrSha256 nr)
-              case checked of
-                Left why -> failWith why
-                Right cf -> do
-                  modifyState $ \st ->
-                    st { usStaged = Just (Staged (nrVersion nr) (nrSha256 nr) total (nrNotes nr) (nrNotesUrl nr) 0) }
-                  -- an older staged installer, if any, is no longer owned by the state file
-                  forM_ (usStaged (rtState rt)) $ \old ->
-                    when (stVersion old /= nrVersion nr) (removeQuiet (dir </> stagedFileName (stVersion old)))
-                  publish (\x -> x { rtProgress = ProgressStaged (nrVersion nr) })
-                  let sig = cfSignature cf
-                  logLine ("verified " ++ T.unpack (renderVersion (nrVersion nr)) ++ " (signer '" ++ T.unpack (srSigner sig)
-                           ++ "', timestamped=" ++ onOff (srTimestamped sig) ++ ", revocation "
-                           ++ (if srRevocationUnknown sig then "unreachable, accepted on the signer pin" else "checked")
-                           ++ "); installs at the next start")
+-- | Viewer.SafeFile's safe calls (no GHC Handle, no unsafe FFI on a slow volume).
+safeFileOps :: FileOps
+safeFileOps = FileOps
+  { foAppend = \path chunks -> SF.appendLazy "BetaUpdate.download" path (LBS.fromChunks chunks)
+  , foRename = SF.renameReplace
+  , foRemoveIfExists = removeQuiet
+  , foFreeBytes = SF.driveFreeBytes
+  }
 
 -- ---------------------------------------------------------------------------------------------------------------
 -- The login menu's per-frame calls
@@ -675,12 +635,13 @@ download mgr rt nr = do
 
 menuView :: Runtime -> MenuView
 menuView rt = MenuView
-  { mvGate = gate BetaDates (rtToday rt) (rtBuild rt) (rtManifest rt)
+  { mvGate = gateWith BetaDates (rtToday rt) (rtBuild rt) (rtManifest rt) (usRequired (rtState rt))
   , mvAutoUpdate = rtAuto rt
   , mvProgress = rtProgress rt
   , mvJustUpdated = rtJustUpdated rt
   , mvDismissed = rtDismissed rt
   , mvPage = maybe defaultDownloadPage mDownloadPage (rtManifest rt)
+  , mvHeld = waitsForClick (rtMayInstall rt) (rtState rt)
   }
 
 -- | This frame's commands (none when the feature is off for this launch).
@@ -730,16 +691,18 @@ betaMenuEvents evs = do
           let path = rtDir rt </> stagedFileName (stVersion s)
           -- [ITEM42 F3] same as the start path: one held private copy is checked and started.
           r <- withVerifiedInstaller (rtPin rt) False (rtDir rt) path (stSize s) (stSha256 s) $ \_ copy -> do
-                 modifyState (\st -> st { usStaged = Just s { stAttempts = stAttempts s + 1 } })
-                 launchInstaller (takeDirectory copy) copy
+                 modifyState (\st -> st { usStaged = Just s { stLaunched = True } })
+                 launchInstaller (rtDir rt) copy
           case r of
             Left why -> do
               logLine ("staged installer REFUSED (" ++ T.unpack why ++ "); deleted")
               removeQuiet path
               modifyState (\st -> st { usStaged = Nothing })
-              publish (\x -> x { rtProgress = ProgressFailed why })
+              publish (\x -> x { rtProgress = ProgressRefused why })
               pure False
             Right launched -> do
-              when launched (logLine ("installing " ++ T.unpack (renderVersion (stVersion s)) ++ " now; viewer exits"))
+              if launched
+                then logLine ("installing " ++ T.unpack (renderVersion (stVersion s)) ++ " now; viewer exits")
+                else modifyState (\st -> st { usStaged = Just s { stAttempts = stAttempts s + 1 } })
               pure launched
 {-# INLINE betaMenuEvents #-}

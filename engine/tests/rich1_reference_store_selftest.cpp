@@ -166,21 +166,36 @@ int main() {
     scene_referenced_asset_uuids_legacy(&lid,1,tex,96,&tc,mats,32,&mc,&totalTex,&totalMat,&lc);
     assert(lc==2 && tex[(tc-2)*16+15]==23 && tex[(tc-1)*16+15]==24);
 
-    // The native request set must include authored maps even when ordinary
-    // sighted-distance collection is disabled. This was the missing request seam.
+    // Authored maps reach the native request set even when ordinary sighted-distance
+    // collection is disabled (sightedDistOn=0). For a STRUCTURE prim they arrive via the
+    // map-only lane (COLLECT_LANE_MAPONLY), not the scene-wide TEX lane: RICH2 MAT4
+    // (OPENGIRL_MAP_SEEN_ONLY, default on) requests a structure map only while its object
+    // is in frustum, by unioning (in-frustum set AND map-only) at the swap. Distance and
+    // size priority still cover every map. Run with OPENGIRL_MAP_SEEN_ONLY=0 and the
+    // TEX==0 assert below must fail: that is this block's NEG.
     CollectRow cr{};cr.lid=21;cr.wx=10;cr.sx=cr.sy=cr.sz=1;cr.pcode=9;
     uint8_t emptyPool[16]{};uint32_t collectStats[8]{},contribN=0;
     CollectContrib contributions[8]{};
     collect_reset();collect_set_camera(0,0,0);
     collect_fold(&cr,1,emptyPool,0,nullptr,0,0,1,contributions,8,&contribN,collectStats);
-    assert(collect_export_count(COLLECT_LANE_TEX)==2);
+    assert(collect_export_count(COLLECT_LANE_TEX)==0);
     assert(collect_export_count(COLLECT_LANE_DIST)==2);
     assert(collect_export_count(COLLECT_LANE_SIZE)==2);
     uint8_t requested[32]{};float values[2]{};
-    assert(collect_export(COLLECT_LANE_TEX,requested,nullptr,nullptr,2)==2);
-    assert(requested[15]==23 && requested[31]==24);
+    // Set exports carry no order: check membership, not position.
+    assert(collect_export(COLLECT_LANE_MAPONLY,requested,nullptr,nullptr,2)==2);
+    assert((requested[15]==23 && requested[31]==24) || (requested[15]==24 && requested[31]==23));
     assert(collect_export(COLLECT_LANE_DIST,requested,values,nullptr,2)==2);
     assert(values[0]>0 && values[0]==values[1]);
+    // AVATAR case: an avatar's maps stay in the scene-wide TEX lane unconditionally
+    // (off-screen avatars are drawn on purpose) and also join the avatar texture lane.
+    CollectRow av=cr;av.pcode=47;
+    collect_reset();collect_set_camera(0,0,0);
+    collect_fold(&av,1,emptyPool,0,nullptr,0,0,1,contributions,8,&contribN,collectStats);
+    assert(collect_export_count(COLLECT_LANE_TEX)==2);
+    assert(collect_export_count(COLLECT_LANE_AVTEX)==2);
+    assert(collect_export(COLLECT_LANE_TEX,requested,nullptr,nullptr,2)==2);
+    assert((requested[15]==23 && requested[31]==24) || (requested[15]==24 && requested[31]==23));
     rich_material_epoch(runtime,8);
     assert(rich_material_submit(runtime,7,material,&authored,1)==0);
     assert(rich_material_pump(runtime,0,0,0,8,stats)==1);
@@ -188,7 +203,8 @@ int main() {
     assert(lc==0);
     collect_reset();
     collect_fold(&cr,1,emptyPool,0,nullptr,0,0,0,nullptr,0,&contribN,collectStats);
-    assert(collect_export_count(COLLECT_LANE_TEX)==0); // no stale material after epoch retirement
+    assert(collect_export_count(COLLECT_LANE_TEX)==0);
+    assert(collect_export_count(COLLECT_LANE_MAPONLY)==0); // no stale material after epoch retirement
     uint64_t serial=0;
     auto first=rich_material_requests(runtime,8,&serial,candidate,100);
     assert(first==1 && candidate[15]==9);

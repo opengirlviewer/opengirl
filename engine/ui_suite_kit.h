@@ -159,6 +159,17 @@ inline void Raised(ImDrawList* dl, ImVec2 a, ImVec2 b, float r, float edge, floa
  dl->AddLine(ImVec2(a.x + r * .8f, y), ImVec2(b.x - r * .8f, y), Col(0xFFFFFF, t.hl * alpha), ImMax(1.f, s));
 }
 
+// A greyed button: the viewer's rule (UiPick::GreyedLook) on the Suite's own colours. Flat, solid, no shadow.
+// Moved toward t.grey, what a greyed tile stands on: in Goth a button and a card have the same colour.
+inline UiPick::Greyed GreyedLook() {
+ const Theme& t = T();
+ return UiPick::GreyedLook(UiPick::Hex(t.btn), UiPick::Hex(t.grey), UiPick::Hex(t.muted));
+}
+inline void Flat(ImDrawList* dl, ImVec2 a, ImVec2 b, float r, const UiPick::Greyed& g) {
+ dl->AddRectFilled(a, b, ImGui::GetColorU32(g.plate), r);
+ dl->AddRect(a, b, ImGui::GetColorU32(g.edge), r, 0, 1);
+}
+
 /* ---- the theme motifs (rule 19): pastel heart, goth bat, cottage flower ---- */
 inline void ClosePath(ImDrawList* dl) {
  ImVector<ImVec2>& p = dl->_Path;
@@ -195,17 +206,18 @@ inline void Bat(ImDrawList* dl, ImVec2 c, float size, ImU32 col) {
  dl->PathLineTo(P(1.6f, -4.6f));
  ClosePath(dl); dl->PathFillConcave(col);
 }
-inline void Flower(ImDrawList* dl, ImVec2 c, float size) {
+// ink != 0: greyed, the same shape in one ink with a hole (paper) for the middle.
+inline void Flower(ImDrawList* dl, ImVec2 c, float size, ImU32 ink = 0, ImU32 paper = 0) {
  const float k = size / 14.4f;
  const float stroke = ImMax(1.f, .45f * k);
  for (int i = 0; i < 8; ++i) {
   const float a = float(i) * IM_PI / 4;
   const ImVec2 pc(c.x + 3.6f * k * std::sin(a), c.y - 3.6f * k * std::cos(a));
-  dl->AddEllipseFilled(pc, ImVec2(1.75f * k, 3.3f * k), Col(0xFFFFFF), a);
-  dl->AddEllipse(pc, ImVec2(1.75f * k, 3.3f * k), Col(0x3B2416, .5f), a, 0, stroke);
+  dl->AddEllipseFilled(pc, ImVec2(1.75f * k, 3.3f * k), ink ? ink : Col(0xFFFFFF), a);
+  if (!ink) dl->AddEllipse(pc, ImVec2(1.75f * k, 3.3f * k), Col(0x3B2416, .5f), a, 0, stroke);
  }
- dl->AddCircleFilled(c, 2.3f * k, Col(0xF2B53C));
- dl->AddCircle(c, 2.3f * k, Col(0x8A5A12), 0, stroke);
+ dl->AddCircleFilled(c, 2.3f * k, ink ? paper : Col(0xF2B53C));
+ if (!ink) dl->AddCircle(c, 2.3f * k, Col(0x8A5A12), 0, stroke);
 }
 /* The current theme's motif centred on c. col colours the heart / bat; the flower keeps its own. */
 inline void Motif(ImDrawList* dl, ImVec2 c, float size, ImU32 col) {
@@ -220,7 +232,7 @@ inline void Motif(ImDrawList* dl, ImVec2 c, float size, ImU32 col) {
    polyline 8,13 17,22 8,31, stroke 3.4, round caps + join, in the glyph colour; the motif placed by the svg's one
    translate + scale. c = the glyph's centre, box = its size in px. The chevron is filled as ONE outline (not a
    polyline plus cap dots), so a greyed alpha does not double up where pieces would overlap. */
-inline void PromptGlyph(ImDrawList* dl, ImVec2 c, float box, ImU32 col) {
+inline void PromptGlyph(ImDrawList* dl, ImVec2 c, float box, ImU32 col, bool greyed = false, ImU32 paper = 0) {
  const float k = box / 44.f, r = 1.7f * k, q = IM_PI * .25f;
  auto P = [&](float x, float y) { return ImVec2(c.x + (x - 22.f) * k, c.y + (y - 22.f) * k); };
  const ImVec2 A = P(8, 13), B = P(17, 22), C = P(8, 31);
@@ -233,7 +245,7 @@ inline void PromptGlyph(ImDrawList* dl, ImVec2 c, float box, ImU32 col) {
  dl->PathArcTo(A, r, 3 * q, 7 * q);
  ClosePath(dl); dl->PathFillConcave(col);
  switch (ThemeIndex()) {
-  case 1: Flower(dl, P(30.4f, 26.6f), 14.4f * 1.3f * k); break;   // translate(30.4 26.6) scale(1.3)
+  case 1: Flower(dl, P(30.4f, 26.6f), 14.4f * 1.3f * k, greyed ? col : 0, paper); break;   // translate(30.4 26.6) scale(1.3)
   case 2: Bat(dl, P(31.5f, 24.3f), 20.8f * k, col); break;        // translate(31.5 24.2) scale(1); Bat's centre y .1
   default: Heart(dl, P(29, 28.3f), 16 * k, col); break;           // the heart path is drawn in glyph units
  }
@@ -463,7 +475,7 @@ struct Kit {
   Span f[3]; Fields(tb, te, f, 3);
   const int flags = int(c.f[3]), kind = flags & 15;
   const bool greyed = flags & 16, latched = flags & 32, centred = flags & 64;
-  const float alpha = greyed ? .45f : 1.f;
+  const UiPick::Greyed off = GreyedLook();   // greyed = solid and readable, never see-through
   ImFont* face = kind == 3 || kind == 4 ? body : bold;
   const float px = kind == 1 ? Px(25, true) : kind == 2 ? Px(15.5f, true) : kind == 3 ? Px(13, false)
                  : kind == 4 ? ImGui::GetFontSize() : Px(13, true);
@@ -480,19 +492,24 @@ struct Kit {
   const bool down = held || (latched && !greyed);
   ImDrawList* dl = ImGui::GetWindowDrawList();
   const ImVec2 b(a.x + w, a.y + h);
-  const ImU32 ink = Col(t.btntx, alpha);
+  const ImU32 ink = greyed ? ImGui::GetColorU32(off.ink) : Col(t.btntx);
+  auto plate = [&](float r, float edge, float border, unsigned trim, float dy, float blur) {
+   if (greyed) Flat(dl, a, b, r, off); else Raised(dl, a, b, r, edge, border, trim, dy, blur, hover, down, 1, s);
+  };
   switch (kind) {
    case 1: {   // big button under the art: glyph tile, label, line, note with the rule-15 dot
     const float edge = 5 * s, dy = down ? edge : 0;
-    Raised(dl, a, b, 24 * s, edge, 2 * s, t.trim, 12 * s, 30 * s, hover, down, alpha, s);
+    plate(24 * s, edge, 2 * s, t.trim, 12 * s, 30 * s);
     const ImVec2 ga(a.x + 10 * s, a.y + dy + 3 * s), gb(b.x - 10 * s, a.y + dy + 3 * s + h * .44f);
-    const int v0 = dl->VtxBuffer.Size;
-    dl->AddRectFilled(ga, gb, Col(0xFFFFFF, t.hl * .55f * alpha), 20 * s, ImDrawFlags_RoundCornersTop);
-    AlphaY(dl, v0, ga.y, gb.y, 1, 0);
+    if (!greyed) {
+     const int v0 = dl->VtxBuffer.Size;
+     dl->AddRectFilled(ga, gb, Col(0xFFFFFF, t.hl * .55f), 20 * s, ImDrawFlags_RoundCornersTop);
+     AlphaY(dl, v0, ga.y, gb.y, 1, 0);
+    }
     const float tile = 70 * s, tx = a.x + 24 * s, cy = (a.y + b.y) * .5f + dy;
-    dl->AddRectFilled(ImVec2(tx, cy - tile * .5f), ImVec2(tx + tile, cy + tile * .5f), Col(0xFFFFFF, .16f * alpha), 18 * s);
-    dl->AddRect(ImVec2(tx, cy - tile * .5f), ImVec2(tx + tile, cy + tile * .5f), Col(0xFFFFFF, .30f * alpha), 18 * s, 0, 1);
-    PromptGlyph(dl, ImVec2(tx + tile * .5f, cy), 52 * s, Col(t.glyph, alpha));
+    dl->AddRectFilled(ImVec2(tx, cy - tile * .5f), ImVec2(tx + tile, cy + tile * .5f), Col(0xFFFFFF, greyed ? 0 : .16f), 18 * s);
+    dl->AddRect(ImVec2(tx, cy - tile * .5f), ImVec2(tx + tile, cy + tile * .5f), greyed ? ImGui::GetColorU32(off.edge) : Col(0xFFFFFF, .30f), 18 * s, 0, 1);
+    PromptGlyph(dl, ImVec2(tx + tile * .5f, cy), 52 * s, greyed ? ink : Col(t.glyph), greyed, ImGui::GetColorU32(off.plate));
     const float x0 = tx + tile + 18 * s, tw = ImMax(1.f, b.x - 24 * s - x0);
     const float lpx = Px(13.5f, false), npx = Px(12.5f, true);
     const ImVec2 lsz = Measure(body, lpx, f[1].b, f[1].e, tw);
@@ -501,37 +518,40 @@ struct Kit {
     float y = a.y + dy + (h - total) * .5f;
     dl->PushClipRect(a, ImVec2(b.x, b.y + edge), true);
     TextFit(dl, bold, px, ImVec2(x0, y), ink, f[0].b, f[0].e, tw); y += ts.y;
-    if (!f[1].empty()) { y += 5 * s; dl->AddText(body, lpx, ImVec2(x0, y), Col(SmallTx(t), SmallA(.93f) * alpha), f[1].b, f[1].e, tw); y += lsz.y; }
+    if (!f[1].empty()) { y += 5 * s; dl->AddText(body, lpx, ImVec2(x0, y), greyed ? ink : Col(SmallTx(t), SmallA(.93f)), f[1].b, f[1].e, tw); y += lsz.y; }
     if (!f[2].empty()) {
      y += 7 * s;
      const ImVec2 dc(x0 + 4.5f * s, y + nsz.y * .5f);
-     dl->AddCircleFilled(dc, 6.5f * s, Col(t.swring, t.swringA * alpha));
-     dl->AddCircleFilled(dc, 4.5f * s, Col(t.dot, alpha));
-     dl->AddText(bold, npx, ImVec2(x0 + 16 * s, y), Col(SmallTx(t), SmallA(.95f) * alpha), f[2].b, f[2].e, tw - 16 * s);
+     dl->AddCircleFilled(dc, 6.5f * s, Col(t.swring, greyed ? 0 : t.swringA));
+     dl->AddCircleFilled(dc, 4.5f * s, greyed ? ink : Col(t.dot));
+     dl->AddText(bold, npx, ImVec2(x0 + 16 * s, y), greyed ? ink : Col(SmallTx(t), SmallA(.95f)), f[2].b, f[2].e, tw - 16 * s);
     }
     dl->PopClipRect();
     break; }
    case 2: {   // "New here? Ask Claude": the glyph (30 px, rule 17), then the words
     const float edge = 3 * s, dy = down ? edge : 0;
-    Raised(dl, a, b, 16 * s, edge, 2 * s, t.trim, 7 * s, 16 * s, hover, down, alpha, s);
-    PromptGlyph(dl, ImVec2(a.x + (8 + 15) * s, (a.y + b.y) * .5f + dy), 30 * s, Col(t.glyph, alpha));
+    plate(16 * s, edge, 2 * s, t.trim, 7 * s, 16 * s);
+    PromptGlyph(dl, ImVec2(a.x + (8 + 15) * s, (a.y + b.y) * .5f + dy), 30 * s, greyed ? ink : Col(t.glyph), greyed, ImGui::GetColorU32(off.plate));
     TextFit(dl, bold, px, ImVec2(a.x + (8 + 30 + 9) * s, a.y + dy + (h - ts.y) * .5f), ink, f[0].b, f[0].e,
             w - (8 + 30 + 9 + 12) * s);
     break; }
    case 3: {   // quiet (Refresh)
-    dl->AddRectFilled(a, b, Col(hover ? t.cardline : t.card, alpha), 12 * s);
-    dl->AddRect(a, b, Col(t.line, alpha), 12 * s, 0, 1);
-    TextFit(dl, body, px, ImVec2(a.x + ImMax(6 * s, (w - ts.x) * .5f), a.y + (h - ts.y) * .5f), Col(t.text, alpha),
+    if (greyed) Flat(dl, a, b, 12 * s, off);
+    else {
+     dl->AddRectFilled(a, b, Col(hover ? t.cardline : t.card), 12 * s);
+     dl->AddRect(a, b, Col(t.line), 12 * s, 0, 1);
+    }
+    TextFit(dl, body, px, ImVec2(a.x + ImMax(6 * s, (w - ts.x) * .5f), a.y + (h - ts.y) * .5f), greyed ? ink : Col(t.text),
             f[0].b, f[0].e, w - 12 * s);
     break; }
    case 4: {   // link
-    const ImU32 col = Col(t.title, alpha);
+    const ImU32 col = greyed ? Col(t.muted) : Col(t.title);
     TextFit(dl, body, px, ImVec2(a.x, a.y + (h - ts.y) * .5f), col, f[0].b, f[0].e, w + 1);
     if (hover) dl->AddLine(ImVec2(a.x, a.y + (h + ts.y) * .5f), ImVec2(a.x + ImMin(w, ts.x), a.y + (h + ts.y) * .5f), col, 1);
     break; }
    default: {  // small card button
     const float edge = 2 * s, dy = down ? edge : 0;
-    Raised(dl, a, b, 10 * s, edge, 1 * s, t.edge, 5 * s, 10 * s, hover, down, alpha, s);
+    plate(10 * s, edge, 1 * s, t.edge, 5 * s, 10 * s);
     TextFit(dl, bold, px, ImVec2(a.x + ImMax(4 * s, (w - ts.x) * .5f), a.y + dy + (h - ts.y) * .5f), ink,
             f[0].b, f[0].e, w - 8 * s);
     break; }
@@ -584,9 +604,9 @@ struct Kit {
   const float lpx = Px(14, true), spx = Px(11.5f, false);
   const float lh = Measure(bold, lpx, "Ag", nullptr).y, sh = f[3].empty() ? 0 : Measure(body, spx, "Ag", nullptr).y;
   float y = cy - (lh + (sh > 0 ? 2 * s + sh : 0)) * .5f;
-  const float ta = greyed ? .7f : 1.f;
-  TextFit(dl, bold, lpx, ImVec2(x0, y), Col(t.text, ta), f[2].b, f[2].e, tw);
-  if (sh > 0) TextFit(dl, body, spx, ImVec2(x0, y + lh + 2 * s), Col(t.muted, ta), f[3].b, f[3].e, tw);
+  // Greyed: the quiet ink, solid. The second line says WHY it is greyed, so it has to be readable.
+  TextFit(dl, bold, lpx, ImVec2(x0, y), Col(greyed ? t.muted : t.text), f[2].b, f[2].e, tw);
+  if (sh > 0) TextFit(dl, body, spx, ImVec2(x0, y + lh + 2 * s), Col(t.muted), f[3].b, f[3].e, tw);
   dl->PopClipRect();
  }
 

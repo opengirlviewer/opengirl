@@ -38,6 +38,8 @@ module Viewer.UITypes
   , uiDrawTextAt
   , uiTextCont
   , uiAnchorBottomFloor
+  , uiLookHint
+  , uiDragArea, uiPicture, uiPictureButton
     -- * Event type constants
   , evtButtonClicked, evtSliderChanged, evtCheckboxToggled
   , evtButtonRightClicked
@@ -49,6 +51,7 @@ module Viewer.UITypes
   , evtTabClosed
   , evtButtonDoubleClicked
   , evtPanelDroppedOnCorner
+  , evtDragArea
     -- * Marshalling
   , cmdToRaw
   , cmdsToRaws
@@ -93,6 +96,12 @@ data KitOp = KitStyleBegin | KitStyleEnd | KitToolbarBegin | KitToolbarEnd | Kit
   | KitSuiteBegin | KitSuiteEnd | KitSuitePlate | KitSuiteInk | KitSuiteInkPop | KitSuiteButton | KitSuiteTile
   | KitSuiteCardIcon | KitSuiteSwitch | KitSuiteMark | KitSuiteThemePicker | KitSuitePersona | KitSuiteCaption
   | KitSuiteToast | KitSuiteMore
+  -- [SHAPE] a slider row of the window "My avatar" (engine/ui_shape_slider.h, Viewer.GUI.AvatarWindow): id = the
+  --   first of three, text name \US low end \US high end, f1 the number now, f2 the saved one (0..100), f3 1 changed
+  --   2 locked. Events: id SliderChanged while it moves, id+1 SliderChanged at the end of a drag or typed, id+2
+  --   ButtonClicked = back to the saved number. f3 4 = a button that is held: text its words, f1 what we believe
+  --   (1 held), f2 width; id SliderChanged 1 / 0 when that is not so.
+  | KitShapeSlider
   deriving (Show, Eq, Enum, Bounded)
 
 -- | High-level UI command ADT (pure, QC-testable)
@@ -127,6 +136,13 @@ data UICmd
   -- ordinary uiButton opcode with the previously-always-zero f[3] as the flag,
   -- so every existing Button/ButtonCompact/ButtonSized stays byte-identical.
   | ButtonWrap   !Word32 !Text
+  | ButtonRow    !Word32 !Text       -- one row of a list or tree: a Button (same id, same events) that a theme with rows draws flat and full width (engine mode 6)
+  | ButtonStrip !Int                 -- the next n buttons (Button, ColorButton) are one row of tabs or filters: a theme with strips lays one plate under them
+    -- Never put this or MainAction between a multi-line text box and its "SameLine, Button": the box looks exactly two
+    -- commands ahead to leave room for that button.
+  | MainAction                       -- the next button is what this window is for: raised in a theme that has two kinds of buttons
+  | ButtonWaiting !Word32 !Text !Bool -- a button that does not count yet: greyed, takes no click. Same place and
+                                     -- size as Button (False) or ButtonWrap (True). uiButton with f[1] = 1
   | ColorButtonWrap !Word32 !Text !Float !Float !Float -- same color-button opcode; opt-in width preflight
   | TextButton !Word32 !Text !Float !Float !Float -- clickable text, RGB, no plate
   -- Deliberately sized action button.  Kept as an opt-in constructor so the
@@ -138,6 +154,10 @@ data UICmd
   | SliderFloatDb !Word32 !Text !Float !Float !Float  -- id label val min max
   -- Same opcode, f[3]=2: integer readout ("10", not "10.000"); the engine's format makes a drag step by 1.
   | SliderFloatInt !Word32 !Text !Float !Float !Float -- id label val min max
+  -- Same opcode, f[3]=3: a distance on a logarithmic scale, so that the near end gets the room. It reads "12 m", but moves
+  -- without steps: SliderChanged carries the exact value (12.34).
+  -- A label that starts with ## shows no text.
+  | SliderFloatMetres !Word32 !Text !Float !Float !Float -- id label val min max
   | Checkbox     !Word32 !Text !Bool
   | Separator
   | TreePush     !Word32 !Text
@@ -260,6 +280,17 @@ data UICmd
   -- x-span overlaps the island, while its bottom sits on either floor; a window dragged off the
   -- floor is left alone. Sent every frame for the bottom corner slots (DockBL / DockBR).
   | AnchorBottomFloor
+  -- A place to turn something with the mouse (enum 71): an invisible item at the cursor, any number in a window.
+  -- It answers DragAreaMoved, and ButtonDoubleClicked with its id for a double click of the left button. While the
+  -- mouse is over it the wheel is its own and the window does not scroll; only a scroll that was under way before goes on
+  -- until the wheel has rested for 0.7 s. To turn a picture: Picture, SetCursorPos back to the picture's corner, DragArea
+  -- of the same size.
+  | DragArea        !Word32 !Float !Float                 -- id width height
+  -- Pictures the viewer draws itself (enum 72, 73): the pixels go into a slot with Renderer.FFI.rendererUiPictureSet,
+  -- these show the slot at the cursor, so they scroll and clip like any item (DrawImage counts from the corner of the
+  -- window and does not). An empty slot is a plain box of the same size. The button answers ButtonClicked.
+  | Picture         !Word32 !Float !Float                 -- slot width height
+  | PictureButton   !Word32 !Word32 !Float !Float !Bool   -- id slot width height picked (a rim)
   deriving (Show, Eq)
 
 -- | C-compatible raw command struct (160 bytes)
@@ -300,6 +331,10 @@ data UIEvent
   -- be linked by a viewer built against an engine import library that predates
   -- it.  Every dockable panel is a 'CloseWindow' spec, so it always has one.
   | PanelDroppedOnCorner !Word32 !Int      -- panel window id, wire slot 0..3
+  -- A DragArea: how far the mouse went since the last frame while a button holds the area (px, right and down
+  -- positive), steps of the wheel over it (up positive), and that button (0 left, 1 right). Only when something moved;
+  -- all of them together are exactly the way from the press to the release.
+  | DragAreaMoved !Word32 !Float !Float !Float !Int   -- id, dx, dy, wheel, button
   deriving (Show, Eq)
 
 -- | C-compatible raw event struct (24 bytes)
@@ -406,6 +441,15 @@ uiTextCont          = 59
 -- UI_ANCHOR_BOTTOM_FLOOR: see 'AnchorBottomFloor'. No payload.
 uiAnchorBottomFloor :: Word32
 uiAnchorBottomFloor = 60
+-- UI_LOOK_HINT: see 'ButtonStrip' and 'MainAction'.
+uiLookHint :: Word32
+uiLookHint = 61
+
+-- 61..70 are left out: other branches use them (2026-12-22).
+uiDragArea, uiPicture, uiPictureButton :: Word32
+uiDragArea          = 71   -- f0 f1 = size
+uiPicture           = 72   -- f0 = slot, f1 f2 = size
+uiPictureButton     = 73   -- the same, f3 = 1: picked
 
 -- Event type constants (match C enum)
 evtButtonClicked, evtSliderChanged, evtCheckboxToggled :: Word32
@@ -442,6 +486,9 @@ evtButtonDoubleClicked = 14
 -- drag-docking is untouched and emits nothing, exactly as before.
 evtPanelDroppedOnCorner :: Word32
 evtPanelDroppedOnCorner = 15
+-- ADD (2026-12-22): a 'DragArea' was pulled, or the wheel turned over it. 16..18 are left out: other branches use them.
+evtDragArea :: Word32
+evtDragArea = 19
 
 -- | The usable payload of 'UICmdRaw''s text field, in BYTES.
 --
@@ -588,14 +635,19 @@ cmdToRaw (UITextHang t)          = UICmdRaw uiText        0 (1,0,0,0) (truncText
 cmdToRaw (ListRow i t selected) = UICmdRaw uiButton i (4,0,0,if selected then 1 else 0) (truncText t)
 cmdToRaw (Button i t)            = UICmdRaw uiButton      i (0,0,0,0) (truncText t)
 -- Mode 5 carries the selected flag in f[1], never f[3] (f[3] > 0.5 on a plate button = WRAP-AWARE in the engine).
+cmdToRaw (ButtonStrip n)       = UICmdRaw uiLookHint    0 (0,fromIntegral n,0,0) BS.empty
+cmdToRaw MainAction            = UICmdRaw uiLookHint    0 (1,0,0,0) BS.empty
+cmdToRaw (ButtonRow i t)       = UICmdRaw uiButton      i (6,0,0,0) (truncText t)
 cmdToRaw (ButtonToolbar i t sel) = UICmdRaw uiButton      i (5,if sel then 1 else 0,0,0) (truncText t)
 cmdToRaw (ButtonCompact i t)     = UICmdRaw uiButton      i (1,0,0,0) (truncText t)
 cmdToRaw (ButtonWrap i t)        = UICmdRaw uiButton      i (0,0,0,1) (truncText t)
+cmdToRaw (ButtonWaiting i t wraps) = UICmdRaw uiButton    i (0,1,0,if wraps then 1 else 0) (truncText t)
 cmdToRaw (TextButton i t r g b)  = UICmdRaw uiButton      i (3,r,g,b) (truncText t)
 cmdToRaw (ButtonSized i t w h)   = UICmdRaw uiButton      i (2,w,h,0) (truncText t)
 cmdToRaw (SliderFloat i t v lo hi) = UICmdRaw uiSliderFloat i (v,lo,hi,0) (truncText t)
 cmdToRaw (SliderFloatDb i t v lo hi) = UICmdRaw uiSliderFloat i (v,lo,hi,1) (truncText t)
 cmdToRaw (SliderFloatInt i t v lo hi) = UICmdRaw uiSliderFloat i (v,lo,hi,2) (truncText t)
+cmdToRaw (SliderFloatMetres i t v lo hi) = UICmdRaw uiSliderFloat i (v,lo,hi,3) (truncText t)
 cmdToRaw (Checkbox i t v)        = UICmdRaw uiCheckbox    i (if v then 1 else 0,0,0,0) (truncText t)
 cmdToRaw Separator               = UICmdRaw uiSeparator   0 (0,0,0,0) BS.empty
 cmdToRaw (TreePush i t)          = UICmdRaw uiTreePush    i (0,0,0,0) (truncText t)
@@ -689,6 +741,10 @@ cmdToRaw (DrawRectFilledRounded x y w h r g b rounding) =
 cmdToRaw (Spacer h)              = UICmdRaw uiSpacer 0 (0,h,0,0) BS.empty
 cmdToRaw (FloatWindow title) = UICmdRaw uiFloatWindow 0 (0,0,0,0) (truncText title)
 cmdToRaw AnchorBottomFloor   = UICmdRaw uiAnchorBottomFloor 0 (0,0,0,0) BS.empty
+cmdToRaw (DragArea i w h)    = UICmdRaw uiDragArea i (w,h,0,0) BS.empty
+cmdToRaw (Picture slot w h)  = UICmdRaw uiPicture 0 (fromIntegral slot,w,h,0) BS.empty
+cmdToRaw (PictureButton i slot w h picked) =
+  UICmdRaw uiPictureButton i (fromIntegral slot,w,h,if picked then 1 else 0) BS.empty
 
 -- | Marshal a frame's commands for the FFI: 'cmdToRaw' for everything, except that free
 -- text ('UIText', 'UITextHang', 'ColorText', 'ColorTextAtomic') is LOSSLESS. Text up to
@@ -711,8 +767,8 @@ cmdsToRaws (c : cs) = case c of
   ColorText t r g b       -> textRaws uiColorText (r,g,b,0) t rest
   ColorTextAtomic t r g b -> textRaws uiColorText (r,g,b,1) t rest
   ColorTextAtomicExact t r g b -> textRaws uiColorText (r,g,b,2) t rest
-  -- [SUITE] only the OpenSuite ops carry long text (a greyed big button's words): head + CONT, gathered by
-  -- the engine's Suite dispatch. Every older Kit op keeps cmdToRaw's 127-B cut, byte-identical.
+  -- [SUITE] only the OpenSuite ops and the later ones carry long text (a greyed big button's words): head + CONT,
+  -- gathered by the engine's Suite dispatch. Every older Kit op keeps cmdToRaw's 127-B cut, byte-identical.
   Kit op wid t a b c'
     | fromEnum op >= fromEnum KitSuiteBegin -> textRawsId 58 wid (fromIntegral (fromEnum op), a, b, c') t rest
   _                       -> cmdToRaw c : rest
@@ -748,7 +804,7 @@ toRadiusByte = fromIntegral . (round :: Float -> Int) . max 0 . min 255
 
 -- | Convert raw C event to high-level event
 rawToEvent :: UIEventRaw -> UIEvent
-rawToEvent (UIEventRaw ty eid (f0, f1, _, _))
+rawToEvent (UIEventRaw ty eid (f0, f1, f2, f3))
   | ty == evtButtonClicked   = ButtonClicked eid
   | ty == evtSliderChanged   = SliderChanged eid f0
   | ty == evtCheckboxToggled = CheckboxToggled eid (f0 > 0.5)
@@ -764,6 +820,7 @@ rawToEvent (UIEventRaw ty eid (f0, f1, _, _))
   | ty == evtButtonRightClicked = ButtonRightClicked eid f0 f1
   | ty == evtButtonDoubleClicked = ButtonDoubleClicked eid
   | ty == evtPanelDroppedOnCorner = PanelDroppedOnCorner eid (round f0)
+  | ty == evtDragArea         = DragAreaMoved eid f0 f1 f2 (round f3)
   | otherwise                = ButtonClicked eid  -- fallback
 
 -- | Storable instance for UICmdRaw (160 bytes)

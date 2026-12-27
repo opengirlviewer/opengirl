@@ -65,6 +65,7 @@ import LLMessage.MessageTemplate
 import LLMessage.MessageTemplateParser (parseTemplateString)
 import LLMessage.TemplateMessageBuilder
 import LLMessage.ZeroCoding (zeroCodeEncode, zeroCodeDecode)
+import LLMessage.PacketHeader (Received (..), decodeReceived)
 import Viewer.NetCapPrivacy (PrivState, emptyPrivState, filterUdpRelease, uuidTextLower)
 
 -- ============================================================
@@ -510,12 +511,8 @@ crossCheck msgs path = do
       rows = [ ws | l <- lines s, not ("#" `isPrefixOf` l), let ws = splitT l, length ws >= 4 ]
       check ws =
         let name = ws !! 1
-            raw = unhex (ws !! 3)
-            flags = BS.index raw 0
-            noAck = if testBit flags 4 then let n = fromIntegral (BS.last raw) in BS.take (BS.length raw - 1 - 4 * n) raw else raw
-            dec = if testBit flags 7 then zeroCodeDecode noAck else noAck
-            extra = fromIntegral (BS.index dec 5)
-            body = BS.drop (6 + extra) dec
+            -- the receive path's own split (acks, zero-decode, header, extra header AFTER the number)
+            body = either (const BS.empty) rcvBody (decodeReceived (unhex (ws !! 3)))
             hit = [ (m, BS.drop (BS.length k) body) | (k, m) <- Map.toList byNum, k `BS.isPrefixOf` body, wmName m == name ]
         in case hit of
              [(m, pay)] -> decodePayload m pay == Just pay

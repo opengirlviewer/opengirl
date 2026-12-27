@@ -6,11 +6,14 @@
 -- sends. PASS = a UseCircuitCode (Low 3) carrying the circuit code, session and agent, then
 -- a reliable LogoutRequest (Low 252) carrying the agent and session. With master's behaviour
 -- (nothing is sent) the stub hears nothing and every check FAILS. No grid, no GPU.
+-- The same two datagrams must follow a login the grid accepted but whose region never
+-- answered, built from the login reply itself (Viewer.Login.logoutAcceptedReply, 2026-12-22).
 module Main (main) where
 
 import Control.Exception (SomeException, try)
 import Data.Bits (shiftR)
 import qualified Data.ByteString as BS
+import qualified Data.Map.Strict as Map
 import Data.Word (Word8, Word32)
 import Network.Socket (Family(AF_INET), SockAddr(SockAddrInet), Socket, SocketOption(RecvTimeOut),
                        SocketType(Datagram), bind, close, defaultProtocol, setSocketOption,
@@ -21,7 +24,8 @@ import System.IO (BufferMode(LineBuffering), hSetBuffering, stdout)
 import System.Timeout (timeout)
 
 import LLCommon.UUID (LLUUID(..), uuidFromString)
-import Viewer.Login (logoutAbandonedCircuit)
+import LLXml.XMLRPC (XmlRpcValue(..))
+import Viewer.Login (logoutAbandonedCircuit, logoutAcceptedReply)
 
 tag :: String
 tag = "[RELOGIN-LOGOUT-SELFTEST]"
@@ -56,8 +60,17 @@ main = withSocketsDo $ do
   logoutAbandonedCircuit "127.0.0.1" (fromIntegral port) code sess agent
   p1 <- recvOne sim
   p2 <- recvOne sim
+  logoutAcceptedReply $ RpcStruct $ Map.fromList
+    [ ("agent_id", RpcString "11111111-2222-3333-4444-555555555555")
+    , ("session_id", RpcString "66666666-7777-8888-9999-aaaaaaaaaaaa")
+    , ("circuit_code", RpcInt 0x01020304)
+    , ("sim_ip", RpcString "127.0.0.1")
+    , ("sim_port", RpcInt (fromIntegral port))
+    ]
+  p3 <- recvOne sim
+  p4 <- recvOne sim
   close sim
-  putStrLn $ tag ++ " datagrams heard: " ++ show (map BS.length (maybe [] pure p1 ++ maybe [] pure p2))
+  putStrLn $ tag ++ " datagrams heard: " ++ show (map BS.length (concatMap (maybe [] pure) [p1, p2, p3, p4]))
   let ab = uuidBytes agent
       sb = uuidBytes sess
       useCircuit = BS.concat [BS.pack [0xFF, 0xFF, 0x00, 0x03], BS.pack (le32 code), sb, ab]
@@ -67,6 +80,8 @@ main = withSocketsDo $ do
         [ ("UseCircuitCode carries the circuit code, session and agent", body p1 == Just useCircuit)
         , ("LogoutRequest carries the agent and session", body p2 == Just logoutReq)
         , ("LogoutRequest is sent reliable (flags 0x40)", fmap BS.head p2 == Just 0x40)
+        , ("accepted login, dead region: UseCircuitCode from the login reply", body p3 == Just useCircuit)
+        , ("accepted login, dead region: LogoutRequest from the login reply", body p4 == Just logoutReq)
         ]
   mapM_ (\(name, ok) -> putStrLn $ tag ++ (if ok then " PASS " else " FAIL ") ++ name) checks
   let failed = length (filter (not . snd) checks)

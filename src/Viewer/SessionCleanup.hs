@@ -24,19 +24,22 @@ import qualified Viewer.ReplaySocket as NS
 import Linear (M44)
 
 import LLCommon.UUID (LLUUID)
+import LLImage.OpenJPEG (stopJ2KDecoding)
 import Renderer.MeshBuffersFFI (MeshBuffersH)
 import Viewer.Skinning.PaletteEngine (PalEntry, palPtr)  -- Stage B
 import Renderer.Types (BufferHandle, MaterialHandle)
 import Renderer.FFI (rendererDestroyBuffer, rendererDestroyMaterial, rendererShutdown)
 import Viewer.MeshCache (MeshCache, stopShadowDemandWaiter)
+import Viewer.TextureCache (TextureCache, dropWaitingTextures)
 import Viewer.Win32 (HWND, HINSTANCE, destroyWindow, unregisterClass)
 import Viewer.Login (SimConnection(..))
-import Viewer.UdpCircuit (UdpConfig(..), sendLogoutRequest)
+import Viewer.UdpCircuit (UdpConfig(..), sendLogoutRequest, storedRawAtLogout)
 import Viewer.EventQueueManager (stopEventQueue)
 import Viewer.TeleportFFI (teleportIsActive)
 import Viewer.Login (clearCircuitState)
 import Viewer.GUI.PanelState (GUIState(..), savePanelState, savePreferences, saveDockLayout,
-                              saveChatHistory, saveIMHistory, saveWorldWindowRect)
+                              saveHistoriesTold, saveWorldWindowRect)
+import Viewer.GUI.UploadPanel (closeUploadPanel)
 import Audio.WorkerClient (AudioWorker, workerShutdown)
 import Audio.SoundCache (ActiveSounds, stopAllActiveSounds)
 import Viewer.SmallFileWriter (swDrainFinal)
@@ -44,6 +47,7 @@ import Viewer.SmallFileWriter (swDrainFinal)
 -- | All state needed for session cleanup.
 data CleanupContext = CleanupContext
   { cuMeshCache           :: !MeshCache
+  , cuTextureCache        :: !TextureCache
   , cuTpRestartingRef     :: !(IORef Bool)
   , cuTpLog               :: !(String -> IO ())
   , cuUdpCfg              :: !UdpConfig
@@ -52,7 +56,7 @@ data CleanupContext = CleanupContext
   , cuSaveHudOffsets      :: !(FilePath -> Map.Map Word8 (Float, Float) -> IO ())
   , cuRemovePidFile       :: !(IO ())
   , cuDcArray             :: !(Ptr ())
-  , cuHudDcArray          :: !(Ptr ())
+  , cuFreeHudDraws        :: !(IO ())
   , cuSdcArray            :: !(Ptr ())
   , cuBonePalettePtr      :: !(Ptr Float)
   , cuPerMeshPaletteCache :: !(IORef (Map.Map (MeshBuffersH, LLUUID) PalEntry))
@@ -103,12 +107,12 @@ sessionCleanup ctx = do
         savePanelState guiState "gui_state.txt"
         savePreferences guiState "preferences.txt"
         saveDockLayout (gsDockLayout guiState) "dock_layout.txt"
+        rawCopiesGo <- storedRawAtLogout udpCfg   -- before the histories are read
         chatMsgs <- readIORef (gsChatMessages guiState)
-        saveChatHistory chatMsgs "chat_history.txt"
         imSessions <- readIORef (gsIMSessions guiState)
-        saveIMHistory imSessions "im_history.txt"
+        saveHistoriesTold chatMsgs "chat_history.txt" imSessions "im_history.txt" >>= rawCopiesGo
         hudOffsets' <- readIORef (cuHudPosOffsetsRef ctx)
-        cuSaveHudOffsets ctx "hud_positions.json" hudOffsets'
+        cuSaveHudOffsets ctx "hud_places.json" hudOffsets'
         -- WINDOW RECT (backlog d): the successor process restores this rect (drained below before it spawns).
         saveWorldWindowRect "tp-restart" (cuHwnd ctx)
         ) :: IO (Either SomeException ())
@@ -130,9 +134,12 @@ sessionCleanup ctx = do
 
     else do
       -- === NORMAL PATH: clean logout ===
+      -- First of all, so that a decode which has started is over long before the process ends.
+      stopJ2KDecoding
+      dropWaitingTextures (cuTextureCache ctx)
       tpLog "[LOGOUT] 1-free"
       free (cuDcArray ctx)
-      free (cuHudDcArray ctx)
+      cuFreeHudDraws ctx
       free (cuSdcArray ctx)
       free (cuBonePalettePtr ctx)
       tpLog "[LOGOUT] 2-palettes"
@@ -153,12 +160,12 @@ sessionCleanup ctx = do
       savePanelState guiState "gui_state.txt"
       savePreferences guiState "preferences.txt"
       saveDockLayout (gsDockLayout guiState) "dock_layout.txt"
+      rawCopiesGo <- storedRawAtLogout udpCfg   -- before the histories are read
       chatMsgs <- readIORef (gsChatMessages guiState)
-      saveChatHistory chatMsgs "chat_history.txt"
       imSessions <- readIORef (gsIMSessions guiState)
-      saveIMHistory imSessions "im_history.txt"
+      saveHistoriesTold chatMsgs "chat_history.txt" imSessions "im_history.txt" >>= rawCopiesGo
       hudOffsets' <- readIORef (cuHudPosOffsetsRef ctx)
-      cuSaveHudOffsets ctx "hud_positions.json" hudOffsets'
+      cuSaveHudOffsets ctx "hud_places.json" hudOffsets'
       -- WINDOW RECT (backlog d): the window still exists here (destroyed at 10-window below).
       saveWorldWindowRect "exit" (cuHwnd ctx)
       cuRemovePidFile ctx
@@ -186,6 +193,8 @@ sessionCleanup ctx = do
       -- absence of one mean something (2026-09-14).
       tpLog "[LOGOUT] Destroying renderer resources..."
       clearCircuitState
+      -- The upload window, if it is open: its threads end, and its pictures leave the engine while there is one.
+      closeUploadPanel (gsUploadPanel guiState)
       tpLog "[LOGOUT] 7-materials"
       rendererDestroyMaterial (cuPrimMat ctx)
       rendererDestroyMaterial (cuAvatarMat ctx)

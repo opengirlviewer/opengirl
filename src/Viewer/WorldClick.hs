@@ -24,6 +24,11 @@
 --                        as the selftest's negative control);
 --   * 'clickDispatch'    the click-action table (public LSL numbering, which
 --                        'LLCommon.Types' CLICK_ACTION_* already follow);
+--                        PAY opens our Pay window straight away (Duet 81);
+--                        'clickDispatchPayAsMenu' = the pre-81 table, kept as
+--                        the selftest's negative control;
+--   * 'payTargetIsPrim'  which prim a PAY click pays: the clicked prim when the
+--                        action is its own, the root when it inherits the root's;
 --   * 'rayTrianglesFaceST' the hit's TE face + surface ST on our own Volume
 --                        tessellation, so a touch reports where it landed;
 --   * 'viewDepthFromNdc' reversed-Z depth -> view depth (inverse of
@@ -44,6 +49,8 @@ module Viewer.WorldClick
   , qRotateInv
   , ClickAct(..)
   , clickDispatch
+  , clickDispatchPayAsMenu
+  , payTargetIsPrim
   , facesInvisible
   , invisibleCandidate
   , actionable
@@ -144,7 +151,7 @@ rayBoxEnter ray box =
     if tmax >= tmin && tmin > 0 then Just tmin else Nothing
 
 -- | What a click does.
-data ClickAct = ActSit | ActTouch | ActMenu | ActNone
+data ClickAct = ActSit | ActTouch | ActPay | ActMenu | ActNone
   deriving (Show, Eq)
 
 {-# INLINE clickDispatch #-}
@@ -157,7 +164,17 @@ data ClickAct = ActSit | ActTouch | ActMenu | ActNone
 -- handler; otherwise a non-zero ROOT action covers the linkset; otherwise touch
 -- if the root has a handler (the sim passes the touch to it); else nothing.
 clickDispatch :: Word8 -> Word32 -> Maybe (Word8, Word32) -> ClickAct
-clickDispatch primCA primFlags mRoot = case primCA of
+clickDispatch = clickDispatchWith True
+
+{-# INLINE clickDispatchPayAsMenu #-}
+-- | The table before Duet 81: PAY opened the object's menu (the owner had to pick Pay from
+-- it). Kept only as the selftest's negative control.
+clickDispatchPayAsMenu :: Word8 -> Word32 -> Maybe (Word8, Word32) -> ClickAct
+clickDispatchPayAsMenu = clickDispatchWith False
+
+{-# INLINE clickDispatchWith #-}
+clickDispatchWith :: Bool -> Word8 -> Word32 -> Maybe (Word8, Word32) -> ClickAct
+clickDispatchWith payOpensPay primCA primFlags mRoot = case primCA of
   0 | handler primFlags -> ActTouch
     | Just (rca, rfl) <- mRoot, rca /= 0 -> byAction rca (handler rfl)
     | Just (_, rfl) <- mRoot, handler rfl -> ActTouch
@@ -169,12 +186,21 @@ clickDispatch primCA primFlags mRoot = case primCA of
       0 -> if h then ActTouch else ActNone
       1 -> ActSit
       2 -> ActMenu   -- buy
-      3 -> ActMenu   -- pay
+      3 | payOpensPay -> ActPay    -- pay: one click opens the Pay window (Duet 81, public contract)
+        | otherwise   -> ActMenu   -- pay, pre-81 (negative control only)
       4 -> ActMenu   -- open
       5 -> ActMenu   -- play (parcel media)
       6 -> ActMenu   -- open media
       7 -> ActMenu   -- zoom
       _ -> ActNone   -- 8 disabled, 9 ignore, anything unknown
+
+{-# INLINE payTargetIsPrim #-}
+-- | Which object a PAY click pays (Duet 81). True = the clicked prim, because PAY is its own
+-- click action; False = its root, because the prim has action 0 and inherits the root's PAY
+-- ('clickDispatch', action-0 branch). A root prim (no parent) is both, so either answer names it.
+-- Args: the clicked prim's own click action.
+payTargetIsPrim :: Word8 -> Bool
+payTargetIsPrim primCA = primCA == 3
 
 {-# INLINE facesInvisible #-}
 -- | A prim is invisible when it has faces and every face's alpha is < 0.01 (the

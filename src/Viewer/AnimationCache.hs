@@ -7,6 +7,10 @@
 module Viewer.AnimationCache
   ( AnimCache
   , newAnimCache
+    -- [ANIM-LIMIT] for the Gate (suite anim_limit): both limits as arguments, what a finished download does, the books checked
+  , newAnimCacheWith
+  , markReady
+  , animCacheBooks
   , requestAnimation
   , lookupAnimation
   , animCacheStats
@@ -26,10 +30,11 @@ module Viewer.AnimationCache
 
 import Control.Concurrent (forkIO, threadDelay)
 import Control.Concurrent.STM
-import Control.Exception (SomeException, try, finally)
+import Control.Exception (SomeException, try, finally, evaluate)
 import Control.Monad (when)
 import Data.IORef
 import Data.List (sortOn, foldl')
+import qualified Data.IntMap.Strict as IntMap
 import qualified Data.Map.Strict as Map
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as LBS
@@ -37,6 +42,7 @@ import qualified Viewer.ReplayHttpClient as HC
 import qualified Network.HTTP.Client.TLS as TLS
 import qualified Network.HTTP.Types.Status as HT
 import System.IO (hFlush, stdout)
+import GHC.Clock (getMonotonicTimeNSec)
 import System.IO.Unsafe (unsafePerformIO)
 import System.Directory (doesFileExist)
 import System.Environment (lookupEnv)
@@ -51,7 +57,8 @@ import Viewer.HttpThrottle (HttpThrottle, withHttpSlot, httpLbsCaptured)
 -- | Cache entry. Ready entries carry a monotonic insertion-sequence number
 -- (the eviction key for capping); in-flight/failed entries are NOT evictable.
 -- NOTE: this is INSERTION-ORDER (FIFO), an approximation of LRU — the seq is
--- bumped only on Ready-insert (markReady), NOT refreshed on lookupAnimation.
+-- bumped on Ready-insert (markReady) and, near a limit, when the animation is
+-- asked for again (touchReady), NOT refreshed on lookupAnimation.
 -- So the eviction victim is the oldest-INSERTED Ready entry, not the
 -- least-recently-USED. A read-side touch would put an STM write on the
 -- per-frame lookup path; the cheap cold-miss re-fetch makes that not worth it.
@@ -118,6 +125,20 @@ animRegistryEnabled = unsafePerformIO $ do
   pure $! case v of { Just "0" -> False; Just "false" -> False; _ -> True }
 {-# NOINLINE animRegistryEnabled #-}
 
+-- | [ANIM-LIMIT] The second limit: the keys of all resident animations together. The limit above counts pieces only, and
+-- 8,192 of them are about 7 GB: a key takes ~186 bytes of heap (a full club with 90 avatars, 2026-12-20: 1.4 -> 5.2 million
+-- keys and 642 -> 1,354 MB in 11.5 minutes, still growing), and only a teleport empties this cache. 8 million keys are
+-- ~1.5 GB, more than twice what those 90 avatars played at once. OPENGIRL_ANIM_KEY_CAP=0 switches this limit off, another
+-- number replaces it.
+animKeyCap :: Int
+animKeyCap = unsafePerformIO $ do
+  mv <- lookupEnv "OPENGIRL_ANIM_KEY_CAP"
+  pure $! case mv >>= readMaybe of
+    Just k | k > 0 -> k
+    Just _         -> maxBound
+    Nothing        -> 8000000
+{-# NOINLINE animKeyCap #-}
+
 data AnimCache = AnimCache
   { acEntries  :: !(TVar (Map.Map LLUUID CacheEntry))
   , acManager  :: !HC.Manager
@@ -140,10 +161,19 @@ data AnimCache = AnimCache
     -- Last engine-registered count printed by the [ANIMREG] runtime counter (so
     -- it self-silences unless a register happened since the previous print).
   , acRegLastPrint  :: !(IORef Int)
+    -- [ANIM-LIMIT] The resident animations in the order in which they go: 'ACEReady' seq -> id, the oldest first. Exactly one
+    -- entry per 'ACEReady' entry of 'acEntries', changed in the same transaction. So nothing is searched or sorted here.
+  , acOrder      :: !(TVar (IntMap.IntMap LLUUID))
+  , acCountCap   :: !Int
+  , acKeyCap     :: !Int
+  , acThrownOut  :: !(TVar Int)   -- ^ how many were thrown out so far
   }
 
 newAnimCache :: HttpThrottle -> IO AnimCache
-newAnimCache throttle = do
+newAnimCache = newAnimCacheWith animCacheCap animKeyCap
+
+newAnimCacheWith :: Int -> Int -> HttpThrottle -> IO AnimCache
+newAnimCacheWith countCap keyCap throttle = do
   mgr <- HC.newManager (TLS.tlsManagerSettings { HC.managerConnCount = 8 })
   AnimCache
     <$> newTVarIO Map.empty
@@ -158,6 +188,10 @@ newAnimCache throttle = do
     <*> newTVarIO 0
     <*> newIORef []
     <*> newIORef 0
+    <*> newTVarIO IntMap.empty
+    <*> pure countCap
+    <*> pure keyCap
+    <*> newTVarIO 0
 
 -- | Request an animation by asset UUID. Returns True if a new fetch started.
 -- Enforces max 16 concurrent network fetches. Retries failed anims up to 3 times.
@@ -166,6 +200,7 @@ requestAnimation ac capUrl uuid
   | isNull uuid = pure False
   | otherwise = do
       (entries, active, attemptCounts) <- atomically $ do
+        touchReady ac uuid
         e <- readTVar (acEntries ac)
         a <- readTVar (acActive ac)
         att <- readTVar (acAttempts ac)
@@ -315,6 +350,7 @@ retireAnimCacheAssets ac = atomically $ do
   writeTVar (acEntries ac) $! Map.filter keep m
   writeTVar (acReadyN ac) 0
   writeTVar (acKeyTotal ac) 0
+  writeTVar (acOrder ac) IntMap.empty
   pure (Map.size m, r, k)
 
 fetchAndDecode :: AnimCache -> String -> LLUUID -> IO ()
@@ -322,7 +358,7 @@ fetchAndDecode ac capUrl uuid = do
   let url = capUrl ++ "/?animatn_id=" ++ uuidToString uuid
   result <- try' $ do
     req <- HC.parseRequest url
-    withHttpSlot (acThrottle ac) $ httpLbsCaptured req (acManager ac)
+    withHttpSlot (acThrottle ac) httpLbsCaptured req (acManager ac)
   case result of
     Left e -> markFailed ac uuid ("fetch: " ++ take 200 (show e))
     Right resp -> do
@@ -330,24 +366,58 @@ fetchAndDecode ac capUrl uuid = do
           body = LBS.toStrict (HC.responseBody resp)
       if status < 200 || status >= 300
         then markFailed ac uuid ("HTTP " ++ show status)
-        else case decodeAnim body of
-          Left err -> markFailed ac uuid ("decode: " ++ err)
-          Right asset -> markReady ac uuid asset
+        else do
+          -- [ANIM-COUNTS]: decode under `try`. The `try` above only
+          -- covered the HTTP fetch, so a decoder throw killed this forked thread
+          -- and left the entry ACEDownloading forever (never retried).
+          decoded <- try' (evaluate (decodeAnim body))
+          case decoded of
+            Left e -> markFailed ac uuid ("decode threw: " ++ take 200 (show e))
+            Right (Left err) -> markFailed ac uuid ("decode: " ++ err)
+            Right (Right asset) -> markReady ac uuid asset
   where
     try' :: IO a -> IO (Either SomeException a)
     try' = try
+
+-- | [ANIM-LIMIT] An animation that is asked for again becomes the newest: every message about an avatar's animations asks for
+-- all of them, so what avatars use now goes last. Only above three quarters of a limit; an ordinary session never gets
+-- there, and its requests write nothing here.
+touchReady :: AnimCache -> LLUUID -> STM ()
+touchReady ac uuid = do
+  n <- readTVar (acReadyN ac)
+  k <- readTVar (acKeyTotal ac)
+  let near have cap = have > cap - cap `div` 4
+  when (near n (acCountCap ac) || near k (acKeyCap ac)) $ do
+    m <- readTVar (acEntries ac)
+    newest <- readTVar (acInsertSeq ac)
+    case Map.lookup uuid m of
+      Just (ACEReady s ks asset) | s /= newest -> do
+        let !s' = newest + 1
+        writeTVar (acInsertSeq ac) s'
+        writeTVar (acEntries ac) $! Map.insert uuid (ACEReady s' ks asset) m
+        modifyTVar' (acOrder ac) (IntMap.insert s' uuid . IntMap.delete s)
+      _ -> pure ()
+
+-- | [ANIM-LIMIT] For the Gate: pieces, keys and order as they are kept, and as they come out of the entries. Walks everything.
+animCacheBooks :: AnimCache -> IO ((Int, Int, [(Int, LLUUID)]), (Int, Int, [(Int, LLUUID)]))
+animCacheBooks ac = atomically $ do
+  m <- readTVar (acEntries ac)
+  n <- readTVar (acReadyN ac)
+  k <- readTVar (acKeyTotal ac)
+  order <- readTVar (acOrder ac)
+  let ready = [ (s, u, animAssetKeyCount a) | (u, ACEReady s _ a) <- Map.toList m ]
+  pure ( (n, k, IntMap.toAscList order)
+       , (length ready, sum [ ks | (_, _, ks) <- ready ], sortOn fst [ (s, u) | (s, u, _) <- ready ]) )
 
 markReady :: AnimCache -> LLUUID -> AnimAsset -> IO ()
 markReady ac uuid asset = do
   -- Payload gauge, computed OUTSIDE the transaction: one pass over the asset we
   -- were just handed. Doing it inside would re-run it on every STM retry.
   let !nKeys = animAssetKeyCount asset
-  -- Insert as Ready AND enforce the FIFO cap in ONE STM transaction so the
-  -- eviction is atomic with the insert (never a separate racy pass) and can
-  -- NEVER drop the entry we just inserted. The forkIO worker calls this, so
-  -- concurrent workers serialize on the acEntries TVar — each sees the prior
-  -- inserts and the cap holds across them.
-  evicted <- atomically $ do
+  t0 <- getMonotonicTimeNSec
+  -- Insert as Ready AND hold both limits in ONE STM transaction, so nobody ever sees the cache over its limits. The forkIO
+  -- worker calls this; concurrent workers serialize on the acEntries TVar, each sees the inserts before it.
+  (evicted, nReady, keysNow, thrownOut) <- atomically $ do
     seqNo <- readTVar (acInsertSeq ac)
     let !seqNo' = seqNo + 1
     writeTVar (acInsertSeq ac) seqNo'
@@ -356,59 +426,47 @@ markReady ac uuid asset = do
     -- outgoing payload must be subtracted or both gauges drift up forever and
     -- animKeysK stops being a live-bytes proxy. (Reachable: a cap-evicted or
     -- TP-cleared anim that is requested again re-decodes into this same slot.)
-    let (!dReady, !dKeys) = case Map.lookup uuid m0 of
-          Just (ACEReady _ k0 _) -> (0 :: Int, nKeys - k0)
-          _                      -> (1,        nKeys)
+    let (!dReady, !dKeys, oldSeq) = case Map.lookup uuid m0 of
+          Just (ACEReady s0 k0 _) -> (0 :: Int, nKeys - k0, Just s0)
+          _                       -> (1,        nKeys,      Nothing)
     writeTVar (acEntries ac) $! Map.insert uuid (ACEReady seqNo' nKeys asset) m0
+    modifyTVar' (acOrder ac)    (IntMap.insert seqNo' uuid . maybe id IntMap.delete oldSeq)
     modifyTVar' (acReadyN ac)   (+ dReady)
     modifyTVar' (acKeyTotal ac) (+ dKeys)
-    nReady <- readTVar (acReadyN ac)
-    -- CAP CHECK IS NOW O(1) (2026-07-28). It used to be
-    --     let readyKeyed = [ (u,s) | (u, ACEReady s _) <- Map.toList m ]
-    --         nReady     = length readyKeyed
-    -- i.e. every admission materialised n conses + n boxed pairs (~48 B × n)
-    -- inside the transaction, whether or not the cap was anywhere near — Σ over
-    -- a session is O(n²) ALLOCATION, and under the mandatory -xn non-moving GC
-    -- anything of that surviving a minor collection is promoted and not
-    -- reclaimed until the next major. 'acReadyN' is the same number maintained
-    -- incrementally, so the common path (under cap) now allocates nothing and
-    -- the walk happens ONLY on the eviction branch, at most once per admission.
-    if nReady <= animCacheCap
-      then pure []
-      else do
-        m <- readTVar (acEntries ac)
-        -- Only Ready entries are evictable (NEVER an in-flight ACEDownloading or
-        -- a retry-pending ACEFailed — evicting those strands the worker's
-        -- pending insert and/or loses the retry budget). The just-inserted entry
-        -- carries the highest seqNo, so it can never be in the oldest slice.
-        let readyKeyed = [ (u, (s, k)) | (u, ACEReady s k _) <- Map.toList m ]
-            evictCnt   = nReady - animCacheCap
-            -- Insertion-order (FIFO): oldest-inserted (smallest seq) first.
-            -- Stable sort = deterministic ties.
-            victimsKV  = take evictCnt (sortOn (fst . snd) readyKeyed)
-            victims    = map fst victimsKV
-            !lostKeys  = foldl' (\ !n (_, (_, k)) -> n + k) 0 victimsKV
-        modifyTVar' (acEntries ac) $ \mm ->
-          foldr Map.delete mm victims
-        -- Prune the sibling retry-budget bookkeeping for evicted UUIDs in the
-        -- SAME transaction — these are anim-asset-UUID keyed (the SAME key as
-        -- acEntries), so the prune is a genuine match, not a no-op (the
-        -- attachment-cache H17 mesh-vs-avatar-key mismatch lesson). A re-fetch
-        -- of an evicted anim then starts from a clean attempt budget.
-        modifyTVar' (acAttempts ac) $ \am ->
-          foldr Map.delete am victims
-        modifyTVar' (acReadyN ac)   (subtract evictCnt)
-        modifyTVar' (acKeyTotal ac) (subtract lostKeys)
-        pure victims
-  let nEvicted = length evicted
-  when (nEvicted > 0) $ do
-    -- This line had fired ZERO times across every captured viewer stdout as of
-    -- 2026-07-28 (walker-hunt v2 §1f) — the cap has never once been reached, so
-    -- the container was in monotone-fill for the whole of every observation
-    -- window that produced the heap ratchet. Keep the witness: its FIRST
-    -- appearance in a log is meaningful news about the regime, not noise.
-    putStrLn $ "[ANIM] cache cap: evicted " ++ show nEvicted
-             ++ " Ready anims (FIFO, cap " ++ show animCacheCap ++ ")"
+    -- [ANIM-LIMIT] Over a limit: the oldest goes, one step after the other, until both limits hold. 'acOrder' names it, so an
+    -- insert never walks or sorts the entries. Never the one just put in (the last of the order): a single animation larger
+    -- than the limit must still be able to play.
+    -- Only Ready entries are in the order (NEVER an in-flight ACEDownloading or a retry-pending ACEFailed: dropping those
+    -- strands the worker's pending insert and/or loses the retry budget). The retry count of what goes is forgotten with it.
+    -- A playback holds its asset itself ('apAsset'): an avatar in the middle of a thrown-out animation dances on.
+    let throwOut gone = do
+          n <- readTVar (acReadyN ac)
+          k <- readTVar (acKeyTotal ac)
+          order <- readTVar (acOrder ac)
+          case IntMap.minViewWithKey order of
+            Just ((s, u), rest) | (n > acCountCap ac || k > acKeyCap ac) && s /= seqNo' -> do
+              m <- readTVar (acEntries ac)
+              let !lost = case Map.lookup u m of
+                    Just (ACEReady _ ku _) -> ku
+                    _                      -> 0
+              writeTVar (acEntries ac) $! Map.delete u m
+              writeTVar (acOrder ac) rest
+              modifyTVar' (acAttempts ac) (Map.delete u)
+              writeTVar (acReadyN ac) $! n - 1
+              writeTVar (acKeyTotal ac) $! k - lost
+              throwOut (u : gone)
+            _ -> pure (reverse gone)
+    victims <- throwOut []
+    modifyTVar' (acThrownOut ac) (+ length victims)
+    (,,,) victims <$> readTVar (acReadyN ac) <*> readTVar (acKeyTotal ac) <*> readTVar (acThrownOut ac)
+  t1 <- getMonotonicTimeNSec
+  -- From the first throw-out on every arrival has its line: who came, who went, what is resident, how long it took.
+  -- In 2026 no captured log had ever reached the count limit; the key limit is reached after ~20 minutes in a full club.
+  when (thrownOut > 0) $ do
+    let id8 = take 8 . uuidToString
+    putStrLn $ "[ANIM-LIMIT] in=" ++ id8 uuid ++ " keys=" ++ show nKeys ++ " out=" ++ unwords (map id8 evicted)
+             ++ " | pieces=" ++ show nReady ++ " keysK=" ++ show (keysNow `div` 1000) ++ " outTotal=" ++ show thrownOut
+             ++ " us=" ++ show ((t1 - t0) `div` 1000)
     hFlush stdout
   -- S1c: queue the serialized keyframe blob for the render-thread register drain.
   -- Serialization is a pure ByteString build (no engine call) so it is safe here
@@ -435,7 +493,8 @@ markFailed ac uuid reason = do
     -- is never re-fetched), but if it ever becomes reachable the running
     -- counters must not be left over-counting a payload that is now gone.
     case Map.lookup uuid m0 of
-      Just (ACEReady _ k0 _) -> do
+      Just (ACEReady s0 k0 _) -> do
+        modifyTVar' (acOrder ac)    (IntMap.delete s0)
         modifyTVar' (acReadyN ac)   (subtract 1)
         modifyTVar' (acKeyTotal ac) (subtract k0)
       _ -> pure ()

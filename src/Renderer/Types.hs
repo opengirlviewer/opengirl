@@ -884,7 +884,7 @@ instance Storable SkyParams where
     writeUUID 164 moonId
 
 -- ----------------------------------------------------------------
--- WaterParams (80 bytes, matches engine UBO 5×vec4 layout)
+-- WaterParams (96 bytes: the engine UBO's 5×vec4, then a texture id)
 -- ----------------------------------------------------------------
 --
 -- Storable layout (matches WaterParams_C in renderer_types.h and the
@@ -895,6 +895,7 @@ instance Storable SkyParams where
 --   waterParam2: fresnelScale, fresnelOffset, phaseTime, blurMultiplier
 --   waterParam3: waveDir1.xy, waveDir2.xy
 --   waterParam4: scaleAbove, scaleBelow, underwaterFogMod, _pad
+--   bytes 80..95: the id of the region's own wave picture, zeros = it uses the standard one
 
 data WaterParams = WaterParams
   { wpWaterHeight      :: !Float
@@ -910,10 +911,11 @@ data WaterParams = WaterParams
   , wpScaleAbove       :: !Float
   , wpScaleBelow       :: !Float
   , wpUnderwaterFogMod :: !Float
+  , wpWaveTextureId    :: !LLUUID  -- ^ a creator's own wave picture, null = the standard one
   } deriving (Show, Eq)
 
 instance Storable WaterParams where
-  sizeOf    _ = 80  -- 5 vec4 × 16 bytes = 20 floats (19 used + 1 pad)
+  sizeOf    _ = 96  -- 5 vec4 × 16 bytes = 20 floats (19 used + 1 pad), then a 16-byte id
   alignment _ = 4
   peek p = do
     let fp = castPtr p :: Ptr Float
@@ -926,9 +928,10 @@ instance Storable WaterParams where
     w1  <- (,) <$> g 12 <*> g 13
     w2  <- (,) <$> g 14 <*> g 15
     sa  <- g 16; sb <- g 17; um <- g 18
-    return $ WaterParams wh fc fd ns fsl fo pt bm w1 w2 sa sb um
+    waves <- LLUUID . BS.pack <$> mapM (peekByteOff p) [80 .. 95]
+    return $ WaterParams wh fc fd ns fsl fo pt bm w1 w2 sa sb um waves
   poke p (WaterParams wh (fc1,fc2,fc3) fd (n1,n2,n3) fsl fo pt bm
-                      (w11,w12) (w21,w22) sa sb um) = do
+                      (w11,w12) (w21,w22) sa sb um (LLUUID waves)) = do
     let fp = castPtr p :: Ptr Float
     let s i v = pokeElemOff fp i v
     s 0  wh
@@ -939,6 +942,7 @@ instance Storable WaterParams where
     s 12 w11; s 13 w12; s 14 w21; s 15 w22
     s 16 sa;  s 17 sb;  s 18 um
     s 19 0.0  -- explicit pad-write so the byte is deterministic
+    mapM_ (uncurry (pokeByteOff p)) (zip [80 ..] (BS.unpack waves))
 
 -- ----------------------------------------------------------------
 -- Particle types

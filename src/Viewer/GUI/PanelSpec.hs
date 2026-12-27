@@ -129,10 +129,13 @@ transientOwned name surfaceKind owner windowIdentity = PanelSpec
   , expectedWindow = Just windowIdentity
   }
 
-panelsDock, panelSubmitNoDock, utilityNoDock :: DockPolicy
+panelsDock, panelSubmitNoDock, utilityNoDock, uploadNoDock :: DockPolicy
 panelsDock = Dockable
 panelSubmitNoDock = NotDockable "PanelSubmit owner does not apply the corner-dock transform"
 utilityNoDock = NotDockable "utility window is rendered outside the corner-dock transform"
+-- 2026-12-22 (lane-UPLOAD): two columns that lie side by side in every size (UploadWindow.placesOf). A corner slot is 350 to 700 px
+-- wide: the price and the button that costs money would be cut off.
+uploadNoDock = NotDockable "it needs the width of two columns; a corner slot would cut off its price and its button"
 
 -- | Migration inventory: the original 43 named toggle surfaces, four launch
 -- chrome keys, and every top-level transient/modal emitter in renderAllPanels.
@@ -151,7 +154,7 @@ panelSpecs =
   , window "Minimap" [] 2010 Panels panelsDock 2010 "Minimap  [Ctrl+M]##hs"
   , window "Inventory" [] 2011 Panels panelsDock 2011 "Inventory  [Ctrl+I]##hs"
   , window "Groups" [] 2012 Panels panelsDock 2012 "Groups  [Ctrl+G]##hs"
-  , window "MeshUpload" [] 2013 Panels panelsDock 2013 "Mesh Upload##mesh_upload"
+  , window "MeshUpload" [] 2013 Panels uploadNoDock 2013 "Upload a model##mesh_upload"
   , window "EventSearch" ["events"] 2014 Panels panelsDock 2014 "Event Search##hs"
   , window "Landmarks" [] 2015 Panels panelsDock 2015 "Landmarks  [Ctrl+L]##hs"
   , window "PlacesSearch" [] 2017 Panels panelsDock 2017 "Places Search##hs"
@@ -205,7 +208,7 @@ panelSpecs =
   , window "Voice" [] 2037 Panels panelsDock 2037 "Voice##hs"
   , window "BabyGrid" [] 2038 Panels panelsDock 2038 "BabyGrid P2P##hs"
   , window "GroupChat" [] 2039 Panels panelsDock 2039 "Group Chat###grp_chat"
-  , window "AvatarEditor" [] 2040 PanelSubmit panelSubmitNoDock 2040 "Avatar Editor##hs"
+  , window "AvatarEditor" [] 2040 PanelSubmit panelSubmitNoDock 2040 "My avatar##hs"
   , window "BuildTools" [] 2041 Panels panelsDock 2041 "Build Tools##hs"
   , window "LandTools" [] 2042 Panels panelsDock 2042 "Land Tools##hs"
   , window "Search" [] 2043 Panels panelsDock 2043 "Search  [Ctrl+F]##hs"
@@ -234,15 +237,18 @@ panelSpecs =
   -- Chat commands; canonical name kept, title shows "Help".
   , transient "Commands" Modal (CloseWindow 2108 "Help##hs")
   -- 2026-11-22 [CAMGUIDE]: the first-launch camera guide (Viewer.GUI.CameraGuide), X id 2111.
+  -- 2026-12-21 (lane-GUI): the question a Join Group click opens (fee, then Join / Cancel), X id 2114 (joins nothing).
+  -- 2026-12-21 (lane-GUI): the second question before a script may take L$, X id 2115 (grants nothing).
+  , transient "DebitAsk" Modal (CloseWindow 2115 "Take L$ from your account?##hs_debitask")
+  , transient "GroupJoin" Modal (CloseWindow 2114 "Join group##hs_groupjoin")
   , transient "CameraGuide" Modal (CloseWindow 2111 "Camera controls##hs_camguide")
   , transient "AnnotationHint" Overlay (PlainWindow "##annot_hint")
-  -- One spec, N live windows: a popped-out conversation per stable key-order
-  -- slot, each carrying its own close id in the 8300-8399 band (base below +
-  -- slot). yeuph 2026-09-13: "the panel itself doesn't have an X" - it was a
+  -- One spec, N live windows: one per popped-out conversation, each with its
+  -- own close id (WidgetIds.imButton, the one below is slot 0's). yeuph 2026-09-13: "the panel itself doesn't have an X" - it was a
   -- PlainWindow, so ImGui drew no title-bar close box at all and the only way
   -- out was the inner button. Declared CloseWindow so the manifest states the
   -- X exists; 'panelWindowWithClose' substitutes the per-instance id.
-  , transient "IMPopout" Modal (CloseWindow 8300 "Resident##im_0")
+  , transient "IMPopout" Modal (CloseWindow 2100000006 "Resident###im_00000000-0000-0000-0000-000000000000")
   , transient "EventDetail" Modal (PlainWindow "Event: fixture##event_detail")
   , transient "InventoryItemProperties" Modal (PlainWindow "Item Properties##inv_props")
   , transient "InventoryItemContext" Overlay (PlainWindow "Item##inv_ctx")

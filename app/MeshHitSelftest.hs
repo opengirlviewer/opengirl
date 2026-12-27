@@ -11,26 +11,32 @@
 --   H4   LOD worker seam 'lodWorkerAssetBytesWith noteCacheHit' (replay inactive) on a 64 B file: the same bytes, the time moves.
 --   H1N / H4N  NEG: the same reads with the note @\\_ -> pure ()@ = the code before MESH-HIT. The "time moves" check must
 --        FAIL on them (a trip); a NEG that does not trip = FAIL.
--- Exit 0 + "MESH-HIT-SELFTEST PASS (4 checks + 2 NEG trips + precondition)"; exit 1 = FAIL; exit 2 = VOID. Runs < 1 s.
+--   H5 / H6  both seams on a file whose last 64 bytes are zeros (a power cut): empty, so it is fetched again, and counted.
+--        H1 to H4 count nothing (a whole file, a short one, a missing one).
+--   H7 / H8  a file whose bytes are bad is deleted; which of the engine's failures mean bad bytes.   H9  'zeroTail'.
+-- Exit 0 + "MESH-HIT-SELFTEST PASS (11 checks + 2 NEG trips + precondition)"; exit 1 = FAIL; exit 2 = VOID. Runs < 1 s.
 -- Files live under the system temp dir (never the checkout), removed at the end.
 module Main (main) where
 
 import qualified OpenGirl.Env
+import           Control.Concurrent  (threadDelay)
 import           Control.Exception   (SomeException, try)
 import           Control.Monad       (unless, when)
 import qualified Data.ByteString     as BS
 import           Data.IORef
 import           Data.Time.Calendar  (fromGregorian)
 import           Data.Time.Clock     (UTCTime (..), getCurrentTime)
-import           System.Directory    (createDirectoryIfMissing, getTemporaryDirectory, removePathForcibly)
+import           System.Directory    (createDirectoryIfMissing, doesFileExist, getTemporaryDirectory, removePathForcibly)
 import           System.Exit         (exitFailure, exitSuccess, exitWith, ExitCode (..))
 import           System.FilePath     ((</>))
 import           System.IO           (hFlush, stdout)
 
 import           LLCommon.UUID       (nullUUID)
 import           Viewer.DiskCacheCap (entryForTest, installCapForTest, newDiskCapStateForTest, noteCacheHit)
-import           Viewer.MeshCache    (lodWorkerAssetBytesWith, meshDiskReadWith)
+import           Viewer.MeshCache    (dropUndecodable, lodWorkerAssetBytesWith, meshDiskReadWith)
 import qualified Viewer.NetworkReplay as NetReplay
+import           Viewer.RetryBudget  (meshDecodeReasonIsBadBytes)
+import           Viewer.SafeFile     (cutFileCount, zeroTail)
 
 -- | R4: the floor both seams use (= fetchMeshDataObserved's `BS.length d >= 32` and meshLodWorker's `< 32 = retry`).
 floorB :: Int
@@ -102,8 +108,48 @@ main = do
   -- H4 LOD worker read (replay inactive = the disk branch) notes
   d4 <- lodWorkerAssetBytesWith noteCacheHit fH4 nullUUID
   e4 <- timeOf fH4
-  check "H4 LOD worker disk read (64 B) notes its access" (d4 == big && maybe False (>= t0) e4)
-        ("bytesEq=" ++ show (d4 == big) ++ " time=" ++ show e4)
+  c4 <- cutFileCount
+  check "H4 LOD worker disk read (64 B) notes its access; H1 to H4 counted no damaged file"
+        (d4 == big && maybe False (>= t0) e4 && c4 == 0)
+        ("bytesEq=" ++ show (d4 == big) ++ " time=" ++ show e4 ++ " counted=" ++ show c4)
+
+  -- H5 / H6 (HUNTC 2026-12-22): a file from a power cut has its full length, but its end reads as zeros: no hit, so it is
+  -- fetched again. H5W is the witness that the length alone, all that was checked before, would take it.
+  let fCut = root </> "cut.mesh"
+  BS.writeFile fCut (big <> BS.replicate 64 0)
+  cut <- BS.readFile fCut
+  check "H5W the damaged file is there and long enough for the old check" (BS.length cut >= floorB) (show (BS.length cut) ++ " B")
+  d5 <- meshDiskReadWith noteCacheHit fCut
+  c5 <- cutFileCount
+  check "H5 live read of a file that ends in zeros: no hit, counted" (BS.null d5 && c5 == 1)
+        (show (BS.length d5) ++ " B, counted=" ++ show c5)
+  d6 <- lodWorkerAssetBytesWith noteCacheHit fCut nullUUID
+  c6 <- cutFileCount
+  check "H6 LOD worker read of a file that ends in zeros: no hit, counted" (BS.null d6 && c6 == 2)
+        (show (BS.length d6) ++ " B, counted=" ++ show c6)
+
+  -- H7 / H8: bad bytes that don't end in zeros. The decoder finds them, and then the file goes.
+  let fBad = root </> "bad.mesh"
+      goneWithin n | n <= (0 :: Int) = not <$> doesFileExist fBad
+                   | otherwise = do there <- doesFileExist fBad
+                                    if there then threadDelay 20000 >> goneWithin (n - 1) else pure True
+  BS.writeFile fBad (BS.replicate 64 0x5A)
+  d7 <- meshDiskReadWith noteCacheHit fBad
+  check "H7W a file that only doesn't decode is a hit" (BS.length d7 == 64) (show (BS.length d7) ++ " B")
+  dropUndecodable fBad
+  gone <- goneWithin 100
+  check "H7 its bytes are bad: the file is deleted" gone ("gone=" ++ show gone)
+  let deletes = filter meshDecodeReasonIsBadBytes [0 .. 20]
+  check "H8 deleted for a bad header, skin or no level; not for no room (2), no memory (3), too big (13)"
+        (deletes == [10, 11, 12]) (show deletes)
+
+  -- H9: what counts as an end of zeros
+  let zeros n = BS.replicate n 0
+      endMark = BS.pack [0xFF, 0xD9]
+      tails = map zeroTail [ zeros 4096, big <> zeros 64, big <> zeros 63, big, zeros 32, small
+                           , big <> endMark <> zeros 440, endMark <> big <> zeros 64 ]
+  check "H9 zeroTail: all zeros, 64 at the end, only 63, a normal end, short zeros, short normal, zeros behind the end mark, an end mark further up"
+        (tails == [True, True, False, False, True, False, False, True]) (show tails)
 
   -- NEG: the same reads with no note (= the code before MESH-HIT): the "time moves" check must trip
   dn1 <- meshDiskReadWith noNote fH1N
@@ -120,5 +166,5 @@ main = do
   removePathForcibly root
   n <- readIORef failed
   if n == 0
-    then putStrLn "MESH-HIT-SELFTEST PASS (4 checks + 2 NEG trips + precondition)" >> hFlush stdout >> exitSuccess
+    then putStrLn "MESH-HIT-SELFTEST PASS (11 checks + 2 NEG trips + precondition)" >> hFlush stdout >> exitSuccess
     else putStrLn ("MESH-HIT-SELFTEST FAIL (" ++ show n ++ " failed)") >> hFlush stdout >> exitFailure

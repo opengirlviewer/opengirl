@@ -18,13 +18,13 @@ inline float frostFramePercent=0;
 inline void BeginFrostFrame(){frostFramePercent=UiFrost::clampPercent(frostPercent);}
 inline float FrostFramePercent(){return frostFramePercent;}
 inline constexpr ImTextureID frostTextureId=ImTextureID(0xF601B601);
-inline void FrostBackground(ImDrawList* dl,ImVec2 lo,ImVec2 hi,float rounding,ImDrawFlags flags){
+inline void FrostBackground(ImDrawList* dl,ImVec2 lo,ImVec2 hi,float rounding,ImDrawFlags flags,float gain=1,float most=1){
  if(!UiFrost::schedule(frostFramePercent,true))return;
  const auto& io=ImGui::GetIO();if(io.DisplaySize.x<=0||io.DisplaySize.y<=0)return;
  const ImVec2 origin=ImGui::GetMainViewport()->Pos;
  dl->AddImageRounded(ImTextureRef(frostTextureId),lo,hi,
   ImVec2((lo.x-origin.x)/io.DisplaySize.x,(lo.y-origin.y)/io.DisplaySize.y),
-  ImVec2((hi.x-origin.x)/io.DisplaySize.x,(hi.y-origin.y)/io.DisplaySize.y),IM_COL32(255,255,255,IM_F32_TO_INT8_SAT(frostFramePercent*.01f)),rounding,flags);
+  ImVec2((hi.x-origin.x)/io.DisplaySize.x,(hi.y-origin.y)/io.DisplaySize.y),IM_COL32(255,255,255,IM_F32_TO_INT8_SAT(ImMin(frostFramePercent*.01f*gain,most))),rounding,flags);
  // Composite once AFTER the complete opaque theme surface. Tinting both the
  // flat fill and paper/wood at90% had reduced10% frost to1% (5% to0.25%).
  // Percent semantics stay literal:10 means a10% contribution from blurred scene.
@@ -43,7 +43,9 @@ inline float Linear(float v){return v<=.04045f?v/12.92f:std::pow((v+.055f)/1.055
 inline float Luma(ImVec4 c){return .2126f*Linear(c.x)+.7152f*Linear(c.y)+.0722f*Linear(c.z);}
 inline float Contrast(ImVec4 a,ImVec4 b){float x=Luma(a),y=Luma(b);return(ImMax(x,y)+.05f)/(ImMin(x,y)+.05f);}
 inline constexpr unsigned CottageInk=0x3B2416,CottageCream=0xFFF0D9;
+inline bool LookInk(ImVec4 fill,ImVec4& ink);
 inline ImVec4 Ink(ImVec4 fill){
+ {ImVec4 look;if(LookInk(fill,look))return look;}
  if(theme==2){
   const ImVec4 text(.910f,.910f,.929f,1),dark(.07f,.06f,.08f,1),light(.96f,.96f,.97f,1);
   if(Contrast(text,fill)>=4.5f)return text;
@@ -60,7 +62,44 @@ inline constexpr Palette palettes[3]={
  {0x9A3D31,0xF1CA95,0xF7BF7B,0xF1CA95,0xF7BF7B,0xE48628,0x3B2416,0x4F3320,0xE48628,0xE48628,0xF9AE4D,0xE48628,0xF9AE4D},
  {0x0B0B0D,0x161618,0x202024,0x2B2B31,0x202024,0x2E2E34,0xE8E8ED,0x97979F,0xE6B34D,0x2B2B31,0x37373F,0x2B2B31,0xFACE6B}
 };
-inline const Palette& P(){return palettes[theme];}
+#include "ui_theme_look.h"
+inline const Palette& P(){return lookOn?looks[theme].p:palettes[theme];}
+// Label ink for any fill: the theme's own text ink where it reads, else white or near-black, whichever reads better.
+inline bool LookInk(ImVec4 fill,ImVec4& ink){
+ if(!lookOn)return false;
+ const ImU32 rgb=ImGui::ColorConvertFloat4ToU32(fill)|IM_COL32_A_MASK;
+ auto is=[&](unsigned h){return rgb==ImGui::ColorConvertFloat4ToU32(Hex(h));};
+ // A raised button has its own ink. A danger button that is flat like the others is told by its words.
+ if(L().onTop&&(is(P().selected)||is(L().dangerPlate))){
+  ink=Hex(is(P().selected)?L().onInk:L().danger);if(Contrast(ink,fill)>=4.5f)return true;
+ }
+ ink=Hex(P().text);if(Contrast(ink,fill)>=4.5f)return true;
+ const ImVec4 light(1,1,1,1),dark=Hex(0x120F14);
+ ink=Contrast(light,fill)>=Contrast(dark,fill)?light:dark;return true;
+}
+// A greyed button (Envy 12-22): one look everywhere, solid, never see-through, because its words are read while it
+// is grey (the Pay button waits 0.7 s). Plate = the live fill with most of its colour taken out, moved toward the
+// page; ink = the quiet ink, pushed until it reads at 4.7:1 or better; edge = a line between the two.
+struct Greyed{ImVec4 plate,ink,edge;};
+inline Greyed GreyedLook(ImVec4 live,ImVec4 page,ImVec4 quiet){
+ const float y=.2126f*live.x+.7152f*live.y+.0722f*live.z;
+ Greyed g{ImLerp(ImLerp(live,ImVec4(y,y,y,1),.70f),page,.65f),quiet,quiet};
+ g.plate.w=g.ink.w=1;
+ const float d=Contrast(g.plate,ImVec4(0,0,0,1))>Contrast(g.plate,ImVec4(1,1,1,1))?-1.f/255:1.f/255;
+ for(int n=0;n<255&&Contrast(g.ink,g.plate)<4.7f;++n){
+  g.ink.x=ImClamp(g.ink.x+d,0.f,1.f);g.ink.y=ImClamp(g.ink.y+d,0.f,1.f);g.ink.z=ImClamp(g.ink.z+d,0.f,1.f);
+ }
+ g.edge=ImLerp(g.plate,g.ink,.40f);return g;
+}
+inline Greyed GreyedButton(){return GreyedLook(Hex(P().button),Hex(lookOn&&L().line&&!L().bar?L().line:P().body),Hex(P().secondary));}
+// The marks on a title bar (minimize, maximize, X). rest = their ink on the bar itself; under the mouse they stand on
+// the hover plate, where Cottage's cream is as good as gone (1.7:1), so there the ink is picked for the plate.
+inline ImVec4 MarkInk(ImVec4 rest,bool hovered,ImVec4 plate){
+ return hovered&&Contrast(rest,plate)<4.5f?Ink(plate):rest;
+}
+// The thin trims of a login page that is not the look's own (UiLook::HasLogin).
+inline ImVec4 LoginTrim(){return Hex(lookOn&&L().bar?P().accent:P().hint);}
+inline ImVec4 TitleInk(){if(lookOn)return Hex(L().titleInk);return theme==1?Hex(CottageCream):ImGui::GetStyleColorVec4(ImGuiCol_Text);}
 inline ImVec4 Surface(unsigned h){return Hex(h);}
 inline ImVec4 CottageContrast(ImVec4 c,ImVec4 ink){
  // Grain must not wash cream title text into red, or darken a gold label bed.
@@ -79,7 +118,17 @@ inline bool Green(ImVec4 v){
  if(h<0)h+=360.f;return h>=90.f&&h<=160.f;
 }
 inline bool Red(ImVec4 v){return v.x>v.y*1.6f && v.x>v.z*1.8f;}
+inline bool Same(ImVec4 a,float r,float g,float b){return std::fabs(a.x-r)<.004f&&std::fabs(a.y-g)<.004f&&std::fabs(a.z-b)<.004f;}
+// The gold every window uses for who is speaking and for headings. A new look draws both in its own colour, semibold.
+inline bool NameInk(ImVec4 source){return lookOn&&Same(source,.9f,.7f,.3f);}
 inline ImVec4 TextColor(ImVec4 source){
+ if(lookOn){   // help greys (0.3 to 0.6) are quieter than the labels; danger, warning and links each have their ink
+  if(NameInk(source))return Hex(P().hint);
+  if(Red(source))return Hex(L().danger);
+  if(source.x>.35f&&source.y>.25f&&source.z<ImMin(source.x,source.y)*.6f)return Hex(L().warn);
+  const float ch=ImMax(source.x,ImMax(source.y,source.z))-ImMin(source.x,ImMin(source.y,source.z));
+  return Hex(ch>.15f?L().info:Luma(source)<.40f?P().secondary:P().text);
+ }
  if(theme==2)return Green(source)?ImVec4(.91f,.91f,.929f,1):Red(source)?Hex(0xF4A4B2):source;
  if(Red(source))return Hex(theme==0?0x862136:theme==1?0x7A2218:0xF4A4B2);
  if(source.x>.35f&&source.y>.25f&&source.z<ImMin(source.x,source.y)*.6f)
@@ -95,7 +144,7 @@ inline ImVec4 TextColor(ImVec4 source){
 // by the same amount, as CottageContrast does). Other themes: TextColor unchanged.
 inline ImVec4 WindowTextColor(ImVec4 source){
  ImVec4 c=TextColor(source);
- if(theme!=2)return c;
+ if(theme!=2||lookOn)return c;
  const float chroma=ImMax(c.x,ImMax(c.y,c.z))-ImMin(c.x,ImMin(c.y,c.z));
  const float want=Luma(Hex(P().secondary));
  if(chroma>.15f||Luma(c)>=want)return c;
@@ -104,7 +153,17 @@ inline ImVec4 WindowTextColor(ImVec4 source){
  for(int n=0;n<16&&Luma(c)<want;++n){c.x=ImMin(c.x+1.f/255,1.f);c.y=ImMin(c.y+1.f/255,1.f);c.z=ImMin(c.z+1.f/255,1.f);}
  return c;
 }
+// Coloured in the old look, but neither picked nor the main thing to do: a link in chat, Freeze, Unfreeze.
+inline bool LinkButton(ImVec4 v){return Same(v,.1f,.3f,.5f);}
+inline bool Quiet(ImVec4 v){return LinkButton(v)||Same(v,.7f,.5f,.2f)||Same(v,.5f,.5f,.2f);}
 inline ImVec4 ChoicePlate(ImVec4 source,bool labelKnown=false,ImVec4 label=ImVec4()){
+ if(lookOn){   // a colour = picked / on, a grey = an ordinary button (off), red = danger
+  if(Red(source))return Hex(L().dangerPlate);
+  if(Quiet(source))return Hex(P().button);
+  const float ch=ImMax(source.x,ImMax(source.y,source.z))-ImMin(source.x,ImMin(source.y,source.z));
+  const bool on=labelKnown&&(Green(label)||Red(label))?Green(label):ch>.19f;
+  return Hex(on?P().selected:P().button);
+ }
  if(Red(source))return Hex(theme==0?0xE7C3CC:theme==1?0x9A3D31:0x5C283A);
  const float hi=ImMax(source.x,ImMax(source.y,source.z)),lo=ImMin(source.x,ImMin(source.y,source.z));
  const float y=.2126f*source.x+.7152f*source.y+.0722f*source.z;
@@ -123,7 +182,7 @@ inline bool IsChatHistory(const char* name){
 }
 // NEXT-KIT 2724: text-entry outlines only; fills, materials and other widgets stay unchanged.
 inline float EntryEdgeWidth(float scale,bool focused){
- return ImMax(1.f,std::round((focused?3.f:2.f)*scale));
+ return ImMax(1.f,std::round((focused?3.f:2.f)*scale)-(lookOn?std::round(scale):0.f));   // a new look has a thin line
 }
 inline float EntryEdgeWorstContrast(ImVec4 edge,ImVec4 panel){
  const float swing=(theme==2?0.f:16.f)/255.f;
@@ -136,8 +195,8 @@ inline ImVec4 EntryEdgeColor(ImVec4 panel,bool hovered,bool focused){
  static constexpr unsigned normal[3]={0x736179,0x674027,0x97979F};
  static constexpr unsigned hover[3]={0x62536F,0x5B341F,0xE8E8ED};
  static constexpr unsigned focus[3]={0x425A84,0x542D19,0xFACE6B};
- ImVec4 edge=Hex(focused?focus[theme]:hovered?hover[theme]:normal[theme]);
- if(EntryEdgeWorstContrast(edge,panel)>=3.5f)return edge;
+ ImVec4 edge=lookOn?Hex(focused?L().info:hovered?P().secondary:P().border):Hex(focused?focus[theme]:hovered?hover[theme]:normal[theme]);
+ if(EntryEdgeWorstContrast(edge,panel)>=(lookOn?2.9f:3.5f))return edge;
  // Resolve against the current panel role, not just light/dark theme identity.
  ImVec4 dark=Hex(theme==1?CottageInk:theme==2?0x161618:0x16121B);
  ImVec4 light=Hex(theme==1?CottageCream:theme==2?0xE8E8ED:0xF3EBFA);
@@ -214,7 +273,10 @@ struct Material{int th;unsigned base;bool light,vertical,gothStatusPaper,origina
 inline std::vector<Material> materials;
 inline ImGuiContext* materialContext=nullptr;
 // Call after the renderer backend releases GPU handles, before DestroyContext.
-inline void ForgetMaterials(){for(auto& m:materials){ImGui::UnregisterUserTexture(m.tex);IM_DELETE(m.tex);}materials.clear();materialContext=nullptr;}
+}
+#include "ui_theme_look_draw.h"
+namespace UiPick {
+inline void ForgetMaterials(){UiLook::Forget();for(auto& m:materials){ImGui::UnregisterUserTexture(m.tex);IM_DELETE(m.tex);}materials.clear();materialContext=nullptr;}
 inline ImTextureData* Texture(unsigned base,bool light,bool vertical=false,bool gothStatusPaper=false,bool originalCottageWood=false){
  if(materialContext!=GImGui){materials.clear();materialContext=GImGui;}
  for(auto& m:materials)if(m.th==theme&&m.base==base&&m.light==light&&m.vertical==vertical&&m.gothStatusPaper==gothStatusPaper&&m.originalCottageWood==originalCottageWood)return m.tex;
@@ -229,6 +291,7 @@ inline ImTextureData* Texture(unsigned base,bool light,bool vertical=false,bool 
 inline void Paint(ImDrawList* dl,ImVec2 lo,ImVec2 hi,ImU32 fill,float round,bool light=false,bool vertical=false,bool gothStatusPaper=false,bool originalCottageWood=false,float opacity=1){
  // Restore the approved Oct7/d7 paper recipe only at the Goth status call site.
  // Keep the original f6 palette and every other Goth surface unchanged.
+ if(lookOn){UiLook::PaintBody(dl,lo,hi,fill,round);return;}
  if(theme==2&&!gothStatusPaper)return;
  if(!GImGui||solidInputDepth>0||((fill>>IM_COL32_A_SHIFT)&255)<250)return;
  unsigned r=(fill>>IM_COL32_R_SHIFT)&255,g=(fill>>IM_COL32_G_SHIFT)&255,b=(fill>>IM_COL32_B_SHIFT)&255;
@@ -241,7 +304,7 @@ inline void Paint(ImDrawList* dl,ImVec2 lo,ImVec2 hi,ImU32 fill,float round,bool
  }
 }
 inline void WornFrame(ImDrawList* dl,ImVec2 lo,ImVec2 hi){
- if(theme!=1)return;
+ if(theme!=1||lookOn)return;
  const ImU32 red=ImGui::ColorConvertFloat4ToU32(Hex(P().chrome));
  Paint(dl,lo,ImVec2(lo.x+4,hi.y),red,0,false,false);
  Paint(dl,ImVec2(hi.x-4,lo.y),hi,red,0,false,false);
@@ -382,26 +445,50 @@ inline void ApplyOriginalGoth() {
     c[ImGuiCol_TextSelectedBg]      = WA(accent, 0.32f);
 }
 
+// A row, link or tab under the mouse: between the box and the picked fill, so it differs from both.
+inline ImVec4 RowHover(){if(lookOn&&L().rowHover)return Hex(L().rowHover);ImVec4 c=ImLerp(Hex(P().raised),Hex(P().selected),.6f);c.w=1;return c;}
+// A menu name under the mouse or open, on the menu bar: the picked fill where the menu ink reads on it, else a darker bar.
+inline ImVec4 MenuHover(){
+ if(Contrast(Hex(L().menuInk),Hex(P().selected))>=4.5f)return Hex(P().selected);
+ ImVec4 c=ImLerp(Hex(P().chrome),Hex(0),.3f);c.w=1;return c;
+}
 inline void Apply(int id){
- theme=ImClamp(id,0,2);if(theme==2){ApplyOriginalGoth();return;}auto* c=ImGui::GetStyle().Colors;const auto& p=P();
- c[ImGuiCol_WindowBg]=Surface(p.body);c[ImGuiCol_ChildBg]=Surface(theme==1?p.body:p.chrome);c[ImGuiCol_PopupBg]=Surface(p.raised);
+ theme=ImClamp(id,0,2);lookOn=lookWanted&&lookHas[theme];partsOn=lookWanted;
+ // The old CaliGirl and CottageGirl leave some roles at Goth's colours, those the viewer starts with. Put them back first,
+ // or the theme that was on before, with its new look, would stay in them.
+ if(!lookOn)ApplyOriginalGoth();
+ if(theme==2&&!lookOn)return;
+ auto* c=ImGui::GetStyle().Colors;const auto& p=P();
+ const unsigned line=lookOn&&L().line?L().line:p.border,rowPick=lookOn&&L().rowPick?L().rowPick:p.selected;
+ c[ImGuiCol_WindowBg]=Surface(p.body);c[ImGuiCol_ChildBg]=Surface(lookOn?p.well:theme==1?p.body:p.chrome);c[ImGuiCol_PopupBg]=Surface(p.raised);
  c[ImGuiCol_TitleBg]=c[ImGuiCol_TitleBgActive]=c[ImGuiCol_TitleBgCollapsed]=Surface(p.chrome);
- c[ImGuiCol_MenuBarBg]=Surface(p.chrome);c[ImGuiCol_Border]=Hex(p.border);c[ImGuiCol_BorderShadow]=ImVec4(0,0,0,0);
+ c[ImGuiCol_MenuBarBg]=Surface(p.chrome);c[ImGuiCol_Border]=Hex(line);c[ImGuiCol_BorderShadow]=ImVec4(0,0,0,0);
  c[ImGuiCol_Text]=Hex(p.text);c[ImGuiCol_TextDisabled]=Hex(p.secondary);c[ImGuiCol_InputTextCursor]=Hex(p.text);
  c[ImGuiCol_FrameBg]=Surface(p.input);c[ImGuiCol_FrameBgHovered]=Surface(p.raised);c[ImGuiCol_FrameBgActive]=Surface(p.selected);
  c[ImGuiCol_Button]=Hex(p.button);c[ImGuiCol_ButtonHovered]=Hex(p.hover);c[ImGuiCol_ButtonActive]=Hex(p.hover);
- c[ImGuiCol_Header]=Surface(p.selected);c[ImGuiCol_HeaderHovered]=Surface(p.raised);c[ImGuiCol_HeaderActive]=Surface(p.selected);
- c[ImGuiCol_Tab]=Surface(p.raised);c[ImGuiCol_TabHovered]=Surface(p.selected);c[ImGuiCol_TabSelected]=Surface(p.selected);
+ c[ImGuiCol_Header]=Surface(rowPick);c[ImGuiCol_HeaderHovered]=lookOn?RowHover():Surface(p.raised);c[ImGuiCol_HeaderActive]=Surface(rowPick);
+ c[ImGuiCol_Tab]=Surface(p.raised);c[ImGuiCol_TabHovered]=lookOn&&L().onTop?RowHover():Surface(p.selected);c[ImGuiCol_TabSelected]=Surface(p.selected);
  c[ImGuiCol_TabDimmed]=Surface(p.body);c[ImGuiCol_TabDimmedSelected]=Surface(p.raised);
  c[ImGuiCol_TabSelectedOverline]=c[ImGuiCol_TabDimmedSelectedOverline]=Hex(p.hint);
  c[ImGuiCol_CheckMark]=Hex(p.text);c[ImGuiCol_SliderGrab]=Hex(p.accent);c[ImGuiCol_SliderGrabActive]=Hex(p.hint);
- c[ImGuiCol_ScrollbarBg]=ImVec4(0,0,0,0);c[ImGuiCol_ScrollbarGrab]=Hex(p.border);
- c[ImGuiCol_ScrollbarGrabHovered]=Hex(p.accent);c[ImGuiCol_ScrollbarGrabActive]=Hex(p.hint);
- c[ImGuiCol_Separator]=Hex(p.border);c[ImGuiCol_SeparatorHovered]=c[ImGuiCol_SeparatorActive]=Hex(p.hint);
- c[ImGuiCol_TableHeaderBg]=Surface(p.well);c[ImGuiCol_TableBorderStrong]=c[ImGuiCol_TableBorderLight]=Hex(p.border);
+ c[ImGuiCol_ScrollbarBg]=ImVec4(0,0,0,0);c[ImGuiCol_ScrollbarGrab]=Hex(lookOn&&L().scroll?L().scroll:p.border);
+ c[ImGuiCol_ScrollbarGrabHovered]=Hex(lookOn&&L().scroll?p.hint:p.accent);c[ImGuiCol_ScrollbarGrabActive]=Hex(p.hint);
+ c[ImGuiCol_Separator]=Hex(line);c[ImGuiCol_SeparatorHovered]=c[ImGuiCol_SeparatorActive]=Hex(p.hint);
+ c[ImGuiCol_TableHeaderBg]=Surface(p.well);c[ImGuiCol_TableBorderStrong]=c[ImGuiCol_TableBorderLight]=Hex(line);
  c[ImGuiCol_TableRowBg]=c[ImGuiCol_TableRowBgAlt]=ImVec4(0,0,0,0);
- c[ImGuiCol_TextLink]=Hex(p.text);c[ImGuiCol_TextSelectedBg]=Surface(p.selected);
+ c[ImGuiCol_TextLink]=Hex(lookOn?L().info:p.text);c[ImGuiCol_TextSelectedBg]=Surface(p.selected);
  c[ImGuiCol_ResizeGrip]=ImVec4(0,0,0,0);c[ImGuiCol_ResizeGripHovered]=c[ImGuiCol_ResizeGripActive]=Hex(p.hint);
  c[ImGuiCol_NavCursor]=Hex(p.hint);c[ImGuiCol_DockingPreview]=Hex(p.accent);
+ if(lookOn){   // roles the old Cali / Cottage left at whatever the theme before them had
+  // No line on the picked tab: with round tabs it bends into a crescent, and the fill already tells it apart.
+  c[ImGuiCol_TabSelectedOverline]=c[ImGuiCol_TabDimmedSelectedOverline]=ImVec4(0,0,0,0);
+  auto thin=[](unsigned h,float a){ImVec4 v=Hex(h);v.w=a;return v;};
+  c[ImGuiCol_CheckMark]=Hex(theme==2?p.hint:p.text);c[ImGuiCol_DockingEmptyBg]=Hex(p.chrome);c[ImGuiCol_DragDropTarget]=Hex(p.hint);
+  c[ImGuiCol_TreeLines]=thin(line,.70f);c[ImGuiCol_TableBorderLight]=thin(line,.55f);c[ImGuiCol_DockingPreview]=thin(p.accent,.50f);
+  c[ImGuiCol_PlotLines]=Hex(p.accent);
+  // A progress bar has body text on its filled part.
+  c[ImGuiCol_PlotHistogram]=Hex(L().bar?p.selected:p.accent);c[ImGuiCol_PlotLinesHovered]=c[ImGuiCol_PlotHistogramHovered]=Hex(p.hint);
+  c[ImGuiCol_ModalWindowDimBg]=c[ImGuiCol_NavWindowingDimBg]=ImVec4(0,0,0,.50f);c[ImGuiCol_NavWindowingHighlight]=thin(p.text,.60f);
+ }
 }
 }

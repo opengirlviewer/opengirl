@@ -3,6 +3,7 @@
 module LLImage.OpenJPEG
   ( decodeJ2K
   , decodeJ2KDiscard
+  , stopJ2KDecoding
   ) where
 
 import Data.Word (Word8, Word32, Word64)
@@ -10,9 +11,11 @@ import Data.Int (Int32, Int64)
 import Data.IORef
 import Foreign
 import Foreign.C.Types
+import System.IO.Unsafe (unsafePerformIO)
 import qualified Data.ByteString as BS
 import Data.ByteString (ByteString)
 import LLCommon.OffHeapGauge (trackOffHeapSite, OffHeapSite(..))  -- task #20: off-heap live-byte gauge
+import LLImage.J2CHeaderGuard (sizRefusal, guardPsot)
 
 -- ============================================================
 -- Opaque pointer types
@@ -185,10 +188,32 @@ data StreamState = StreamState
 -- Decode function
 -- ============================================================
 
+-- | The viewer is closing: from here on every decode of this module answers 'Nothing' without calling OpenJPEG.
+-- A thread that is inside OpenJPEG when the process ends can hold the C heap's lock, and opengirl.exe then never
+-- goes away. The engine's own decodes stop by themselves (j2c::stopped, engine/j2c_decode.h).
+stopJ2KDecoding :: IO ()
+stopJ2KDecoding = writeIORef j2kStoppedRef True
+
+j2kStoppedRef :: IORef Bool
+j2kStoppedRef = unsafePerformIO (newIORef False)
+{-# NOINLINE j2kStoppedRef #-}
+
 -- | Decode a JPEG2000 codestream (J2C) to RGBA pixels.
 -- Returns (width, height, rgba pixel buffer) or Nothing on failure.
+--
+-- Before OpenJPEG sees the bytes (LLImage.J2CHeaderGuard, the twin of engine/j2c_header_guard.h):
+-- a SIZ whose tile x component grid or total samples would make opj_read_header / opj_decode
+-- allocate far past any texture is refused, and OpenJPEG gets a copy whose tile-part length (Psot)
+-- does not run past the bytes we hold.
 decodeJ2KDiscard :: Int -> ByteString -> IO (Maybe (Int, Int, ForeignPtr Word8))
-decodeJ2KDiscard discardLevel j2cData = BS.useAsCStringLen j2cData $ \(cstr, dataLen) -> do
+decodeJ2KDiscard discardLevel j2cIn = do
+  stopped <- readIORef j2kStoppedRef
+  if stopped then pure Nothing else decodeChecked discardLevel j2cIn
+
+decodeChecked :: Int -> ByteString -> IO (Maybe (Int, Int, ForeignPtr Word8))
+decodeChecked discardLevel j2cIn
+  | sizRefusal (max 0 discardLevel) j2cIn /= 0 = pure Nothing
+  | otherwise = BS.useAsCStringLen (guardPsot j2cIn) $ \(cstr, dataLen) -> do
   -- Allocate decoder parameters (zeroed)
   allocaBytes dparamsSize $ \paramsPtr -> do
     fillBytes paramsPtr 0 dparamsSize

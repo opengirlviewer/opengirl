@@ -21,6 +21,7 @@ module Viewer.LaunchDisposition
   , resolveLaunchDisposition
   , launchAllowsInteractiveErrors
   , launchIsAttended
+  , launchShowsStartErrors
   , validLoginProfileSelector
   , renderLaunchError
   , launchErrorExitStatus
@@ -261,6 +262,15 @@ launchIsAttended args rawEnvironment
   | otherwise = null args && not (any isDirectiveEnvironment environment)
   where
     environment = [(map toUpper name, value) | (name, value) <- rawEnvironment]
+
+-- | [START-WORDS] Whether the engine may open a message box when the graphics cannot start: only when a person is there
+-- to read it. The login menu is a person's by its nature, and so is the OpenSuite window, which asks as InteractiveMenu
+-- (its starter sets OPENGIRL_IMGUI_INI); everything else goes by 'launchIsAttended'. A leg with a credential file, a
+-- replay or a worker must end by itself.
+launchShowsStartErrors :: LaunchDisposition -> [String] -> [(String, String)] -> Bool
+launchShowsStartErrors disposition args rawEnvironment = case disposition of
+  InteractiveMenu -> launchAllowsInteractiveErrors args rawEnvironment
+  _ -> launchIsAttended args rawEnvironment
 
 launchDispositionName :: LaunchDisposition -> String
 launchDispositionName disposition = case disposition of

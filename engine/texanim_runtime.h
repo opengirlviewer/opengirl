@@ -156,7 +156,8 @@ static bool applyIntakeLocked(std::vector<Op>& ops) {
 }
 
 // Draw-time substitution. Any build thread. Returns `base` unless this face has a live source and a copy.
-static uint64_t lookup(uint32_t lid, const uint8_t uuid[16], uint32_t face, uint64_t base, bool hud) {
+// [POOLFULL] *noCopy = true when the face should have its own copy and got none (the texture stands still).
+static uint64_t lookup(uint32_t lid, const uint8_t uuid[16], uint32_t face, uint64_t base, bool hud, bool* noCopy = nullptr) {
     if (!enabled() || !base || face > 255 || !prefilter(lid)) return base;
     const uint64_t key = (uint64_t(lid) << 8) | face;
     texanim::Block block; double d = 0;
@@ -192,7 +193,7 @@ static uint64_t lookup(uint32_t lid, const uint8_t uuid[16], uint32_t face, uint
         if (h) pendingRetire.push_back(h);                     // the reservation was withdrawn meanwhile
         return base;
     }
-    if (!h) { copies.erase(c); ++n.failures; return base; }
+    if (!h) { copies.erase(c); ++n.failures; if (noCopy) *noCopy = true; return base; }
     Copy& cp = c->second;
     cp.handle = h; cp.info = info; cp.infoValid = true;
     cp.baseSerial = cp.base == base ? info.publishSerial : 0;
@@ -230,6 +231,13 @@ static bool addressesSingleFace(uint32_t lid, const uint8_t uuid[16]) {
         r.frameIndex = uint32_t(v.row) * nx + uint32_t(v.col); r.sizeX = nx; r.sizeY = ny; r.revision = s.serial;
         out.push_back(r);
     }
+}
+
+// [MATSWEEP] the material each copy was made from: a refresh reads it again (every 16 frames).
+template <class Fn>
+static void forEachBase(Fn&& fn) {
+    std::lock_guard<std::mutex> lk(mu);
+    for (const auto& kv : copies) fn(kv.second.base);
 }
 
 static void retire(std::vector<uint64_t>& handles) {

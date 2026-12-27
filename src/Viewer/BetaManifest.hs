@@ -8,7 +8,7 @@
 --
 -- > { "schema": 1,
 -- >   "newest": { "version": "2026.12.20.18.05", "installer_url": "https://...", "sha256": "<64 hex>",
--- >               "size": 123456789, "notes": "one line", "notes_url": "https://..." },
+-- >               "size": 123456789, "notes": "one line", "notes_url": "https://...", "required": false },
 -- >   "oldest_allowed": "2026.12.01.00.00",
 -- >   "extend": [ { "version": "2026.12.06.21.30", "until": "2027-04-01" } ],
 -- >   "download_page": "https://opengirlviewer.com/" }
@@ -57,7 +57,7 @@ rawManifest = withObject "manifest" $ \o -> do
 rawNewest :: Value -> Parser RawNewest
 rawNewest = withObject "newest" $ \o ->
   RawNewest <$> textField o "version" <*> textField o "installer_url" <*> textField o "sha256"
-            <*> lenient o "size" <*> textField o "notes" <*> textField o "notes_url"
+            <*> lenient o "size" <*> textField o "notes" <*> textField o "notes_url" <*> lenient o "required"
 
 rawExt :: Value -> RawExtension
 rawExt v = fromMaybe (RawExtension Nothing Nothing) (parseMaybe ext v)

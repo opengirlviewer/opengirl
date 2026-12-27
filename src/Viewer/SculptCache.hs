@@ -12,6 +12,10 @@ module Viewer.SculptCache
   , snapshotSculptCache
   , sculptCacheStats
   , sculptCacheKnownUuids
+  -- object-reader-selftest: both generators, on a made-up picture
+  , DecodedSculpt(..)
+  , generateSculptBlobs
+  , generateSculptMesh
   , sculptRetryBackoffFrames   -- MESH RE-DRIVE part 4: pure CEFailed-expiry budget
   ) where
 
@@ -19,6 +23,7 @@ import Control.Concurrent (forkIO)
 import Control.Concurrent.STM
 import Control.Monad (unless, when)
 import Control.Exception (SomeException, try)
+import Data.Bits (testBit, (.&.))
 import Data.Int (Int64)
 import Data.IORef
 import Data.Word (Word8, Word16, Word32)
@@ -324,7 +329,7 @@ downloadAndDecode sc getTexCap key@(uuid, sculptType) = do
         -- httpLbsCaptured (2026-08-01): sculpt fetches were the last visual-asset
         -- path outside the capture wrapper (June GLTF-403 class) — a capture made
         -- without this replays sculpted prims as misses.
-        resp <- withHttpSlot (scThrottle sc) $ httpLbsCaptured req' (scManager sc)
+        resp <- withHttpSlot (scThrottle sc) httpLbsCaptured req' (scManager sc)
         pure ( HT.statusCode (HC.responseStatus resp)
              , LBS.toStrict (HC.responseBody resp) )
   if status < 200 || status >= 300
@@ -549,6 +554,32 @@ stitchInto sculptType rows cols srcP dstP = case sculptType of
   -- Plane (3) and unknown: no stitching.
   _ -> copyArray dstP srcP (rows * cols * 3)
 
+-- | The two marks of a sculpt type: (columns run the other way, X is negated). 0x80 = mirrored: X is negated, and the
+-- columns turn with it so that the outside stays outside. 0x40 = inside-out: the columns turn alone. Both marks: the
+-- two turns of the columns cancel. Normals and winding follow from the points. Where the columns turn, u turns too, so the
+-- surface keeps its texture; the tangent (the way u grows) then runs against the columns and its w is -1, because the
+-- normal has turned over and the bitangent has not. Rule compared with the Second Life Viewer,
+-- indra/llmath/llvolume.cpp:3213-3296 (points) and :7098-7101 (u), commit 6ecec638.
+sculptTurn :: Word8 -> (Bool, Bool)
+sculptTurn sculptType = (insideOut /= mirrored, mirrored)
+  where insideOut = testBit sculptType 6
+        mirrored  = testBit sculptType 7
+
+-- | Turn the STITCHED points (after stitching, so the seam keeps the picture's first column).
+turnInto :: Bool -> Bool -> Int -> Int -> Ptr Float -> Ptr Float -> IO ()
+turnInto turned negX rows cols srcP dstP =
+  forLoop 0 rows $ \r -> forLoop 0 cols $ \c -> do
+    (x, y, z) <- readPos3 srcP (r * cols + (if turned then cols - 1 - c else c))
+    writePos3 dstP (r * cols + c) (if negX then negate x else x, y, z)
+
+-- | List twin of 'turnInto'.
+turnPositions :: Bool -> Bool -> Int -> [(Float, Float, Float)] -> [(Float, Float, Float)]
+turnPositions turned negX cols =
+  (if negX then map (\(x, y, z) -> (negate x, y, z)) else id) . (if turned then turnRows else id)
+  where
+    turnRows [] = []
+    turnRows ps = let (row, rest) = splitAt cols ps in reverse row ++ turnRows rest
+
 -- | Build the vertex and index BYTES for a sculpt directly, on the download
 -- worker. Returns fully materialised pinned blobs — no thunk crosses to the
 -- render thread, and nothing quadratic happens anywhere.
@@ -578,7 +609,12 @@ generateSculptBlobs w h rgbaFP sculptType
                             , fromIntegral g / 255.0 - 0.5
                             , fromIntegral b / 255.0 - 0.5 )
         -- 2. Stitch seams per sculpt type.
-        stitchInto sculptType rows cols rawP stP
+        stitchInto (sculptType .&. 7) rows cols rawP stP
+        -- 2b. Inside-out / mirrored: turn the stitched points ('rawP' is free again, it serves as scratch).
+        let (turned, negX) = sculptTurn sculptType
+        when (turned || negX) $ do
+          turnInto turned negX rows cols stP rawP
+          copyArray stP rawP (nV * 3)
         -- 3. Vertex bytes. This is the loop that used to be ~4.7 M list-cell
         --    traversals and is now 8 array reads per vertex.
         vfp <- mallocForeignPtrBytes vBytes
@@ -599,7 +635,8 @@ generateSculptBlobs w h rgbaFP sculptType
                 (nx, ny, nz) = if nLen < 1e-10
                                  then (0, 0, 1)
                                  else (nx0 / nLen, ny0 / nLen, nz0 / nLen)
-                u = fromIntegral col / fromIntegral (cols - 1) :: Float
+                u0 = fromIntegral col / fromIntegral (cols - 1) :: Float
+                u = if turned then 1 - u0 else u0
                 v = fromIntegral row / fromIntegral (rows - 1) :: Float
                 tx = rx - lx; ty = ry - ly; tz = rz - lz
                 tLen = sqrt (tx*tx + ty*ty + tz*tz)
@@ -610,7 +647,7 @@ generateSculptBlobs w h rgbaFP sculptType
               { pvPos      = (px, py, pz)
               , pvNormal   = (nx, ny, nz)
               , pvTexCoord = (u, v)
-              , pvTangent  = (tx', ty', tz', 1.0)
+              , pvTangent  = if turned then (negate tx', negate ty', negate tz', -1.0) else (tx', ty', tz', 1.0)
               , pvColor    = (255, 255, 255, 255)
               }
         -- 4. Index bytes: 32x32 quads, 2 triangles each, same winding and order.
@@ -661,7 +698,9 @@ generateSculptMesh w h rgbaFP sculptType = withForeignPtr rgbaFP $ \ptr -> do
     ]
 
   -- Apply stitching based on sculpt type
-  let stitched = stitchPositions sculptType gridRows gridCols positions
+  let (turned, negX) = sculptTurn sculptType
+      stitched = turnPositions turned negX gridCols
+                   (stitchPositions (sculptType .&. 7) gridRows gridCols positions)
 
   -- Build vertex array with normals and UVs
   let getPos r c = stitched !! (r * gridCols + c)
@@ -688,7 +727,8 @@ generateSculptMesh w h rgbaFP sculptType = withForeignPtr rgbaFP $ \ptr -> do
       verts =
         [ let (px, py, pz) = getPos row col
               (nx, ny, nz) = computeNormal row col
-              u = fromIntegral col / fromIntegral (gridCols - 1) :: Float
+              u0 = fromIntegral col / fromIntegral (gridCols - 1) :: Float
+              u = if turned then 1 - u0 else u0
               v = fromIntegral row / fromIntegral (gridRows - 1)
               -- Tangent: along U direction
               (lx, ly, lz) = getPos row (max 0 (col - 1))
@@ -702,7 +742,7 @@ generateSculptMesh w h rgbaFP sculptType = withForeignPtr rgbaFP $ \ptr -> do
             { pvPos = (px, py, pz)
             , pvNormal = (nx, ny, nz)
             , pvTexCoord = (u, v)
-            , pvTangent = (tx', ty', tz', 1.0)
+            , pvTangent = if turned then (negate tx', negate ty', negate tz', -1.0) else (tx', ty', tz', 1.0)
             , pvColor = (255, 255, 255, 255)
             }
         | row <- [0 .. gridRows - 1]

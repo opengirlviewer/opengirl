@@ -322,9 +322,12 @@ render v e = case e of
   EChatViewer f s ss txt ->
     [CSend (datagram f (low 80 <> bs (vId v s) <> bs (vId v ss) <> v2 (z (vText v txt)) <> B.word8 1 <> B.word32LE 0))]
   EImIn f a s txt bucket fill ->
+    -- Every second one is a stored message (written while we were offline): the Offline mark and a time.
+    let stored = odd (BS.head fill) in
     [CRecv (datagram f (low 254 <> bs (vId v (agId a)) <> bs (BS.replicate 16 0)
                         <> B.word8 0 <> bs (vId v s) <> B.word32LE 1 <> bs (BS.take 16 fill) <> bs (BS.take 12 (BS.drop 16 fill))
-                        <> B.word8 0 <> B.word8 0 <> bs (vId v (xorId (agId a) s)) <> B.word32LE 0
+                        <> B.word8 (if stored then 1 else 0) <> B.word8 0 <> bs (vId v (xorId (agId a) s))
+                        <> B.word32LE (if stored then 1766300000 else 0)
                         <> v1 (z (vFull v a)) <> v2 (z (vText v txt)) <> v2 (bucketV bucket)))]
   EImOut f me ss to txt fill ->
     [CSend (datagram f (low 254 <> bs (vId v (agId me)) <> bs (vId v ss)

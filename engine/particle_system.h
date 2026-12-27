@@ -106,6 +106,14 @@ struct ParticleSource {
 
 static constexpr uint32_t MAX_PARTICLES      = 100000;
 static constexpr uint32_t MAX_PARTICLE_SOURCES = 256;
+// One in-world source shows at most this many squares at once: as many as Linden's viewer draws by default for ALL
+// sources together (settings.xml RenderMaxPartCount). A source that asks for more is thinned (thinWire), not refused.
+static constexpr uint32_t MAX_WIRE_PARTICLES = 4096;
+// All in-world sources together show about this many at most, the highest that Linden's viewer can be set to
+// (llviewerpartsim.cpp:57). Over it every source shows the same share of its squares (stepWireShare), but never fewer
+// than about MIN_WIRE_SHOWN: the glow of a lamp or a sign of a few squares must not go dark in a crowd.
+static constexpr uint32_t MAX_WIRE_DRAWN = 8192;
+static constexpr uint32_t MIN_WIRE_SHOWN = 16;
 // Existing generic/avatar per-source cap; wire ranges use explicit bounded admission.
 static constexpr uint32_t PARTICLES_PER_SOURCE = MAX_PARTICLES / MAX_PARTICLE_SOURCES;
 // Per-frame buffering depth — MUST match VulkanEngine::MAX_FRAMES_IN_FLIGHT.
@@ -148,6 +156,11 @@ public:
     int32_t destroyWire(uint64_t);
     int32_t wireStatus(uint64_t) const;
     static int32_t validateWire(const ParticleWireV1&, uint32_t& required);
+    static double wireBursts(const ParticleWireV1&, int spare = 1);
+    static void thinWire(ParticleWireV1&);
+    double wireLiving() const;
+    void stepWireShare(float deltaTime);
+    static bool hasShareRule(const std::vector<uint32_t>& spirv);
     // Emitter pose + ANGLE_CONE band for the upload (identity / whole sphere unless a v2 wire).
     static void packWirePose(const ParticleSource& src, GPUEmitterParams& d);
 
@@ -166,6 +179,7 @@ public:
 
 private:
     VulkanContext* _ctx = nullptr;
+    float _wireShare = 1.0f, _wireShareHold = 0.0f, _wireShareQuiet = 0.0f;   // stepWireShare
 
     // Compute pipeline
     VkPipeline _computePipeline = VK_NULL_HANDLE;

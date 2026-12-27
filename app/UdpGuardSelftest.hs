@@ -20,33 +20,46 @@
 -- exit request pass through) and 'receiveLoopLastResort' (a loop that leaves by an exception
 -- marks the circuit dead, unless its socket was already replaced). In a tree with the guard
 -- at 71 this prints exactly two [UDP-THROW] lines (G1 and G2); with the guard at 72, one.
--- NOT covered here: the recv-error branch of the loop itself (it needs a live socket loop).
+--
+-- LOOP CASES (G12-G14, [NO-END], 2026-12-24): the real 'runReceiveLoop' on a real socket. A limit ends it while the circuit
+-- still counts as alive (what logged people out after 24 hours in one region); without one it goes on listening, and it
+-- ends with its circuit. That the session starts pass no limit is read by the Gate (suite loop_end).
+--
+-- RECV ERRORS (R1, R2): the real receive loop on a closed socket, so every recv fails, as with
+-- the network adapter off. R1: the shipping limit; after 8 s of errors the circuit must still
+-- be alive (until 2026-12-22 the 50th error, about 5 s, ended the session). R2: a 2 s limit;
+-- the same loop must then mark the circuit dead. --neg-short-limit gives R1 a 4 s limit, about
+-- what the old count was: R1 must FAIL.
 module Main (main) where
 
 import qualified OpenGirl.Env
 import Control.Concurrent (forkFinally, killThread, threadDelay)
-import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar, tryReadMVar)
 import Control.Concurrent.STM (atomically, readTVar, writeTVar)
 import Control.Exception (AsyncException (ThreadKilled), BlockedIndefinitelyOnMVar (..),
                           BlockedIndefinitelyOnSTM (..), SomeException, bracket,
                           fromException, throwIO, try)
-import Control.Monad (forM, when)
+import Control.Monad (forM, forM_, when)
 import Data.Bits (shiftR)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.Either (isLeft)
 import Data.IORef
+import Data.Maybe (isJust)
 import Data.Word (Word8, Word32)
 import qualified Network.Socket as Socket
+import qualified Network.Socket.ByteString as NSB
+import System.Environment (getArgs)
 import System.Exit (ExitCode (ExitFailure), exitFailure)
-import System.IO (BufferMode (LineBuffering), hFlush, hSetBuffering, stdout)
+import System.IO (BufferMode (LineBuffering), hFlush, hSetBuffering, hSetEncoding, stdout, utf8)
 import System.Timeout (timeout)
 
 import LLCommon.UUID (nullUUID)
 import LLMessage.ZeroCoding (setZeroCodingFlag, zeroCodeDecode, zeroCodeEncode)
 import Viewer.Terrain (newTerrainState)
 import Viewer.UdpCircuit (UdpConfig (..), guardPacket, handlePacket, newUdpConfig,
-                          receiveLoopLastResort, udpThrowCountRef, udpThrowLine)
+                          receiveLoopLastResort, runReceiveLoop, runReceiveLoopFor,
+                          udpThrowCountRef, udpThrowLine)
 
 -- ---------------------------------------------------------------------------
 -- Packets (built from the layouts quoted in the handlers' own header comments)
@@ -252,10 +265,74 @@ guardCases cfg otherSock imHits passRef failRef = do
         == "[UDP-THROW] n=2 msg=high/12 seq=? len=0 exc=x")
     "line G11 high message"
 
+-- | [NO-END] G12-G14: the real loop, with a chat line every 50 ms from the other end of its socket.
+loopCases :: UdpConfig -> Socket.Socket -> IORef Int -> IORef Int -> IORef Int -> IO ()
+loopCases cfg region chatHits passRef failRef = do
+  let ok = verdict passRef failRef
+      setAlive = atomically . writeTVar (ucCircuitAlive cfg)
+      chat = plainPacket 12 chatBody
+  home <- readIORef (ucSocketRef cfg) >>= Socket.getSocketName
+  let say n = forM_ [1 .. n :: Int] $ \_ -> NSB.sendTo region chat home >> threadDelay 50000
+      start limit = do
+        setAlive True
+        ready <- newEmptyMVar
+        gone <- newEmptyMVar
+        _ <- forkFinally (runReceiveLoop cfg limit (Just ready)) (\_ -> putMVar gone ())
+        takeMVar ready
+        pure gone
+  -- G12: what a limit does. It is also the row that shows G13 can fail.
+  gone12 <- start (Just 1)
+  say 40
+  left12 <- isJust <$> tryReadMVar gone12
+  alive12 <- atomically (readTVar (ucCircuitAlive cfg))
+  ok (left12 && alive12) "loop G12 a limit ends the loop and the circuit still counts as alive (test programs only)"
+  -- G13: a session's loop has no limit. After the same time it still hands on what the region says.
+  gone13 <- start Nothing
+  say 40
+  writeIORef chatHits 0
+  say 5
+  left13 <- isJust <$> tryReadMVar gone13
+  heard <- readIORef chatHits
+  ok (not left13 && heard >= 1) ("loop G13 without a limit the loop goes on listening (heard=" ++ show heard ++ ")")
+  -- G14: it ends with its circuit.
+  setAlive False
+  say 1
+  end14 <- timeout 5000000 (takeMVar gone13)
+  ok (isJust end14) "loop G14 a dead circuit ends the loop"
+
+-- | The receive loop on a socket whose every recv fails: is the circuit still alive after 8 s?
+recvErrorCase :: (UdpConfig -> IO ()) -> IO Bool
+recvErrorCase runLoop = do
+  terrain <- newTerrainState
+  deadSock <- Socket.socket Socket.AF_INET Socket.Datagram Socket.defaultProtocol
+  Socket.close deadSock
+  cfg <- newUdpConfig deadSock nullUUID nullUUID 0 terrain
+  done <- newEmptyMVar
+  tid <- forkFinally (runLoop cfg) (putMVar done)
+  threadDelay 8000000
+  aliveNow <- atomically (readTVar (ucCircuitAlive cfg))
+  killThread tid
+  _ <- timeout 5000000 (takeMVar done)
+  atomically (writeTVar (ucCircuitAlive cfg) False)  -- also ends the loop's heartbeat thread
+  pure aliveNow
+
+recvErrorCases :: Bool -> IORef Int -> IORef Int -> IO ()
+recvErrorCases neg passRef failRef = do
+  let ok good label = do
+        putStrLn ((if good then "PASS " else "FAIL ") ++ label)
+        modifyIORef' (if good then passRef else failRef) (+ 1)
+  r1 <- recvErrorCase (\c -> (if neg then runReceiveLoopFor 4 else runReceiveLoop) c (Just 60) Nothing)
+  ok r1 "recverr R1 8 s of recv errors: circuit still alive"
+  r2 <- recvErrorCase (\c -> runReceiveLoopFor 2 c (Just 60) Nothing)
+  ok (not r2) "recverr R2 recv errors past the limit: circuit marked dead"
+
 main :: IO ()
 main = do
   OpenGirl.Env.adoptLegacyEnv  -- [NAME-SCRUB] pre-rename setting names still read (OpenGirl.Env)
   hSetBuffering stdout LineBuffering
+  -- As the viewer does (OpenGirl.hs main). On a console in code page 437 (ssh) the receive loop's
+  -- "circuit dead" line, which holds a long dash, threw before the circuit was marked dead: R2 failed.
+  hSetEncoding stdout utf8
   passRef <- newIORef (0 :: Int)
   failRef <- newIORef (0 :: Int)
   imHits <- newIORef (0 :: Int)
@@ -276,6 +353,9 @@ main = do
         (length name + length msg + chatType + sourceType) `seq` modifyIORef' chatHits (+ 1)
       mapM_ (sweepRow cfg imHits chatHits passRef failRef) rows
       guardCases cfg receiver imHits passRef failRef
+      loopCases cfg receiver chatHits passRef failRef
+  args <- getArgs
+  recvErrorCases ("--neg-short-limit" `elem` args) passRef failRef
   p <- readIORef passRef
   f <- readIORef failRef
   putStrLn ("UDP-GUARD-SELFTEST: " ++ show p ++ " PASS, " ++ show f ++ " FAIL")

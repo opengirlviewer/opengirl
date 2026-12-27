@@ -5,6 +5,7 @@ module Viewer.WndProc
   ( makeWndProc
   , setKey
   , movementKeyAllowed
+  , keptFromPanels
   , keyMoveLabel
   , takeOffDue
   ) where
@@ -14,12 +15,15 @@ import qualified Data.Map.Strict as Map
 import Data.Int (Int32, Int64)
 import Data.Word (Word8, Word32)
 import Data.Bits ((.&.))
-import Control.Monad (when, unless)
-import Data.Maybe (isJust)
+import Control.Exception (finally)
+import Control.Monad (forM, forM_, when, unless)
+import Data.Maybe (catMaybes, isJust)
 import Control.Concurrent.STM (atomically, readTVar)
-import Foreign.C.String (withCString)
-import Foreign.Ptr (Ptr, intPtrToPtr)
+import Foreign.C.String (peekCWStringLen, withCString)
+import Foreign.C.Types (CWchar)
+import Foreign.Ptr (Ptr, intPtrToPtr, nullPtr, wordPtrToPtr)
 import Foreign.Marshal.Alloc (allocaBytes)
+import Foreign.Marshal.Array (allocaArray)
 import Foreign.Storable (pokeByteOff, peekByteOff)
 #ifdef BG_DEV_TOOLS
 import System.Environment (lookupEnv)
@@ -27,7 +31,8 @@ import System.Environment (lookupEnv)
 import System.IO (hFlush, stdout)
 import System.IO.Unsafe (unsafePerformIO)
 
-import Viewer.HudVisibility (toggleHudsHidden, toggleObjectTextHidden, objectTextHiddenRef)
+import Viewer.HudVisibility (toggleHudsHidden)
+import Viewer.UiHidden (hideUiFor, keepOpen, keyNeedsUi, showUi, toggleObjectText, uiIsHidden)
 import Viewer.AutoRun (toggleAutoRun, stopAutoRun, startAutoRun, wTapCountRef, wTapStep)
 import Renderer.FFI (rendererNotifyResize, rendererForwardWndProc, rendererCaptureScreenshot,
   rendererImGuiWantsMouse, rendererImGuiWantsKeyboard,
@@ -42,7 +47,7 @@ import Viewer.Camera (InputState(..), CameraState(..), Vec3,
 import Viewer.CameraDefaults (defaultCameraDefaults, cdAngle, cdDistance, followPitchForViewAngle)
 import Viewer.UdpCircuit (UdpConfig(..))
 import Viewer.Win32
-import Viewer.Splash (splashWorldPaint, splashTeleportNoteKey)
+import Viewer.Splash (splashWorldPaint, splashTeleportNoteKey, splashCoversWorld)
 import qualified Viewer.NetworkReplay as NetReplay
 import qualified Viewer.GUI.Broadcast as Broadcast
 import qualified Audio.Broadcast.Client as BroadcastClient
@@ -52,6 +57,7 @@ import Viewer.GUI.PanelState
   , guiTogglePanel
   , closeFocusedPanelByToggleId
   )
+import Viewer.GUI.UploadPanel (dropFiles)
 import Viewer.UIFFI (getFocusedWindowId)
 #ifdef BG_DEV_TOOLS
 import qualified Viewer.AnnotationTool as Annot
@@ -97,6 +103,37 @@ recenterCursor hwnd = do
     return ()
 
 -- ================================================================
+-- Files dropped on the window (lane-UPLOAD 2026-12-22)
+-- ================================================================
+
+foreign import ccall "DragAcceptFiles"
+  c_DragAcceptFiles :: HWND -> Int32 -> IO ()
+
+foreign import ccall "DragQueryFileW"
+  c_DragQueryFile :: Ptr () -> Word32 -> Ptr CWchar -> Word32 -> IO Word32
+
+foreign import ccall "DragFinish"
+  c_DragFinish :: Ptr () -> IO ()
+
+-- | The paths of a WM_DROPFILES, and Windows gets its memory back. They come from outside: at most 2000 of them, and one that is
+-- longer than a path of Windows can be (32,767 letters) is left out. Their only way is to the upload window, which opens a .glb
+-- or a .gltf and shows the name of anything else.
+takeDroppedFiles :: Ptr () -> IO [FilePath]
+takeDroppedFiles dropped = named `finally` c_DragFinish dropped
+  where
+    named = do
+      count <- c_DragQueryFile dropped 0xFFFFFFFF nullPtr 0
+      -- A whole export folder can be dropped, and the model may be the last file in it. A name costs microseconds.
+      catMaybes <$> forM (take (fromIntegral (min 2000 count)) [0 ..]) pathOf
+    pathOf n = do
+      letters <- c_DragQueryFile dropped n nullPtr 0
+      if letters == 0 || letters > 32767
+        then return Nothing
+        else allocaArray (fromIntegral letters + 1) $ \buf -> do
+          got <- c_DragQueryFile dropped n buf (letters + 1)
+          if got == 0 then return Nothing else Just <$> peekCWStringLen (buf, fromIntegral (min got letters))
+
+-- ================================================================
 -- Window Procedure
 -- ================================================================
 
@@ -107,9 +144,11 @@ makeWndProc rendererReadyRef runningRef inputRef logoutRef pickRef cameraRef esc
   ready <- readIORef rendererReadyRef
   (imguiMouse, imguiKb, imguiText, imguiHandled) <- if ready
     then do
-      handled <- rendererForwardWndProc hwnd msg wParam lParam
-      wm <- rendererImGuiWantsMouse
       wk <- rendererImGuiWantsKeyboard
+      handled <- if keptFromPanels msg wParam lParam (wk /= 0)
+        then return 0
+        else rendererForwardWndProc hwnd msg wParam lParam
+      wm <- rendererImGuiWantsMouse
       wt <- rendererImGuiWantsTextInput
       return (wm /= 0, wk /= 0, wt /= 0, handled /= 0)
     else return (False, False, False, False)
@@ -207,13 +246,25 @@ makeWndProc rendererReadyRef runningRef inputRef logoutRef pickRef cameraRef esc
   -- One log line per Esc decision: the per-key input rows check these, and a "the viewer
   -- quit" report can be read from the log.
   escLog s = putStrLn ("[ESC] " ++ s) >> hFlush stdout
+  -- [UIHIDDEN] A key that opens or types into something brings a hidden UI back first, then does its job.
   handleMsg imguiMouse imguiKb imguiText = do
+    away <- if msg == WM_KEYDOWN then uiIsHidden else pure False
+    bringsBack <- if not away then pure False else do
+      ctrlRec <- isCtrlDown <$> readIORef inputRef
+      ctrlOS <- (< 0) <$> c_GetKeyState (fromIntegral VK_CONTROL)
+      altOS <- (< 0) <$> c_GetKeyState 0x12
+      pure (keyNeedsUi (ctrlRec || ctrlOS) altOS (fromIntegral wParam))
+    let job = handleShown imguiMouse imguiKb imguiText
+    if bringsBack then showUi "a key" >> readIORef guiStateRef >>= maybe job (`keepOpen` job) else job
+  handleShown imguiMouse imguiKb imguiText = do
    mouseLookOn <- isMouseLook <$> readIORef inputRef
+   uiHidden <- uiIsHidden
    -- 2026-12-11 (alpha 7): the log-out confirm's state, read only for an Enter key-down (the
    -- Enter guard below needs it; no other message pays for the read).
    logoutConfirmUp <- if msg == WM_KEYDOWN && wParam == VK_RETURN
      then readIORef guiStateRef >>= maybe (pure False) (readIORef . gsLogoutConfirmOpen)
      else pure False
+   behindPicture <- if msg == WM_KEYDOWN && (wParam == VK_ESCAPE || logoutConfirmUp) then splashCoversWorld else pure False
    let -- [KEYS5] Left / Right outside replay: turn like A / D under the same gate as W / A / S / D
        -- (Envy 12-09 gate A: not imguiText; Ctrl + arrow = caret by word, never movement). In replay
        -- (scrub path not taken) and under that gate the key goes on to the default handler, as before.
@@ -227,7 +278,41 @@ makeWndProc rendererReadyRef runningRef inputRef logoutRef pickRef cameraRef esc
                  logKeyMove wParam lParam
                  return 0
                else defWindowProc hwnd msg wParam lParam
-   case msg of
+       -- Always clear key flags on release, even when ImGui has focus.
+       -- Ignoring keyup caused sticky A/D keys (avatar stuck spinning).
+       keyReleased = do
+         modifyIORef' inputRef (setKey wParam False)
+         when (wParam == VK_SHIFT) $ writeIORef shiftHeldRef False
+         when (wParam == VK_PRIOR) $ writeIORef pgUpSinceRef 0   -- [KEYS5] the hold ended
+         when (wParam == VK_W) $ do
+           wasRun <- readIORef runModeRef
+           when wasRun $ do
+             writeIORef runModeRef False
+             putStrLn "[RUN] OFF"
+             hFlush stdout
+       -- [PICFREE] When the UI comes back: free the camera, if it was the picture key that pinned it ('before' = without it).
+       freeAfterPicture before = unless (camLocked before) $ modifyIORef' cameraRef $ \c -> c { camLocked = False }
+       -- [F10] Windows sends F10 as a system key, so the F10 line below never saw a real press. Without Alt (lParam bit
+       -- 29) it now counts as a plain key, once per press (bit 30 = held down), and Windows doesn't get it: it would go
+       -- into menu mode. Every other system key goes to Windows as before, Alt + F10 too (screen recorders use it).
+       f10 = msg == WM_SYSKEYDOWN && wParam == 0x79 && lParam .&. 0x20000000 == 0
+       -- [ESCHELD] Esc and the F keys act once per press. Windows repeats a key that is held down, about 30 times a second
+       -- (bit 30): Esc held for half a second went through the menu and the log-out question and logged the person out.
+       oncePerPress = f10 || (msg == WM_KEYDOWN && (wParam == VK_ESCAPE || (wParam >= VK_F1 && wParam <= 0x7B)))   -- F1 to F12
+   if oncePerPress && lParam .&. 0x40000000 /= 0 then return 0 else case (if f10 then WM_KEYDOWN else msg) of
+    -- From here on Windows lets somebody drop files on this window.
+    WM_CREATE -> c_DragAcceptFiles hwnd 1 >> defWindowProc hwnd msg wParam lParam
+
+    -- PIN_RENDER (the message pump runs on the render thread): the window "Upload a model" opens with the first model among them,
+    -- or with one line that says what it can read. Before the world is there, nothing happens.
+    WM_DROPFILES -> do
+      paths <- takeDroppedFiles (wordPtrToPtr wParam)
+      mgs <- readIORef guiStateRef
+      forM_ mgs $ \gs -> unless (null paths) $ do
+        dropFiles (gsUploadPanel gs) paths
+        modifyIORef' (gsPanelOpen gs) (Map.insert "MeshUpload" True)
+      return 0
+
     WM_CLOSE -> do
       readIORef guiStateRef >>= maybe (pure ()) (BroadcastClient.close . Broadcast.bcClient . gsBroadcast)
       writeIORef runningRef False
@@ -250,6 +335,18 @@ makeWndProc rendererReadyRef runningRef inputRef logoutRef pickRef cameraRef esc
       -- Exit FPS mouselook first (highest priority) — Esc restores the cursor
       -- before any context-menu close / double-Esc-quit, and consumes the key.
       | wParam == VK_ESCAPE, mouseLookOn -> exitMouseLook >> return 0
+      -- [ESC-PICTURE] Behind the teleport picture nobody sees the menu or the log-out question, so Esc opens neither, and
+      -- neither Esc nor Enter answers the question: three presses of Esc in a slow teleport logged the person out.
+      | behindPicture -> do
+          disarmEsc
+          escLog "behind the teleport picture: Esc and Enter do nothing"
+          return 0
+      -- [UIHIDDEN] Esc brings a hidden UI back and does nothing else: no menu, no step towards quitting.
+      | wParam == VK_ESCAPE, uiHidden -> do
+          disarmEsc
+          _ <- showUi "Esc"
+          escLog "hidden UI: Esc only brings it back"
+          return 0
       -- 2026-11-10 (review F5): Esc while a text field has focus (chat, the outfit name box,
       -- inventory search, a rename box) only leaves the field; ImGui got the key above and
       -- drops the focus. imguiText is last frame's state, i.e. from before this Esc. Consume
@@ -274,12 +371,16 @@ makeWndProc rendererReadyRef runningRef inputRef logoutRef pickRef cameraRef esc
                 icm <- readIORef (gsInvContextMenu gs)
                 trash <- readIORef (gsInvTrashConfirm gs)
                 leave <- readIORef (gsGroupLeaveConfirm gs)
+                joinAsk <- readIORef (gsGroupJoinAsk gs)       -- Esc = its Cancel (joins nothing)
+                debitAsk <- readIORef (gsDebitAsk gs)          -- Esc = its Cancel (grants nothing)
                 camGuide <- readIORef (gsCameraGuideOpen gs)   -- [CAMGUIDE] Esc closes the guide alone
                 if isJust cm || isJust icm then guiCloseContextMenu gs >> return True
                 else if camGuide then writeIORef (gsCameraGuideOpen gs) False >> return True
-                else if isJust trash || isJust leave then do
+                else if isJust trash || isJust leave || isJust joinAsk || isJust debitAsk then do
                   writeIORef (gsInvTrashConfirm gs) Nothing
                   writeIORef (gsGroupLeaveConfirm gs) Nothing
+                  writeIORef (gsGroupJoinAsk gs) Nothing
+                  writeIORef (gsDebitAsk gs) Nothing
                   return True
                 else do
                     panelsEsc <- readIORef (gsPanelOpen gs)
@@ -417,16 +518,13 @@ makeWndProc rendererReadyRef runningRef inputRef logoutRef pickRef cameraRef esc
           -- Graphics); cdAngle is the true view tilt, turned into the orbit pitch
           -- by followPitchForViewAngle. Built-in: 14.04 deg view (pitch 0) at 3.2 m
           -- (owner, 2026-09-28; was pitch 15 at 3.0).
-          -- Restores the UI if a locked picture mode (F10/F6/F7) had
-          -- hidden it (same restore rule as F5-unlock).
-          wasLocked <- camLocked <$> readIORef cameraRef
+          _ <- showUi "F3"   -- [UIHIDDEN]
           mgsF3 <- readIORef guiStateRef
           camDef <- maybe (pure defaultCameraDefaults) (readIORef . gsCamDefaults) mgsF3
           modifyIORef' cameraRef $ \c -> c
             { camPitch = followPitchForViewAngle (cdAngle camDef), camDist = cdDistance camDef, camLocked = False
             , camFocus = Nothing, camPanX = 0, camPanY = 0, camPanZ = 0
             , camFirstPerson = False }
-          when wasLocked rendererToggleImGui
           camF3 <- readIORef cameraRef
           putStrLn $ "[F3] Camera reset to default follow position (viewAngle="
             ++ show (cdAngle camDef) ++ " dist=" ++ show (cdDistance camDef) ++ ") "
@@ -501,18 +599,22 @@ makeWndProc rendererReadyRef runningRef inputRef logoutRef pickRef cameraRef esc
                 , camPanX   = 0, camPanY = 0, camPanZ = 0
                 , camFirstPerson = False  -- orbit-cam picture mode
                 }
-              rendererToggleImGui  -- hide UI for clean screenshot
+              readIORef guiStateRef >>= mapM_ (hideUiFor (freeAfterPicture cam))   -- [UIHIDDEN]
               putStrLn "[F10] Picture mode: SKY-UP (focus +30m, pitch=-89, locked). F5 to unlock."
               hFlush stdout
             Nothing -> do
               putStrLn "[F10] Not logged in yet"
               hFlush stdout
           return 0
+      -- The picture keys (F6, F7, F10) lock the camera and hide the UI for a clean picture (Viewer.UiHidden); F5, F3 and Esc
+      -- bring it back, and every way back frees the camera ([PICFREE]).
+      -- They used to flip rendererToggleImGui "to hide the UI", but that switch is only the engine's small
+      -- "Engine" numbers window (Shift+F1): off at the start, so the first F6 put it INTO the picture.
       | wParam == VK_F5 -> do
-          wasLocked <- camLocked <$> readIORef cameraRef
-          modifyIORef' cameraRef $ \c -> c { camLocked = not (camLocked c) }
-          -- Restore UI when unlocking from picture mode
-          when wasLocked rendererToggleImGui
+          -- [UIHIDDEN] With the UI hidden F5 always goes back: the UI is there again and the camera follows. It never
+          -- locks then (the way back has freed it already).
+          back <- showUi "F5"
+          modifyIORef' cameraRef $ \c -> c { camLocked = not back && not (camLocked c) }
           locked <- camLocked <$> readIORef cameraRef
           putStrLn $ "[Camera] " ++ if locked then "LOCKED (FLIP mode)" else "UNLOCKED (follow avatar)"
           return 0
@@ -533,7 +635,7 @@ makeWndProc rendererReadyRef runningRef inputRef logoutRef pickRef cameraRef esc
                 , camPanX = 0, camPanY = 0, camPanZ = 0
                 , camFirstPerson = False  -- orbit-cam picture mode
                 }
-              rendererToggleImGui  -- hide UI for clean screenshot
+              readIORef guiStateRef >>= mapM_ (hideUiFor (freeAfterPicture cam))   -- [UIHIDDEN]
               putStrLn "[F6] Picture mode: FACE (0.75m, front, locked). F5 to unlock."
               hFlush stdout
             Nothing -> do
@@ -557,7 +659,7 @@ makeWndProc rendererReadyRef runningRef inputRef logoutRef pickRef cameraRef esc
                 , camPanX = 0, camPanY = -0.5, camPanZ = 0
                 , camFirstPerson = False  -- orbit-cam picture mode
                 }
-              rendererToggleImGui  -- hide UI for clean screenshot
+              readIORef guiStateRef >>= mapM_ (hideUiFor (freeAfterPicture cam))   -- [UIHIDDEN]
               putStrLn "[F7] Picture mode: FULL BODY (3m, front, locked). F5 to unlock."
               hFlush stdout
             Nothing -> do
@@ -571,8 +673,7 @@ makeWndProc rendererReadyRef runningRef inputRef logoutRef pickRef cameraRef esc
           if shiftF8
             then writeIORef baselineDumpRef True   -- handled in main loop where state is accessible
             else do
-              toggleObjectTextHidden
-              hidden <- readIORef objectTextHiddenRef
+              hidden <- toggleObjectText
               putStrLn $ "[F8] object text " ++ (if hidden then "HIDDEN" else "SHOWN")
               hFlush stdout
           return 0
@@ -639,12 +740,16 @@ makeWndProc rendererReadyRef runningRef inputRef logoutRef pickRef cameraRef esc
           -- dispatch also asks the OS; the movement gate and the Ctrl+Shift chords keep recorded 'ctrl'.
           -- None of these letters is a text-edit chord (A C V X Y Z).
           ctrlOS <- (< 0) <$> c_GetKeyState (fromIntegral VK_CONTROL)
+          -- [ALTGR] The right Alt key of most keyboards outside the US is Ctrl + Alt to every program, and its letters
+          -- are text: typing the euro sign (AltGr+E) opened Ellie, a Polish l (AltGr+L) Landmarks. No hotkey with Alt.
+          altOS <- (< 0) <$> c_GetKeyState 0x12
           -- Shift as a MODIFIER = shiftHeldRef: Shift no longer sets the down flag on the ground
           -- (below), so isDown can't stand in for it (it was also true with Page Down held).
           when (wParam == VK_SHIFT) $ writeIORef shiftHeldRef True
           shiftRec <- readIORef shiftHeldRef
           let ctrl = isCtrlDown inp'
-              ctrlHot = ctrl || ctrlOS
+              ctrlAny = ctrl || ctrlOS
+              ctrlHot = ctrlAny && not altOS
               shift = shiftRec
 #ifdef BG_DEV_TOOLS
           -- [DEVTOOLS] both Ctrl+Shift chords below exist only in the dev flavor (cabal -f
@@ -668,7 +773,7 @@ makeWndProc rendererReadyRef runningRef inputRef logoutRef pickRef cameraRef esc
               Nothing -> pure ()
 #endif
           mgs <- readIORef guiStateRef
-          when ctrlHot $ case mgs of
+          when (ctrlHot && lParam .&. 0x40000000 == 0) $ case mgs of   -- [ESCHELD] once per press, as the F keys
             Just gs -> case wParam of
                 VK_I -> guiTogglePanel gs "Inventory"
                 VK_T -> guiTogglePanel gs "IM"
@@ -754,7 +859,7 @@ makeWndProc rendererReadyRef runningRef inputRef logoutRef pickRef cameraRef esc
               modifyIORef' inputRef (setKey wParam True)
               logKeyMove wParam lParam   -- [KEYS5] Up / Down / C: one [KEYMOVE] line per fresh press
             -- Get up key (getUpKey): ask the frame loop for the status bar's Get up action, once per press.
-            when (freshPress && not ctrlHot && not shift && Just wParam == getUpKey) $
+            when (freshPress && not ctrlAny && not shift && Just wParam == getUpKey) $
               case mgs of
                 Just gs -> do
                   writeIORef (gsGetUpRequested gs) True
@@ -770,19 +875,12 @@ makeWndProc rendererReadyRef runningRef inputRef logoutRef pickRef cameraRef esc
           else pure ()
           return 0
 
-    WM_KEYUP -> do
-      -- Always clear key flags on release, even when ImGui has focus.
-      -- Ignoring keyup caused sticky A/D keys (avatar stuck spinning).
-      modifyIORef' inputRef (setKey wParam False)
-      when (wParam == VK_SHIFT) $ writeIORef shiftHeldRef False
-      when (wParam == VK_PRIOR) $ writeIORef pgUpSinceRef 0   -- [KEYS5] the hold ended
-      when (wParam == VK_W) $ do
-        wasRun <- readIORef runModeRef
-        when wasRun $ do
-          writeIORef runModeRef False
-          putStrLn "[RUN] OFF"
-          hFlush stdout
-      return 0
+    WM_KEYUP -> keyReleased >> return 0
+
+    -- [ALTKEYS] While Alt is down Windows sends this instead of WM_KEYUP for every key let go, Ctrl and Shift too.
+    -- Unread, Up let go under Alt walked on, and Ctrl let go before Alt (Ctrl + Alt camera) stayed held: W closed
+    -- panels, bare letters opened them. Windows still gets the message (Alt's own release).
+    WM_SYSKEYUP -> keyReleased >> defWindowProc hwnd msg wParam lParam
 
     WM_KILLFOCUS -> do
       -- Clear held movement/modifier keys + mouse capture when the window loses focus.
@@ -1041,6 +1139,19 @@ movementKeyAllowed ctrl shift key =
        || ctrl && shift && key == VK_A
        || ctrl && (key == VK_UP || key == VK_DOWN || key == VK_LEFT || key == VK_RIGHT
                    || key == VK_HOME || key == VK_C))
+
+-- | A press that the panels must not see. The arrows, Page Up, Page Down and Home walk, turn and fly, and ImGui moves its
+-- keyboard cursor with them; Esc after a click in a scroll area shows that cursor. Space then pressed what it stood on
+-- instead of jumping. These keys reach the panels only while those use a key (renderer_imgui_wants_keyboard; an open
+-- menu does). A held key stays where its press went: a repeat (lParam bit 30) is never passed on, ImGui repeats a held
+-- key itself. Every release goes to both, so no key sticks.
+-- The login screen has its own window procedure: nobody walks there, and every key always reaches it.
+{-# INLINE keptFromPanels #-}
+keptFromPanels :: Word32 -> WPARAM -> LPARAM -> Bool -> Bool
+keptFromPanels msg key lParam panelsUseKeys =
+  (msg == 0x0100 || msg == 0x0104)   -- WM_KEYDOWN, WM_SYSKEYDOWN (with Alt)
+  && key `elem` [VK_LEFT, VK_UP, VK_RIGHT, VK_DOWN, VK_PRIOR, VK_NEXT, VK_HOME, VK_ESCAPE]
+  && (not panelsUseKeys || lParam .&. 0x40000000 /= 0)
 
 -- | [KEYS5] The @[KEYMOVE] @ log label of a new movement key (the live leg's observable), Nothing for
 -- every other key. Logged once per FRESH press (lParam bit 30 clear), never per autorepeat.

@@ -764,6 +764,27 @@ struct CAvatarWaitPart {
 };
 SCENE_API uint32_t scene_avatar_wait_snapshot(CSceneObject* avatars, uint32_t avatarCap,
     CAvatarWaitPart* parts, uint32_t partCap, uint32_t* avatarCount, uint32_t* partCount);
+/* [MUDDY P v3 DROP] ONE avatar's rows of scene_avatar_wait_snapshot, read through the parent -> children index instead of
+ * every object (the change-driven cloud-keep drop, avatar_wait.cpp). Returns 1 with the avatar row (avatarOut may be null)
+ * when avatarLid is an avatar, else 0. *partCount is the REQUIRED count, as above; *errors = parts past the 64-hop limit. */
+SCENE_API uint8_t scene_avatar_wait_parts_of(uint32_t avatarLid, CSceneObject* avatarOut, CAvatarWaitPart* parts,
+    uint32_t partCap, uint32_t* partCount, uint32_t* errors);
+/* [MUDDY P v4 GHOST] compacts lids[0..n) in place to the ones that are an avatar in the store NOW (order kept) and returns
+ * how many; one shared lock for the batch (the same find + pcode test as scene_avatar_wait_parts_of). The cloud-keep read
+ * (engine_avwait_budget_held_ids) filters with it, so a kept avatar that left the scene stops holding a cloud on the next
+ * frame instead of at the next census. */
+SCENE_API uint32_t scene_filter_present_avatars(uint32_t* lids, uint32_t n);
+/* [MUDDY P v5 KILLFILTER] keep[i] = 1 iff lids[i] is an avatar in the store NOW whose fullId is uuids[16*i..16*i+15]
+ * (uuid + lid: a lid reused by another avatar is 0); returns the count of 1s. One shared lock for the batch. The cloud
+ * block's held filter (engine_cloud_held_filter, avatar_wait.cpp) reads it, so a killed avatar's stale row stops holding a
+ * cloud on the next frame on EVERY cloud path. */
+SCENE_API uint32_t scene_present_avatar_pairs(const uint8_t* uuids, const uint32_t* lids, uint32_t n, uint8_t* keep);
+/* [MUDDY P v4 D1] per lid: is the avatar inside the nearby query's set for (cam, drawDist)? out[i] 1 in range, 0 beyond
+ * draw distance, 2 chain broken (no root reaches it), 3 not an avatar now; dist[i] = |root - cam|, reach[i] = drawDist +
+ * half the root's largest scale (-1 when no root). The verdict is the store's own up-walk + rootInRange (seated avatars by
+ * their root). One shared lock for the batch. Print-only reader: avatar_wait.cpp's v4 witness. */
+SCENE_API void scene_avatar_range_batch(const uint32_t* lids, uint32_t n, float camX, float camY, float camZ,
+                                        float drawDist, uint8_t* out, float* dist, float* reach);
 
 /* scene_get_children: BFS the attachment subtree rooted at parentLid.
  * CRITICAL — the child filter is (soParentID==parent) AND (state>0), matching

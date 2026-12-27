@@ -38,6 +38,11 @@ module Viewer.LoginProfiles
   , validateProfileStore
   , renderStoreError
   , renderCredentialError
+  , renderCredentialErrorForLog
+  , renderRejectedSourceForLog
+  , loginIdentityLines
+  , loggingInLine
+  , unsealFailureLine
   , loadProfileStore
   , writeProfileStore
   , refusedStoreLine
@@ -106,6 +111,7 @@ import Numeric (showHex)
 import Viewer.Dpapi (SecretField(..), seal, unseal)
 import Viewer.LaunchDisposition
   ( LaunchDisposition(..), LoginConsent(..), validLoginProfileSelector )
+import Viewer.LaunchManifest (maskAvatarName, maskProfileId)
 import Viewer.LoginMfa (MfaSecret, mfaCodeFresh, mfaSecretString, normaliseMfaCode)
 import System.Directory (getModificationTime)
 import System.Directory (doesPathExist, makeAbsolute, renameDirectory)
@@ -218,8 +224,8 @@ openSecret field secret = case secret of
   SecretClear clear -> pure (Right clear)
   SecretSealed sealed -> unseal field sealed
 
--- | One log line per store event.  Ids, field names and error codes only:
--- never a secret, a sealed value, its text form or its length.
+-- | One log line per store event.  Masked ids, field names and error codes only:
+-- never a login name, a secret, a sealed value, its text form or its length.
 logStoreEvent :: String -> IO ()
 logStoreEvent message = do
   putStrLn ("[LOGIN-STORE] " ++ message)
@@ -231,9 +237,55 @@ renderWin32Code code =
   in "0x" ++ replicate (8 - length digits) '0' ++ digits
 
 logUnsealFailure :: Text -> String -> Word32 -> IO ()
-logUnsealFailure profileId fieldName code = logStoreEvent $
-  "unseal failed profile=" ++ T.unpack profileId ++ " field=" ++ fieldName
+logUnsealFailure profileId fieldName code =
+  logStoreEvent (unsealFailureLine profileId fieldName code)
+
+unsealFailureLine :: Text -> String -> Word32 -> String
+unsealFailureLine profileId fieldName code =
+  "unseal failed profile=" ++ maskProfileId (T.unpack profileId) ++ " field=" ++ fieldName
     ++ " err=" ++ renderWin32Code code
+{-# INLINE unsealFailureLine #-}
+
+-- | The run-log lines that say which account logs in and where its login came
+-- from.  A saved login's id is made of the login name, so both print as the tag
+-- 'maskAvatarName' gives the name.  Never a password, its length, a hash, raw
+-- store content, env or argv.
+loginIdentityLines :: ResolvedCredentials -> [String]
+loginIdentityLines resolved =
+  [ "[LOGIN-SOURCE] resolved=" ++ source ++ " menu=OFF"
+  , "Reading credentials... (" ++ source ++ ")"
+  , "[Login] account=" ++ maskAvatarName (cfFirst fields ++ " " ++ cfLast fields)
+      ++ "  (from " ++ source ++ ")" ]
+  where
+    fields = rcFields resolved
+    source = case rcOrigin resolved of
+      OriginProfile profileId -> "profile @" ++ maskProfileId (T.unpack profileId)
+      OriginLegacy path -> path
+      OriginExplicitFile path -> path
+{-# INLINE loginIdentityLines #-}
+
+loggingInLine :: String -> String -> String
+loggingInLine firstName lastName =
+  "Logging in as " ++ maskAvatarName (firstName ++ " " ++ lastName) ++ "..."
+{-# INLINE loggingInLine #-}
+
+-- | The refused, consent and sign-in code lines' source, for the run log only: a
+-- saved login prints as its tag.
+renderRejectedSourceForLog :: RejectedLoginSource -> String
+renderRejectedSourceForLog source = case source of
+  RejectedProfile profileId -> "profile@" ++ maskProfileId (T.unpack profileId)
+  RejectedLegacy -> "creds.txt"
+  RejectedOtherSource -> "other"
+{-# INLINE renderRejectedSourceForLog #-}
+
+-- | 'renderCredentialError' for the run log: the same text without the login
+-- name.  The window the person sees keeps the name.
+renderCredentialErrorForLog :: CredentialError -> String
+renderCredentialErrorForLog err = case err of
+  CredentialStaleLastUsed profileId ->
+    "last-used profile no longer exists: " ++ maskProfileId (T.unpack profileId)
+  _ -> renderCredentialError err
+{-# INLINE renderCredentialErrorForLog #-}
 
 -- | Every secret of the store opened, or 'Nothing' if any one cannot be.
 -- For the offline gate (comparing a reloaded store with what was written);

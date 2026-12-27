@@ -210,6 +210,7 @@ import Viewer.SceneFFI
 import Viewer.SlimSpine (SlimSpine, slimConsumersEnabled)
 import Viewer.Camera (Vec3, mat4LookAt, mat4Perspective, setProjLensShift, LensShift(..), columnMajorToM44, radians)
 import Viewer.PrimGeom (JointLookup, noJointLookup, llPcodeAvatar)
+import Viewer.Avatar.RootLift (rootLiftEnabled)
 import Viewer.Skeleton (defaultSkeleton, defaultBodySize, defaultPelvisToFoot, attachmentJointIndices)
 import Viewer.SceneResolve
   ( resolveTransformsP2, frustumCull, ResolveP2State(..), initResolveP2State
@@ -232,6 +233,7 @@ import Viewer.SceneCullFFI
 -- a leaf w.r.t. this module (its closure is SceneTypes/PrimGeom/Skeleton/Camera — none
 -- import SceneDoubleBuffer), so this import introduces NO cycle.
 import Viewer.Frame.DrawLoop (findAvatarParent)
+import Viewer.Frame.AvatarClosure (readyPipeClosureEnabled, readinessPopulation)
 import qualified Viewer.Frame.VisCore as VC
 import qualified Viewer.Frame.NameTagFast as NTF
 import qualified Viewer.Frame.ArrLat as ArrLat
@@ -2045,6 +2047,7 @@ warmResolveCAFs :: IO ()
 warmResolveCAFs = do
   _ <- evaluate defaultBodySize
   _ <- evaluate defaultPelvisToFoot
+  _ <- evaluate rootLiftEnabled   -- the attachment rule reads it (PrimGeom rootOnSeat)
   -- Force the JointDef table spine + each element to WHNF on the render thread.
   -- (The attachment lookup tables jointNameIndex/attachmentJointIndices are
   -- forced by the worker's resolve, which is the SOLE caller of attachmentJoint*
@@ -3738,7 +3741,18 @@ buildBundle rw ticket wi = do
                               : acc, ins' )
                  Nothing -> (acc, ins')
         | otherwise = (acc, ins)
-      (readyAccList, rgInsRev) = foldr rgStep ([], []) visible
+      -- [READY-PIPE-CLOSURE] (item 88): the readiness POPULATION. Under the avatar
+      -- closure the render thread groups every object of this bundle's objRaw
+      -- (DrawLoopBody 'readinessObjects'), so the worker groups the same set. The
+      -- two placeholder Ent fields are never read by the grouping (rgStep and the
+      -- detect read only the record). Off: the visible set, as before.
+      -- r2 (2026-12-20): the choice is 'readinessPopulation' (AvatarClosure; selftest
+      -- readyclosure-selftest holds it to the render side's 'readinessObjects').
+      readyPop :: [Ent]
+      readyPopIdx :: IntMap Ent
+      ~(readyPop, readyPopIdx) =
+        readinessPopulation readyPipeClosureEnabled (\so -> (so, (0, 0, 0), 0)) objRaw visible visIndex
+      (readyAccList, rgInsRev) = foldr rgStep ([], []) readyPop
       -- Map.fromListWith calls (f new old); take the root from the OLD acc (all parts of
       -- a root share the same root anyway). '++' matches render order; XOR/union/(+) are
       -- order-independent so part order never affects the sig or the verdict.
@@ -3793,7 +3807,7 @@ buildBundle rw ticket wi = do
             -- (the same three lengths), so this forcing point adds no work the
             -- pipeline was not already going to pay.
             !tDetA <- getMonotonicTimeNSec
-            let det = readyIncrDetect visIndex ris0
+            let det = readyIncrDetect readyPopIdx ris0
                 (entL, chgL, lftL) = det
             !nDet <- evaluate (length entL + length chgL + length lftL)
             !tDetB <- getMonotonicTimeNSec
@@ -3816,8 +3830,8 @@ buildBundle rw ticket wi = do
             -- which is live) so its cost is symmetric and cannot flatter either
             -- side of an A/B.
             when (readyDetectOracleEnabled && wiFrameCount wi `mod` 241 == 0) $ do
-              let (rE, rC, rL) = readyIncrDetectLookup visIndex ris0
-                  (gE, gC, gL0) = readyIncrDetectMerge visIndex ris0
+              let (rE, rC, rL) = readyIncrDetectLookup readyPopIdx ris0
+                  (gE, gC, gL0) = readyIncrDetectMerge readyPopIdx ris0
                   -- NEGCTL APPENDS (never drops): at settle the real lists are
                   -- near-empty and a drop-based NEGCTL would prove nothing.
                   gL = if readyDetectNegCtlEnabled then (-1) : gL0 else gL0
@@ -3834,7 +3848,7 @@ buildBundle rw ticket wi = do
                 -- INPUT size: what the two implementations agreed about. The
                 -- emitted lists are small at settle; the CLAIM they encode
                 -- covers every key in both maps, and these say how many.
-                ++ " nVis=" ++ show (IntMap.size visIndex)
+                ++ " nVis=" ++ show (IntMap.size readyPopIdx)
                 ++ " nPrev=" ++ show (IntMap.size (risPrevVis ris0))
                 ++ " nE=" ++ show (length rE)
                 ++ " nC=" ++ show (length rC)
@@ -3949,7 +3963,7 @@ buildBundle rw ticket wi = do
                          | (k, rgp, Just gg) <- rows
                          , not (grpPtrEq rgp gg) || not (grpContentEq rgp gg) ])
             pure ( g, insRevI
-                 , Just (ReadyIncrState (wiStructGen wi) parentGen0 visIndex gsI pidxI g) )
+                 , Just (ReadyIncrState (wiStructGen wi) parentGen0 readyPopIdx gsI pidxI g) )
           else do
             -- gate miss (struct/parent gen bump, backstop, TP base case): full refold
             -- (the legacy fold, forced at the same point) + state rebuild for the
@@ -3963,7 +3977,7 @@ buildBundle rw ticket wi = do
                 ++ " editN=-1 ins=" ++ show (length rgInsRev)
                 ++ " driftN=0 REFOLD")
             pure ( g, rgInsRev
-                 , Just (ReadyIncrState (wiStructGen wi) parentGen0 visIndex gs0 pidx0 g) )
+                 , Just (ReadyIncrState (wiStructGen wi) parentGen0 readyPopIdx gs0 pidx0 g) )
   -- [READYLANE] grouping bracket closes here: everything between tGrpA and tGrpB is
   -- the Phase-A grouping (detect + apply + publish, or the legacy refold) running
   -- INLINE on the SDB worker BEFORE the fan-out. It is therefore on the critical
@@ -4409,7 +4423,7 @@ buildBundle rw ticket wi = do
   -- reference folds are billed OUTSIDE the stage brackets (residual force bracket).
   when (worker2Enabled && worker2OracleEnabled && wiFrameCount wi `mod` 240 == 5) $ do
     -- Independent REFERENCE re-derivation (fresh folds, own accumulators):
-    let (refReadyAcc, _) = foldr rgStep ([], []) visible
+    let (refReadyAcc, _) = foldr rgStep ([], []) readyPop   -- same population as the live arm (item 88)
         refReadyMap = Map.map
           (\(av, ps, ls, meshXor, c) ->
              let texSig = foldr (\u a -> hashU64 u `xor` a) 0 (soTextureIDs av)

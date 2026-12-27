@@ -28,10 +28,12 @@
 #include "portal_effect.h"
 #include "gpu_culling.h"
 #include "skin_combined.h"
+#include "invbind_refill.h"
 #include "indirect_draw.h"
 #include "upscale_pass.h"
 #include "ssao_system.h"
 #include "volumetric_system.h"
+#include "water_high.h"
 #include "scene_graph.h"
 #include "palette_manager.h"
 #include "rt_accel.h"
@@ -153,6 +155,8 @@ public:
     bool stageShadowSourcePacket(ShadowSourcePacket&& packet);
     const ShadowSourcePacket* shadowSourceForPreparation();
     const ShadowSourcePacket* shadowSourceForRecording();
+    // [INVBIND-REFILL] render thread, at a teleport: the engine's next frame may empty the pool of inverse binds.
+    void noteTeleportForInvBindPool() { _invBindTeleported.store(true, std::memory_order_release); }
     // v2 Phase 2A Pivot B (2026-05-13): parallel hash array variant. Mesh-UUID hashes
     // delivered via separate buffer so DrawCommand struct stays 128 bytes — avoids
     // the AMD-iGPU TDR observed with 136-byte DrawCommand at high draw density.
@@ -245,6 +249,11 @@ public:
     // and HUD descriptor set. Cheap and idempotent: a request equal to the current
     // size returns immediately without touching the device.
     void setShadowQuality(uint32_t requestedSize);
+    void setWaterQuality(uint32_t quality);   // 1 = Standard, 2 = High; anything else = Standard
+#ifdef BG_DEV_TOOLS
+    void devResizeWindow(uint32_t w, uint32_t h);   // [DEVTOOLS] for OPENGIRL_WATER_TOUR; 0 x 0 = the size it had
+#endif
+    bool waterHighOn() const { return _waterHigh.on(); }
 
     // Current effective shadow map edge in texels. Haskell reads this at startup so
     // the slider shows the TRUTH (which may be env-seeded) rather than overwriting it.
@@ -526,6 +535,9 @@ public:
 
     // Engine scene graph (persistent draw lists)
     SceneGraph& sceneGraph() { return _sceneGraph; }
+    // [MATSWEEP] PIN_RENDER, after the caller barrier: every material number the engine can still draw with (the kept
+    // scene, this frame's lists, a prepared reflection capture). A new list of draws that lives past its frame goes here.
+    void forEachDrawnMaterial(void (*fn)(void* ctx, MaterialHandle m), void* ctx) const;
     PaletteManager& paletteManager() { return _paletteManager; }
     std::recursive_mutex& paletteStateMutex() { return _paletteStateMx; }
 
@@ -661,6 +673,13 @@ private:
     TextureHandle _celestialMoonHandle[MAX_FRAMES_IN_FLIGHT] = {};
     bool _celestialSunReady[MAX_FRAMES_IN_FLIGHT] = {};
     bool _celestialMoonReady[MAX_FRAMES_IN_FLIGHT] = {};
+    VkDescriptorImageInfo _celestialPics[MAX_FRAMES_IN_FLIGHT][2] = {};   // the moon and the sun binding 12 holds: High's mirror draws the same
+    // The region's own wave picture (binding 12, place 2): the one in use, and how much of the waves it makes (0 = our own waves).
+    void updateWaterWavesForFrame();
+    TexUUID _wavesShown{}, _wavesKept[4] = {};   // _wavesKept: the last ones shown, newest first; only these are pinned
+    TextureHandle _wavesHandle[MAX_FRAMES_IN_FLIGHT] = {};
+    VkImageView _wavesView[MAX_FRAMES_IN_FLIGHT] = {};
+    float _wavesShare = 0.0f, _wavesClock = 0.0f;
 
     // M6: Per-frame submission state
     std::vector<DrawCommand> _opaqueDrawList;
@@ -1295,6 +1314,10 @@ private:
     // [VOLUMETRIC V1 2026-10-03] volumetric light beams (default-ON, opt-out
     // OPENGIRL_VOLUMETRIC=0). Initialised only when on; isReady() gates the graph pass.
     VolumetricSystem _volumetric;
+    WaterHigh _waterHigh;           // exists only while High is chosen (Settings > Water quality)
+    void resizeWaterHigh();
+    bool _waterHighChosen = false;  // the setting: High starts again at the next size if a window's size stopped it
+    bool _waterHighDrawn = false;   // was the last recorded frame drawn with it
     // OPENGIRL_GPU_SKIN_SPLIT — engine-side runtime gate for the updateJointSSBO
     // FILL path. Read once from env at init so it agrees with the pipeline spec
     // constant (both read OPENGIRL_GPU_SKIN_SPLIT). OFF ⇒ second dedup map untouched,
@@ -1328,19 +1351,41 @@ private:
     // mesh (build-once, never-freed host buffers), so entries upload ONCE and the
     // per-frame ~46MB re-upload + the cache-hit-frame carry memcpy both die.
     // Keyed by the HOST pointer (stable identity for the session; leak-don't-free
-    // upstream). Value = (pool joint offset, jointCount). Append-only offsets are
-    // FIF-safe by construction: in-flight frames only reference offsets below the
-    // high-water at their build time. Render-thread only.
+    // upstream: PaletteEngine.hs allocates one buffer per mesh and never frees it. If
+    // that ever changes, a new mesh at an old address would get the old one's place).
+    // Value = (pool joint offset, jointCount). Append-only BETWEEN two emptyings, and
+    // FIF-safe there by construction: in-flight frames only reference offsets below the
+    // high-water at their build time. Engine-frame thread only.
+    //
+    // [INVBIND-REFILL] Nothing gives a single place back, so after 13,189 different meshes (128 MB; a long evening in
+    // clubs) the pool was full for good and every mesh not seen before was skipped until the viewer was restarted.
+    // Now emptyInvBindPoolIfDue() empties it when it is full, or more than half full at a teleport (the rule:
+    // invbind_refill.h); what is in view gets a place again in the same frame. It is the ONE place that takes offsets
+    // back: before the frame's first mesh, after waiting for the frames in flight (they read the same buffer), no lock.
+    // Copies of an offset that die there: _invBindResident, _invBindPoolUsed, _ssbIbRows + _ssbIbMapSize,
+    // _invBindAppendsThisFrame (_invBindCountLast follows at the end of the same frame's fill). Passes recorded earlier
+    // and used again (serial recording only) hold row numbers, which move when a skipped mesh gets its place: they are
+    // recorded anew for one round of frames. Copies that stay right by themselves: skLkIbOff (a local of one pass),
+    // _ssbChgShadow[f][r].ibo (compared by VALUE with this frame's offset), SkinCombinedPlan (its keys are the offsets,
+    // its dispatch runs every frame), binding 11 (stored again for every skinned draw of every frame).
+    // ANY NEW COPY of an offset that lives longer than one frame must be emptied there too: a forgotten one draws a
+    // person with someone else's bones. PIN_ENGINE.
     std::unordered_map<const float*, std::pair<uint32_t, uint32_t>> _invBindResident;
     uint32_t _invBindPoolUsed = 0;    // append high-water (joints)
     std::vector<std::pair<uint32_t, uint32_t>> _invBindAppendsThisFrame;  // (offset, joints)
+    InvBindRefill _invBindRefill;
+    bool _invBindSkippedLast = false;                    // the last frame had no place left for a mesh
+    std::atomic<bool> _invBindTeleported{false};         // render thread -> the engine's next frame
+    bool _invBindUnsent = false;                         // places handed out, their frame not (yet) submitted
+    int  _invBindRerecord = 0;                           // frames whose passes are recorded anew: row numbers moved
+    std::unordered_set<const float*> _invBindImmutSeen;  // buffers with a fingerprint: one each, however often placed
     // [SSB-MEMO] SSB-1b (2026-11-18): one row per draw position of the skinned opaque [0] and transparent [1]
     // lists = the RESOLVED inverse-bind key that position had last time + its _invBindResident offset. A row
-    // whose key equals this frame's key gives the offset with no map find. Exact because _invBindResident is
-    // append-only: its one writer is the emplace in updateJointSSBO; nothing erases, clears or reassigns an
-    // entry, so a key's offset never changes once resident. _ssbIbMapSize backs that claim at run time: if
-    // the map is ever found SMALLER than at the end of the previous frame, every row is dropped. Anyone who
-    // adds an erase / clear / reassign of _invBindResident must keep that guard true. Rows only grow (no
+    // whose key equals this frame's key gives the offset with no map find. Exact because _invBindResident only
+    // grows between two emptyings: its one writer is the emplace in updateJointSSBO, nothing erases or reassigns
+    // an entry, and emptyInvBindPoolIfDue (the one clear) drops every row in the same step. _ssbIbMapSize backs
+    // that claim at run time: if the map is ever found SMALLER than at the end of the previous frame, every row is
+    // dropped. Anyone who adds another erase / clear / reassign must drop the rows there too. Rows only grow (no
     // per-frame allocation). Engine-frame thread only, like the map. PIN_ENGINE.
     // [IB-RESERVED] count = the joints reserved at offset (the map entry's .second): a hit whose draw asks for
     // more joints than that is skipped + counted, never read past the reservation. Same 16 bytes as before.
@@ -1962,6 +2007,7 @@ private:
     uint32_t _gdistNegInjected = 0, _gdistNegHits = 0;
 
     SkinCombined _skinCombined;
+    void emptyInvBindPoolIfDue();   // [INVBIND-REFILL] right before updateJointSSBO, once per frame
     void updateJointSSBO();
     // ── [ENGTHR] engine-owned frame thread (bottleneck report 5a, Inc-0 2026-07-12) ──
     // endFrame() = caller-thread preamble + ImGui finalization/deep clone + kick&join;

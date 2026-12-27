@@ -43,6 +43,10 @@ std::atomic<uint64_t> g_nm3bWithheldUnmeasured{0};  /* no measurement at all -> 
 #include "renderer_api.h"
 #include "vram_scale.h"    // VRAM auto-scale: the derived fallback budget (2026-08-12)
 #include "vram_governor.h" // [VRAM-GOV] thresholds shared with the atlas grow/shrink (2026-09-13)
+#include "tex_band_policy.h" // [AVDEMAND] F2 (Muddy's fix 2026-12-20): trigger, latch, distance bands
+// [AVDEMAND] avatar_wait.cpp: the last census's atlas-held avatar count, and the latch Haskell reads (engine_avdemand_active).
+void avatarWaitAtlasHeld(uint64_t& frame, uint32_t& heldAv);
+void avDemandSetActive(bool on);
 
 #include <cstdio>
 #include <cstring>
@@ -1116,6 +1120,10 @@ void TextureManager::clearAll() {
         m_govAtlasRefIdxLast = m_govAtlasRefVtxLast = m_govAtlasRefLastReading = 0;
     }
     m_vramShedding = false;              // new region, new episode
+    if (m_avdArmed) std::printf("[AVDEMAND] release f=%llu why=clearAll band=%s\n",
+                                (unsigned long long)m_lastFrameNumber.load(std::memory_order_relaxed), texband::bandName(m_avdBand));
+    m_avdArmed = m_avdNow = false; m_avdFalseRun = 0; m_avdBand = texband::kB0; m_avdBandReadings = 0;   // [AVDEMAND] new episode
+    avDemandSetActive(false);
     m_govLastPassReadingFrame = UINT64_MAX;
     m_govRefuseEvt = false;              // [GOV-REFUSE]
     m_govLastRefusePassReading = UINT64_MAX;
@@ -2235,6 +2243,30 @@ uint32_t TextureManager::processQueue(uint64_t frameNumber, uint32_t maxCount) {
         m_govAtlasRefVtxLast = refVtx - m_govAtlasRefVtxSeen; m_govAtlasRefVtxSeen = refVtx;
         m_govAtlasRefLastReading = m_govAtlasRefIdxLast + m_govAtlasRefVtxLast;
         m_govAtlasRefCumSeen = refIdx + refVtx;
+        // [AVDEMAND] F2 (Muddy's fix; engine/tex_band_policy.h). A refusal alone is still not demand (the note above):
+        // avDemand needs the refusal AND >= 1 avatar the last census found waiting on atlasPause / atlasFull. The latch
+        // is NOT m_vramShedding, so an avDemand-only episode leaves Renderer_AtlasShedRequest false (the mesh atlas must
+        // not hand chunks back to textures) and admission unchanged. Opt-out OPENGIRL_TEX_AVDEMAND=0 = today's governor.
+        static const bool s_avDemandOn = [] { const char* e = og_getenv("OPENGIRL_TEX_AVDEMAND"); return !(e && e[0] == '0'); }();
+        if (s_avDemandOn) {
+            uint64_t censusF = 0; uint32_t heldAv = 0;
+            avatarWaitAtlasHeld(censusF, heldAv);
+            m_avdHeldAv = heldAv;
+            m_avdNow = texband::avDemandNow(heldAv, m_govAtlasRefLastReading);
+            texband::Latch l{m_avdArmed, m_avdFalseRun};
+            bool armE = false, relE = false;
+            texband::latchStep(l, m_avdNow, armE, relE);
+            m_avdArmed = l.armed; m_avdFalseRun = l.falseRun;
+            if (armE) {
+                m_avdBand = texband::kB0; m_avdBandReadings = 0; ++m_avdEpisodes;
+                std::printf("[AVDEMAND] arm f=%llu episode=%u heldAv=%u refused=%llu refusedCum=%llu censusF=%llu\n",
+                            (unsigned long long)frameNumber, m_avdEpisodes, heldAv, (unsigned long long)m_govAtlasRefLastReading,
+                            (unsigned long long)m_govAtlasRefCumSeen, (unsigned long long)censusF);
+            }
+            if (relE) std::printf("[AVDEMAND] release f=%llu why=no_demand_x%u band=%s heldAv=%u\n", (unsigned long long)frameNumber,
+                                  texband::kReleaseReadings, texband::bandName(m_avdBand), heldAv);
+            avDemandSetActive(m_avdArmed);
+        }
     }
     // ROUND 4 (2026-09-13). The 93/90 pair was inverted against the admission gate:
     // admission stops minting blocks at TARGET (90), so texture growth can never reach
@@ -2385,6 +2417,18 @@ uint32_t TextureManager::processQueue(uint64_t frameNumber, uint32_t maxCount) {
             m_govVisDownTotal += m_govLastStats.visDown; m_govVisEvictTotal += m_govLastStats.visEvict;   // [GOV-FIDELITY]
             passRan = true;
             refusePass = true;
+        }
+    }
+    // [AVDEMAND] F2: one B0 + band step per driver reading while the latch is armed AND this reading carries demand
+    // (a band "has run N readings with avDemand still true" counts only those). Never while quiesced. PIN_RENDER.
+    if (m_avdArmed && newReading && gov.valid) {
+        if (m_avdNow && !govQuiesced) {
+            rtPhaseSet("gov:avdemand");
+            if (avDemandPass(frameNumber, gov, passRan)) passRan = true;
+        } else {
+            std::printf("[AVDEMAND] f=%llu band=%s n=0 freedMB=0.0 heldAv=%u refusedCum=%llu demand=%d quiesced=%d falseRun=%u\n",
+                        (unsigned long long)frameNumber, texband::bandName(m_avdBand), m_avdHeldAv,
+                        (unsigned long long)m_govAtlasRefCumSeen, m_avdNow ? 1 : 0, govQuiesced ? 1 : 0, m_avdFalseRun);
         }
     }
     // The atlas is the other tenant: tell its tick (engine thread) whether we are
@@ -2778,6 +2822,7 @@ uint32_t TextureManager::processQueue(uint64_t frameNumber, uint32_t maxCount) {
         linearPointers[idx] = up.linearPixels.empty() ? nullptr : up.linearPixels.data();
         companions[idx] = TextureRolePlan::roleBatchCode(up.roleDemandEligible ? uploadRoleMask(it->first.data) : uint8_t(3), up.isBake);
         ++m_roleUploadsMat1[companions[idx]];
+        batchItems[idx].allSizes = !up.isBake && wantsAllSizes(it->first.data);
         roleUUIDs[idx]=up.id.data;
         batchItems[idx].preConverted = up.preConverted;  // off-thread texconv: skip re-convert
         /* TAM T2: `up` is owned by the pending map and outlives this batch (the
@@ -3247,6 +3292,7 @@ uint32_t TextureManager::processDowngradeQueue(uint64_t frameNumber) {
         linearPointers[idx] = up.linearPixels.empty() ? nullptr : up.linearPixels.data();
         companions[idx] = TextureRolePlan::roleBatchCode(up.roleDemandEligible ? uploadRoleMask(it->first.data) : uint8_t(3), up.isBake);
         ++m_roleUploadsMat1[companions[idx]];
+        batchItems[idx].allSizes = !up.isBake && wantsAllSizes(it->first.data);
         roleUUIDs[idx]=up.id.data;
         batchItems[idx].preConverted = up.preConverted;  // off-thread texconv: skip re-convert
         if (!up.bc7Blocks.empty()) {                     // TAM T2 (see the twin above)
@@ -3750,8 +3796,7 @@ uint32_t TextureManager::snapshotResolved(uint8_t* outBuf, uint32_t maxOut) cons
     std::shared_lock<std::shared_mutex> roles(m_resolutionMutex);
     uint32_t written = 0,total=0;
     for (const auto& kv : m_textureMap) {
-        auto role=m_textureRoles.find(kv.first);
-        if(role!=m_textureRoles.end() && (role->second.demanded&~role->second.resident))continue;
+        if (!resolvedRoleOk(kv.first)) continue;   /* [MUDDY P v3 DROP] the clause isResolved shares */
         ++total;
         if (outBuf && written < maxOut) {
             memcpy(outBuf + static_cast<size_t>(written) * 16, kv.first.data, 16);
@@ -3906,6 +3951,25 @@ uint32_t TextureManager::snapshotFailed(uint8_t* outBuf, uint32_t maxOut) const 
 void TextureManager::clearFailed() {
     std::lock_guard<std::mutex> lk(m_failedMutex);
     m_failedTextures.clear();
+}
+
+// [MUDDY P v3 DROP] per-uuid forms of snapshotResolved / snapshotFailed / snapshotPermanentlyDropped (see the header).
+bool TextureManager::isResolved(const uint8_t uuid[16]) const {
+    const TexUUID id = toTexUUID(uuid);
+    std::shared_lock<std::shared_mutex> rlk(m_lookupMutex, std::defer_lock);
+    if (g_rendererParallelMode) rlk.lock();
+    std::shared_lock<std::shared_mutex> roles(m_resolutionMutex);
+    return m_textureMap.find(id) != m_textureMap.end() && resolvedRoleOk(id);
+}
+
+bool TextureManager::isFailed(const uint8_t uuid[16]) const {
+    std::lock_guard<std::mutex> lk(m_failedMutex);
+    return m_failedTextures.count(toTexUUID(uuid)) != 0;
+}
+
+bool TextureManager::isPermanentlyDropped(const uint8_t uuid[16]) const {
+    std::lock_guard<std::mutex> lk(m_permanentDropMutex);
+    return m_permanentlyDropped.count(toTexUUID(uuid)) != 0;
 }
 
 void TextureManager::getLookupStats(uint32_t& hits, uint32_t& misses, uint32_t& nullIds) {
@@ -5123,6 +5187,156 @@ TextureManager::ShedStats TextureManager::shedPass(uint64_t frameNumber, float n
     return st;
 }
 
+// ======================================================================
+// [AVDEMAND] F2 of Muddy's fix (lane-GUI 2026-12-20; owner ruling "avatar demand owns room, textures give in distance
+// bands"; policy + its tests: engine/tex_band_policy.h). PIN_RENDER: processQueue's governor block, once per driver
+// reading while the avDemand latch is armed and the reading carries demand, never while quiesced. No new lock: the
+// render-thread maps shedPass reads, and m_resolutionMutex taken shared exactly as shedPass takes it (released before
+// any drop). Mip drops never mint a pool block (s_govMintAllowance is 0 outside the normal pass), so a band can only
+// lower the device figure the mesh atlas is waiting on.
+// ======================================================================
+bool TextureManager::avDemandPass(uint64_t frameNumber, const VramGovernor& gov, bool shedRan) {
+    // The aim: what `used` must lose for the refused pool's next growth to bind, plus one block.
+    float limit = 0.0f;
+    if (m_resourceManager) {
+        if (m_govAtlasRefIdxLast > 0) limit = m_resourceManager->atlasGrowLimitMB(gov.budgetMB, true);
+        if (m_govAtlasRefVtxLast > 0) {
+            const float lv = m_resourceManager->atlasGrowLimitMB(gov.budgetMB, false);
+            limit = (m_govAtlasRefIdxLast > 0) ? std::min(limit, lv) : lv;
+        }
+    }
+    const float aim = texband::aimMB(gov.usedMB, limit);
+    const float poolPre = m_resourceManager ? m_resourceManager->getImagePoolUsedMB() : 0.0f;
+    bool ran = false;
+    // B0, every demand reading: the existing off-frustum stages (1 / 2 / 2b on off-frustum residents only; nothing
+    // visible or protected is moved). Skipped when the normal or the refuse pass already ran on this reading.
+    uint32_t b0Ops = 0; float b0SlackMB = 0.0f, b0BlockMB = 0.0f;
+    if (!shedRan) {
+        const ShedStats s = shedPass(frameNumber, aim, /*allowProtected*/ false, /*offFrustumOnly*/ true);
+        b0Ops = s.downOff + s.evictOff + s.relocOff + s.floorOff;
+        b0SlackMB = s.freedSlackMB; b0BlockMB = s.freedMB;
+        if (b0Ops) {
+            m_govShedFrame = frameNumber; m_govPassesTotal++; m_govLastStats = s;
+            m_govEvictions += s.evictOff + s.evictProt; m_govDowngrades += s.downOff + s.downIn;
+            m_govVisDownTotal += s.visDown; m_govVisEvictTotal += s.visEvict;
+            ran = true;
+        }
+        m_avdDropsCum[0] += b0Ops; m_avdFreedCumMB[0] += b0SlackMB;
+    }
+    // The open band (B1..B3): one-mip drops, farthest first.
+    const uint8_t band = m_avdBand;
+    const bool banded = band >= texband::kB1Far && band <= texband::kB3MedClose;
+    uint32_t drops = 0, left = 0, unkeyed = 0, never = 0; float bandMB = 0.0f;
+    if (banded) {
+        avDemandBandStage(frameNumber, band, aim, drops, bandMB, left, unkeyed, never);
+        m_avdDropsCum[band] += drops; m_avdFreedCumMB[band] += bandMB; m_avdNeverCum += never;
+        if (drops) { m_govShedFrame = frameNumber; ran = true; }
+    } else if (band == texband::kB0) {
+        left = (shedRan || b0Ops) ? 1u : 0u;   // a B0 reading that shed nothing has nothing left above its floor
+    }
+    const uint32_t readingNo = m_avdBandReadings + 1;
+    texband::BandState bs{m_avdBand, m_avdBandReadings};
+    const bool opened = texband::afterReading(bs, left);
+    m_avdBand = bs.band; m_avdBandReadings = bs.readings;
+    const float poolDelta = (m_resourceManager ? m_resourceManager->getImagePoolUsedMB() : 0.0f) - poolPre;
+    // EVERY SHED PRINTS ITS BAND (Envy's condition): B0's line on each reading it ran, the open band's on each reading.
+    if (!shedRan)
+        std::printf("[AVDEMAND] f=%llu band=B0 n=%u freedMB=%.1f heldAv=%u refusedCum=%llu demand=1 aimMB=%.0f used=%.0f"
+                    " limit=%.0f blockMB=%.1f poolDeltaMB=%.1f open=%s cumN=%llu cumMB=%.1f\n",
+                    (unsigned long long)frameNumber, b0Ops, b0SlackMB, m_avdHeldAv, (unsigned long long)m_govAtlasRefCumSeen,
+                    aim, gov.usedMB, limit, b0BlockMB, poolDelta, texband::bandName(band),
+                    (unsigned long long)m_avdDropsCum[0], m_avdFreedCumMB[0]);
+    if (banded)
+        std::printf("[AVDEMAND] f=%llu band=%s n=%u freedMB=%.1f heldAv=%u refusedCum=%llu demand=1 aimMB=%.0f used=%.0f"
+                    " left=%u reading=%u unkeyed=%u never=%u neverCum=%llu poolDeltaMB=%.1f cumN=%llu cumMB=%.1f\n",
+                    (unsigned long long)frameNumber, texband::bandName(band), drops, bandMB, m_avdHeldAv,
+                    (unsigned long long)m_govAtlasRefCumSeen, aim, gov.usedMB, left, readingNo, unkeyed, never,
+                    (unsigned long long)m_avdNeverCum, poolDelta, (unsigned long long)m_avdDropsCum[band], m_avdFreedCumMB[band]);
+    if (shedRan && !banded)
+        std::printf("[AVDEMAND] f=%llu band=%s n=0 freedMB=0.0 heldAv=%u refusedCum=%llu demand=1 shedRan=1\n",
+                    (unsigned long long)frameNumber, texband::bandName(band), m_avdHeldAv, (unsigned long long)m_govAtlasRefCumSeen);
+    if (opened) {
+        std::printf("[AVDEMAND] band-open f=%llu from=%s to=%s why=%s readings=%u\n", (unsigned long long)frameNumber,
+                    texband::bandName(band), texband::bandName(m_avdBand), left == 0 ? "nothing_left" : "readings", readingNo);
+        if (m_avdBand == texband::kExhausted)   // F3's trigger witness (F3 is not built: owner, only after the bands run out)
+            std::printf("[AVDEMAND] bands-exhausted f=%llu episode=%u heldAv=%u refusedCum=%llu cumN=B0:%llu,B1:%llu,B2:%llu,B3:%llu"
+                        " cumMB=B0:%.0f,B1:%.0f,B2:%.0f,B3:%.0f neverCum=%llu\n", (unsigned long long)frameNumber, m_avdEpisodes,
+                        m_avdHeldAv, (unsigned long long)m_govAtlasRefCumSeen,
+                        (unsigned long long)m_avdDropsCum[0], (unsigned long long)m_avdDropsCum[1],
+                        (unsigned long long)m_avdDropsCum[2], (unsigned long long)m_avdDropsCum[3],
+                        m_avdFreedCumMB[0], m_avdFreedCumMB[1], m_avdFreedCumMB[2], m_avdFreedCumMB[3],
+                        (unsigned long long)m_avdNeverCum);
+    }
+    std::fflush(stdout);
+    return ran;
+}
+
+void TextureManager::avDemandBandStage(uint64_t frameNumber, uint8_t band, float aimMB, uint32_t& drops, float& freedMB,
+                                       uint32_t& left, uint32_t& unkeyed, uint32_t& never) {
+    drops = left = unkeyed = never = 0; freedMB = 0.0f;
+    constexpr float MBf = 1024.0f * 1024.0f;
+    const uint64_t cooldown = texUpgradeCooldownFrames();
+    struct C { TexUUID id; TextureHandle h; float distSq; uint64_t frustum, landed; TextureResidencyInfoC info; };
+    std::vector<C> cs;
+    std::vector<TextureHandle> hs;
+    cs.reserve(m_textureMap.size()); hs.reserve(m_textureMap.size());
+    for (const auto& kv : m_textureMap) {
+        if (m_pinnedUUIDs.count(kv.first) || m_bakeUUIDs.count(kv.first)) continue;   // NEVER: pinned (HUD / system), bakes
+        C c; c.id = kv.first; c.h = kv.second; c.info = TextureResidencyInfoC{};
+        auto ff = m_textureFrustumFrame.find(kv.first); c.frustum = ff != m_textureFrustumFrame.end() ? ff->second : 0;
+        auto uf = m_textureUploadFrame.find(kv.first);  c.landed = uf != m_textureUploadFrame.end() ? uf->second : 0;
+        auto ds = m_textureDistSq.find(kv.first);       c.distSq = ds != m_textureDistSq.end() ? ds->second.dsq : 1.0e12f;
+        cs.push_back(c); hs.push_back(kv.second);
+    }
+    if (cs.empty()) return;
+    {
+        std::vector<TextureResidencyInfoC> infos(cs.size());
+        Renderer_TextureResidencyInfo(hs.data(), static_cast<uint32_t>(hs.size()), infos.data());
+        for (size_t i = 0; i < cs.size(); i++) cs[i].info = infos[i];
+    }
+    // In-frustum = shedPass's union: the Haskell frustum stamp, the committed static-draw stamp, the committed
+    // skinned-draw stamp (each with its own opt-out), inside the same 60-frame window.
+    auto visible = [&](const C& c) {
+        if (c.frustum != 0 && (frameNumber - c.frustum) <= VRAM_SHED_VISIBLE_WINDOW) return true;
+        if (!ResourceManager::govDrawnStampEnabled()) return false;
+        if (c.info.drawnValid && c.info.drawnAge <= VRAM_SHED_VISIBLE_WINDOW) return true;
+        return ResourceManager::govSkinStampEnabled() && c.info.skinValid && c.info.skinAge <= VRAM_SHED_VISIBLE_WINDOW;
+    };
+    auto maxDim = [](uint32_t w, uint32_t h) { return w > h ? w : h; };
+    std::vector<C*> v;
+    {
+        std::shared_lock<std::shared_mutex> rlk(m_resolutionMutex);
+        for (auto& c : cs) {
+            if (!c.info.valid || c.info.block < 0 || !visible(c)) continue;
+            if (c.distSq >= texband::kNoDistSq) { ++unkeyed; continue; }   // no distance key: NEVER (it may be close)
+            if (texband::bandOf(c.distSq) != band) continue;
+            if (!texband::canDrop(band, maxDim(c.info.width, c.info.height), c.info.mipLevels)) continue;
+            if ((frameNumber - c.landed) <= VRAM_SHED_FRESH_FRAMES) continue;   // fresh
+            auto dg = m_textureDowngradeFrame.find(c.id);
+            if (cooldown > 0 && dg != m_textureDowngradeFrame.end() && frameNumber < dg->second + cooldown) continue;   // cooling
+            v.push_back(&c);
+        }
+    }
+    std::sort(v.begin(), v.end(), [](const C* a, const C* b) {   // farthest first, largest bytes as the tiebreak
+        if (a->distSq != b->distSq) return a->distSq > b->distSq;
+        return a->info.bytes > b->info.bytes;
+    });
+    left = static_cast<uint32_t>(v.size());
+    for (C* c : v) {
+        if (drops >= VRAM_SHED_MAX_DOWN_IN || freedMB >= aimMB) break;
+        const TextureHandle nh = Renderer_DowngradeTextureMips(c->h, 1, govDownAvoid(-1));
+        if (nh == INVALID_TEXTURE) continue;   // no slack to land in (no mint): the texture keeps its tier
+        const uint32_t nw = c->info.width  >> 1 ? c->info.width  >> 1 : 1u;
+        const uint32_t nhh = c->info.height >> 1 ? c->info.height >> 1 : 1u;
+        applyMipDrop(c->id, c->h, nh, nw, nhh, frameNumber, frameNumber, true);   // full re-fit damper, as stage 3
+        freedMB += (float)c->info.bytes * 0.75f / MBf;
+        ++drops;
+        // The NEVER witness, recounted from raw thresholds (not bandOf): < 8 m or no key. 0 by construction.
+        if (c->distSq < texband::kNearM * texband::kNearM || c->distSq >= texband::kNoDistSq) ++never;
+        if (!texband::canDrop(band, maxDim(nw, nhh), c->info.mipLevels - 1) && left) --left;   // reached its floor
+    }
+}
+
 // Sprite admission uses the current UUID ownership map, not the deferred GPU pool.
 // THREAD SAFETY (this and publishedTextureHandles): the caller is the ENGINE thread (prepareSprites inside
 // endFrameBody), while processQueue / processDowngradeQueue / evictResident / applyMipDrop write m_textureMap
@@ -5172,7 +5386,7 @@ uint8_t TextureManager::uploadRoleMask(const uint8_t uuid[16]) {
     if(!TextureRolePlan::canTrackState(m_textureRoles.size(),m_textureResolution.size(),ROLE_STATE_CAP1176)){++m_rolePairCapacity4396;return 3;}
     return m_textureRoles.emplace(id,RoleState1176{}).first->second.demanded;
 }
-void TextureManager::demandNumericRole(const uint8_t uuid[16]) {
+void TextureManager::demandNumericRole(const uint8_t uuid[16], bool allSizes) {
     static const uint8_t zero[16]={};if(!uuid || !std::memcmp(uuid,zero,16))return;
     const auto id=toTexUUID(uuid);
     std::unique_lock<std::shared_mutex> lock(m_resolutionMutex);
@@ -5180,7 +5394,7 @@ void TextureManager::demandNumericRole(const uint8_t uuid[16]) {
     if(it==m_textureRoles.end()) {
         if(!TextureRolePlan::canTrackState(m_textureRoles.size(),m_textureResolution.size(),ROLE_STATE_CAP1176)){++m_roleDemandRefused4396;return;} // untracked admissions are paired
         // RICH2 MAT1: first named as a map -> numeric role only; nothing declared a colour use.
-        RoleState1176 s;s.demanded=2;
+        RoleState1176 s;s.demanded=2;s.allSizes=allSizes;
         if(m_textureResolution.count(id))s.resident=3;  // an untracked resident upload was paired
         m_textureRoles.emplace(id,s);
         return;
@@ -5189,8 +5403,14 @@ void TextureManager::demandNumericRole(const uint8_t uuid[16]) {
     // pending, is re-requested and replaced by ONE numeric image (was: a colour+numeric
     // pair whose sRGB colour copy the authored-map shaders never sample).
     auto& s=it->second;
+    if(allSizes)s.allSizes=1;
     if(!s.colourExplicit && (s.demanded&1))++m_roleColourDropsMat1;
     s.demanded=s.colourExplicit ? uint8_t(s.demanded|2) : uint8_t((s.demanded&~1)|2);
+}
+bool TextureManager::wantsAllSizes(const uint8_t uuid[16]) const {
+    std::shared_lock<std::shared_mutex> lock(m_resolutionMutex);
+    const auto it=m_textureRoles.find(toTexUUID(uuid));
+    return it!=m_textureRoles.end() && it->second.allSizes;
 }
 void TextureManager::demandColourRole(const uint8_t uuid[16]) {
     static const uint8_t zero[16]={};if(!uuid || !std::memcmp(uuid,zero,16))return;

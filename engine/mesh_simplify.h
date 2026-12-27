@@ -305,6 +305,15 @@ struct SimplifyParams {
     const SimplifyPhase*       phases   = nullptr;
     uint32_t                   nPhases  = 0;
     std::vector<SimplifyStep>* recordSteps = nullptr;
+
+    /* [SEAMS TOGETHER, lane-UPLOAD 2026-12-22] both OFF: the viewer's own meshes go through the operator above, to the bit as before.
+     * seamsTogether hands the mesh to another operator (mesh_simplify_seams.h has its rule and all its cases): the points on both sides
+     * of a seam are one point for it, so the low levels of an uploaded model can really be low. It reads maxErrWorld, flipCosMin,
+     * uvSlide, foldPlanes and foldCos of the fields above. It refuses a mesh with joint weights, and it knows neither phases, nor
+     * recordSteps, nor survivorVerbatim (it returns 0).
+     * seamJunctionsMove: also a point where three seams meet, or where one ends, may go. Without it such points stay where they are. */
+    bool seamsTogether     = false;
+    bool seamJunctionsMove = false;
 };
 
 struct SimplifyStats {
@@ -468,6 +477,11 @@ struct SimplifyStats {
     uint64_t rejectedSkinInterp     = 0;
     uint64_t rejectedPosed          = 0;
     uint32_t cancelled              = 0;   /* [BUDGET] 1 = stopped early on simplify_set_cancel's predicate: discard */
+    /* [SEAMS TOGETHER] only with SimplifyParams::seamsTogether: refusedWorn = 1: the mesh hangs on joints, nothing was done; the
+     * places of the input, and how many of them the strict rule holds (three seams, the end of one, a seam at a rim). */
+    uint32_t refusedWorn            = 0;
+    uint64_t placesIn               = 0;
+    uint64_t placesHeldIn           = 0;
 };
 
 /* Simplify to a TARGET TRIANGLE count (or as close as the guards legally allow).

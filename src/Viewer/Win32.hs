@@ -23,8 +23,8 @@ module Viewer.Win32
   , openFileDialog, openFileDialogIn
   , setClipboardText, getClipboardText
     -- * Constants
-  , pattern WM_CLOSE, pattern WM_DESTROY, pattern WM_SIZE
-  , pattern WM_KEYDOWN, pattern WM_KEYUP, pattern WM_QUIT, pattern WM_KILLFOCUS
+  , pattern WM_CREATE, pattern WM_CLOSE, pattern WM_DESTROY, pattern WM_SIZE, pattern WM_DROPFILES
+  , pattern WM_KEYDOWN, pattern WM_KEYUP, pattern WM_SYSKEYDOWN, pattern WM_SYSKEYUP, pattern WM_QUIT, pattern WM_KILLFOCUS
   , pattern WM_LBUTTONDOWN, pattern WM_LBUTTONUP
   , pattern WM_RBUTTONDOWN, pattern WM_RBUTTONUP
   , pattern WM_MBUTTONDOWN, pattern WM_MBUTTONUP
@@ -110,14 +110,20 @@ instance Storable MSG where
 -- ================================================================
 
 -- Window messages
+pattern WM_CREATE, WM_DROPFILES :: UINT
+pattern WM_CREATE      = 0x0001
+pattern WM_DROPFILES   = 0x0233
+
 pattern WM_CLOSE, WM_DESTROY, WM_SIZE :: UINT
 pattern WM_CLOSE       = 0x0010
 pattern WM_DESTROY     = 0x0002
 pattern WM_SIZE        = 0x0005
 
-pattern WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_KILLFOCUS :: UINT
+pattern WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_QUIT, WM_KILLFOCUS :: UINT
 pattern WM_KEYDOWN     = 0x0100
 pattern WM_KEYUP       = 0x0101
+pattern WM_SYSKEYDOWN  = 0x0104
+pattern WM_SYSKEYUP    = 0x0105
 pattern WM_QUIT        = 0x0012
 pattern WM_KILLFOCUS   = 0x0008
 

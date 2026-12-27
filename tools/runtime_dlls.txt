@@ -1,6 +1,6 @@
 # Runtime DLLs a source build needs to run. tools/fetch_runtime_dlls.ps1 reads this file.
 # Written by fetch_runtime_dlls.ps1 -MakeList from the release zip; do not edit by hand.
-release_url https://github.com/Yeuph/babygirlviewer.com/releases/download/runtime-dlls-r1/runtime-dlls-r1.zip
+release_url https://github.com/Yeuph/opengirlviewer.com/releases/download/runtime-dlls-r1/runtime-dlls-r1.zip
 zip_sha256 d79975adc518a388833d3b1f1611b7d5fd0d7e60b303fd04243b657a75093935
 15803c5e538b4f4e04a389ca67269d2391075944eb98ff1d4036fb2e73debb5a  libc++.dll
 12bc032183350643c3d6abfe823ff416ac721463afb48dec71a6e37844a7432a  libgcc_s_seh-1.dll

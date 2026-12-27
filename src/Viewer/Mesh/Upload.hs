@@ -6,10 +6,15 @@ module Viewer.Mesh.Upload
   ( buildUploadPayload
   , buildMeshAssetData
   , uploadMesh
+  , uploadMeshIf
+  , loadMeshFileIf
+  , meshUploadEnabled
+  , meshUploadOffText
   , UploadRequest(..)
   , UploadLOD(..)
   ) where
 
+import Data.List (isSuffixOf)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Word (Word16)
@@ -23,11 +28,15 @@ import Linear (V3(..))
 import Codec.Compression.Zlib (compress)
 import Control.Exception (try, SomeException)
 import qualified Viewer.ReplayHttpClient as HC
+import Viewer.HttpErrorText (showHttpError)
 import qualified Network.HTTP.Client.TLS as TLS
 import qualified Network.HTTP.Types as HT
 
 import LLCommon.LLSD
 import LLCommon.LLSDSerialize (serializeBinary, serializeXML, deserialize)
+import Viewer.Mesh.ColladaLoader (loadCollada)
+import Viewer.Mesh.GLTFLoader (loadGLB, loadGLTF)
+import Viewer.Mesh.OBJLoader (loadOBJ)
 import Viewer.Mesh.Types
 import Viewer.Mesh.HullSerialize (hullsToLLSD, quantizePosition)
 
@@ -227,13 +236,40 @@ buildMeshAssetData req =
 
   in BS.append finalHeaderBytes bodyBlocks
 
+-- | The mesh upload window is switched off (2026-12-21): it shows no price and no rights notice before it sends, and
+-- what it sends is not the request the server expects. The new uploader (lane-UPLOAD) replaces the window and this
+-- switch. While it is off the window only says so, its button ids do nothing, no model file is read for it and no
+-- upload is sent, whatever brought the click here (menu, saved layout, an old window). app/MeshUploadOffSelftest.hs.
+meshUploadEnabled :: Bool
+meshUploadEnabled = False
+
+-- | What the user (or the log) is told while it is off.
+meshUploadOffText :: String
+meshUploadOffText = "Mesh upload is coming soon"
+
 -- | Upload a mesh to Second Life via the NewFileAgentInventory capability.
 -- Two-step process:
 --   1. POST metadata to cap URL → get uploader URL
 --   2. POST mesh binary data to uploader URL → get asset info
 -- Returns either an error message or (assetUUID, inventoryItemUUID) strings.
 uploadMesh :: String -> UploadRequest -> IO (Either String (String, String))
-uploadMesh capUrl req = do
+uploadMesh = uploadMeshIf meshUploadEnabled
+
+-- | The old loaders behind the same switch, by the ending of the file. The window that called them is gone (2026-12-22); the new
+-- one reads with "Viewer.Upload.Glb". Here for app/MeshUploadOffSelftest.hs, as long as these loaders exist.
+loadMeshFileIf :: Bool -> FilePath -> IO (Either String MeshModel)
+loadMeshFileIf False _ = return (Left meshUploadOffText)
+loadMeshFileIf True path
+  | ".glb"  `isSuffixOf` path = loadGLB path
+  | ".gltf" `isSuffixOf` path = loadGLTF path
+  | ".dae"  `isSuffixOf` path = loadCollada path
+  | ".obj"  `isSuffixOf` path = loadOBJ path
+  | otherwise = return $ Left ("Unsupported format: " ++ path)
+
+-- | 'uploadMesh' with the switch passed in, so the selftest can also prove its checks fail with the switch on.
+uploadMeshIf :: Bool -> String -> UploadRequest -> IO (Either String (String, String))
+uploadMeshIf False _ _ = return (Left meshUploadOffText)
+uploadMeshIf True capUrl req = do
   -- Step 1: Request upload URL from NewFileAgentInventory
   let metadata = LLSDMap $ Map.fromList
         [ ("asset_type", LLSDString "mesh")
@@ -260,7 +296,7 @@ uploadMesh capUrl req = do
           }
     HC.httpLbs httpReq mgr
   case result1 :: Either SomeException (HC.Response BL.ByteString) of
-    Left e -> return $ Left $ "HTTP error requesting upload URL: " ++ show e
+    Left e -> return $ Left $ "HTTP error requesting upload URL: " ++ showHttpError e
     Right resp1 -> do
       let status1 = HT.statusCode (HC.responseStatus resp1)
           body1 = BL.toStrict (HC.responseBody resp1)
@@ -285,7 +321,7 @@ uploadMesh capUrl req = do
                         }
                   HC.httpLbs httpReq2 mgr2
                 case result2 :: Either SomeException (HC.Response BL.ByteString) of
-                  Left e2 -> return $ Left $ "Upload HTTP error: " ++ show e2
+                  Left e2 -> return $ Left $ "Upload HTTP error: " ++ showHttpError e2
                   Right resp2 -> do
                     let status2 = HT.statusCode (HC.responseStatus resp2)
                         body2 = BL.toStrict (HC.responseBody resp2)

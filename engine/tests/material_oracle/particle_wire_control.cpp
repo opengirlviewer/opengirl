@@ -36,7 +36,10 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDraw(VkCommandBuffer,uint32_t,uint32_t,uint32_t,
 #undef projMatrix
 #undef cameraRight
 #undef cameraUp
+unsigned logLines=0;   // of particle_wire_methods.inc (stepWireShare)
+#define fprintf ++logLines,std::fprintf
 #include "../../particle_wire_methods.inc"
+#undef fprintf
 unsigned tests=0;void check(bool x,const char*s){++tests;if(!x){printf("FAIL %s\n",s);exit(2);}}
 // CPU mirror of particle_sim.comp's wire direction (pcg_hash, random_float, quat_rotate, the ANGLE_CONE branch).
 // EDIT TOGETHER with the shader.
@@ -61,6 +64,30 @@ static double inBandShare(const GPUEmitterParams& em,WVec axis,uint32_t births){
  uint32_t in=0;for(uint32_t b=0;b<births;++b)for(uint32_t k=0;k<2;++k){
   const double c=dot3(coneDir(em,7,b,k),axis);if(c<=em.cone[0]+1e-4&&c>=em.cone[1]-1e-4)++in;}
  return double(in)/(2.0*births);
+}
+// CPU mirror of particle_sim.comp's ring (phase, birth, age), EDIT TOGETHER with the shader: at this age of the source
+// every burst that is still alive has its own place, and no place shows a burst twice or a dead one.
+static bool everyBurstOnce(const ParticleWireV1& x,double age){
+ const uint32_t ring=uint32_t(ParticleSystem::wireBursts(x));
+ const double end=x.sourceMaxAge>0?std::min(age,std::nextafter(double(x.sourceMaxAge),0.0)):age;
+ const uint32_t last=uint32_t(std::floor(end/double(x.burstPeriod)));
+ const float burstAge=float(age-double(last)*x.burstPeriod);
+ auto alive=[&](uint32_t b){return burstAge+float(last-b)*x.burstPeriod<x.particleLifetime;};
+ std::vector<uint32_t> shown,want;
+ for(uint32_t phase=0;phase<ring&&phase<=last;++phase){const uint32_t birth=last-(last-phase)%ring;if(alive(birth))shown.push_back(birth);}
+ for(uint32_t b=0;b<=last;++b)if(alive(b))want.push_back(b);
+ std::sort(shown.begin(),shown.end());return shown==want;
+}
+// CPU mirror of the shader's lot: squares of this source that show at this age. EDIT TOGETHER with the shader.
+static uint32_t shownSquares(const GPUEmitterParams& em,float share,double* side=nullptr,double* speed=nullptr){
+ const uint32_t ring=em.maxParticles/em.burstCount;uint32_t n=0;
+ for(uint32_t phase=0;phase<ring&&phase<=em.lastBurst;++phase){
+  const uint32_t birth=em.lastBurst-(em.lastBurst-phase)%ring;
+  if(em.burstAge+float(em.lastBurst-birth)*em.burstPeriod>=em.particleLifetime)continue;
+  for(uint32_t k=0;k<em.burstCount;++k){const uint32_t seed=pcg(em.generation^pcg(birth)^pcg(k));if(rnd(seed+3u)>share)continue;
+   ++n;if(side)*side+=rnd(seed);if(speed)*speed+=rnd(seed+2u);}
+ }
+ return n;
 }
 // particle_wire_actual.inc is a HAND copy of production methods (no generator). Read a source with CR dropped and
 // a final newline ensured, and split the copy into its methods: column-0 header .. column-0 "}" line.
@@ -87,7 +114,34 @@ int main(int argc,char** argv){
  bad=w;bad.angularVelocity[2]=.1f;check(ParticleSystem::validateWire(bad,cap)==PW_UNSUPPORTED,"moving source unsupported");
  bad=w;bad.burstPeriod=0;check(ParticleSystem::validateWire(bad,cap)==PW_INVALID,"zero period");
  bad=w;bad.startColor[0]=NAN;check(ParticleSystem::validateWire(bad,cap)==PW_INVALID,"nan");
- bad=w;bad.burstCount=255;bad.particleLifetime=255;bad.burstPeriod=1.f/256;check(ParticleSystem::validateWire(bad,cap)==PW_CAPACITY,"no truncation");
+ bad=w;bad.burstCount=255;bad.particleLifetime=255;bad.burstPeriod=1.f/256;const ParticleWireV1 flood=bad;
+ // ---- one source shows at most MAX_WIRE_PARTICLES squares (C2-L1: one prim could make the card draw 99,840 of 4 m) ----
+ auto thin=[](ParticleWireV1 x){ParticleSystem::thinWire(x);return x;};
+ auto same=[](const ParticleWireV1& a,const ParticleWireV1& b){return a.burstCount==b.burstCount&&a.burstPeriod==b.burstPeriod;};
+ check(MAX_WIRE_PARTICLES==4096,"the limit of one source");
+ ParticleWireV1 big=w;big.pattern=1;big.flags=0;big.particleLifetime=30;big.burstPeriod=1.f/128;big.burstCount=26;
+ check(ParticleSystem::validateWire(big,cap)==PW_OK&&cap==3841,"26 per 1/128 s for 30 s: 3,841 places, not 99,866");
+ check(thin(big).burstCount==1&&thin(big).burstPeriod==big.burstPeriod,"thinned per burst, the rhythm stays");
+ ParticleWireV1 fog=big;fog.burstPeriod=26.f/256;fog.burstCount=100;
+ check(ParticleSystem::validateWire(fog,cap)==PW_OK&&cap==297*13,"100 per 0.1 s for 30 s: 13 per burst");
+ check(ParticleSystem::validateWire(flood,cap)==PW_OK&&cap>3*MAX_WIRE_PARTICLES/4&&cap<=MAX_WIRE_PARTICLES,"over the whole pool: thinned, not refused");
+ check(thin(flood).burstCount==1&&thin(flood).burstPeriod>flood.burstPeriod&&thin(flood).particleLifetime==flood.particleLifetime,"one per burst and still over: slower bursts");
+ check(same(thin(w),w),"an ordinary source is not touched");
+ ParticleWireV1 full=big;full.burstCount=1;full.particleLifetime=4095.f/128;
+ check(ParticleSystem::validateWire(full,cap)==PW_OK&&cap==MAX_WIRE_PARTICLES&&same(thin(full),full),"exactly at the limit: not touched");
+ full.burstCount=2;check(ParticleSystem::validateWire(full,cap)==PW_OK&&cap==MAX_WIRE_PARTICLES&&thin(full).burstCount==1,"twice the limit: half");
+ ParticleWireV1 brief=big;brief.burstPeriod=.125f;brief.burstCount=100;brief.sourceMaxAge=1;
+ check(ParticleSystem::validateWire(brief,cap)==PW_OK&&cap==800&&same(thin(brief),brief),"a source that ends after 8 bursts needs 8, and is not thinned");
+ ParticleWireV1 both=flood;both.particleLifetime=30;both.burstPeriod=1.f/128;both.sourceMaxAge=10;
+ check(ParticleSystem::validateWire(both,cap)==PW_OK&&cap==1280*3,"a source that ends and is over the limit: 1,280 bursts of 3");
+ check(ParticleSystem::wireBursts(w,0)==320&&ParticleSystem::wireBursts(brief,0)==8&&ParticleSystem::wireBursts(brief)==8,"alive at once: without the spare burst");
+ for(const auto& x:{w,thin(big),thin(fog),thin(flood),full,thin(full),brief,thin(both)})for(double age:{0.0,0.3,0.999,1.0,2.6,7.7,29.99,30.0,31.3,64.1,256.5,700.2})
+  check(everyBurstOnce(x,age),"every living burst has its place");
+ { // NEGCTL (must fire): a ring one burst short loses a living burst.
+  ParticleWireV1 x=w;const double age=9.999;const uint32_t ring=uint32_t(ParticleSystem::wireBursts(x))-2,last=uint32_t(std::floor(age/x.burstPeriod));
+  uint32_t living=0;for(uint32_t b=0;b<=last;++b)living+=float(age-double(b)*x.burstPeriod)<x.particleLifetime;
+  check(living>ring,"NEGCTL: two bursts fewer are too few");
+ }
 
  // ---- wire v2 + ANGLE_CONE (TestVenue grate fog, lane-GRATE 2026-11-04) ----
  // The grate system as decoded from both TestVenue captures: pattern 8, angles 6.1875/0.0625, 2 per 25/256 s, life 5 s,
@@ -173,6 +227,54 @@ int main(int argc,char** argv){
  check(ps.createWire(&w,&exhausted)==PW_CAPACITY&&exhausted==777,"generation exhaustion fails atomically");
  ps._nextGeneration=savedNext;
  uint32_t range=0;check(!ps.findRange(MAX_PARTICLES,range),"global capacity cannot overlap occupied range");
+ { // The thinned numbers are the ones the engine keeps and uploads: the ring of the shader (places / count) and the period agree.
+  ParticleWireV1 f=flood;f.uuid[0]=5;uint64_t t=0;check(ps.createWire(&f,&t)==PW_OK,"thinned source created");const auto& s=ps._sources[uint32_t(t)];
+  check(s.params.maxParticles==ParticleSystem::wireBursts(s.wireParams)*s.wireParams.burstCount&&same(s.wireParams,thin(flood)),"kept as thinned");
+  ps.update(0,0,1);const GPUEmitterParams* up=nullptr;for(const auto& d:params[1])if(d.generation==s.generation)up=&d;
+  check(up&&up->maxParticles<=MAX_WIRE_PARTICLES&&up->burstCount==1&&up->burstPeriod==s.wireParams.burstPeriod&&up->burstPeriod>flood.burstPeriod,"uploaded as thinned");
+  check(ps.destroyWire(t)==PW_OK,"thinned source gone");ps.update(0,0,1);
+ }
+ { // ---- all sources together: one common share over MAX_WIRE_DRAWN (24 prims at the limit of one source) ----
+  check(MAX_WIRE_DRAWN==8192,"the limit of all sources");
+  static GPUEmitterParams cp[PARTICLE_FRAMES][MAX_PARTICLE_SOURCES];ParticleSystem crowd;crowd._ctx=&ctx;crowd._sources.resize(MAX_PARTICLE_SOURCES);
+  for(unsigned i=MAX_PARTICLE_SOURCES;i--;)crowd._freeSlots.push_back(i);for(unsigned f=0;f<PARTICLE_FRAMES;++f)crowd._emitterStagingMapped[f]=cp[f];
+  auto shown=[&](unsigned n,bool withShare){uint32_t s=0;for(unsigned i=0;i<n;++i)s+=shownSquares(cp[0][i],withShare?cp[0][i].wireAlive:1.0f);return s;};
+  uint64_t h[25]{};ParticleWireV1 x=big;
+  for(unsigned i=0;i<2;++i){x.uuid[0]=uint8_t(i+1);check(crowd.createWire(&x,&h[i])==PW_OK,"crowd");}
+  crowd.update(40,0,0);check(cp[0][0].wireAlive==1.0f&&cp[0][1].wireAlive==1.0f&&shown(2,true)==2*3840,"two big sources, 7,680 squares: everything shows");
+  // A geyser beside them, 2,040 squares for 3 s, again and again: the others are thinned once, slowly, and come back slowly 30 s after the last one.
+  float jump=0;auto run=[&](float seconds){jump=0;for(int i=0;i<int(seconds*60);++i){const float was=cp[0][0].wireAlive;crowd.update(1.f/60,0,0);jump=std::max(jump,std::fabs(cp[0][0].wireAlive-was));}return cp[0][0].wireAlive;};
+  ParticleWireV1 puff=big;puff.uuid[0]=99;puff.burstPeriod=.125f;puff.burstCount=255;puff.sourceMaxAge=1;puff.particleLifetime=2;const float low=float(MAX_WIRE_DRAWN/9720.0);
+  check(crowd.createWire(&puff,&h[24])==PW_OK&&run(1)>low&&jump<.0018f&&run(1)==low&&jump<.0018f,"a new source: the share falls, but slowly");
+  check(crowd.wireLiving()==9720,"its last squares still count");check(run(2)==low&&crowd.wireLiving()==7680,"a source that has run out does not count");
+  for(int i=0;i<5;++i){check(crowd.destroyWire(h[24])==PW_OK&&crowd.createWire(&puff,&h[24])==PW_OK&&run(20)==low&&jump==0,"it comes again: nothing blinks");}
+  check(run(12)==low&&jump==0,"29 s after its last square: still the lower share");
+  const float half=run(2);check(half>low&&half<1&&jump<.0018f,"then it rises, slowly");check(run(3)==1.0f&&jump<.0018f,"up to everything");
+  check(crowd.destroyWire(h[24])==PW_OK,"the geyser is gone");
+  for(unsigned i=2;i<24;++i){x.uuid[0]=uint8_t(i+1);check(crowd.createWire(&x,&h[i])==PW_OK,"crowd");}
+  const float share=float(MAX_WIRE_DRAWN/(24*3840.0));crowd.update(1.f/60,0,0);
+  check(cp[0][0].wireAlive>share&&cp[0][0].wireAlive<=1.5f*share,"22 more at once: never more than 1.5 times the limit");
+  crowd.update(40,0,0);for(unsigned i=0;i<24;++i)check(cp[0][i].wireAlive==share,"8,192 of 92,160 squares, the same share for every source");
+  check(shown(24,true)>7500&&shown(24,true)<8800,"24 big sources show about 8,192 squares");
+  check(shown(24,false)==24*3840,"NEGCTL: without the share they show 92,160");
+  double side=0,speed=0,n=0;for(unsigned i=0;i<24;++i)n+=shownSquares(cp[0][i],share,&side,&speed);
+  check(std::fabs(side/n-.5)<.03&&std::fabs(speed/n-.5)<.03,"the squares that are left go every way, fast and slow");
+  for(unsigned i=0;i<200;++i){crowd.update(.0173f,0,0);check(cp[0][0].wireAlive==share,"births and deaths do not move the share");}
+  ParticleWireV1 lamp=big;lamp.uuid[0]=99;lamp.burstPeriod=5;lamp.burstCount=1;lamp.particleLifetime=5;
+  check(crowd.createWire(&lamp,&h[24])==PW_OK,"a lamp of one square");crowd.update(.01f,0,0);
+  check(cp[0][24].wireAlive==1.0f&&cp[0][0].wireAlive<=share,"the glow of a lamp is never thinned");
+  crowd.update(NAN,0,0);check(cp[0][0].wireAlive==0.0f&&std::isfinite(crowd._wireShare),"a broken clock still shows nothing");
+  for(auto y:h)check(crowd.destroyWire(y)==PW_OK,"crowd gone");crowd.update(.01f,0,0);check(crowd._wireShare==1.0f,"nobody left (a teleport): the next place starts with everything");
+  // The log: a line when squares are left out, at most one a minute.
+  auto said=[&](float seconds){const unsigned was=logLines;for(int i=0;i<int(seconds*10+.5f);++i)crowd.update(.1f,0,0);return logLines-was;};
+  auto put=[&](unsigned i){x.uuid[0]=uint8_t(i+1);return crowd.createWire(&x,&h[i])==PW_OK;};
+  check(said(70)==0&&put(0)&&put(1)&&said(70)==0,"everything shows: no line");
+  check(put(2)&&said(.1f)==1&&said(59)==0&&said(2)==1,"squares are left out: a line at once, the next after a minute");
+  check(crowd.destroyWire(h[2])==PW_OK&&said(30)==0&&put(2)&&said(20)==0&&said(15)==1,"it stops and comes again: one line a minute");
+  for(unsigned i=0;i<3;++i)check(crowd.destroyWire(h[i])==PW_OK,"three gone");
+  check(said(70)==0&&put(0)&&put(1)&&put(2)&&said(.1f)==1,"the next place, two minutes later: a line at once");
+  for(unsigned i=0;i<3;++i)check(crowd.destroyWire(h[i])==PW_OK,"three gone");
+ }
  auto& wire=ps._sources[uint32_t(e)];wire.wireParams.sourceMaxAge=1.f/64;wire.wireAge=1.f/64;
  ps.uploadEmitterParams(0);
  check(params[0][0].lastBurst==1,"finite source half-open burst cutoff");
@@ -184,6 +286,22 @@ int main(int argc,char** argv){
  {
   const std::string here=dirOf(__FILE__),engine=argc>1?std::string(argv[1]):here+"/../..";
   const std::string copy=slurp(here+"/particle_wire_actual.inc"),prod=slurp(engine+"/particle_system.cpp");
+  check(slurp(engine+"/vk_engine.cpp").find("\n        } else _particles.stepWireShare(dt);")!=std::string::npos,"the engine steps the share without a source, too");
+  const std::string shader=slurp(engine+"/shaders/particle_sim.comp");
+  check(shader.find("\n        if(SHARE_RULE!=0u && random_float(seed+3u)>em.wireAlive) {p.lifetime=0.0;particles[gid]=p;return;}\n")!=std::string::npos,"the shader draws the lot of shownSquares");
+  // An old .spv beside a new engine: the shader's mark, how it is found, and that the engine looks for it.
+  check(shader.find("\nlayout(constant_id = 7) const uint SHARE_RULE = 1u;\n")!=std::string::npos,"the shader carries the mark");
+  check(prod.find("\n    if (!hasShareRule(compCode))\n        fprintf(stderr,")!=std::string::npos,"the engine looks for the mark at the start");
+  const uint32_t deco=(4u<<16)|71u,head=0x07230203u;using Words=std::vector<uint32_t>;
+  check(ParticleSystem::hasShareRule(Words{head,0,0,9,0,(2u<<16)|17u,1,deco,5,1,7,(1u<<16)|56u}),"the mark is found");
+  check(!ParticleSystem::hasShareRule(Words{head,0,0,9,0,(2u<<16)|17u,1,deco,5,1,8,deco,7,33,7,(1u<<16)|56u}),"NEGCTL: another constant or a binding 7 is not the mark");
+  Words cut{head,0,0,9,0,deco,5,1,7};cut.pop_back();   // its 7 still lies behind the end
+  check(!ParticleSystem::hasShareRule(Words{})&&!ParticleSystem::hasShareRule(Words{head,0,0,9,0,0,deco,5,1,7})&&!ParticleSystem::hasShareRule(cut),"an empty, broken or cut file");
+  if(argc>3) {   // the shader of this tree, compiled, and the file of the build before the rule
+   auto words=[](const char* name){Words w;if(FILE* f=fopen(name,"rb")){uint32_t x;while(fread(&x,4,1,f)==1)w.push_back(x);fclose(f);}return w;};
+   const Words now=words(argv[2]),old=words(argv[3]);
+   check(now.size()>100&&old.size()>100&&now[0]==head&&old[0]==head&&ParticleSystem::hasShareRule(now)&&!ParticleSystem::hasShareRule(old),"the real files, new and old, are told apart");
+  } else printf("NOT CHECKED: the real .spv files (argv[2] new, argv[3] old)\n");
   if(copy.empty()||prod.empty())printf("cannot read %s/particle_wire_actual.inc or %s/particle_system.cpp (pass the engine dir as argv[1])\n",here.c_str(),engine.c_str());
   check(!copy.empty()&&!prod.empty(),"copy + production sources readable");
   const auto chunks=methodChunks(copy);size_t found=0,renderAt=chunks.size();

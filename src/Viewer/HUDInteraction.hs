@@ -22,10 +22,11 @@ import Viewer.Camera (Vec3)
 import Viewer.SceneTypes (SceneObject(..))
 import Viewer.HudHit
   ( HudLayout(..), hudLayoutIO
-  , HudCandidate(..), hudPickAt, hudFindRootAP, showHudRect, hudRootDeltas, hudPrimRect )
+  , HudCandidate(..), hudPickAt, hudFindRootAP, showHudRect, hudRootDeltas, hudWayOf, hudPrimRect )
 import Viewer.HudPredict (hudPredictOnTap)
 import Viewer.HudLock (hudIsLocked)
 import Viewer.HudMove (applyHudOffsetDelta)
+import Viewer.HudPlaces (hudPlacesNow, hudPlacesTake)
 import Viewer.Win32 (HWND, getClientRect, c_GetKeyState, c_GetCursorPos, c_ScreenToClient)
 
 -- | Handle active HUD drag: track mouse delta, apply to HUD offset.
@@ -141,7 +142,6 @@ handleHUDPick :: IORef (Maybe (Int32, Int32))  -- ^ pickRef
                  -- falls back to the bbox estimate below.
               -> IO ()
 handleHUDPick pickRef hudDragRef hwnd hudPosOffsetsRef objectsRaw hudResolved rightPickRef dblClickPickRef raycaster = do
-  hudOffsetsForPick <- readIORef hudPosOffsetsRef
   mPick' <- readIORef pickRef
   case mPick' of
     Just (rawMx', rawMy') | rawMx' >= 0 && not (null hudResolved) -> do
@@ -154,6 +154,7 @@ handleHUDPick pickRef hudDragRef hwnd hudPosOffsetsRef objectsRaw hudResolved ri
       -- bounding sphere, depth axis included), which is why a wide thin AO HUD
       -- owned most of a screen corner. It is a rectangle now.
       hl <- hudLayoutIO (fromIntegral cw') (fromIntegral ch')
+      hudOffsetsForPick <- hudPlacesNow hl objectsRaw hudResolved hudPosOffsetsRef
       let clickPx = (fromIntegral rawMx', fromIntegral rawMy') :: (Float, Float)
           (cands, nearest) = hudPickAt hl hudOffsetsForPick objectsRaw hudResolved clickPx
           w'      = hlWinW hl
@@ -196,6 +197,8 @@ handleHUDPick pickRef hudDragRef hwnd hudPosOffsetsRef objectsRaw hudResolved ri
           let (hitFace, hitS, hitT) = case mExact of
                 Just (f, s, t) -> (fromIntegral f, s, t)
                 Nothing        -> (0, bboxS, bboxT)
+          -- A drag from here on is added to the saved number, so that one must count from the corner by now.
+          hudPlacesTake hl objectsRaw hudResolved rootAP hudPosOffsetsRef
           writeIORef hudDragRef (Just (rootAP, soLocalID hitSO, hitFace, hitS, hitT, rawMx', rawMy', rawMx', rawMy', False))
           writeIORef pickRef Nothing  -- consume pick
           -- A HUD hit swallows the SAME click's double-click + right-pick refs so a
@@ -217,7 +220,7 @@ handleHUDPick pickRef hudDragRef hwnd hudPosOffsetsRef objectsRaw hudResolved ri
               let deltas = hudRootDeltas hl hudOffsetsForPick objectsRaw hudResolved
                   nRect  = [ showHudRect (hudPrimRect hl dd mm wc)
                            | (so, mm, wc, _) <- hudResolved, soLocalID so == nlid
-                           , let dd = Map.findWithDefault (0, 0) (hudFindRootAP objectsRaw so) deltas ]
+                           , let dd = hudWayOf deltas objectsRaw so ]
               putStrLn $ "[Pick] HUD miss click=(" ++ show rawMx' ++ "," ++ show rawMy' ++ ")px"
                       ++ " nearest=" ++ show nlid
                       ++ " dist=" ++ showFFloat (Just 1) ndist "" ++ "px"

@@ -9,15 +9,15 @@ module Viewer.ObjectPicking
   , handleAnnotationPick
   , ClickActions(..)
   , touchWithLastHit
+  , logKeyOf
   ) where
 
-import Viewer.LaunchManifest (maskAvatarId, maskAvatarName)
+import Viewer.LaunchManifest (maskAvatarId, maskAvatarName, objectKeyForLog, objectNameForLog)
 import Data.IORef
 import Data.Int (Int32)
 import Data.Foldable (forM_)
 import Data.List (sortOn)
 import Data.Word (Word8, Word32, Word64)
-import Data.Bits ((.&.))
 import qualified Data.Text as T
 import Data.Text (Text)
 import System.IO (hFlush, stdout)
@@ -36,16 +36,18 @@ import Viewer.Camera (Vec3, CameraState(..), vNormalize, vSub, vCross, vAdd,
                       engineToSLPos)
 import Viewer.SceneTypes (SceneObject(..), VolumeParams(..))
 import Renderer.Types (PBRVertex(..))
-import Viewer.Volume (generateVolume, VolumeMesh(..), dequantizeParams, DequantizedParams(..))
+import Viewer.Volume (generatePrim, VolumeMesh(..), dequantizeParams, DequantizedParams(..))
 import Viewer.PrimGeom (llPcodeAvatar, resolveWorldTransform)
 import Viewer.WorldClick
   ( V3f, BoxPose(..), qRotate, ClickAct(..), clickDispatch
   , ClickRow(..), rayCandidates, invisibleOf
-  , chooseClickTarget, rayTrianglesFaceST, worldRayToUnit, viewDepthFromNdc )
+  , chooseClickTarget, rayTrianglesFaceST, worldRayToUnit, viewDepthFromNdc
+  , payTargetIsPrim )
 import Viewer.SceneFFI (sceneWithObject, peekFaceCounts, peekFaceTERaw, cToTextureEntry)
 import Viewer.Frame.DrawLoop (findAvatarParent)
 import Viewer.HudHit
   ( hudLayoutIO, HudCandidate(..), hudPickAt, hudFindRoot, showHudRect )
+import Viewer.HudPlaces (hudPlacesNow)
 import Viewer.Win32 (HWND, getClientRect)
 import Renderer.FFI (rendererReadDepthAt, rendererSampleMeshHashAt, getLensShiftX, getLensShiftY)
 import LLPrimitive.TextureEntry (LLTextureEntry(..))
@@ -58,6 +60,11 @@ showF x = showFFloat (Just 4) x ""
 
 showV3 :: Vec3 -> String
 showV3 (x, y, z) = "(" ++ showF x ++ "," ++ showF y ++ "," ++ showF z ++ ")"
+
+-- | An object's key as the run log may show it: a person's (PCode 47) as av#xxxx, a thing's whole.
+logKeyOf :: SceneObject -> String
+logKeyOf so = objectKeyForLog (soPCode so == llPcodeAvatar) (uuidToString (soFullID so))
+{-# INLINE logKeyOf #-}
 
 -- | Pick-ray forward vector: orbit (focusPt - camPos) OR FP (yaw/pitch direction).
 -- In FP mode, focusPt == actualCamEng so the orbit-style subtract degenerates to
@@ -99,8 +106,10 @@ data ClickActions = ClickActions
     -- ^ sit on this prim (RLV-guarded by the caller)
   , caTouch :: Word32 -> Int32 -> Float -> Float -> V3f -> V3f -> IO ()
     -- ^ touch: localID, TE face, s, t, region hit position, region normal
+  , caPay   :: LLUUID -> IO ()
+    -- ^ open our Pay window for this object (click action PAY, Duet 81)
   , caMenu  :: (Int32, Int32) -> IO ()
-    -- ^ open the right-click menu at this pixel (pay / buy / open / play / zoom)
+    -- ^ open the right-click menu at this pixel (buy / open / play / zoom)
   }
 
 -- | A resolved world click.
@@ -208,10 +217,8 @@ surfaceHit objs so ray@((ox, oy, oz), (dx, dy, dz)) dist = do
   case boxPoseOf objs so of
     Just bp | Nothing <- soMeshID so, not (soIsSculpt so) -> do
       let vp = soVolume so
-          pathT = vpPathCurve vp .&. 0x7F
-          detail = if pathT == 0x20 || pathT == 0x30 then 3 else 1
       r <- try $ evaluate $
-             let mesh = generateVolume vp detail
+             let mesh = generatePrim vp
              in rayTrianglesFaceST (worldRayToUnit bp ray) (vmVertices mesh)
                   (map fromIntegral (vmIndices mesh)) (vmFaceRanges mesh)
       case (r :: Either SomeException (Maybe (Float, Int, Float, Float, V3f))) of
@@ -310,6 +317,8 @@ worldClickAction acts objs hwnd cam actualCamEng mx my = do
       case act of
         ActSit   -> caSit acts (soFullID so)
         ActTouch -> caTouch acts (soLocalID so) (whFace wh) (whS wh) (whT wh) (whPos wh) (whNormal wh)
+        -- Duet 81: PAY pays the prim whose own action it is, else the root it inherits it from.
+        ActPay   -> caPay acts (soFullID (if payTargetIsPrim (soClickAction so) then so else root))
         ActMenu  -> caMenu acts (mx, my)
         ActNone  -> pure ()
   hFlush stdout
@@ -438,7 +447,7 @@ handleLeftPick clickActs pickRef cameraRef orbitFollowRef objectsRaw hwnd cam ac
                     , ofSeedRootSL = Nothing
                     }
                   putStrLn $ "[ORBIT-FOLLOW] target hit=" ++ show (soLocalID hitSo)
-                          ++ " root=" ++ show (soLocalID root) ++ " " ++ uuidToString (soFullID root)
+                          ++ " root=" ++ show (soLocalID root) ++ " " ++ logKeyOf root
                           ++ (if isAv then " avatar" else " object")
           hFlush stdout
         else do
@@ -453,7 +462,7 @@ handleLeftPick clickActs pickRef cameraRef orbitFollowRef objectsRaw hwnd cam ac
                 (px,py,pz) = (soPosX so, soPosY so, soPosZ so)
             putStrLn $ "\n[PICK] === Selected Object ==="
             putStrLn $ "  LocalID:  " ++ show (soLocalID so)
-            putStrLn $ "  FullID:   " ++ uuidToString (soFullID so)
+            putStrLn $ "  FullID:   " ++ logKeyOf so
             putStrLn $ "  PCode:    " ++ show (soPCode so)
             putStrLn $ "  ParentID: " ++ show (soParentID so)
             putStrLn $ "  SL pos:   (" ++ showF px ++ ", " ++ showF py ++ ", " ++ showF pz ++ ")"
@@ -482,9 +491,7 @@ handleLeftPick clickActs pickRef cameraRef orbitFollowRef objectsRaw hwnd cam ac
             putStrLn $ "    profile: begin=" ++ showF (dpProfileBegin dp) ++ " end=" ++ showF (dpProfileEnd dp)
                      ++ " hollow=" ++ showF (dpProfileHollow dp)
             -- Dump tessellation output for this object
-            let pathT = vpPathCurve vp .&. 0x7F
-                detail = if pathT == 0x20 || pathT == 0x30 then 3 else 1
-            result2 <- try $ evaluate $ generateVolume vp detail
+            result2 <- try $ evaluate $ generatePrim vp
             case (result2 :: Either SomeException VolumeMesh) of
               Left ex2 -> putStrLn $ "  TESS ERROR: " ++ show ex2
               Right mesh -> do
@@ -728,13 +735,13 @@ handleHUDRightPick rightPickRef guiState udpCfg hwnd hudPosOffsetsRef objectsRaw
   mRight <- readIORef rightPickRef
   case mRight of
     Just (rmx, rmy) | rmx >= 0 && not (null hudResolved) -> do
-      hudOffsets <- readIORef hudPosOffsetsRef
       (_, _, cw', ch') <- getClientRect hwnd
       -- SAME candidate function as the left-click touch path
       -- (Viewer.HudHit.hudPickAt): projected rectangle, smallest first. Keeping
       -- the two in sync by hand is exactly what drifted — the right-click copy
       -- still carried a hardcoded 1.5x GUI scale for the bar-snap boundaries.
       hl <- hudLayoutIO (fromIntegral cw') (fromIntegral ch')
+      hudOffsets <- hudPlacesNow hl objectsRaw hudResolved hudPosOffsetsRef
       let clickPx = (fromIntegral rmx, fromIntegral rmy) :: (Float, Float)
           (cands, nearest) = hudPickAt hl hudOffsets objectsRaw hudResolved clickPx
       case cands of
@@ -1029,7 +1036,7 @@ handleRightPick rightPickRef guiState udpCfg hwnd cam actualCamEng objectsRaw an
                   ++ " clicked=" ++ show (soLocalID so)
                   ++ " target=" ++ show (soLocalID target)
                   ++ " type=" ++ objType
-                  ++ " name=" ++ T.unpack name
+                  ++ " name=" ++ objectNameForLog isAvatarHit (T.unpack name)
                   ++ " hash=0x" ++ showHex clickHash ""
                   ++ " owned=" ++ show (length owned)
                   ++ " outlineSet=" ++ show (length hoverSet)

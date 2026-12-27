@@ -1,10 +1,15 @@
+{-# LANGUAGE CPP #-}
 module Main where
 
 import qualified OpenGirl.Env
 import Test.QuickCheck hiding (allProperties)
-import System.Exit (exitFailure)
-import Control.Exception (try)
-import System.IO (IOMode (ReadMode), withFile)
+import System.Exit (ExitCode (..), exitFailure, exitWith)
+import Control.Exception (displayException, fromException, try)
+#if defined(mingw32_HOST_OS)
+import Foreign.C.Types (CInt (..), CUInt (..))
+import Foreign.Ptr (Ptr, nullPtr)
+#endif
+import System.IO (IOMode (ReadMode), hFlush, hPutStrLn, stderr, stdout, withFile)
 import System.IO.Error (isDoesNotExistError)
 import QCReplay (qcReplayWith)
 import Properties (allProperties)
@@ -23,6 +28,38 @@ import qualified Viewer.Properties as Viewer
 
 main :: IO ()
 main = do
+  r <- try runAll
+  code <- case r of
+    Right () -> pure 0
+    Left e -> case fromException e of
+      Just ExitSuccess     -> pure 0
+      Just (ExitFailure n) -> pure n
+      Nothing              -> 1 <$ (try (hPutStrLn stderr ("properties: " ++ displayException e)) :: IO (Either IOError ()))
+  flushed <- try (hFlush stdout >> hFlush stderr) :: IO (Either IOError ())
+  endProcess (either (const (if code == 0 then 1 else code)) (const code) flushed)
+
+-- | End the process with this exit code, without the C library's and the DLLs' exit code (row 92, 2026-12-21).
+-- The non-threaded run-time leaves ~100 sleep threads (IOWorkerProc) after the timing properties. A normal exit tells them
+-- to end and does not wait, so ExitProcess kills some of them inside the heap; libc++.dll's exit code then allocates and
+-- RtlAllocateHeap loops forever (two QC runs hung after every property had passed). The caller flushes Haskell's handles;
+-- fflush(NULL) writes what C code printed.
+endProcess :: Int -> IO ()
+#if defined(mingw32_HOST_OS)
+endProcess code = do
+  _ <- c_fflush nullPtr
+  self <- c_getCurrentProcess
+  _ <- c_terminateProcess self (fromIntegral code)
+  exitWith (if code == 0 then ExitSuccess else ExitFailure code)  -- only if TerminateProcess refused
+
+foreign import ccall unsafe "fflush" c_fflush :: Ptr () -> IO CInt
+foreign import ccall unsafe "GetCurrentProcess" c_getCurrentProcess :: IO (Ptr ())
+foreign import ccall unsafe "TerminateProcess" c_terminateProcess :: Ptr () -> CUInt -> IO CInt
+#else
+endProcess code = exitWith (if code == 0 then ExitSuccess else ExitFailure code)
+#endif
+
+runAll :: IO ()
+runAll = do
   OpenGirl.Env.adoptLegacyEnv  -- [NAME-SCRUB] pre-rename setting names still read (OpenGirl.Env)
   putStrLn "=== opengirlH QuickCheck Properties ==="
   results <- mapM runProp allProperties

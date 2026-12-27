@@ -18,6 +18,9 @@
 module Viewer.CloudParticleTest
   ( cloudPlaceholderEnabled
   , cloudDrawnEnabled
+  , cloudUntilLoadedEnabled
+  , readCloudKeepAvatarIds
+  , filterHeldPresent
   , tickCloudSprite
   , syncCloudPlaceholders
     -- * Load-completeness signal (owner full-load bench fix, 2026-09-07)
@@ -29,8 +32,9 @@ module Viewer.CloudParticleTest
 import Control.Exception (try, SomeException)
 import Control.Monad (when)
 import Data.IORef
-import Data.Word (Word64, Word8)
-import Foreign (castPtr, withForeignPtr)
+import qualified Data.IntSet as IntSet
+import Data.Word (Word32, Word64, Word8)
+import Foreign (Ptr, allocaArray, castPtr, peekArray, withForeignPtr)
 import Foreign.C.Types (CFloat)
 import Foreign.Marshal.Array (withArray)
 import System.Directory (doesFileExist)
@@ -66,6 +70,52 @@ cloudDrawnEnabled :: Bool
 cloudDrawnEnabled = unsafePerformIO $ do
   v <- lookupEnv "OPENGIRL_CLOUD_DRAWN"
   pure (v /= Just "0")
+
+-- | [MUDDY P] (lane-GUI 2026-12-20; owner: "supposed to stay there until they load"). A committed body part no longer
+-- retires the cloud while the avatar census still keeps that avatar: [MUDDY P v2] (Envy 12-20, hole 2) the census's
+-- CLOUD-KEEP set = waiting avatars that still owe body geometry or an own bake (permanently dropped and capture-limited
+-- assets are not owed; other textures never keep it), never seen geometry-complete, inside a 180 s no-progress timeout
+-- (engine/avatar_wait.cpp cloudKeepRec). A partial avatar keeps its cloud until ALL its owed geometry arrives. Default
+-- ON; @OPENGIRL_CLOUD_UNTIL_LOADED=0@ restores the CLOUD_DRAWN rule exactly (any committed body part retires it).
+{-# NOINLINE cloudUntilLoadedEnabled #-}
+cloudUntilLoadedEnabled :: Bool
+cloudUntilLoadedEnabled = unsafePerformIO $ do
+  v <- lookupEnv "OPENGIRL_CLOUD_UNTIL_LOADED"
+  pure (v /= Just "0")
+
+foreign import ccall unsafe "engine_avwait_budget_held_ids"
+  c_engine_avwait_budget_held_ids :: Ptr Word32 -> Word32 -> IO Word32
+
+-- | [MUDDY P v2] the local ids of the last census's (every 120 frames) CLOUD-KEEP set. The export keeps its v1 name
+-- (engine_avwait_budget_held_ids) so the FFI and its stubs do not change. One crossing, a copy taken under the census
+-- registry's mutex; census and caller are both on hs-render (PIN_RENDER).
+readCloudKeepAvatarIds :: IO IntSet.IntSet
+readCloudKeepAvatarIds = allocaArray (fromIntegral cloudKeepCap) $ \buf -> do
+  n <- c_engine_avwait_budget_held_ids buf cloudKeepCap
+  ids <- peekArray (fromIntegral (min n cloudKeepCap)) buf
+  pure $! IntSet.fromList (map fromIntegral ids)
+  where cloudKeepCap = 1024 :: Word32
+
+foreign import ccall unsafe "engine_cloud_held_filter"
+  c_engine_cloud_held_filter :: Ptr Word8 -> Ptr Word32 -> Word32 -> Ptr Word8 -> IO Word32
+
+-- | [MUDDY P v5 KILLFILTER] (Envy 12-21) a server kill beats EVERY cloud path. Given the non-self rows that passed
+-- cloudHeld (uuid, local id), one Bool per row, in order: True = that avatar (same uuid AND lid) is in the engine's scene
+-- store now. A killed avatar's swept row is False on the first frame after the kill, whichever cloudHeld clause held it.
+-- Default ON; @OPENGIRL_CLOUD_KILL_FILTER=0@ (engine side) keeps every row (the MOCK arm) and only witnesses. Called once
+-- per cloud block, also with no rows (the engine's ghost witness reads the held-row history). One crossing; PIN_RENDER
+-- (the cloud block on hs-render). The result list is forced before return: no thunk leaves this call.
+filterHeldPresent :: [(LLUUID, Word32)] -> IO [Bool]
+filterHeldPresent rows = do
+  let !n      = length rows
+      !uuidBS = BS.concat (map (uuidBytes . fst) rows)            -- n*16 bytes
+  BS.useAsCString uuidBS $ \uuidPtr ->
+    withArray (map snd rows) $ \lidPtr ->
+      allocaArray (max 1 n) $ \keepPtr -> do
+        _ <- c_engine_cloud_held_filter (castPtr uuidPtr) lidPtr (fromIntegral n) keepPtr
+        ks <- peekArray n keepPtr
+        let bs = map (/= (0 :: Word8)) ks
+        foldr seq () bs `seq` pure bs
 
 -- ── Load-completeness signal (owner full-load bench fix, 2026-09-07) ────────────
 --

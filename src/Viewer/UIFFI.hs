@@ -19,6 +19,10 @@ module Viewer.UIFFI
   , setDockTopInset
   , setDockBottomInset
   , getWorkAreaTop
+  , keptViewRect
+  , keepBand
+  , keptBandFor
+  , keptBandUsed
   , getOnAirWidth
   , getStatusHeight
   , getDockedPanelIds
@@ -28,6 +32,7 @@ import Foreign
 import Foreign.C.Types
 import Data.Word
 import Data.IORef
+import System.IO.Unsafe (unsafePerformIO)
 import qualified Data.ByteString as BS
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -89,7 +94,54 @@ setDockBottomInset reservePx = c_set_dock_bottom_inset (realToFrac reservePx)
 -- | Work-area top: client-Y just below the main menu bar (ImGui WorkPos.y). Used to
 -- pin the status bar flush against the menu bar with no gap.
 getWorkAreaTop :: IO Float
-getWorkAreaTop = realToFrac <$> c_get_workarea_top
+getWorkAreaTop = c_get_workarea_top >>= kept kbTop . realToFrac
+
+-- | [KEEPPLACE] The engine measures the menu bar's end and the free rectangle between the docks from the frame before. While
+-- the UI is hidden (Viewer.UiHidden) there is no menu bar and no docked panel, so in the first list after it comes back both
+-- are wrong, and in the next one they are right again. A window that is put in its place whenever one of them changes (World
+-- Map, People, Preferences, Landmarks, the corner slots) went back to the middle and to its first size, twice.
+--
+-- So both are kept when the UI goes away, and the first whole list after that is built from them. All of it on hs-render.
+data KeptBand = KeptBand
+  { kbTop  :: !Float
+  , kbRect :: !(Float, Float, Float, Float)
+  , kbWin  :: !(Float, Float)   -- ^ the size of our window then; in a window of another size nothing is kept
+  , kbUsed :: !Bool             -- ^ the first whole list is built, from now on the engine counts again
+  }
+
+{-# NOINLINE keptBandRef #-}
+keptBandRef :: IORef (Maybe KeptBand)
+keptBandRef = unsafePerformIO (newIORef Nothing)
+
+kept :: (KeptBand -> a) -> a -> IO a
+kept part measured = maybe measured (\k -> if kbUsed k then measured else part k) <$> readIORef keptBandRef
+{-# INLINE kept #-}
+
+-- | The free rectangle as the panels should see it, from what the engine says.
+keptViewRect :: (Float, Float, Float, Float) -> IO (Float, Float, Float, Float)
+keptViewRect = kept kbRect
+{-# INLINE keptViewRect #-}
+
+-- | The UI goes away: the menu bar's end, the free rectangle, our window's size. Away again before the next list was built =
+-- the engine has not measured the whole UI since, so the ones from the first time stay.
+keepBand :: Float -> (Float, Float, Float, Float) -> (Float, Float) -> IO ()
+keepBand top rect win = modifyIORef' keptBandRef $ \old -> case old of
+  Just k              -> Just k { kbUsed = False }
+  Nothing | top > 0   -> Just (KeptBand top rect win False)
+          | otherwise -> Nothing   -- the menu bar was never measured
+{-# INLINE keepBand #-}
+
+-- | A whole list begins, in a window of this size.
+keptBandFor :: (Float, Float) -> IO ()
+keptBandFor win = modifyIORef' keptBandRef $ \old -> case old of
+  Just k | kbUsed k || kbWin k /= win -> Nothing
+  _                                   -> old
+{-# INLINE keptBandFor #-}
+
+-- | A whole list is built.
+keptBandUsed :: IO ()
+keptBandUsed = modifyIORef' keptBandRef (fmap (\k -> k { kbUsed = True }))
+{-# INLINE keptBandUsed #-}
 
 -- | Live content width (px) of the On Air panel (last frame; 0 until it renders
 -- once). Used to scale the equalizer bars to the window width.

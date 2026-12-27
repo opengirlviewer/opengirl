@@ -31,6 +31,7 @@ module Viewer.PayPrice
   , objectPayButtons
   , objectAmountField
   , defaultObjectButtons
+  , payAskAbove
   , avatarPayButtons
   , payAmountToSend
   , parsePayAmount
@@ -78,6 +79,11 @@ payDefault = -2
 defaultObjectButtons :: [Int]
 defaultObjectButtons = [1, 5, 10, 20]
 {-# INLINE defaultObjectButtons #-}
+
+-- | A quick amount above this asks once more before it is paid.
+{-# INLINE payAskAbove #-}
+payAskAbove :: Int
+payAskAbove = 50
 
 -- | The standard buttons the Pay window shows for a person (unchanged from before lane-PAY).
 avatarPayButtons :: [Int]

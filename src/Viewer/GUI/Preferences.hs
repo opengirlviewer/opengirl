@@ -96,10 +96,10 @@ renderSearchResults matches drawDist soundMuted musicMuted chatFilter
         ("Graphics", "Render Quality") ->
           [ ColorText cat 0.4 0.7 1.0
           , UIText "Presets:"
-          , SameLine, Button 19030 "Low (64m)"
-          , SameLine, Button 19031 "Med (128m)"
-          , SameLine, Button 19032 "High (256m)"
-          , SameLine, Button 19033 "Ultra (512m)"
+          , SameLine, ButtonWrap 19030 "Low (64m)"
+          , SameLine, ButtonWrap 19031 "Med (128m)"
+          , SameLine, ButtonWrap 19032 "High (256m)"
+          , SameLine, ButtonWrap 19033 "Ultra (512m)"
           ]
         ("Audio", "Mute World Sounds") ->
           [ ColorText cat 0.4 0.7 1.0
@@ -199,10 +199,10 @@ renderTabbedPrefs drawDist soundMuted musicMuted chatFilter showTs
   , TabItem 19001 "Graphics" True
   , SliderFloat 6001 "Draw Distance" drawDist 16 512
   , UIText "Presets:"
-  , SameLine, Button 19030 "Low (64m)"
-  , SameLine, Button 19031 "Med (128m)"
-  , SameLine, Button 19032 "High (256m)"
-  , SameLine, Button 19033 "Ultra (512m)"
+  , SameLine, ButtonWrap 19030 "Low (64m)"
+  , SameLine, ButtonWrap 19031 "Med (128m)"
+  , SameLine, ButtonWrap 19032 "High (256m)"
+  , SameLine, ButtonWrap 19033 "Ultra (512m)"
   , Separator
   , ColorText "(Engine-controlled rendering settings)" 0.5 0.5 0.5
   , TabItemEnd

@@ -21,6 +21,10 @@
 #include "reflection_scene_snapshot.h"
 #include "reflection_capture_math.h"
 #include "feed_build_plan.h"
+#include "material_sweep.h"    /* when the list of materials is swept, and what a sweep takes out */
+#include "l1_skin_patch.h"   /* L1 (item 149): change-driven skinned add-to-graph, the pure core */
+#include "skin_kept_list.h"   /* [SKKEPT] item 167 */
+#include <functional>
 #include "shadow_caster_feed.h"
 #include "shadow_source_packet.h"
 #include "shadow_source_assembly.h"
@@ -72,6 +76,7 @@ static std::atomic<uint64_t> g_genlodLatchHit{0};  /* selection found a live lat
 static std::atomic<uint64_t> g_genlodLatchMiss{0}; /* selection found no live latch (first entry)    */
 #include "khr_texture_transform.h"
 #include "head_detail_admission.h"
+#include "head_guard_plan.h"   /* the hidden-head / system-bake plan, pure core (draw_builder runs it live) */
 #include "pbr_material_core.h"
 #include "pbr_sampler_policy.h"
 
@@ -2112,8 +2117,8 @@ static std::unordered_map<UUID128, TextureHandle_C, UUID128Hash> g_textureCache;
  * CHANGE_ADD on the changed object's localId). PRODUCTION build only (g_skBuildTarget ==
  * &g_skinInputs); the shadow build always resolves fresh so the oracle stays independent.
  * Render-thread only (same single-thread contract as g_meshRegistry / g_materialCache);
- * MT PASS-C runs skFinishSlot serially. Stored handles stay valid across cache clears / TP:
- * materials are never destroyed (redteam ACQUITTED #4). */
+ * MT PASS-C runs skFinishSlot serially. A stored handle can be freed by a TP or by [MATSWEEP]:
+ * both drop it here in the same step. */
 struct SkMatCacheEnt { MaterialHandle_C handle; uint64_t canonKey; uint64_t builtFrame; uint8_t legacyRoute=0; };
 static std::unordered_map<uint64_t, SkMatCacheEnt> g_skMatCache;
 static uint64_t g_skMatLastGen = 0;                          /* scene gen the cache was last reconciled at */
@@ -2984,6 +2989,13 @@ static inline bool plywoodPlaceholder(const CSceneObject& obj, int fi, const UUI
     return !plywoodDrawEnabled() || faceHasRenderMaterial(obj, fi);
 }
 
+/* [POOLFULL] The id of the face's render material, nullptr = it has none. */
+static inline const uint8_t* faceRenderMaterialId(const CSceneObject& obj, int fi) {
+    for (uint8_t i = 0; i < obj.renderMaterialCount; i++)
+        if (obj.renderMaterialFaces[i] == fi) return obj.renderMaterialUUIDs[i];
+    return nullptr;
+}
+
 /* A1 step-4 (4a-1): skipUntextured emit-set gate. Mirror of HS DrawLoopBody.hs
  * :1738-1753 (over the FACE-DATA-FALLBACK-substituted texIDs — caller passes the
  * already-substituted obj). Hide the object until EVERY non-null TE texture is
@@ -3254,14 +3266,35 @@ static void noteEmitSkipUnresolved(const CSceneObject& /*obj*/, int /*fi*/, cons
     g_texSkipPending.insert(t);
 }
 
+/* [POOLFULL] What was refused because the card's pool of materials has no room. "None" is never kept in g_materialCache:
+ * the part is not drawn, and matAskRefusedAgain (once a frame, start of the static build) lets every part that names one
+ * of these ids ask again as soon as there is room. g_matRefused = textures. A PBR face with a plain colour has no texture:
+ * its id is zero, and a zero id wakes nobody, so g_matRefusedPlain keeps its render material instead. (A part in the world
+ * with a texture would come back through g_texSkipPending alone; a plain-coloured one would not, nor a worn part: an
+ * avatar that does not change is not built again.) Render thread only, like g_materialCache. */
+static std::unordered_set<UUID128, UUID128Hash> g_matRefused, g_matRefusedPlain;
+
+static void matNoteRefused(const uint8_t texUUID[16], const uint8_t* renderMaterial = nullptr) {
+    UUID128 id; memcpy(id.d, texUUID, 16);
+    const bool plain = id.isNull();
+    if (plain && !renderMaterial) return;
+    if (plain) memcpy(id.d, renderMaterial, 16);
+    auto& list = plain ? g_matRefusedPlain : g_matRefused;
+    capClearLog(list, 65536, "g_matRefused");
+    list.insert(id);
+}
+
 /* [TEXANIM] general texture animation runtime (lane D 2026-10-01): source table, per-face copies, evaluator. */
 #define TEXANIM_ON_TABLE_CHANGED() \
     (Renderer_CallerMutationBarrier("texanim-frame"), g_feedBuildPlanCache.invalidateMaterials())
 #include "texanim_runtime.h"
 /* Draw-time substitution for prim and rigid-attachment faces (emitSingleDraw / emitPerFace). */
 static MaterialHandle_C textureAnimationMaterial(const CSceneObject& obj,uint32_t face,
- MaterialHandle_C base,const CTextureEntry*,const GltfMatC*) {
- return texanim_rt::lookup(obj.localId,obj.fullId,face,base,false);
+ MaterialHandle_C base,const CTextureEntry* te,const GltfMatC*) {
+ bool noCopy=false;
+ const MaterialHandle_C m=texanim_rt::lookup(obj.localId,obj.fullId,face,base,false,&noCopy);
+ if(noCopy && te)matNoteRefused(te->teID,faceRenderMaterialId(obj,(int)face));   /* [POOLFULL] stands still until there is room */
+ return m;
 }
 
 // RICH1: definitions are published on PIN_RENDER, copied by material readers.
@@ -3379,7 +3412,8 @@ static MaterialHandle_C getOrCreateMaterial(
     bool blend = false,        /* material-E: sheer clothing => AlphaModeBlend + real TE alpha */
     const GltfMatC* pbr = nullptr, bool allowLegacy = true,
     bool primGeom = false,     /* NEON back-face fix: the face is engine prim geometry */
-    float legacyFaceSign = 0.0f) /* [LEGACY-FACE-SIGN] the face's s (dbLookupFaceSign); used only if single-sided */
+    float legacyFaceSign = 0.0f, /* [LEGACY-FACE-SIGN] the face's s (dbLookupFaceSign); used only if single-sided */
+    const uint8_t* renderMaterial = nullptr) /* [POOLFULL] the PBR face's render material: who asks again after "none" */
 {
     /* PBR phase-2 PIN_RENDER: one retained-table pointer plus O(1) resident
      * lookups and the existing material-cache path. No wait, I/O, full-table
@@ -3750,6 +3784,7 @@ static MaterialHandle_C getOrCreateMaterial(
         applyLegacySpecular(params,legacy,legacyNormal,legacySpec,legacySpecOn);
     }
     MaterialHandle_C mh = renderer_create_material_face_sign(&params, faceSign);   /* [LEGACY-FACE-SIGN] s 0 = the old call */
+    if (mh == 0) { matNoteRefused(texUUID, renderMaterial); return 0; }   /* [POOLFULL] none: never kept as this part's material */
     g_matMintTotal++;   /* [MATMINT] funnel: one real mint (cache miss → new material) */
     /* [AMCENSUS] stamp this handle's alpha class — the ONLY point on the non-rigged lane
      * where the effective texture UUID and the owning TE are both in hand. Mint-only:
@@ -3760,8 +3795,7 @@ static MaterialHandle_C getOrCreateMaterial(
      * keys (animated/scrolling UVs) make this the #1 unbounded-growth suspect. Under
      * OPENGIRL_MATKEY_FIX (default) those floats are quantized in the KEY so a scroller
      * re-uses a bounded material set — this cap becomes the belt-and-suspenders backstop. */
-    capClearLog(g_materialCache, 100000, "g_materialCache");
-    if (g_materialCache.empty()) matCacheIndexReset();   /* #65: cap fired — index follows */
+    /* Bounded by [MATSWEEP] (matSweepTick) at the start of the next frame, never here: in the middle of a build. */
     /* #65: record the texture this material names + register it in the reverse index, so a
      * destroy of texH finds this entry in O(1) instead of a cache sweep. */
     fb1NoteCacheMutation();   /* FB1S M-8 */
@@ -4359,6 +4393,14 @@ RENDERER_API void engine_amcensus_flush(uint64_t opaqueDraws) {
  * (any caller: C1/C2/C3) rewrites the snapshot indices, so bumping this on every refill is
  * exactly the sublist's index-validity key. */
 static uint64_t g_snapRefillGen = 0;
+/* [SKKEPT] smallest / largest localId below 2^24 in g_frameSnap.idx (min > max = none). Only such an object can give a skinned
+ * record a canonical key other than 0xFFFFFFFF: the key looks up meshIdBase >> 8, the LOW 24 bits of the record's localId. */
+static uint32_t g_skKeptMinLid = 0xFFFFFFFFu, g_skKeptMaxLid = 0u;
+static inline void snapNoteSmallLid(uint32_t lid) {
+    if (lid >= (1u << 24)) return;
+    if (lid < g_skKeptMinLid) g_skKeptMinLid = lid;
+    if (lid > g_skKeptMaxLid) g_skKeptMaxLid = lid;
+}
 
 /* frFfi decomposition (2026-07-06): FULL-REFILL cost spans, accumulated INSIDE
  * frameNearbyEnsure (all callers C1/C2/C3 — the refill is shared). fetch = the
@@ -5564,6 +5606,7 @@ static const FrameNearbySnap& frameNearbyEnsure(float cx, float cy, float cz, fl
         if (fMs > g_snapRefillFetchMaxMs) g_snapRefillFetchMaxMs = fMs;
     }
     g_frameSnap.idx.clear();
+    g_skKeptMinLid = 0xFFFFFFFFu; g_skKeptMaxLid = 0u;   /* [SKKEPT] */
     g_frameSnap.idx.reserve(g_frameSnap.count);
     auto stableMaintT0 = std::chrono::steady_clock::now();
     if (stableSublistEnabled()) {
@@ -5577,8 +5620,10 @@ static const FrameNearbySnap& frameNearbyEnsure(float cx, float cy, float cz, fl
      * Both stay inside the stableMaintT0 maintenance-timing window (unchanged from the prior
      * single-loop form, which was also fully inside that window). */
     if (slimOn) {
-        for (uint32_t i = 0; i < g_frameSnap.count; i++)
+        for (uint32_t i = 0; i < g_frameSnap.count; i++) {
             g_frameSnap.idx[g_frameSnap.slim[i].localId] = i;
+            snapNoteSmallLid(g_frameSnap.slim[i].localId);   /* [SKKEPT] */
+        }
         if (stableSublistEnabled()) {
             if (!s_stableRatioOff) {
                 for (uint32_t i = 0; i < g_frameSnap.count; i++)
@@ -5594,8 +5639,10 @@ static const FrameNearbySnap& frameNearbyEnsure(float cx, float cy, float cz, fl
             }
         }
     } else {
-        for (uint32_t i = 0; i < g_frameSnap.count; i++)
+        for (uint32_t i = 0; i < g_frameSnap.count; i++) {
             g_frameSnap.idx[g_frameSnap.objs[i].localId] = i;
+            snapNoteSmallLid(g_frameSnap.objs[i].localId);   /* [SKKEPT] */
+        }
         if (stableSublistEnabled()) {
             if (!s_stableRatioOff) {
                 for (uint32_t i = 0; i < g_frameSnap.count; i++)
@@ -9677,7 +9724,8 @@ static inline void emitSingleDraw(
      * (a box's caps are +1, its sides -1), so no single s is right for it. 0 = today's look. */
     MaterialHandle_C mat = getOrCreateMaterial(texUUID, te, false, false,
                                                false, false, nullptr, /*blend=*/softA,
-                                               pbrCore,wasTE!=0,isPrimGeometry(obj),0.0f);
+                                               pbrCore,wasTE!=0,isPrimGeometry(obj),0.0f,
+                                               pbrCore ? faceRenderMaterialId(obj, 0) : nullptr);
     reflectionSingleMaterial=false;
 
     /* A3 NRRETAIN device-lost fix (2026-06-15): never emit a SUBMITTED draw whose
@@ -9812,7 +9860,8 @@ static inline void emitPerFace(
         const float faceSign = primFace ? dbLookupFaceSign(ib, faceStarts[fi]) : 0.0f;
         MaterialHandle_C mat = getOrCreateMaterial(texUUID, te, false, false,
                                                    false, false, nullptr, /*blend=*/softA,
-                                                   pbrCore,wasTE!=0,primFace,faceSign);
+                                                   pbrCore,wasTE!=0,primFace,faceSign,
+                                                   pbrCore ? faceRenderMaterialId(obj, (int)fi) : nullptr);
         reflectionPerFaceMaterial=false;
 
         /* A3 NRRETAIN device-lost fix (2026-06-15): skip a SUBMITTED face whose
@@ -9879,6 +9928,8 @@ RENDERER_API void engine_draw_builder_init(uint64_t fallbackMaterial) {
     skNumCutStageClear();   /* MATQ F-cut: the cut table follows the cache (applied at the next build) */
     g_textureCache.clear();
     g_texSkipPending.clear();
+    g_matRefused.clear();   /* [POOLFULL] */
+    g_matRefusedPlain.clear();
     printf("[DrawBuilder] Initialized with fallbackMat=%llu\n", (unsigned long long)fallbackMaterial);
     fflush(stdout);
 }
@@ -9959,19 +10010,14 @@ RENDERER_API void engine_unregister_mesh(const uint8_t uuid[16]) {
  * boundary between them — so the queue physically cannot drain until after the retained
  * records that could still name these handles are gone.
  *
- * ⚠ NOT wired into the capClearLog(g_materialCache, 100000) overflow sites (:1463, :6894),
- * DELIBERATELY. That clear fires MID-FRAME on a live scene, where a retained delta-fed
- * DrawCommand keeps a stale material handle until the mod-31 RESYNC full walk re-resolves
- * it (see the soft-alpha-flip note ~:3596) — ~31 frames, which EXCEEDS the FRAMES_IN_FLIGHT
- * grace this queue provides. Retiring there would convert a stale-but-valid handle into a
- * dangling one. It is also not the leak driver: [CACHE-CAP] fired ZERO times in the run that
- * died (cacheSize peaked ~25k against the 100k cap). Left as a bounded, rare, known leak;
- * closing it needs a retained-draw re-resolve guarantee, not a bigger deferral.
+ * The list has a second way to shrink, in the middle of a live scene: [MATSWEEP] (matSweepTick). A kept draw holds its
+ * number until the mod-31 RESYNC asks again (~31 frames, longer than the FRAMES_IN_FLIGHT grace), so a sweep never frees
+ * a number something still names; the old clear at 100,000 entries freed nothing and lost them all.
  *
  * ⚠ BEHAVIOUR CHANGE worth naming: handles are now RECYCLED. Previously "never destroyed"
  * meant a stale handle stayed valid-and-correct forever; now a stale post-TP handle can name
  * a DIFFERENT material. Every holder is cleared in the same synchronous TP block above, so
- * this is not reachable through that path — but it is why the cap site stays un-wired. */
+ * this is not reachable through that path. */
 static void releaseMaterialCache(const char* reason) {
     skNumCutStageClear();   /* MATQ F-cut: the cut table follows the cache; staged, so above the empty return */
     size_t entries = g_materialCache.size();
@@ -11509,6 +11555,15 @@ static void popb2Precull(const std::vector<uint32_t>& cand, const Plane planes[6
     g_popb2Cand += n;
 }
 
+/* [MUDDY P v4 WITNESS] the self avatar's local id of the last build, for avatar_wait.cpp's print-only P5E witness (keeps
+ * self out of its bar). Written once per build below; nothing here reads it. C linkage spelled out: this sits inside the
+ * extern "C" export region, and avatar_wait.cpp declares it the same way. */
+extern "C" std::atomic<uint32_t> g_dbMyAvatarLid{0};
+/* [MUDDY P v4 D1] the last build's (camSLx, camSLy, camSLz, drawDist) = the C1 nearby query's own arguments, for the same
+ * print-only reader (its in-range split of the P5E bar). drawDist -1 = no build yet. Four relaxed stores: a reader may
+ * mix two consecutive builds' values; print-only, documented at the reader. */
+extern "C" std::atomic<float> g_dbV4Cam[4] = {{0.f}, {0.f}, {0.f}, {-1.f}};
+
 RENDERER_API uint32_t engine_build_draws(
     const DBFrameParams* params,
     DrawCommand_C* dcArray, uint32_t maxDraws,
@@ -11530,6 +11585,11 @@ RENDERER_API uint32_t engine_build_draws(
     Vec3 camEng = {params->camEngX, params->camEngY, params->camEngZ};
     float angvelTime = params->angvelTime;
     uint32_t myAvLID = params->myAvatarLocalID;
+    g_dbMyAvatarLid.store(myAvLID, std::memory_order_relaxed);   /* [MUDDY P v4 WITNESS] print-only reader: avatar_wait.cpp */
+    g_dbV4Cam[0].store(params->camSLx, std::memory_order_relaxed);   /* [MUDDY P v4 D1] same reader */
+    g_dbV4Cam[1].store(params->camSLy, std::memory_order_relaxed);
+    g_dbV4Cam[2].store(params->camSLz, std::memory_order_relaxed);
+    g_dbV4Cam[3].store(params->drawDist, std::memory_order_relaxed);
     /* POPIN (lane E 2026-10-01): the scene cull's "mine" set for this frame -- one copy per build (see scene_resolve.cpp). */
     std::vector<uint32_t> popinSelfDA; uint32_t popinSelfDAAv = 0;
     if (popinMineEnabled()) scene_cull_self_direct_attach(popinSelfDA, popinSelfDAAv);
@@ -16111,6 +16171,29 @@ void engine_build_shadow_source_native(const CameraParams* camera,uint32_t frame
         }
 }
 
+/* [POOLFULL] There is room again: everything that was refused asks once more, through the signals a texture that has just
+ * arrived gives (parts in the world: the ready list; worn parts: the material event) and, for a plain colour, the one a
+ * render material gives. Once per refusal: a part that gets "none" for another reason does not make this run in every
+ * frame. After a teleport the noted ids stay: a worn part may still be waiting. The worn
+ * per-face memo keeps a "none" for a few frames, and the avatar would skip again after being served it, so those
+ * entries go. hs-render; the barrier because the worn build that reads the memo may be the body of the frame before. */
+static void matAskRefusedAgain() {
+    if ((g_matRefused.empty() && g_matRefusedPlain.empty()) || !Renderer_TakeMaterialRoomAgain()) return;
+    Renderer_CallerMutationBarrier("material-room");
+    for (auto it = g_skMatCache.begin(); it != g_skMatCache.end(); )
+        it = it->second.handle == 0 ? g_skMatCache.erase(it) : std::next(it);
+    std::unordered_set<UUID128, UUID128Hash> ask, askPlain;
+    ask.swap(g_matRefused);
+    askPlain.swap(g_matRefusedPlain);
+    for (const UUID128& m : askPlain) push_nr_material_dirty(m);
+    for (const UUID128& t : ask) {
+        push_mesh_ready_uuid(t.d);
+        skPublishMatAssetEvent(SKMA_TEXTURE, t.d, SKMR_MATERIAL_MINT);
+    }
+}
+
+static void matSweepTick();   /* [MATSWEEP] below the worn-part records it has to look at */
+
 RENDERER_API uint32_t engine_build_nonrigged_draws_add_to_graph(
     float camSLx, float camSLy, float camSLz,
     float drawDist, uint32_t myAvatarLocalID, uint32_t frameCount)
@@ -16180,6 +16263,8 @@ RENDERER_API uint32_t engine_build_nonrigged_draws_add_to_graph(
 
     if (!g_initialized) return 0;
 
+    matSweepTick();   /* [MATSWEEP] before anything of this frame asks for a material */
+
     /* [NRBUILD-SPLIT] t0: everything from here to the return is what the Haskell
      * fbNrBuildMs bracket sees (minus the FFI crossing + the two early-outs above). */
     const double nrbT0 = db_now_ms();
@@ -16193,6 +16278,7 @@ RENDERER_API uint32_t engine_build_nonrigged_draws_add_to_graph(
      * the next build (≤1-frame lag). The set holds only skipped-at-emit textures
      * (dozens at cold-load, shrinking as they land; terminally-failed fetches
      * linger harmlessly). Render-thread only, same thread as the emit sites. */
+    matAskRefusedAgain();   /* [POOLFULL] */
     if (!g_texSkipPending.empty()) {
         for (auto it = g_texSkipPending.begin(); it != g_texSkipPending.end(); ) {
             if (renderer_lookup_texture(it->d) != INVALID_TEXTURE) {
@@ -17846,6 +17932,10 @@ static thread_local bool t_ovlStrand = false;  /* this thread is the engine-buil
 static thread_local bool t_ovlPassed = true;   /* the build on this thread is past its gate */
 static thread_local double t_ovlWaitMs = 0.0, t_ovlFrontMs = 0.0;
 static thread_local std::chrono::steady_clock::time_point t_ovlT0{};
+/* [L1F] (item 149) print-only front stamp: build top -> the first fbOvlGate call, on both arms (see the [L1F] block). */
+static thread_local bool t_l1FrontSeen = true; /* the build on this thread has passed its front stamp */
+static thread_local double t_l1FrontMs = 0.0;
+static thread_local std::chrono::steady_clock::time_point t_l1T0{};
 /* Cumulative. Written by the strand inside the body (frame sum: by engine-frame under g_ovlMx), read by the caller
  * after the join, on the [FB1] print cadence. */
 static uint64_t g_ovlBuilds = 0, g_ovlEarlyGates = 0, g_ovlMintGates = 0;
@@ -17874,6 +17964,10 @@ static inline std::chrono::steady_clock::duration fbOvlDur(double ms) {
  * Returns the ms waited. Off the strand, or after the first pass of a build, it is one thread-local test.
  * No build lock is held at any call site, and the frame part never waits on the build, so the wait cannot deadlock. */
 static double fbOvlGate(int why) {
+    if (!t_l1FrontSeen) {   /* [L1F] print-only: the front ends at the first gate reached, on both arms */
+        t_l1FrontSeen = true;
+        t_l1FrontMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_l1T0).count();
+    }
     if (!t_ovlStrand || t_ovlPassed) return 0.0;
     t_ovlPassed = true;
     if (why == 1) ++g_ovlEarlyGates; else if (why == 2) ++g_ovlMintGates;
@@ -17891,6 +17985,10 @@ static double fbOvlGate(int why) {
 }
 
 static std::vector<SkinInputRec> g_skPending;           /* body-built records awaiting splice */
+/* [SKKEPT] (item 167) the build's output may be an ordered index over the store instead of a vector of records. */
+static bool g_skKeptOut  = false;    /* build side: the finished body build's output is g_skKept; g_skinInputs is empty */
+static bool g_skPendKept = false;    /* render side: the pending output is g_skKept; g_skPending is empty */
+static void skKeptBind();            /* render side, once per hand-over; defined with the list, after SkRetRec */
 static std::vector<SkinInputRec> g_skOvlKeep;           /* [F3] g_skinInputs as the strand's tick found it (put back on abandon) */
 /* [F3 Q6] decision-feeding state the build's FRONT half rewrites, as the strand's tick found it: the G2 clean streaks
  * (the decision moves the map on), the L5 changed-id set and the change cursor it was read from. Put back on abandon. */
@@ -17909,8 +18007,144 @@ struct SkBodyParams {
     /* [F7] the caller's camera as renderer_get_camera gave it AT THE SPLICE, beside the position args above: the
      * body build's frustum and its position then come from the same caller frame on both arms. */
     float view[16] = {}, proj[16] = {}, pos[3] = {};
+    /* [L1F] (item 149) the caller's arm cause for this build: the Haskell drawCacheFireMask (bit 0x8000 = the
+     * loop-delete flag off, which arms every frame). Print-only; the build never reads it. */
+    uint32_t armCause = 0;
 };
 static SkBodyParams g_skBodyParams;
+/* ══ [L1F] (Duet item 149, 2026-12-20) print-only per-build counter set, DEFAULT ON (opt-out OPENGIRL_L1_PRINT=0).
+ * One row per spliced body build, so a replay can price L1 (the change-driven skinned chain):
+ *   c    = skArmCause: why the caller armed the build (Haskell drawCacheFireMask bits, OpenGirl.hs drawCacheFireMask)
+ *   dAv  = skDirtyAvN: avatars G2 marked dirty in that build (-1 = G2 inactive: every avatar rebuilt)
+ *   avN  = avatars G2 decided (dirty + clean)
+ *   fR   = skRebuiltRecN: records assembled fresh (PASS-C) = oR - records served by the G2 retained append
+ *   oR   = records the build output
+ *   fr / bk = the build's front (top -> PASS-B/C handoff) and back (handoff -> end) work ms, both arms
+ *   sR   = skSplicedRecN: records the render thread actually copied at the splice
+ *   sp / ag = splice ms and add-to-graph ms (render thread); agRun / agHit = add-to-graph units run / guard hits
+ * Rows are buffered and written every 120 rows (one fflush), never parsed by the viewer. PIN_RENDER for the row
+ * fill at splice / add-to-graph; the build fields are written by the body tick before the begin barrier joins it. */
+static bool l1PrintEnabled() {
+    static const bool on = [] { const char* e = og_getenv("OPENGIRL_L1_PRINT"); return !(e && e[0] == '0' && e[1] == '\0'); }();
+    return on;
+}
+struct L1BuildRow {
+    uint32_t cause = 0; int32_t dirtyAv = -1; uint32_t avN = 0, freshRec = 0, outRec = 0;
+    double frontMs = 0.0, backMs = 0.0;
+};
+static uint32_t g_l1ArmCauseNote = 0;          /* render thread: set by engine_l1_note_arm_cause before the splice */
+static L1BuildRow g_l1BuildRow;                /* body tick: this build's row (read at the next splice, after the join) */
+static bool g_l1BuildRowFresh = false;         /* g_l1BuildRow describes what g_skinInputs holds right now */
+static L1BuildRow g_l1PendRow;                 /* render thread: the row of the build now in g_skPending */
+static bool g_l1PendRowValid = false;
+static uint64_t g_l1RetAppendN = 0;            /* records the current build's G2 retained append served */
+struct L1FrameRow { L1BuildRow b; uint64_t frame = 0; uint32_t splicedRec = 0; double spliceMs = 0.0;
+                   uint32_t mode = 0, dAvL1 = 0, keptN = 0; /* [L1] 0 off/none, 1 FULL, 2 skip (D empty), 3 patch */ };
+static L1FrameRow g_l1Cur;                     /* render thread: the row being filled between splice and add-to-graph */
+static bool g_l1CurOpen = false;
+static std::string g_l1RowBuf;
+static uint32_t g_l1RowBufN = 0;
+static uint64_t g_l1RowsCum = 0, g_l1RowsZeroDirtyCum = 0, g_l1CauseBitCum[16] = {};
+static void l1RowEmit(uint32_t agRun, uint32_t agHit, double agMs) {
+    if (!g_l1CurOpen) return;
+    g_l1CurOpen = false;
+    const L1FrameRow& r = g_l1Cur;
+    ++g_l1RowsCum;
+    if (r.b.dirtyAv == 0) ++g_l1RowsZeroDirtyCum;
+    for (int b = 0; b < 16; ++b) if (r.b.cause & (1u << b)) ++g_l1CauseBitCum[b];
+    if (!l1PrintEnabled()) return;
+    char line[320];
+    std::snprintf(line, sizeof(line),
+                  "[L1F] f=%llu c=0x%x dAv=%d avN=%u fR=%u oR=%u fr=%.3f bk=%.3f sR=%u sp=%.3f ag=%.3f agRun=%u agHit=%u"
+                  " m=%u dL1=%u kept=%u\n",
+                  (unsigned long long)r.frame, r.b.cause, r.b.dirtyAv, r.b.avN, r.b.freshRec, r.b.outRec,
+                  r.b.frontMs, r.b.backMs, r.splicedRec, r.spliceMs, agMs, agRun, agHit, r.mode, r.dAvL1, r.keptN);
+    g_l1RowBuf += line;
+    if (++g_l1RowBufN >= 120) {
+        fputs(g_l1RowBuf.c_str(), stdout);
+        fflush(stdout);
+        g_l1RowBuf.clear();
+        g_l1RowBufN = 0;
+    }
+}
+
+/* ══ [L1] (Duet item 149, 2026-12-20) THE SKINNED ADD-TO-GRAPH FOLLOWS WHAT CHANGED. DEFAULT OFF since 2026-12-24 (not
+ * proven in time for the release of 2026-12-27); opt-in OPENGIRL_L1_SKPATCH=1. Anything else = the splice + add-to-graph
+ * from before L1, byte for byte, also under the kept list (item 167) (the splice copies every record, add-to-graph
+ * walks every unit). Pure core + contract: engine/l1_skin_patch.h. CPU oracle: engine/tests/l1_skinbuild_patch_selftest.cpp.
+ * Paper: archive/2026-12/L1_SKINBUILD_2026-12-20.md.
+ *   Build side (inside engine_build_skinned_draws_own, production): every build bumps the retention generation of each
+ *   avatar it assembled fresh (G2 dirty); a BODY build (the tick, empty prefix, G2 active, fast canonical sort) records
+ *   one l1sk::VEnt per output record. engine_skin_input_begin hands the entries over with g_skPending (after its barrier).
+ *   Render side, PIN_RENDER: the splice defers; add-to-graph plans against what the last L1 add committed (g_l1S) and
+ *   splices + processes only the avatars in D, refreshing the kept units' guard entries in place. FULL = today's path.
+ * PIN_SEQ unchanged: no sort, no reorder; prefix -> D units in canonical order is the full path's mutation order (its
+ * other units are guard hits). PASS-C ascending-i and feed -> splice -> add-to-graph are untouched (the splice still
+ * runs where it ran; its copy moves into add-to-graph, the next consumer, same frame, same thread).
+ * OPENGIRL_L1_NEGCTL=1: drop one generation bump every 64th build (the sampled [L1-ORACLE] must report MISM).
+ * OPENGIRL_L1_ORACLE_EVERY=N (default 240, 0 = off): every Nth patch re-derives each kept unit's guard signature from
+ * the pending record as the full path would and compares it with the committed entry; a mismatch turns that frame FULL. */
+static bool l1SkPatchEnabled() {
+    static const bool on = [] { const char* e = og_getenv("OPENGIRL_L1_SKPATCH"); return e && e[0] == '1' && e[1] == '\0'; }();
+    return on;
+}
+static bool l1Negctl() {
+    static const bool on = [] { const char* e = og_getenv("OPENGIRL_L1_NEGCTL"); return e && e[0] == '1' && e[1] == '\0'; }();
+    return on;
+}
+/* [L1-HG] HEAD-GUARD CONTRIBUTORS PER AVATAR. DEFAULT ON; opt-out OPENGIRL_L1_HGAVATAR=0 = the crowd-wide rule (any kept
+ * head-guard contributor anywhere makes the frame FULL), byte for byte. The head-guard plan is avatar-local
+ * (head_guard_plan.h; head-guard-locality-selftest), so a kept contributor's avatar re-runs its own plan from its own
+ * records and the live state (l1HgEvalAvatar); same committed actions = it stays kept, else only that avatar joins D.
+ * Also 0b: a facts-less record that is its own skeleton owner (or has no object) is inert in the plan but for its
+ * hidden bit, so it no longer forces anything unless hidden (sampled live check [L1-HG0B]).
+ * PIN_RENDER: inside add-to-graph, the same reads the plan already made there. PIN_SEQ unchanged: demoted avatars'
+ * units join proc in canonical order; no sort, no reorder. Paper: archive/2026-12/L1_HEADGUARD_2026-12-21.md. */
+static bool l1HgAvatarEnabled() {
+    static const bool on = [] { const char* e = og_getenv("OPENGIRL_L1_HGAVATAR"); return !(e && e[0] == '0' && e[1] == '\0'); }();
+    return on;
+}
+static uint32_t l1OracleEvery() {
+    static const uint32_t n = [] { const char* e = og_getenv("OPENGIRL_L1_ORACLE_EVERY"); return e ? (uint32_t)std::strtoul(e, nullptr, 10) : 240u; }();
+    return n;
+}
+/* build side (the build's own thread; read by the render thread only after begin's barrier) */
+static std::unordered_map<uint32_t, uint64_t> g_l1AvGen;   /* avatar -> retention generation */
+static uint64_t g_l1GenCtr = 0, g_l1NegctlSkips = 0, g_l1BuildsNoted = 0;
+static std::vector<uint64_t> g_l1SortKeys;                  /* the canonical keys, in output order, of this build */
+static bool g_l1SortKeysValid = false;
+static std::vector<l1sk::VEnt> g_l1BuildV;                  /* describes g_skinInputs after a body build */
+static bool g_l1BuildVValid = false;
+static thread_local bool t_l1BodyTick = false;              /* this thread is inside the body tick's build */
+/* render side */
+static std::vector<l1sk::VEnt> g_l1PendV;                   /* travels with g_skPending */
+static bool g_l1PendVValid = false;
+static bool g_l1Deferred = false;                           /* the splice deferred to add-to-graph this frame */
+static std::unordered_set<uint64_t> g_l1Retired;            /* the splice's drained retire set, for the deferred splice */
+static std::vector<l1sk::VEnt> g_l1S;                       /* what the last L1 add committed */
+static std::vector<l1sk::UnitCache> g_l1CacheS;
+static bool g_l1SValid = false;
+static std::unordered_map<uint32_t, l1sk::AvStamp> g_l1Stamps;
+static std::unordered_set<uint32_t> g_l1InvAv;              /* guard invalidations since the last add, by avatar */
+static bool g_l1AllInval = false;
+static bool g_l1InAdd = false, g_l1Foreign = false;         /* a guard erase during an L1 add that was not its own purge */
+static thread_local bool t_l1OwnPurge = false;
+static l1sk::Plan g_l1Plan;
+static std::vector<uint32_t> g_l1BodyIdx;                   /* P index of each body record add-to-graph appended */
+static uint64_t g_l1Adds = 0, g_l1Fulls = 0, g_l1Skips = 0, g_l1Patches = 0, g_l1KeptUnits = 0, g_l1ProcUnits = 0;
+static uint64_t g_l1Copied = 0, g_l1Why[l1sk::WHY_BITS] = {}, g_l1Orphans = 0, g_l1ForeignN = 0, g_l1NonL1Adds = 0;
+/* [L1-HG] cumulative: evalAv = kept contributor avatars re-checked; keptAv / replanAv = of those, kept / re-planned (joined
+ * D); dAv = contributor avatars in D in PATCH frames (re-planned for any reason); avoided = PATCH frames the crowd-wide rule
+ * would have made FULL; dup = frames the locality precondition failed. old* = frames the crowd-wide rule would have made
+ * FULL, by the kinds of contributor present (hidden, system-bake, facts-less inert, facts-less other); old0bOnly = such
+ * frames whose only contributors were facts-less inert units (0b: FULLs that were not needed at all). */
+static uint64_t g_l1HgEvalAv = 0, g_l1HgKeptAv = 0, g_l1HgReplanAv = 0, g_l1HgDAv = 0, g_l1HgAvoided = 0, g_l1HgDup = 0;
+static uint64_t g_l1HgOldHidden = 0, g_l1HgOldSys = 0, g_l1HgOldFactsInert = 0, g_l1HgOldFactsOther = 0, g_l1HgOld0bOnly = 0;
+static uint64_t g_l1Hg0bChecks = 0, g_l1Hg0bMism = 0;
+static std::vector<std::pair<uint32_t, uint32_t>> g_l1HgNotes, g_l1HgBeard;   /* kept re-checked avatars' notes / beard states */
+static std::unordered_set<uint32_t> g_l1HgKeptSet;                            /* kept re-checked avatars of this add */
+static uint64_t g_l1OracleTick = 0, g_l1OracleRuns = 0, g_l1OracleCmp = 0, g_l1OracleMism = 0;
+static uint32_t g_l1NonL1Run = 0;   /* non-L1 adds since the last L1 add (S survives them, see the end of add-to-graph) */
 static thread_local bool t_skBodyCam = false;   /* [F7] this thread is inside the body tick's build: read the copy */
 /* [FB1] counters — cumulative, printed on the [ENGTHR] cadence. */
 static uint64_t g_fb1BodyBuilds = 0, g_fb1InlineFallbacks = 0, g_fb1Splices = 0;
@@ -18033,7 +18267,18 @@ RENDERER_API void engine_skin_input_begin(void) {
          * below, so nothing is lost by moving the whole vector. */
         g_skPending.clear();
         g_skPending.swap(g_skinInputs);
-    }
+        g_skPendKept = g_skKeptOut;                 /* [SKKEPT] PIN_RENDER, after the barrier: the list travels in place */
+        if (g_skPendKept) skKeptBind();
+        g_l1PendRow = g_l1BuildRow;                 /* [L1F] the row travels with the records */
+        g_l1PendRowValid = g_l1BuildRowFresh;
+        g_l1PendV.swap(g_l1BuildV);                 /* [L1] the entries travel with the records */
+        g_l1PendVValid = g_l1BuildVValid;
+    } else { g_l1PendRowValid = false; g_l1PendVValid = false; g_skPendKept = false; }
+    g_skKeptOut = false;
+    g_l1BuildRowFresh = false;
+    g_l1BuildVValid = false;
+    if (g_l1Deferred) { g_l1Deferred = false; ++g_l1Orphans; }   /* [L1] a deferral whose add-to-graph never ran: dropped,
+                                                                   * as today's spliced-but-never-added records were */
     g_skinInputs.clear();
     g_a2Recs.clear();
     /* g_avatarSkinState shares the per-rebuild-frame lifecycle of g_skinInputs
@@ -18359,6 +18604,149 @@ struct SkRetRec {
 static_assert(sizeof(SkRetRec) == sizeof(SkinInputRec) + sizeof(UUID128) + 8,
               "[ICSEEN] SkRetRec must have no implicit padding (the SKREC oracle memcmps sizeof(SkRetRec))");
 static std::unordered_map<uint32_t, std::vector<SkRetRec>> g_skRetainRecs;
+/* ══ [SKKEPT] (item 167, 2026-12-22) THE KEPT LIST: a finished body build's output is an ordered index over g_skRetainRecs ══
+ * Replaces, for an ordinary body build, the retained append, the canonical sort and the P0 fold over every record. The rules
+ * and the thread contract are in skin_kept_list.h. Build side: PIN_SEQ(bodyBuildWindow), after the gate, where those three ran.
+ * Render side: PIN_RENDER, between engine_skin_input_begin's barrier and the next kick. No new thread, no new lock.
+ * Default ON. OPENGIRL_SKBUILD_KEPT=0 = the old path. Every OPENGIRL_SKBUILD_KEPT_ORACLE_EVERY-th list build (default 239, 0 = off)
+ * also runs the whole old path and compares. 239 is prime to the grid backstop (240, every avatar fresh: a stale one could not show)
+ * and to the touch pass (4), so the oracle builds drift over every phase of both. A difference prints [SKKEPT-MISM], that build hands
+ * over the old output, and unless it was planted the session stays on the old path ([SKKEPT-LATCH]). */
+struct SkKeptTraits {
+    using StoreRec = SkRetRec;
+    using MeshKey  = UUID128;
+    using MeshHash = UUID128Hash;
+    static uint32_t av(const SkRetRec& r)         { return r.rec.avatarLID; }
+    static uint32_t meshIdBase(const SkRetRec& r) { return r.rec.meshIdBase; }
+    static uint64_t vb(const SkRetRec& r)         { return r.rec.vb; }
+    static uint64_t ib(const SkRetRec& r)         { return r.rec.ib; }
+    static const UUID128& meshKey(const SkRetRec& r) { return r.meshKey; }
+    /* The P0 fold of one record, written a second time on purpose: the live oracle compares it with the loop in the build. */
+    static void fold(const SkRetRec& sr, skkl::Digest& o) {
+        const SkinInputRec& r = sr.rec;
+        const uint64_t basis = 1469598103934665603ull;
+        uint64_t h = basis, hg = basis, hm = basis, hv = basis, hx = basis;
+        auto mix = [](uint64_t& a, uint64_t v) { a ^= v; a *= 1099511628211ull; };
+        const uint64_t lj = ((uint64_t)r.renderLayer << 32) | r.jointCount;
+        const uint64_t pm = ((uint64_t)r.paletteId << 32) | r.meshIdBase;
+        const uint64_t mn = ((uint64_t)r.mode << 32) | r.nFaces;
+        mix(h, r.vb); mix(h, r.ib); mix(hg, r.vb); mix(hg, r.ib);
+        mix(h, lj); mix(h, pm); mix(h, mn);
+        mix(hx, lj); mix(hx, pm); mix(hx, mn);
+        for (uint32_t f = 0; f < r.nFaces && f < A2_MAX_FACES; ++f) {
+            const uint64_t range = ((uint64_t)r.faceStart[f] << 32) | r.faceCount[f];
+            mix(h, range); mix(hg, range);
+            mix(h, r.faceMaterial[f] ^ ((uint64_t)r.faceVisible[f] << 63));
+            if (r.faceLegacyRoute[f]) { mix(h, r.faceLegacyRoute[f]); mix(hx, r.faceLegacyRoute[f]); }
+            mix(hm, r.faceMaterial[f]);
+            mix(hv, (uint64_t)r.faceVisible[f]);
+        }
+        o.d[skkl::D_FULL] ^= (h | 1ull);  o.d[skkl::D_GEO] ^= (hg | 1ull); o.d[skkl::D_MAT] ^= (hm | 1ull);
+        o.d[skkl::D_VIS]  ^= (hv | 1ull); o.d[skkl::D_META] ^= (hx | 1ull);
+        if (r.removeRange != 0) { o.d[skkl::D_BODY] ^= (h | 1ull); ++o.bodyN; }
+        if (r.removeRange != 0 && r.meshIdBase >= 0xFF000000u) ++o.filtDrop;
+        if (r.removeRange == 0 && r.meshIdBase <  0xFF000000u) ++o.filtEl;
+        if (sr.icMismB) ++o.icN;
+    }
+};
+static skkl::List<SkKeptTraits> g_skKept;
+static int  g_skKeptMode = 0;             /* this production build: 0 old path, 1 list, 2 both (oracle build) */
+static bool g_skKeptCheckBad = false;     /* this oracle build found a difference */
+static bool g_l1GensRaised = false;       /* this production build has raised its retention generations */
+/* Written by the build (kernel of the summary line) or by the render thread in its window; printed by the build. */
+static uint64_t g_skKeptAccessMiss = 0, g_skKeptBindBad = 0;
+static uint64_t g_skKeptListB = 0, g_skKeptFlat[8] = {}, g_skKeptChecks = 0, g_skKeptMism = 0, g_skKeptUseCmp = 0, g_skKeptUseMism = 0;
+static uint64_t g_skKeptPlants[skkl::P_KINDS] = {}, g_skKeptCaught[skkl::P_KINDS] = {};
+static double   g_skKeptMs = 0.0;
+static std::vector<SkinInputRec> g_skKeptRef;   /* test legs: the old output of an oracle build, compared again at the point of use */
+enum { SKF_OFF = 0, SKF_G2, SKF_LATCH, SKF_TIE, SKF_EMIT, SKF_EMPTY };
+static inline bool skKeptEnabled() {
+    static const bool on = [] { const char* e = og_getenv("OPENGIRL_SKBUILD_KEPT"); return !(e && e[0] == '0'); }();
+    return on;
+}
+static inline uint32_t skKeptOracleEvery() {
+    static const uint32_t n = [] {
+        const char* e = og_getenv("OPENGIRL_SKBUILD_KEPT_ORACLE_EVERY");
+        const long v = (e && *e) ? atol(e) : 239;
+        return v > 0 ? (uint32_t)v : 0u;
+    }();
+    return n;
+}
+static inline bool skKeptUseCheck() { return skKeptOracleEvery() != 0u && skKeptOracleEvery() <= 16u; }   /* test legs only */
+static inline bool skKeptNegctl() {
+    static const bool on = [] { const char* e = og_getenv("OPENGIRL_SKBUILD_KEPT_NEGCTL"); return e && e[0] == '1'; }();
+    return on;
+}
+/* The list was wrong once and nobody planted it: the old path for the rest of the session. Build thread or render window. */
+static bool g_skKeptLatched = false;
+static void skKeptLatch(const char* why) {
+    g_skKept.invalidate(skkl::W_ORACLE);
+    if (g_skKeptLatched) return;
+    g_skKeptLatched = true;
+    printf("[SKKEPT-LATCH] why=%s build=%llu: old path from here on\n", why, (unsigned long long)skGuardBuildNoNow());
+    fflush(stdout);
+}
+/* A record of the list. nullptr never happens; if it did, the zero record belongs to no avatar and the splice drops it. */
+static const SkinInputRec& skKeptRec(size_t k) {
+    static const SkinInputRec kNone{};
+    const SkRetRec* r = g_skKept.at(k);
+    if (r) return r->rec;
+    ++g_skKeptAccessMiss;
+    skKeptLatch("access");
+    return kNone;
+}
+/* Diagnostics that count or hash "what the last build made": the same records in either form. */
+static inline bool skOutIsList() { return g_skKeptOut || (t_l1BodyTick && g_skKeptMode == 1); }
+static void skBuildOutEach(const std::function<void(const SkinInputRec&)>& f) {
+    if (skOutIsList()) for (size_t k = 0; k < g_skKept.size(); ++k) f(skKeptRec(k));
+    else for (const SkinInputRec& r : g_skinInputs) f(r);
+}
+/* objectLIDs of served records that carry the occlusion-mismatch mark: what the retained append inserts for unchanged avatars. */
+static uint64_t g_skKeptMarkB = 0;
+static std::unordered_set<uint32_t> g_skKeptMarkRef;   /* oracle build: marks PASS-C saw + marks of the list */
+static void skKeptAddMarks(std::unordered_set<uint32_t>& out) {
+    g_skKept.forServed([&](const auto& s) {
+        if (s.dig.icN && s.recs) for (const SkRetRec& r : *s.recs) if (r.icMismB) out.insert(r.rec.objectLID);
+    });
+}
+/* PIN_RENDER: the pending output, whichever form it has. mm of a list record is the one it was built with. */
+static inline size_t skPendN() { return g_skPendKept ? g_skKept.size() : g_skPending.size(); }
+static inline const SkinInputRec& skPendAt(size_t k) { return g_skPendKept ? skKeptRec(k) : g_skPending[k]; }
+struct SkPendView { const SkinInputRec& operator[](size_t k) const { return skPendAt(k); } };
+static inline void skPendClear() { g_skPending.clear(); g_skPendKept = false; }
+static inline const std::vector<l1sk::VEnt>& l1PendEntries() { return g_skPendKept ? g_skKept.ent : g_l1PendV; }
+static uint64_t g_l1SKeptVer = 0;         /* g_l1S equals g_skKept.ent at this version (0 = it came from somewhere else) */
+/* every byte of a record except mm, which the old output refreshed and the store does not */
+static_assert(std::is_trivially_copyable<SkinInputRec>::value, "[SKKEPT] byte compare needs a POD record");
+static inline bool skKeptSameRec(const SkinInputRec& a, const SkinInputRec& b) {
+    constexpr size_t o = offsetof(SkinInputRec, mm), e = o + sizeof(float) * 16;
+    return memcmp(&a, &b, o) == 0
+        && memcmp((const char*)&a + e, (const char*)&b + e, sizeof(SkinInputRec) - e) == 0;
+}
+static void skKeptMism(const char* what, uint32_t av, size_t k, size_t a, size_t b) {
+    static uint32_t lines = 0;
+    if (++lines > 4000u) return;
+    printf("[SKKEPT-MISM] cmp=%s av=%u k=%zu old=%zu list=%zu plant=%d plantAv=%u\n", what, av, k, a, b,
+           g_skKept.plant.done, g_skKept.plant.av);
+    fflush(stdout);
+}
+/* list against the old output: same length, same order, same bytes. Returns false on the first difference. */
+static bool skKeptSameSeq(const std::vector<SkinInputRec>& out, const char* what) {
+    if (out.size() != g_skKept.size()) { skKeptMism(what, 0u, 0, out.size(), g_skKept.size()); return false; }
+    for (size_t k = 0; k < out.size(); ++k) {
+        const SkRetRec* r = g_skKept.at(k);
+        if (!r || !skKeptSameRec(out[k], r->rec)) { skKeptMism(what, out[k].avatarLID, k, out.size(), g_skKept.size()); return false; }
+    }
+    return true;
+}
+static void skKeptBind() {
+    if (const size_t bad = g_skKept.rebind(g_skRetainRecs)) { g_skKeptBindBad += bad; skKeptLatch("bind"); }
+    if (!g_skKeptRef.empty()) {   /* test legs: the same compare where the render thread is about to read */
+        ++g_skKeptUseCmp;
+        if (!skKeptSameSeq(g_skKeptRef, "use")) { ++g_skKeptUseMism; skKeptLatch("use"); }
+        g_skKeptRef.clear();
+    }
+}
 
 /* ══ SKREC (lane A, 2026-09-24): SkinInputRec copy diet. [SCENE-COPY] (memo §16) named the
  * engine-frame memmove: skinned records (~1.26 KB) copied by value two to four times each per
@@ -18780,6 +19168,116 @@ static std::vector<SkinInputRec> g_skinInputsOwn;                        /* 7c s
  * flip; appended after the loop's eye/lash, then assemble_skinned_draws renders it). Set
  * by engine_build_skinned_draws_own per its intoProduction arg. */
 static std::vector<SkinInputRec>* g_skBuildTarget = &g_skinInputsOwn;
+
+/* ─── [MATSWEEP] the list of materials is swept, not dropped (2026-12-22) ─────────────────────────
+ * g_materialCache owns every material the draw builder makes, and the colour of a part is in the key. The cap of 100,000
+ * used to clear the list without freeing anything: the card's pool (131,072) stayed full of materials nobody could name,
+ * the next ones could not be made, and every part that needed a new one was gone until the viewer was started again. One
+ * part that keeps changing its colour gets there in about half an hour.
+ *
+ * Now, over the cap, the entries nobody uses are freed. All others stay WITH THEIR NUMBERS, so a part on the screen never
+ * has to ask again. "Used" = named by anything that can still reach a draw: matSweepCollectHeld is the whole list. A freed
+ * number is refused by the pool (handle_pool.h counts the uses of a slot), so a holder missing there is a part that
+ * disappears: a new store of material numbers that outlives the call that fills it goes INTO that function.
+ *
+ * PIN_RENDER, one place: the start of the per-frame static build, after the caller barrier (the body of the frame before,
+ * its worn-part build included, is done). A worn-part build of THIS frame may have run on this thread already: what it asked
+ * for stands in its records, and those are collected. Freeing goes through the deferred destroy every other material uses
+ * (FRAMES_IN_FLIGHT later), a few hundred a frame. No lock of its own. */
+static std::vector<uint64_t> g_matSweepOut;      /* taken out of the list, on their way to the deferred destroy */
+static uint64_t g_matSweepMintMark = 0;          /* g_matMintTotal at the last sweep */
+static uint64_t g_matSweeps        = 0;
+static uint32_t g_matSweepCheck    = 0;          /* frames left of the check that follows a sweep */
+static uint64_t g_matSweepLooked = 0, g_matSweepDead = 0, g_matSweepCheckFrames = 0;
+
+/* OPENGIRL_MATCACHE_CAP = a smaller list for a test run (64 to 100000). Setting it also turns on the witness in matSweepTick:
+ * it costs 0.8 ms a frame with 16,000 draws in the scene (BoxName, 2026-12-22), so a normal run goes without it. */
+static bool matSweepWitnessOn() {
+    static const bool on = og_getenv("OPENGIRL_MATCACHE_CAP") != nullptr;
+    return on;
+}
+static size_t matSweepCap() {
+    static const size_t cap = [] {
+        const char* e = og_getenv("OPENGIRL_MATCACHE_CAP");
+        const long long v = e ? atoll(e) : 0;
+        return v >= 64 && v < (long long)matsweep::kCap ? (size_t)v : matsweep::kCap;
+    }();
+    return cap;
+}
+
+static void matSweepCollectHeld(std::unordered_set<uint64_t>& held) {
+    /* the engine: kept scene (static + worn), this frame's lists, a prepared reflection capture */
+    Renderer_ForEachDrawnMaterial([](void* p, MaterialHandle m) {
+        static_cast<std::unordered_set<uint64_t>*>(p)->insert((uint64_t)m);
+    }, &held);
+    /* worn parts: the records the next splice, or an avatar that did not change, is drawn from */
+    auto record = [&](const SkinInputRec& r) { held.insert(std::begin(r.faceMaterial), std::end(r.faceMaterial)); };
+    for (const auto* list : { &g_skinInputs, &g_skPending, &g_skOvlKeep, &g_shadowSkinInputs, &g_skinInputsOwn })
+        for (const SkinInputRec& r : *list) record(r);
+    for (const auto& kv : g_skRetainRecs)
+        for (const SkRetRec& r : kv.second) record(r.rec);
+    for (const auto& kv : g_riggedDecisions)
+        held.insert(std::begin(kv.second.faceMaterial), std::end(kv.second.faceMaterial));
+    /* the shadow feed's own draws, and what the animated copies were made from */
+    for (const DrawCommand_C& d : g_shadowSourceDraws) held.insert((uint64_t)d.material);
+    texanim_rt::forEachBase([&](uint64_t m) { held.insert(m); });
+}
+
+/* One sweep. `cap` is only named in the log line: matSweepTick decides when. */
+static void matSweepRun(size_t cap) {
+    Renderer_CallerMutationBarrier("material-sweep");
+    fb1NoteCacheMutation();   /* FB1S M-8 */
+    const double t0 = db_now_ms();
+    std::unordered_set<uint64_t> held;
+    held.reserve(65536);
+    matSweepCollectHeld(held);
+    const matsweep::Result r = matsweep::sweep(g_materialCache, held, g_fallbackMaterial, g_matSweepOut);
+    /* The two tables that follow the list: texture -> keys is made anew, part -> number loses what nobody draws. */
+    g_matByTex.clear();
+    for (const auto& kv : g_materialCache) g_matByTex[kv.second.tex].push_back(kv.first);
+    size_t dropped = 0;
+    for (auto it = g_skMatCache.begin(); it != g_skMatCache.end();) {
+        const uint64_t m = it->second.handle;
+        if (m != 0 && (m == g_fallbackMaterial || held.count(m) != 0)) { ++it; continue; }
+        it = g_skMatCache.erase(it); ++dropped;
+    }
+    g_matSweepMintMark = g_matMintTotal;
+    ++g_matSweeps;
+    g_matSweepCheck = 64;
+    g_matSweepLooked = g_matSweepDead = g_matSweepCheckFrames = 0;
+    printf("[MATSWEEP] #%llu frame=%llu: list of materials %zu over %zu, kept=%zu freed=%zu withoutMaterial=%zu inUse=%zu "
+           "partMemoDropped=%zu ms=%.1f\n", (unsigned long long)g_matSweeps, (unsigned long long)g_renderFrameNo,
+           r.before, cap, r.kept, r.freed, r.empty, held.size(), dropped, db_now_ms() - t0);
+    fflush(stdout);
+}
+
+static void matSweepTick() {
+    if (!g_matSweepOut.empty()) {
+        const size_t n = std::min(g_matSweepOut.size(), matsweep::kFreePerFrame);
+        renderer_queue_material_destroy_batch(g_matSweepOut.data() + (g_matSweepOut.size() - n), (uint32_t)n);
+        g_matSweepOut.resize(g_matSweepOut.size() - n);
+        g_matFreeTotal += n;
+        g_matSweepCheck = 64;   /* past the last free and two rounds of the static resync */
+    }
+    /* The witness (test runs only): until 64 frames after the last free, every number the engine can draw with is looked up. */
+    if (g_matSweepCheck != 0 && matSweepWitnessOn()) {
+        Renderer_CallerMutationBarrier("material-sweep-check");
+        uint32_t looked = 0; MaterialHandle first = 0;
+        const uint32_t dead = Renderer_CountDeadDrawnMaterials(&looked, &first);
+        if (dead != 0 && g_matSweepDead == 0)
+            printf("[MATSWEEP] DEAD NUMBER frame=%llu: %u of %u draws name a freed material (first %llu) - a holder is missing "
+                   "in matSweepCollectHeld\n", (unsigned long long)g_renderFrameNo, dead, looked, (unsigned long long)first);
+        g_matSweepLooked += looked; g_matSweepDead += dead; ++g_matSweepCheckFrames;
+        if (--g_matSweepCheck == 0) {
+            printf("[MATSWEEP] check after #%llu: frames=%llu looked=%llu dead=%llu\n", (unsigned long long)g_matSweeps,
+                   (unsigned long long)g_matSweepCheckFrames, (unsigned long long)g_matSweepLooked,
+                   (unsigned long long)g_matSweepDead);
+            fflush(stdout);
+        }
+    }
+    const size_t cap = matSweepCap();
+    if (matsweep::due(g_materialCache.size(), g_matMintTotal - g_matSweepMintMark, cap)) matSweepRun(cap);
+}
 /* [F3-OPTOUT] Default ON. OPENGIRL_SK_OBSERVER_RO=0 = master 02c736220 behaviour on the same binary: every build
  * moves the genlod latch (the W2 pre-pass keeps the live ctx) and the FB1-DIFF own-shadow build's retries reach
  * g_skDirtyRetryNext again. One-shot [F3-ARM] line = the reader's arm witness. */
@@ -19796,6 +20294,8 @@ static MaterialHandle_C materializeSkinnedMaterialProduction(
         } else {
             MaterialParams_C params = materialParamsFromSkinnedRecipe(r, texture, legacyNormal,legacySpec,legacySpecOn);
             handle = renderer_create_material(&params);
+            if (handle == 0) matNoteRefused(r.effectiveUUID);   /* [POOLFULL] none: not kept (below) */
+            else {
             g_matMintTotal++;
             /* MATQ F-cut: a mint keyed on a cut handle that differs from the live one it binds.
              * Binding the live value means no new material is ever bound to a retiring handle. */
@@ -19805,14 +20305,13 @@ static MaterialHandle_C materializeSkinnedMaterialProduction(
              * uuid the material actually samples (not the sentinel), and r.te is the
              * owning face's TE — exactly the pair the eligibility rule needs. */
             amcNoteMaterialMint((uint64_t)handle, r.effectiveUUID, r.hasTE ? &r.te : nullptr);
-            capClearLog(g_materialCache, 100000, "g_materialCache");
-            if (g_materialCache.empty()) matCacheIndexReset();   /* #65: cap fired */
             fb1NoteCacheMutation();   /* FB1S M-8 */
             g_materialCache[internKey] = MatCacheEnt{ handle, texture, false, false };
             g_matByTex[texture].push_back(internKey);
             if (handle != 0 && handle != g_fallbackMaterial)
                 skPublishMatAssetEvent(
                     SKMA_TEXTURE, r.effectiveUUID, SKMR_MATERIAL_MINT);
+            }
         }
     }
     /* The old resolve registered unresolved handles after getOrCreateMaterial returned,
@@ -23374,6 +23873,163 @@ struct SkNumCutBuildScope {
  * for each in-frustum RIGGED mesh calls buildRiggedSkinInputOwn (reads the engine
  * tables). Clears g_skinInputsOwn itself. NEVER submits — read by engine_skinown_diff
  * only. Called from Haskell each frame (after the per-frame avatar feed). */
+/* [L1] (item 149) end of a FINISHED production build (an abandoned one returns before its tail, so nothing here runs
+ * for it; the avatars its front emptied rebuild in the next finished build). The build's own thread.
+ * 1. Every avatar this build assembled fresh (G2 dirty) gets a new retention generation: its retained records are
+ *    exactly what this build emitted for it, until it is dirty again. Retention is written nowhere else (skFinishSlot
+ *    pushes only for G2-active dirty avatars; TP clear-all / prune / goneAv only empty it, and an emptied avatar is
+ *    dirty when it next appears).
+ * 2. A body build (the tick's, empty prefix, G2 active, canonical keys captured) records its entries. Anything else
+ *    leaves them invalid, which makes the next add-to-graph take today's path. */
+static void l1RaiseGens() {
+    ++g_l1BuildsNoted;
+    bool negSkip = l1Negctl() && (g_l1BuildsNoted % 64ull) == 0ull;
+    if (g_skG2Active)
+        for (const auto& kv : g_skAvDirty) {
+            if (!kv.second) continue;
+            if (negSkip && g_l1AvGen.count(kv.first)) { negSkip = false; ++g_l1NegctlSkips; continue; }   /* NEGCTL */
+            g_l1AvGen[kv.first] = ++g_l1GenCtr;
+        }
+    g_l1GensRaised = true;
+}
+/* [SKKEPT] PIN_SEQ(bodyBuildWindow): after PASS-C, before the retained append. Brings the kept list to the state of the store
+ * and says who makes this build's output: 0 = the old path, 1 = the list, 2 = both (oracle build). */
+static int skKeptStep(bool elig, const skkl::Snap& sn) {
+    if (!skKeptEnabled() || g_skKeptLatched || !elig || !t_l1BodyTick) {
+        g_skKept.invalidate(!skKeptEnabled() || g_skKeptLatched ? skkl::W_OTHER : !t_l1BodyTick ? skkl::W_INLINE : skkl::W_G2OFF);
+        ++g_skKeptFlat[!skKeptEnabled() ? SKF_OFF : g_skKeptLatched ? SKF_LATCH : SKF_G2];
+        return 0;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    l1RaiseGens();
+    const bool maybeTouchAll = g_skBackstop || (g_skBuildNo % 4u) == 0u;
+    if (skKeptNegctl() && (g_skKept.st.updates % 12ull) == 11ull)   /* NEGCTL: one planted break every 12 builds, five kinds in turn */
+        g_skKept.plant.want = 1 + (int)((g_skKept.st.updates / 12ull) % 5ull);
+    const uint64_t unknown0 = g_skKept.st.unknownClean;
+    auto upd = [&] {
+        g_skKept.update(g_skBuildNo, g_skAvDirty, g_skRetainRecs, sn,
+            [](uint32_t av) { return g_avatarSkinState.count(av) != 0; },
+            [](uint32_t av) -> uint64_t { auto it = g_l1AvGen.find(av); return it == g_l1AvGen.end() ? 0ull : it->second; }, maybeTouchAll);
+    };
+    upd();
+    if (g_skKept.st.unknownClean != unknown0) { g_skKept.invalidate(skkl::W_OTHER); upd(); }   /* never expected: read the whole store */
+    g_skKeptMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    /* every record PASS-C emitted must also be in the store: the list is made of nothing else */
+    uint64_t fresh = 0;
+    for (const auto& kv : g_skAvDirty) if (kv.second) {
+        auto it = g_skRetainRecs.find(kv.first);
+        if (it != g_skRetainRecs.end()) fresh += it->second.size();
+    }
+    int why = -1;
+    if (g_skKept.size() == 0) why = SKF_EMPTY;
+    else if (!g_skKept.seqOk())    why = SKF_TIE;
+    else if (fresh != (uint64_t)g_skinInputs.size()) why = SKF_EMIT;
+    if (why >= 0 && g_skKept.plant.done == skkl::P_NONE) { ++g_skKeptFlat[why]; return 0; }
+    ++g_skKeptListB;
+    const uint32_t every = skKeptOracleEvery();
+    if (g_skKept.icServed() != 0) ++g_skKeptMarkB;
+    if (g_skKept.plant.done != skkl::P_NONE || (every != 0u && (g_skKeptListB % every) == 0u)) {
+        g_skKeptMarkRef = g_occlIcMismSeen; skKeptAddMarks(g_skKeptMarkRef);
+        return 2;
+    }
+    skKeptAddMarks(g_occlIcMismSeen);
+    const size_t kept = g_skKept.size() - g_skinInputs.size();   /* what the retained append would have served */
+    g_skBuilt += (uint32_t)kept; g_l1RetAppendN += kept; g_fbBrkRecs += g_skKept.size();
+    g_skinInputs.clear();
+    return 1;
+}
+/* [SKKEPT] oracle build: the old path has just made its output, its digests and its touch set; compare the list with all three. */
+static void skKeptCheckBuild(const std::unordered_map<uint32_t, uint64_t>* const (&m)[skkl::D_N], uint32_t filtDrop, uint32_t filtEl,
+                             bool touchAll) {
+    ++g_skKeptChecks;
+    bool ok = skKeptSameSeq(g_skinInputs, "seq");
+    if (ok && g_l1SortKeysValid && g_l1SortKeys.size() == g_skKept.size())
+        for (size_t k = 0; k < g_skKept.size(); ++k)
+            if (g_l1SortKeys[k] != g_skKept.ent[k].key) { skKeptMism("key", g_skKept.ent[k].av, k, 0, 0); ok = false; break; }
+    size_t served = 0, bodies = 0; uint32_t fd = 0, fe = 0;
+    g_skKept.forServed([&](const auto& s) {
+        ++served; if (s.dig.bodyN) ++bodies;
+        fd += s.dig.filtDrop; fe += s.dig.filtEl;
+        for (int i = 0; i < skkl::D_N; ++i) {
+            if (i == skkl::D_BODY && !s.dig.bodyN) continue;
+            auto it = m[i]->find(s.av);
+            if (it == m[i]->end() || it->second != s.dig.d[i]) { skKeptMism("digest", s.av, (size_t)i, 0, 0); ok = false; break; }
+        }
+    });
+    if (m[skkl::D_FULL]->size() != served || m[skkl::D_BODY]->size() != bodies) { skKeptMism("avatars", 0u, 0, m[0]->size(), served); ok = false; }
+    if (fd != filtDrop || fe != filtEl) { skKeptMism("filter", 0u, 0, (size_t)filtDrop + filtEl, (size_t)fd + fe); ok = false; }
+    const std::vector<UUID128>& keys = touchAll ? g_skKept.storeKeys.v : g_skKept.servedKeys.v;
+    const std::unordered_set<UUID128, UUID128Hash> old(g_skBuiltMeshIds.begin(), g_skBuiltMeshIds.end());
+    bool sameKeys = old.size() == keys.size();
+    for (size_t k = 0; sameKeys && k < keys.size(); ++k) sameKeys = old.count(keys[k]) != 0;
+    if (!sameKeys) { skKeptMism("touch", 0u, 0, old.size(), keys.size()); ok = false; }
+    if (g_skKeptMarkRef != g_occlIcMismSeen) { skKeptMism("marks", 0u, 0, g_occlIcMismSeen.size(), g_skKeptMarkRef.size()); ok = false; }
+    if (g_skKept.plant.done != skkl::P_NONE) { ++g_skKeptPlants[g_skKept.plant.done]; if (!ok) ++g_skKeptCaught[g_skKept.plant.done]; }
+    if (!ok) { ++g_skKeptMism; g_skKeptCheckBad = true; if (g_skKept.plant.done == skkl::P_NONE) skKeptLatch("oracle"); }
+}
+static void skKeptPrint() {
+    const skkl::Stats& s = g_skKept.st;
+    const double n = s.updates ? (double)s.updates : 1.0;
+    unsigned long long pl = 0, ca = 0;
+    for (int i = 1; i < skkl::P_KINDS; ++i) { pl += g_skKeptPlants[i]; ca += g_skKeptCaught[i]; }
+    printf("[SKKEPT] on=%d builds=%llu list=%llu flat=off:%llu,g2:%llu,latch:%llu,tie:%llu,emit:%llu,empty:%llu markB=%llu updMs=%.3f recs=%zu "
+           "unchanged=%llu rebuilt=%llu entered=%llu left=%llu freshRecs=%llu refills=%llu cand=%llu moved=%llu unknownClean=%llu "
+           "full=%llu why=first:%llu,inline:%llu,abandon:%llu,tp:%llu,g2off:%llu,oracle:%llu,plant:%llu "
+           "oracleEvery=%u oracleCmp=%llu oracleMism=%llu useCmp=%llu useMism=%llu accessMiss=%llu bindBad=%llu neg=%d planted=%llu caught=%llu\n",
+           skKeptEnabled() ? 1 : 0, (unsigned long long)s.updates, (unsigned long long)g_skKeptListB,
+           (unsigned long long)g_skKeptFlat[SKF_OFF], (unsigned long long)g_skKeptFlat[SKF_G2], (unsigned long long)g_skKeptFlat[SKF_LATCH],
+           (unsigned long long)g_skKeptFlat[SKF_TIE], (unsigned long long)g_skKeptFlat[SKF_EMIT], (unsigned long long)g_skKeptFlat[SKF_EMPTY],
+           (unsigned long long)g_skKeptMarkB, g_skKeptMs / n, g_skKept.size(),
+           (unsigned long long)s.unchanged, (unsigned long long)s.rebuilt, (unsigned long long)s.entered, (unsigned long long)s.left,
+           (unsigned long long)s.freshRecs, (unsigned long long)s.refills, (unsigned long long)s.candidates, (unsigned long long)s.moved,
+           (unsigned long long)s.unknownClean, (unsigned long long)s.full,
+           (unsigned long long)s.why[skkl::W_FIRST], (unsigned long long)s.why[skkl::W_INLINE], (unsigned long long)s.why[skkl::W_ABANDON],
+           (unsigned long long)s.why[skkl::W_TPCLEAR], (unsigned long long)s.why[skkl::W_G2OFF], (unsigned long long)s.why[skkl::W_ORACLE],
+           (unsigned long long)s.why[skkl::W_PLANT], skKeptOracleEvery(), (unsigned long long)g_skKeptChecks,
+           (unsigned long long)g_skKeptMism, (unsigned long long)g_skKeptUseCmp, (unsigned long long)g_skKeptUseMism,
+           (unsigned long long)g_skKeptAccessMiss, (unsigned long long)g_skKeptBindBad, skKeptNegctl() ? 1 : 0, pl, ca);
+    fflush(stdout);
+}
+static void l1NoteBuildEnd(size_t skEmitBase) {
+    if (!g_l1GensRaised) l1RaiseGens();
+    g_l1GensRaised = false;
+    /* bound the map: an avatar with no retention can only reappear fresh (NORETAIN = dirty), so its entry can go */
+    if ((g_l1BuildsNoted % 600ull) == 0ull)
+        for (auto it = g_l1AvGen.begin(); it != g_l1AvGen.end();) {
+            auto r = g_skRetainRecs.find(it->first);
+            if (r == g_skRetainRecs.end() || r->second.empty()) it = g_l1AvGen.erase(it); else ++it;
+        }
+    g_l1BuildV.clear();
+    g_l1BuildVValid = false;
+    if (g_skKeptMode == 1) { g_skKeptOut = true; g_l1BuildVValid = true; return; }   /* [SKKEPT] the list's entries ARE L1's */
+    if (g_skKeptCheckBad) g_skKept.invalidate(skkl::W_ORACLE);                       /* before any return below */
+    if (!t_l1BodyTick || skEmitBase != 0 || !g_skG2Active || !g_l1SortKeysValid
+        || g_l1SortKeys.size() != g_skinInputs.size()) return;
+    g_l1BuildV.resize(g_skinInputs.size());
+    for (size_t i = 0; i < g_skinInputs.size(); ++i) {
+        const SkinInputRec& r = g_skinInputs[i];
+        auto g = g_l1AvGen.find(r.avatarLID);
+        if (g == g_l1AvGen.end() || (uint32_t)(g_l1SortKeys[i] & 0xFFFFFFFFull) != r.meshIdBase) { g_l1BuildV.clear(); return; }
+        g_l1BuildV[i] = l1sk::VEnt{ g_l1SortKeys[i], g->second, r.vb, r.ib, r.avatarLID, 0u };
+    }
+    g_l1BuildVValid = l1sk::seqValid(g_l1BuildV);
+    if (g_skKeptMode == 2) {   /* [SKKEPT] oracle build: the entries are the last thing to compare, then the list is handed over */
+        const std::vector<l1sk::VEnt>& e = g_skKept.ent;
+        bool same = g_l1BuildVValid && e.size() == g_l1BuildV.size();
+        for (size_t k = 0; same && k < e.size(); ++k)
+            same = e[k].key == g_l1BuildV[k].key && e[k].gen == g_l1BuildV[k].gen && e[k].vb == g_l1BuildV[k].vb
+                && e[k].ib == g_l1BuildV[k].ib && e[k].av == g_l1BuildV[k].av;
+        if (!same && !g_skKeptCheckBad) {
+            ++g_skKeptMism; g_skKeptCheckBad = true; skKeptMism("entries", 0u, 0, g_l1BuildV.size(), e.size());
+            if (g_skKept.plant.done == skkl::P_NONE) skKeptLatch("entries");
+        }
+        if (g_skKeptCheckBad) { g_skKept.invalidate(skkl::W_ORACLE); return; }   /* this build hands over the old output */
+        if (skKeptUseCheck()) g_skKeptRef.swap(g_skinInputs);
+        g_skinInputs.clear(); g_l1BuildV.clear();
+        g_skKeptOut = true;
+    }
+}
+
 RENDERER_API void engine_build_skinned_draws_own(
     float camSLx, float camSLy, float camSLz, float drawDist,
     uint32_t myAvatarLocalID, float marginScale, uint8_t intoProduction)
@@ -23388,6 +24044,8 @@ RENDERER_API void engine_build_skinned_draws_own(
      * before any table read of this build (witness: [SKNUMCUT] preApplyReads == 0). */
     SkNumCutBuildScope numCut(intoProduction != 0);
     if (intoProduction) {
+        if (!t_l1BodyTick) g_skKept.invalidate(skkl::W_INLINE);   /* [SKKEPT] an inline build writes the store without the list */
+        g_skKeptMode = 0; g_skKeptCheckBad = false; g_l1GensRaised = false;
         g_skDirtyWalkFold.clear();
         g_skLadFold.clear();                                         /* [CHG4] */
         g_skDirtyMatCap.clear();                     /* src⑩: captured AFTER the L5 block now [HOLE-A] */
@@ -23416,6 +24074,8 @@ RENDERER_API void engine_build_skinned_draws_own(
      * engine build's appended rigged units — captured before any append so the post-build
      * canonical re-sort (after c3Run) leaves the prefix untouched. */
     size_t skEmitBase = 0;
+    if (intoProduction) g_l1RetAppendN = 0;   /* [L1F] print-only, per build */
+    if (intoProduction) { g_l1BuildVValid = false; g_l1SortKeysValid = false; }   /* [L1] set again at the end of a finished build */
     if (intoProduction) {
         /* 7d FLIP: append the engine's full rigged build into the production g_skinInputs
          * (the loop already cleared it at begin + registered eye/lash); assemble_skinned_
@@ -23625,6 +24285,7 @@ RENDERER_API void engine_build_skinned_draws_own(
     g_skPwPhase = 0;   /* [SKGUARD-PART] set below on production builds only */
     if (intoProduction) {
         if (g_skDirtyTpAllNext) {
+            g_skKept.invalidate(skkl::W_TPCLEAR);   /* [SKKEPT] */
             g_skRetainRecs.clear(); g_skSkippedSinceRebuild.clear(); g_skFirstSkip.clear();
             /* src⑩c removed 2026-08-20: withdrawn (gate-cost 66->21% skip); superseded by the src⑩d event fan; evidence banked on branch fbr4union-2026-08-19 */
         }
@@ -23754,6 +24415,8 @@ RENDERER_API void engine_build_skinned_draws_own(
      * resident tier (auto* arr = snap.slim.data() when SLIM on, snap.objs.data() when off).
      * ONE body = single source of truth with the full opt-out arm (no drift). Filter +
      * transform/avatarLID walks read slim fields; fat is hydrated per rigged survivor. */
+    int kk = 0;   /* [SKKEPT] who makes this build's output: 0 the old path, 1 the kept list, 2 both (oracle build) */
+    bool kkTouchAll = false;
     auto c3Run = [&](auto* arr) {
         /* [SKDIRTY A2 FOLD-MEMO ORACLE] arm this build BEFORE the PASS-A walk (skDirtyFoldCand
          * reads the flag per candidate). 1/240 build cadence keeps the cost negligible; under
@@ -25556,8 +26219,11 @@ RENDERER_API void engine_build_skinned_draws_own(
          * dirty => it rebuilds => retained records never cross a re-mint. ═══ */
         auto skTa4 = std::chrono::steady_clock::now();
         bool skrecNeg2Done = false;   /* SKREC NEGCTL=2: one corrupted retained record per build */
+        if (intoProduction)   /* [SKKEPT] PIN_SEQ(bodyBuildWindow) */
+            g_skKeptMode = kk = skKeptStep(skMt && g_skG2Active && skEmitBase == 0 && !fbr4c1Enabled(),
+                                           skkl::Snap{ &snap.idx, (uint32_t)snap.count, g_skKeptMinLid, g_skKeptMaxLid, g_snapRefillGen });
         if (skMt && g_skG2Active) {
-            for (const auto& kv : g_skAvDirty) {
+            if (kk != 1) for (const auto& kv : g_skAvDirty) {   /* [SKKEPT] kk == 1: the list already holds these records */
                 if (kv.second) continue;                        /* dirty already assembled fresh */
                 const uint32_t av = kv.first;
                 auto rit = g_skRetainRecs.find(av);
@@ -25592,6 +26258,7 @@ RENDERER_API void engine_build_skinned_draws_own(
                         g_skinInputs.push_back(rec);
                     }
                     g_skBuilt++;                                 /* [SKINOWN-DIAG] built parity */
+                    ++g_l1RetAppendN;                            /* [L1F] print-only: records served retained */
                     if (g_skBuiltMeshSeen.insert(sr.meshKey).second)
                         g_skBuiltMeshIds.push_back(sr.meshKey);
                     /* [ICSEEN] a SERVED retained record keeps its body's H2 IC-mismatch mark alive: the
@@ -25680,13 +26347,15 @@ RENDERER_API void engine_build_skinned_draws_own(
                     it = g_skRetainRecs.erase(it);
                     continue;
                 }
-                if (!doTouch) { ++it; continue; }                /* A4: touch-insert only every K builds (prune above stays per-build) */
+                if (kk == 1 || !doTouch) { ++it; continue; }     /* A4: touch-insert only every K builds (prune above stays per-build) */
                 if (touchYield && g_skAvDirty.count(it->first) == 0) { ++it; continue; }  /* valve: non-candidates age under pressure */
                 for (const SkRetRec& sr : it->second)            /* present => keep its meshes resident */
                     if (g_skBuiltMeshSeen.insert(sr.meshKey).second)
                         g_skBuiltMeshIds.push_back(sr.meshKey);
                 ++it;
             }
+            kkTouchAll = doTouch && !touchYield;
+            if (kk == 1) g_skBuiltMeshIds = kkTouchAll ? g_skKept.storeKeys.v : g_skKept.servedKeys.v;   /* [SKKEPT] the same set */
         }
         skA4Ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - skTa4).count();
@@ -25990,6 +26659,7 @@ RENDERER_API void engine_build_skinned_draws_own(
      * shadow oracle uses the same key, but it is not snapshot order. Intra-avatar alpha order = LID order. Changing the key
      * changes alpha layering: it needs its own visual gate. */
     const auto fbBrkSort0 = std::chrono::steady_clock::now();   /* [FBBRK] canonical-order block */
+    if (intoProduction) { g_l1SortKeys.clear(); g_l1SortKeysValid = (g_skinInputs.size() == skEmitBase); }   /* [L1] */
     if (intoProduction && g_skinInputs.size() > skEmitBase) {
         auto unitIdx = [&snap](const SkinInputRec& r) -> uint32_t {
             uint32_t lid = (uint32_t)(r.meshIdBase >> 8);
@@ -26058,6 +26728,11 @@ RENDERER_API void engine_build_skinned_draws_own(
                           if (a.k != b.k) return a.k < b.k;
                           return a.orig < b.orig;   /* == stable_sort, by construction */
                       });
+            /* [L1] the canonical key of every output record, in output order (the permute below applies exactly this
+             * order). Read only by l1NoteBuildEnd; the NEGCTL swaps below invalidate it. */
+            g_l1SortKeys.resize(s_odKeys.size());
+            for (size_t k = 0; k < s_odKeys.size(); ++k) g_l1SortKeys[k] = s_odKeys[k].k;
+            g_l1SortKeysValid = true;
             static std::vector<SkinInputRec> s_fbSortScratch;
             if (skrecEnabled()) {
                 /* SKREC: apply new[k] = old[orig_k] IN PLACE by cycle leaders. A cycle of length L
@@ -26086,7 +26761,7 @@ RENDERER_API void engine_build_skinned_draws_own(
                 }
                 sceneCopyNote(SC_SK_FBSORT, fbSortN, moved * sizeof(SkinInputRec),
                               sceneCopyTsc() - scFsT0);   /* [SCENE-COPY] in-place permute */
-                if (skrecNegctl() == 1 && fbSortN >= 2) std::swap(base[0], base[1]);
+                if (skrecNegctl() == 1 && fbSortN >= 2) { std::swap(base[0], base[1]); g_l1SortKeysValid = false; }
                 if (skrecOr) {
                     static std::vector<SkinInputRec> s_skrecOld;
                     s_skrecOld.resize(fbSortN);
@@ -26117,8 +26792,10 @@ RENDERER_API void engine_build_skinned_draws_own(
              * which differs from stable_sort's result whenever n >= 2 by construction. It
              * tests exactly the claim anti-vacuity needs: that the memcmp can SEE a wrong
              * order. Default off; the arms under test never execute it. */
-            if (fbSortNegCtl() && fbSortN >= 2)
+            if (fbSortNegCtl() && fbSortN >= 2) {
                 std::swap(g_skinInputs[skEmitBase], g_skinInputs[skEmitBase + 1]);
+                g_l1SortKeysValid = false;   /* [L1] */
+            }
             if (fbSortOracle) {
                 /* the oracle's own cost is timed and SUBTRACTED from the phase bracket below:
                  * it is a verification cost, not the sort's, and folding it in would inflate
@@ -26188,8 +26865,7 @@ RENDERER_API void engine_build_skinned_draws_own(
         /* consecutive-build overlap probe (2026-07-03 blinking diag; diag-gated). */
         static std::unordered_set<uint64_t> s_ovlPrev, s_ovlCur;
         s_ovlCur.clear();
-        for (const auto& rec : g_skinInputs)
-            s_ovlCur.insert(((uint64_t)rec.avatarLID << 32) | (uint64_t)rec.meshIdBase);
+        skBuildOutEach([&](const SkinInputRec& rec) { s_ovlCur.insert(((uint64_t)rec.avatarLID << 32) | (uint64_t)rec.meshIdBase); });
         uint32_t ovl = 0;
         for (uint64_t k : s_ovlCur) if (s_ovlPrev.count(k)) ovl++;
         g_skOvlPrevN = (uint32_t)s_ovlPrev.size();
@@ -26341,7 +27017,7 @@ RENDERER_API void engine_build_skinned_draws_own(
                         }
                     }
                     printf("[SKINUNIT-SUM] avatars=%u zeroUnits=%u zeroButSeen=%u inputs=%zu\n",
-                           got, zeroUnits, zeroAndSeen, g_skinInputs.size());
+                           got, zeroUnits, zeroAndSeen, skOutIsList() ? g_skKept.size() : g_skinInputs.size());
                     fflush(stdout);
                 }
             }
@@ -26453,7 +27129,10 @@ RENDERER_API void engine_build_skinned_draws_own(
          * the named R4 suspect. Charged separately from the per-avatar reconcile below. */
         g_skFiltDropOld = 0; g_skFiltElOld = 0; g_skFiltSigBuild = g_skBuildNo;   /* [SKGUARD-FILT] report-only */
         const auto fbBrkFold0 = std::chrono::steady_clock::now();
-        for (const auto& rec : g_skinInputs) {
+        const bool kkWalk = kk == 1 && (g_skPwPhase || g_skGuardArm);   /* [SKKEPT] these builds need every record: walk the list */
+        const size_t kkFoldN = kkWalk ? g_skKept.size() : g_skinInputs.size();
+        for (size_t kkI = 0; kkI < kkFoldN; ++kkI) {
+            const SkinInputRec& rec = kkWalk ? skKeptRec(kkI) : g_skinInputs[kkI];
             uint64_t h  = 1469598103934665603ull;                 /* FNV-1a basis: FULL output sig */
             uint64_t hg = 1469598103934665603ull;                 /* JOB2 GEO  (vb/ib/faceStart/faceCount) */
             uint64_t hm = 1469598103934665603ull;                 /* JOB2 MAT  (faceMaterial)              */
@@ -26523,6 +27202,20 @@ RENDERER_API void engine_build_skinned_draws_own(
                     s_curBodySnap[rec.avatarLID].push_back(s);
                 }
             }
+        }
+        if (kk == 1 && !kkWalk)   /* [SKKEPT] the same six maps and counters, from what each avatar's assembly computed once */
+            g_skKept.forServed([&](const auto& s) {
+                s_dp0Cur[s.av]     = s.dig.d[skkl::D_FULL]; s_dp0CurGeo[s.av]  = s.dig.d[skkl::D_GEO];
+                s_dp0CurMat[s.av]  = s.dig.d[skkl::D_MAT];  s_dp0CurVis[s.av]  = s.dig.d[skkl::D_VIS];
+                s_dp0CurMeta[s.av] = s.dig.d[skkl::D_META];
+                if (s.dig.bodyN) s_dp0CurBody[s.av] = s.dig.d[skkl::D_BODY];
+                g_skFiltDropOld += s.dig.filtDrop; g_skFiltDropOldAllCum += s.dig.filtDrop;
+                g_skFiltElOld   += s.dig.filtEl;   g_skFiltElOldAllCum   += s.dig.filtEl;
+            });
+        if (kk == 2) {
+            const std::unordered_map<uint32_t, uint64_t>* const kkM[skkl::D_N] =
+                { &s_dp0Cur, &s_dp0CurGeo, &s_dp0CurMat, &s_dp0CurVis, &s_dp0CurMeta, &s_dp0CurBody };
+            skKeptCheckBuild(kkM, (uint32_t)g_skFiltDropOld, (uint32_t)g_skFiltElOld, kkTouchAll);
         }
         fbBrkP0Fold = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - fbBrkFold0).count();
@@ -27184,7 +27877,7 @@ RENDERER_API void engine_build_skinned_draws_own(
      * caches/retention, which this increment intentionally does not do. */
     const auto fbBrkHb0 = std::chrono::steady_clock::now();   /* [FBBRK] W2 heartbeat block */
     if (intoProduction) {
-        g_w2Output = (uint32_t)g_skinInputs.size();
+        g_w2Output = (uint32_t)(kk == 1 ? g_skKept.size() : g_skinInputs.size());
         static uint64_t w2Builds = 0;
         if ((++w2Builds % 120u) == 0u) {
             uint32_t retryHist[7] = {};
@@ -27211,7 +27904,7 @@ RENDERER_API void engine_build_skinned_draws_own(
                 }
             };
             uint64_t outDigest = 1469598103934665603ull;
-            for (const SkinInputRec& r : g_skinInputs) mixRec(outDigest, r);
+            skBuildOutEach([&](const SkinInputRec& r) { mixRec(outDigest, r); });   /* [SKKEPT] list builds: mm as built */
             uint64_t stateDigest = 1469598103934665603ull;
             auto mixSet = [&](uint64_t tag, const auto& set) {
                 std::vector<uint32_t> keys(set.begin(), set.end());
@@ -27544,6 +28237,7 @@ RENDERER_API void engine_build_skinned_draws_own(
         printf("%s\n", line);
         fflush(stdout);
     }
+    if (intoProduction) l1NoteBuildEnd(skEmitBase);   /* [L1] generations + the body build's entries */
 }
 
 /* Phase 2B: complete value snapshots at the return boundary of
@@ -28104,43 +28798,8 @@ RENDERER_API void engine_register_skin_input(
  * render-thread scene/mesh snapshots, palette state, and retained graph; it runs
  * only when detector-hidden records exist, never per face per frame.
  * ================================================================ */
-enum HeadGuardAction : uint8_t {
-    HEADGUARD_RAW = 0,
-    HEADGUARD_RETAIN = 1,
-    HEADGUARD_SUPPRESS = 2,
-    /* M44a extension only: system head/hair bake suppressed after a real mesh
-     * head is admitted.  Keeping a distinct action preserves every M28 census
-     * and fallback transition byte-for-byte. */
-    HEADGUARD_SYSTEM_SUPPRESS = 3
-};
-
-static inline bool headGuardSuppresses(uint8_t action) {
-    return action == HEADGUARD_SUPPRESS
-        || action == HEADGUARD_SYSTEM_SUPPRESS;
-}
-
-struct HeadGuardNode {
-    size_t inputIndex = 0;
-    uint32_t avatarLID = 0;
-    uint32_t rootLID = 0;
-    uint32_t parentLID = 0;
-    uint32_t lodFaces = 0;
-    float pos[3] = {};
-    float rot[4] = {};
-    float scale[3] = {};
-    bool hidden = false;
-    bool visible = false;
-    bool ready = false;
-};
-
-struct HeadGuardPlan {
-    bool active = false;
-    std::vector<uint8_t> action;
-    std::vector<uint64_t> fallbackMaterial;
-    std::vector<int32_t> pairInput;
-    std::vector<size_t> earlyOn;
-    std::vector<uint8_t> systemBakeCandidate;
-};
+/* HeadGuardAction / HeadGuardNode / HeadGuardPlan / headGuardTransformDelta and the plan itself live in
+ * head_guard_plan.h (the pure core; this file runs it through the live environment below). */
 
 /* M28b unique-twin pass (lane C 2026-10-05, Lilith head twin). Default ON; the only
  * retreat is OPENGIRL_HEADGUARD_PAIR2=0, which restores the M28 envelope-only pairing. */
@@ -28312,8 +28971,8 @@ static bool headGuardDescribe(const SkinInputRec& in, size_t inputIndex,
  * either, so a concurrent mutation inside that window is the only source of difference (same
  * race class, narrower). Oracle [SKADD-DESC-ORACLE] runs the legacy loop into a reference vector
  * every Nth active plan and compares every field; NEGCTL perturbs reference node 0's rootLID. */
-static void headGuardDescribeBatch(const std::vector<size_t>& cands, std::vector<HeadGuardNode>& nodes,
-                                   uint32_t& roundsOut, uint32_t& lidsOut) {
+static void headGuardDescribeBatch(const SkinInputRec* recs, const std::vector<size_t>& cands,
+                                   std::vector<HeadGuardNode>& nodes, uint32_t& roundsOut, uint32_t& lidsOut) {
     /* Storage is allocation-free per call: the fetched slim records accumulate in ONE vector
      * across rounds and are addressed through a SORTED (localId -> index) vector with binary
      * search — the first cut used an unordered_map<uint32_t, SlimObj> and paid ~1.6k node
@@ -28323,7 +28982,7 @@ static void headGuardDescribeBatch(const std::vector<size_t>& cands, std::vector
     static std::vector<std::pair<uint32_t, uint32_t>> s_index;   /* (localId, index into s_fetched), sorted */
     s_pending.clear(); s_fetched.clear(); s_index.clear(); roundsOut = 0; lidsOut = 0;
     for (size_t i : cands) {
-        const SkinInputRec& in = g_skinInputs[i];
+        const SkinInputRec& in = recs[i];
         if (in.objectLID != 0 && in.headClass) s_pending.push_back(in.objectLID);
     }
     auto findObj = [&](uint32_t lid) -> const SlimObj* {
@@ -28353,7 +29012,7 @@ static void headGuardDescribeBatch(const std::vector<size_t>& cands, std::vector
         s_pending.swap(s_next);
     }
     for (size_t i : cands) {
-        const SkinInputRec& in = g_skinInputs[i];
+        const SkinInputRec& in = recs[i];
         if (in.objectLID == 0 || !in.headClass) continue;
         const SlimObj* objP = findObj(in.objectLID);
         if (!objP) continue;                                       /* == scene_get_object miss */
@@ -28455,20 +29114,6 @@ static bool headGuardActualMeshHeadPresent(const SkinInputRec& in) {
         && headGuardAttachmentRoot(obj, in.avatarLID, root);
 }
 
-static float headGuardTransformDelta(const HeadGuardNode& a,
-                                     const HeadGuardNode& b) {
-    float d = 0.0f;
-    for (int i = 0; i < 3; ++i) d += std::fabs(a.pos[i] - b.pos[i]);
-    float qMinus = 0.0f, qPlus = 0.0f;
-    for (int i = 0; i < 4; ++i) {
-        qMinus += std::fabs(a.rot[i] - b.rot[i]);
-        qPlus += std::fabs(a.rot[i] + b.rot[i]);
-    }
-    d += std::min(qMinus, qPlus); // q and -q encode the same rotation.
-    for (int i = 0; i < 3; ++i) d += std::fabs(a.scale[i] - b.scale[i]);
-    return d;
-}
-
 static uint32_t headGuardExpectedDraws(const SkinInputRec& in) {
     uint32_t count = 0;
     const uint32_t nf = in.mode == 0 ? 1u : in.nFaces;
@@ -28507,244 +29152,118 @@ static void partShelterAdmitSkinned(const SkinInputRec& in, uint8_t action,
     scene_part_shelter_admit(in.objectLID);
 }
 
-static HeadGuardPlan headGuardBuildPlan() {
-    HeadGuardPlan plan;
-    const double hp0 = db_now_ms();   /* [SKADD-SPLIT2] plan phases (instrument only) */
-    const size_t n = g_skinInputs.size();
-    const bool guardOn = headGuardEnabled();
-    const bool systemOn = systemBakeSuppressionEnabled();
-    if (!guardOn && !systemOn) return plan;
-
-    /* This producer must run even on a rebuild with no system-detail row: the
-     * immediate pre-TP shelter refresh consumes the remembered outfit proof. */
-    std::unordered_set<uint32_t> currentOutfitMeshHead;
-    if (systemOn) {
-        for (size_t i = 0; i < n; ++i) {
-            const SkinInputRec& in = g_skinInputs[i];
-            if (!headGuardActualMeshHeadPresent(in)) continue;
-            currentOutfitMeshHead.insert(in.avatarLID);
-            scene_part_shelter_note_mesh_head(in.avatarLID, in.objectLID);
-            g_skaddAcc.notesN++;
-        }
+/* The live environment of the head-guard plan (head_guard_plan.h). PIN_RENDER, as the plan always was: scene,
+ * mesh registry, palette manager and part shelter reads on the render thread inside the add transaction.
+ * instrument = the add's own plan: [SKADD-SPLIT2] phase times, the describe-batch counters and its sampled
+ * [SKADD-DESC-ORACLE], and the shelter mesh-head notes. noteSink != null (the L1 per-avatar re-check, which must not
+ * act): notes are collected there, nothing is counted, no oracle runs.
+ *
+ * HG-LIVE-INPUTS. Everything one avatar's plan reads besides the avatar's own records (step 0 of the per-avatar
+ * rung; each is per avatar, keyed by that avatar's own records, never by another avatar's):
+ *   1. process switches, read once: OPENGIRL_HEADGUARD (headGuardEnabled), OPENGIRL_SYSTEM_BAKE_SUPPRESS
+ *      (systemBakeSuppressionEnabled), OPENGIRL_HEADGUARD_PAIR2 (headGuardPair2Enabled), OPENGIRL_SKADD_DESCBATCH
+ *      (which describe arm; both give the same nodes).
+ *   2. headGuardActualMeshHeadPresent / headGuardSystemBakeCandidate: the record's frozen facts when
+ *      headGuardFactsValid; otherwise the LIVE scene object of the record (hasMeshID, meshID, textureIDs), the mesh
+ *      registry (numJoints), skinnedClassify, and the record's attachment chain (headGuardAttachmentRoot).
+ *   3. headGuardFallbackFor: the record's faceMaterial[0], g_fallbackMaterial, and the lazily minted process-wide
+ *      g_headGuardFallbackMaterial (0 until a mint succeeds; the mint itself is a side effect of the first plan).
+ *   4. describe (headGuardDescribe / headGuardDescribeBatch): the LIVE scene object of each head record and its
+ *      parent chain (localId, parentId, pcode, hasMeshID, meshID, pos / rot / scale: the local transform), the mesh
+ *      registry (numJoints, LOD numFaces, LOD ib), and headGuardVisibleFacesReady: the record's buffers + faces and
+ *      Renderer_PaletteStructurallyReady(record.paletteId), LIVE palette state for the restamped pid.
+ *   5. scene_part_shelter_has_mesh_head(avatarLID): LIVE shelter state (false whenever the handoff is not open).
+ *   6. after the plan, in the add: Renderer_SceneHasReadySkinnedRange for an M28 pair's ON record: the LIVE graph
+ *      range of that avatar + the LIVE palette state of its committed draws (hgp::readyDowngrade).
+ *   Side effects: scene_part_shelter_note_mesh_head (idempotent map write per object), and in the add
+ *   scene_part_shelter_set_beard_state (one state per avatar, only for the arrival root).
+ *   No input is shared between avatars except the process switches and g_headGuardFallbackMaterial (one value for
+ *   every avatar: a change of it changes the RETAIN material of every hidden record that has none of its own). */
+struct HgLiveEnv {
+    bool instrument = true;
+    std::vector<std::pair<uint32_t, uint32_t>>* noteSink = nullptr;
+    double hp0 = 0, hp1 = 0, hp2 = 0, hp3 = 0, hpD = 0, hpE = 0, hp4 = 0;
+    bool guardOn() const { return headGuardEnabled(); }
+    bool systemOn() const { return systemBakeSuppressionEnabled(); }
+    bool pair2On() const { return headGuardPair2Enabled(); }
+    bool meshHeadPresent(const SkinInputRec& in) const { return headGuardActualMeshHeadPresent(in); }
+    void noteMeshHead(const SkinInputRec& in) {
+        if (noteSink) { noteSink->emplace_back(in.avatarLID, in.objectLID); return; }
+        scene_part_shelter_note_mesh_head(in.avatarLID, in.objectLID);
+        g_skaddAcc.notesN++;
     }
-    const double hp1 = db_now_ms(); g_skaddAcc.planNote += hp1 - hp0;
-
-    bool anyHidden = false;
-    for (size_t i = 0; guardOn && i < n; ++i) {
-        if (g_skinInputs[i].headPredicateHidden) { anyHidden = true; break; }
-    }
-    std::vector<size_t> systemCandidates;
-    if (systemOn) {
-        for (size_t i = 0; i < n; ++i)
-            if (headGuardSystemBakeCandidate(g_skinInputs[i]))
-                systemCandidates.push_back(i);
-    }
-    const double hp2 = db_now_ms(); g_skaddAcc.planScan += hp2 - hp1;
-    if (!anyHidden && systemCandidates.empty()) return plan;
-    plan.active = true;
-    g_skaddAcc.planActive++;
-    plan.action.assign(n, HEADGUARD_RAW);
-    plan.fallbackMaterial.assign(n, 0);
-    plan.pairInput.assign(n, -1);
-    plan.systemBakeCandidate.assign(n, 0);
-    for (size_t i = 0; i < n; ++i) {
-        if (!guardOn || !g_skinInputs[i].headPredicateHidden) continue;
-        plan.action[i] = HEADGUARD_RETAIN;
-        plan.fallbackMaterial[i] = headGuardFallbackFor(g_skinInputs[i]);
-    }
-    const double hp3 = db_now_ms(); g_skaddAcc.planFallback += hp3 - hp2;
-
-    /* First restrict the topology walk to affected avatars. Describing every
-     * head candidate in the crowd would make one hidden link pay scene lookups
-     * for unrelated avatars, contrary to this rebuild-only PIN_RENDER node's
-     * bounded-work contract. */
-    std::unordered_set<uint32_t> affectedAvatars;
-    for (size_t i = 0; i < n; ++i) {
-        if (guardOn && g_skinInputs[i].headPredicateHidden)
-            affectedAvatars.insert(g_skinInputs[i].avatarLID);
-    }
-
-    std::vector<HeadGuardNode> nodes;
-    nodes.reserve(affectedAvatars.size() * 8u);
-    /* Candidate inputs in the legacy's exact order: hidden units first, then the non-hidden units
-     * of affected avatars. Both arms (D2 batch / legacy per-node) consume this one list. */
-    static std::vector<size_t> s_hgCands;
-    s_hgCands.clear();
-    for (size_t i = 0; i < n; ++i) {
-        if (!guardOn || !g_skinInputs[i].headPredicateHidden) continue;
-        s_hgCands.push_back(i);
-    }
-    for (size_t i = 0; i < n; ++i) {
-        if (!guardOn || g_skinInputs[i].headPredicateHidden
-            || affectedAvatars.count(g_skinInputs[i].avatarLID) == 0) continue;
-        s_hgCands.push_back(i);
-    }
-    if (skaddDescBatchEnabled()) {
-        const double dbT0 = db_now_ms();
-        uint32_t rounds = 0, lids = 0;
-        headGuardDescribeBatch(s_hgCands, nodes, rounds, lids);
-        g_skaddAcc.descBatchMs += db_now_ms() - dbT0;
-        g_skaddAcc.descBatchN++; g_skaddAcc.descRounds += rounds; g_skaddAcc.descLids += lids;
-        /* [SKADD-DESC-ORACLE]: the legacy per-node describe into a reference, every Nth active plan. */
-        const uint32_t ev = skaddDescOracleEvery();
-        if (ev != 0 && (g_skaddAcc.descBatchN % ev) == 0) {
-            static std::vector<HeadGuardNode> s_refNodes;
-            s_refNodes.clear();
-            for (size_t i : s_hgCands) {
+    bool systemBakeCandidate(const SkinInputRec& in) const { return headGuardSystemBakeCandidate(in); }
+    uint64_t fallbackFor(const SkinInputRec& in) const { return headGuardFallbackFor(in); }
+    bool shelteredMeshHead(uint32_t av) const { return scene_part_shelter_has_mesh_head(av) != 0; }
+    void describe(const SkinInputRec* recs, const std::vector<size_t>& cands, std::vector<HeadGuardNode>& nodes) {
+        if (skaddDescBatchEnabled()) {
+            const double dbT0 = instrument ? db_now_ms() : 0.0;
+            uint32_t rounds = 0, lids = 0;
+            headGuardDescribeBatch(recs, cands, nodes, rounds, lids);
+            if (!instrument) return;
+            g_skaddAcc.descBatchMs += db_now_ms() - dbT0;
+            g_skaddAcc.descBatchN++; g_skaddAcc.descRounds += rounds; g_skaddAcc.descLids += lids;
+            /* [SKADD-DESC-ORACLE]: the legacy per-node describe into a reference, every Nth active plan. */
+            const uint32_t ev = skaddDescOracleEvery();
+            if (ev != 0 && (g_skaddAcc.descBatchN % ev) == 0) {
+                static std::vector<HeadGuardNode> s_refNodes;
+                s_refNodes.clear();
+                for (size_t i : cands) {
+                    HeadGuardNode node;
+                    if (headGuardDescribe(recs[i], i, node)) s_refNodes.push_back(node);
+                }
+                /* NEGCTL: perturb the REFERENCE only — node 0's rootLID, or a synthetic extra node when
+                 * the plan described nothing (so the control is never vacuous: every compare must drift). */
+                if (skaddDescNegctl()) {
+                    if (!s_refNodes.empty()) s_refNodes[0].rootLID += 1u;
+                    else s_refNodes.push_back(HeadGuardNode{});
+                }
+                uint32_t mism = 0;
+                if (s_refNodes.size() != nodes.size()) mism = (uint32_t)(s_refNodes.size() > nodes.size()
+                    ? s_refNodes.size() - nodes.size() : nodes.size() - s_refNodes.size());
+                const size_t m = s_refNodes.size() < nodes.size() ? s_refNodes.size() : nodes.size();
+                for (size_t k = 0; k < m; k++) if (!headGuardNodeEqual(s_refNodes[k], nodes[k])) mism++;
+                g_skaddAcc.descOracleCmp++;
+                if (mism) {
+                    g_skaddAcc.descOracleMism++;
+                    printf("[SKADD-DESC-ORACLE] DRIFT plan=%u batchNodes=%zu refNodes=%zu mism=%u rounds=%u (negctl=%d)\n",
+                           g_skaddAcc.descBatchN, nodes.size(), s_refNodes.size(), mism, rounds,
+                           skaddDescNegctl() ? 1 : 0);
+                    fflush(stdout);
+                    fprintf(stderr, "[SKADD-DESC-ORACLE] DRIFT plan=%u batchNodes=%zu refNodes=%zu mism=%u (negctl=%d)\n",
+                            g_skaddAcc.descBatchN, nodes.size(), s_refNodes.size(), mism,
+                            skaddDescNegctl() ? 1 : 0);
+                    fflush(stderr);
+                }
+            }
+        } else {
+            if (instrument) g_skaddAcc.descSerialN++;
+            for (size_t i : cands) {
                 HeadGuardNode node;
-                if (headGuardDescribe(g_skinInputs[i], i, node)) s_refNodes.push_back(node);
+                if (headGuardDescribe(recs[i], i, node)) nodes.push_back(node);
             }
-            /* NEGCTL: perturb the REFERENCE only — node 0's rootLID, or a synthetic extra node when
-             * the plan described nothing (so the control is never vacuous: every compare must drift). */
-            if (skaddDescNegctl()) {
-                if (!s_refNodes.empty()) s_refNodes[0].rootLID += 1u;
-                else s_refNodes.push_back(HeadGuardNode{});
-            }
-            uint32_t mism = 0;
-            if (s_refNodes.size() != nodes.size()) mism = (uint32_t)(s_refNodes.size() > nodes.size()
-                ? s_refNodes.size() - nodes.size() : nodes.size() - s_refNodes.size());
-            const size_t m = s_refNodes.size() < nodes.size() ? s_refNodes.size() : nodes.size();
-            for (size_t k = 0; k < m; k++) if (!headGuardNodeEqual(s_refNodes[k], nodes[k])) mism++;
-            g_skaddAcc.descOracleCmp++;
-            if (mism) {
-                g_skaddAcc.descOracleMism++;
-                printf("[SKADD-DESC-ORACLE] DRIFT plan=%u batchNodes=%zu refNodes=%zu mism=%u rounds=%u (negctl=%d)\n",
-                       g_skaddAcc.descBatchN, nodes.size(), s_refNodes.size(), mism, rounds,
-                       skaddDescNegctl() ? 1 : 0);
-                fflush(stdout);
-                fprintf(stderr, "[SKADD-DESC-ORACLE] DRIFT plan=%u batchNodes=%zu refNodes=%zu mism=%u (negctl=%d)\n",
-                        g_skaddAcc.descBatchN, nodes.size(), s_refNodes.size(), mism,
-                        skaddDescNegctl() ? 1 : 0);
-                fflush(stderr);
-            }
-        }
-    } else {
-        g_skaddAcc.descSerialN++;
-        for (size_t i : s_hgCands) {
-            HeadGuardNode node;
-            if (headGuardDescribe(g_skinInputs[i], i, node)) nodes.push_back(node);
         }
     }
+    void phase(int ph, size_t count) {   /* [SKADD-SPLIT2] plan phases (instrument only) */
+        if (!instrument) return;
+        switch (ph) {
+            case hgp::PH_START:    hp0 = db_now_ms(); break;
+            case hgp::PH_NOTES:    hp1 = db_now_ms(); g_skaddAcc.planNote += hp1 - hp0; break;
+            case hgp::PH_SCAN:     hp2 = db_now_ms(); g_skaddAcc.planScan += hp2 - hp1; break;
+            case hgp::PH_ACTIVE:   g_skaddAcc.planActive++; break;
+            case hgp::PH_FALLBACK: hp3 = db_now_ms(); g_skaddAcc.planFallback += hp3 - hp2; break;
+            case hgp::PH_DESCRIBE: hpD = db_now_ms(); g_skaddAcc.describe += hpD - hp3; g_skaddAcc.nodesN += count; break;
+            case hgp::PH_EDGES:    hpE = db_now_ms(); g_skaddAcc.edge += hpE - hpD; g_skaddAcc.edgesN += count; break;
+            case hgp::PH_PAIR:     hp4 = db_now_ms(); g_skaddAcc.planPair += hp4 - hp3; g_skaddAcc.sortPair += hp4 - hpE; break;
+            case hgp::PH_SYSTEM:   g_skaddAcc.planSystem += db_now_ms() - hp4; break;
+            default: break;
+        }
+    }
+};
 
-    const double hpD = db_now_ms(); g_skaddAcc.describe += hpD - hp3; g_skaddAcc.nodesN += nodes.size();
-    struct Edge { float delta; int32_t offNode; int32_t onNode; };
-    std::vector<Edge> edges;
-    for (int32_t oi = 0; oi < static_cast<int32_t>(nodes.size()); ++oi) {
-        const HeadGuardNode& off = nodes[oi];
-        if (!off.hidden) continue;
-        for (int32_t vi = 0; vi < static_cast<int32_t>(nodes.size()); ++vi) {
-            const HeadGuardNode& on = nodes[vi];
-            if (!on.visible || off.avatarLID != on.avatarLID
-                || off.rootLID != on.rootLID || off.parentLID != on.parentLID
-                || off.lodFaces != on.lodFaces) continue;
-            const float delta = headGuardTransformDelta(off, on);
-            /* The M24 working rule's true pairs occupy a tight local-transform
-             * neighbourhood (largest observed L1 delta 0.007927).  Keep a small
-             * conservative envelope: anything farther is not proved to be a
-             * sibling and therefore fails open. */
-            if (delta <= 0.01f) edges.push_back(Edge{ delta, oi, vi });
-        }
-    }
-    const double hpE = db_now_ms(); g_skaddAcc.edge += hpE - hpD; g_skaddAcc.edgesN += edges.size();
-    std::sort(edges.begin(), edges.end(), [&](const Edge& a, const Edge& b) {
-        if (a.delta != b.delta) return a.delta < b.delta;
-        const HeadGuardNode& ao = nodes[a.offNode];
-        const HeadGuardNode& bo = nodes[b.offNode];
-        if (g_skinInputs[ao.inputIndex].objectLID != g_skinInputs[bo.inputIndex].objectLID)
-            return g_skinInputs[ao.inputIndex].objectLID < g_skinInputs[bo.inputIndex].objectLID;
-        return g_skinInputs[nodes[a.onNode].inputIndex].objectLID
-             < g_skinInputs[nodes[b.onNode].inputIndex].objectLID;
-    });
-
-    std::vector<uint8_t> offUsed(nodes.size(), 0), onUsed(nodes.size(), 0);
-    std::unordered_set<size_t> earlySeen;
-    for (const Edge& edge : edges) {
-        if (offUsed[edge.offNode] || onUsed[edge.onNode]) continue;
-        offUsed[edge.offNode] = onUsed[edge.onNode] = 1;
-        const HeadGuardNode& off = nodes[edge.offNode];
-        const HeadGuardNode& on = nodes[edge.onNode];
-        plan.pairInput[off.inputIndex] = static_cast<int32_t>(on.inputIndex);
-        if (on.ready) {
-            plan.action[off.inputIndex] = HEADGUARD_SUPPRESS;
-            if (earlySeen.insert(on.inputIndex).second) plan.earlyOn.push_back(on.inputIndex);
-        }
-    }
-
-    /* M28b unique-twin pass. A creator can rotate or scale one link of a HUD head
-     * switch away from its twin (Lilith: same avatar/root/parent/LOD faces, local
-     * rotation 5.6 deg apart = L1 0.098), so the envelope above leaves the hidden
-     * half unpaired and RETAIN draws it for the whole session. Rigged vertices do
-     * not follow the link's local transform, so proximity is only a tie-breaker.
-     * This pass touches ONLY nodes the envelope pass left unused on both sides, so
-     * every envelope pair (M24: 51/51) is unchanged by construction. It pairs a
-     * still-unpaired hidden node with a visible node only when the match is
-     * bi-unique on avatar/root/parent/lodFaces: the hidden node has exactly one
-     * unused candidate AND that candidate has exactly one unpaired hidden
-     * contender. Anything ambiguous stays RETAIN (fail-open, as before). The
-     * suppression still needs on.ready here and the graph-ready proof in the add
-     * transaction, exactly like an envelope pair. PIN_RENDER: a bounded phase of
-     * this same rebuild-only plan node (affected avatars only, O(hidden x nodes)). */
-    if (headGuardPair2Enabled()) {
-        auto sameSlot = [](const HeadGuardNode& a, const HeadGuardNode& b) {
-            return a.avatarLID == b.avatarLID && a.rootLID == b.rootLID
-                && a.parentLID == b.parentLID && a.lodFaces == b.lodFaces;
-        };
-        std::vector<int32_t> soleOn(nodes.size(), -1);
-        std::vector<uint32_t> candN(nodes.size(), 0), contenders(nodes.size(), 0);
-        for (int32_t oi = 0; oi < static_cast<int32_t>(nodes.size()); ++oi) {
-            if (!nodes[oi].hidden || offUsed[oi]) continue;
-            for (int32_t vi = 0; vi < static_cast<int32_t>(nodes.size()); ++vi) {
-                if (!nodes[vi].visible || onUsed[vi] || !sameSlot(nodes[oi], nodes[vi])) continue;
-                ++candN[oi]; soleOn[oi] = vi; ++contenders[vi];
-            }
-        }
-        for (int32_t oi = 0; oi < static_cast<int32_t>(nodes.size()); ++oi) {
-            if (!nodes[oi].hidden || offUsed[oi]) continue;
-            if (candN[oi] != 1 || contenders[soleOn[oi]] != 1) continue;   /* none or ambiguous: RETAIN */
-            const HeadGuardNode& off = nodes[oi];
-            const int32_t vi = soleOn[oi];
-            const HeadGuardNode& on = nodes[vi];
-            offUsed[oi] = onUsed[vi] = 1;
-            plan.pairInput[off.inputIndex] = static_cast<int32_t>(on.inputIndex);
-            if (on.ready) {
-                plan.action[off.inputIndex] = HEADGUARD_SUPPRESS;
-                if (earlySeen.insert(on.inputIndex).second) plan.earlyOn.push_back(on.inputIndex);
-            }
-        }
-    }
-
-    const double hp4 = db_now_ms(); g_skaddAcc.planPair += hp4 - hp3; g_skaddAcc.sortPair += hp4 - hpE;
-    /* M44d post-classifier outfit gate. Record every current mesh-head identity
-     * before considering system rows so refresh/arm can carry that provenance
-     * across the next circuit handoff. During an active arrival, either a
-     * current classified head or its still-sheltered predecessor is sufficient:
-     * the system detail is not supposed to be drawn while materials resolve.
-     *
-     * M28 gets first claim on its ON siblings. Suppressing one of those
-     * siblings as a system-bake row would make the established OFF proof fail
-     * later in this transaction and change M28's SUPPRESS/RETAIN census. Keep
-     * every M28 donor out of this independent post-classifier rule. */
-    std::unordered_set<size_t> m28Donors;
-    for (size_t i = 0; i < plan.pairInput.size(); ++i) {
-        if (g_skinInputs[i].headPredicateHidden && plan.pairInput[i] >= 0)
-            m28Donors.insert(static_cast<size_t>(plan.pairInput[i]));
-    }
-    for (size_t systemIndex : systemCandidates) {
-        const SkinInputRec& system = g_skinInputs[systemIndex];
-        const bool isM28Donor = m28Donors.count(systemIndex) != 0;
-        const bool currentHead =
-            currentOutfitMeshHead.count(system.avatarLID) != 0;
-        const bool shelteredHead =
-            scene_part_shelter_has_mesh_head(system.avatarLID) != 0;
-        const bool suppress = headDetailShouldSuppress(
-            systemOn, true, isM28Donor, currentHead, shelteredHead);
-        if (isM28Donor) continue;
-        plan.systemBakeCandidate[systemIndex] = 1;
-        if (!suppress) continue;
-        plan.action[systemIndex] = HEADGUARD_SYSTEM_SUPPRESS;
-    }
-    g_skaddAcc.planSystem += db_now_ms() - hp4;
-    return plan;
+static HeadGuardPlan headGuardBuildPlan() {
+    HgLiveEnv env;
+    return hgp::buildPlan(g_skinInputs.data(), g_skinInputs.size(), env);
 }
 
 static uint64_t headGuardActionSig(uint64_t base, uint8_t action,
@@ -28910,6 +29429,133 @@ RENDERER_API uint32_t engine_build_skinned_draws_submit(void) {
     return out;
 }
 
+/* One record of the splice (engine_skinned_body_splice step 2), shared by the splice and L1's deferred splice in add-to-graph: drop it
+ * (departed / gated / retired buffer, counted) or append it to g_skinInputs re-stamped from the live avatar feed.
+ * Body unchanged from the inline loop it was lifted from. PIN_RENDER. */
+static bool fb1SpliceOne(const SkinInputRec& src, const std::unordered_set<uint64_t>& retired, bool skrecOn) {
+    /* departed / gated: an avatar gone or held between build and add must NOT be added.
+     * Dropping is one frame of absence; adding is the arrival-explosion class (gated) or
+     * a draw referencing a torn-down avatar (departed). */
+    auto it = g_avatarSkinState.find(src.avatarLID);
+    if (it == g_avatarSkinState.end()) { g_fb1DropDeparted++; return false; }
+    if (it->second.gated != 0)         { g_fb1DropGated++;    return false; }
+    /* retired buffer: the record names geometry that was freed inside the window. */
+    if (!retired.empty() &&
+        (retired.count(src.vb) || retired.count(src.ib))) { g_fb1DropRetired++; return false; }
+
+    /* The re-stamp, one body for both arms and the oracle (counts only when asked). */
+    auto restamp = [&](SkinInputRec& rec, bool count) {
+        memcpy(rec.mm, it->second.rootM44, 64);          /* render-inert, defence in depth */
+        if (rec.paletteId != it->second.paletteId) {     /* ★ IN skinAddGuardSig — required */
+            rec.paletteId = it->second.paletteId;
+            rec.guardSigValid = 0;                       /* SKADD-DELETE D1: sig-relevant field changed => recompute at add */
+            if (count) g_fb1RestampPid++;
+        }
+    };
+    if (skrecOn) {
+        /* SKREC: one copy (push the pending record), then re-stamp in place. */
+        g_skinInputs.push_back(src);
+        restamp(g_skinInputs.back(), true);
+        if (skrecOracle()) {
+            SkinInputRec oldR = src;                      /* the old path, verbatim */
+            restamp(oldR, false);
+            skrecRecCheck(&oldR, &g_skinInputs.back(), sizeof(SkinInputRec));
+        }
+    } else {
+        SkinInputRec rec = src;
+        restamp(rec, true);
+        g_skinInputs.push_back(rec);
+    }
+    return true;
+}
+
+/* [L1] (item 149) a unit that makes headGuardBuildPlan active NOW (exactly its activity test: guardOn && hidden, or
+ * systemOn && a system-bake candidate). Under the crowd-wide rule (OPENGIRL_L1_HGAVATAR=0) an active plan needs every
+ * record, so L1 takes the FULL path; by default only the contributor's own avatar re-plans ([L1-HG]). PIN_RENDER. */
+static bool l1UnitContrib(const SkinInputRec& r) {
+    return (headGuardEnabled() && r.headPredicateHidden) || (systemBakeSuppressionEnabled() && headGuardSystemBakeCandidate(r));
+}
+/* [L1] the same verdict as cached for a KEPT unit under the crowd-wide rule (OPENGIRL_L1_HGAVATAR=0). Only a record
+ * with frozen head-guard facts (the self-build's attachment-proven parts) has a verdict that cannot change while its
+ * bytes stand still; any other record (the plan queries the live scene for it) is cached as contributing, so a frame
+ * that would keep it takes the FULL path. The default per-avatar rung caches l1HgEvalUnit instead. */
+static bool l1UnitContribCached(const SkinInputRec& r) {
+    if (!headGuardEnabled() && !systemBakeSuppressionEnabled()) return false;
+    return !r.headGuardFactsValid || l1UnitContrib(r);
+}
+/* [L1] the mesh-head note the plan's first loop would make for this unit (re-made for kept units, whose cached verdict
+ * is exact: a facts-less record is cached as contributing and never kept). PIN_RENDER. */
+static bool l1UnitMeshHeadNote(const SkinInputRec& r) {
+    return systemBakeSuppressionEnabled() && headGuardActualMeshHeadPresent(r);
+}
+/* [L1-HG] 0b. A facts-less record (no frozen head-guard facts) is either Haskell-fed (objectLID 0) or self-built with
+ * c.avLID == obj.localId (the attachment proof at skBuildSlot), i.e. its own skeleton owner: avatarLID == objectLID.
+ * For both the live verdicts the plan would ask for are constant false: headGuardSystemBakeCandidate and
+ * headGuardActualMeshHeadPresent return false for objectLID 0 and otherwise need headGuardAttachmentRoot to find an
+ * AVATAR ancestor whose localId is the record's avatarLID == the object's own localId; describe needs the same root.
+ * So such a record feeds the plan only through its own hidden bit (RETAIN, never paired). [L1-HG0B] re-checks the
+ * live verdicts on a sample of kept units. PIN_RENDER. */
+static bool l1HgFactslessInert(const SkinInputRec& r) {
+    return !r.headGuardFactsValid && (r.objectLID == 0 || r.avatarLID == r.objectLID);
+}
+/* [L1-HG] counters only: the kind of contributor this unit is for the crowd-wide rule (0 = none; 1 hidden, 2 frozen
+ * system-bake candidate, 4 facts-less 0b-inert, 8 facts-less other). cachedRule = the rule as cached for a kept unit
+ * (l1UnitContribCached), else the live rule the crowd-wide path applies to prefix and spliced units (l1UnitContrib). */
+static uint8_t l1HgOldKind(const SkinInputRec& r, bool cachedRule) {
+    if (!(cachedRule ? l1UnitContribCached(r) : l1UnitContrib(r))) return 0;
+    if (headGuardEnabled() && r.headPredicateHidden) return 1;
+    if (r.headGuardFactsValid) return 2;
+    return l1HgFactslessInert(r) ? 4 : 8;
+}
+/* [L1-HG] the per-avatar cache verdict (UnitCache::planContrib): this unit feeds the head-guard plan, so its avatar's
+ * plan is re-checked whenever the unit is kept. hidden or a frozen system-bake candidate; a facts-less record unless
+ * 0b-inert (then only if hidden). */
+static bool l1HgEvalUnit(const SkinInputRec& r) {
+    if (!headGuardEnabled() && !systemBakeSuppressionEnabled()) return false;
+    if (r.headGuardFactsValid) return l1UnitContrib(r);
+    if (l1HgFactslessInert(r)) return headGuardEnabled() && r.headPredicateHidden;
+    return true;
+}
+/* [L1-HG] a record the plan can act on or read for its avatar: anything else (frozen facts, not a head-class mesh, not
+ * hidden, no candidate, no outfit proof) is never noted, never a node, never a candidate, never RETAIN: RAW, fallback 0. */
+static bool l1HgRelevant(const SkinInputRec& r) {
+    return r.headClass || r.headPredicateHidden || !r.headGuardFactsValid || r.systemBakeCandidate || r.actualMeshHeadPresent;
+}
+/* The add's graph-ready proof for an M28 pair's ON record (hgp::readyDowngrade). PIN_RENDER. */
+static bool hgLiveReady(const SkinInputRec& on) {
+    const uint32_t range = on.removeRange > 0 ? on.removeRange : 1u;
+    const uint32_t expectedDraws = headGuardExpectedDraws(on);
+    return Renderer_SceneHasReadySkinnedRange(
+            on.avatarLID, on.meshIdBase, range, expectedDraws,
+            on.objectLID ? on.objectLID : on.avatarLID,
+            static_cast<uint64_t>(g_fallbackMaterial));
+}
+/* [L1-HG] re-check one KEPT avatar (every unit of it is kept): its plan from its own records (restamped with the live
+ * pid, as the splice would) and the live state, then the add's graph-ready downgrade. 0 = every unit gets exactly the
+ * action + fallback it was committed with (so the full path would hit every unit: keep it; its notes / beard states
+ * are returned for replay); 1 = something differs, or a unit would be RETAIN without a fallback (the guard bypass: the
+ * full path processes it every add): re-plan; 2 = the locality precondition failed. units = (P index, S index).
+ * Reads only that avatar's records and its own live state (HG-LIVE-INPUTS). PIN_RENDER. */
+static int l1HgEvalAvatar(uint32_t av, const std::vector<std::pair<uint32_t, uint32_t>>& units,
+                          std::vector<std::pair<uint32_t, uint32_t>>& notesOut,
+                          std::vector<std::pair<uint32_t, uint32_t>>& beardOut) {
+    static std::vector<SkinInputRec> s_r;
+    static std::vector<uint32_t> s_s;
+    auto sit = g_avatarSkinState.find(av);
+    const uint32_t pid = sit == g_avatarSkinState.end() ? 0u : sit->second.paletteId;
+    std::vector<std::pair<uint32_t, uint32_t>> notes;
+    HgLiveEnv env; env.instrument = false; env.noteSink = &notes;
+    std::unordered_map<uint32_t, uint32_t> beard;
+    const int r = l1sk::hgRecheckAvatar(units, SkPendView{}, g_l1CacheS, l1HgRelevant,
+        [pid](SkinInputRec& x) {   /* the splice's restamp of the pid (mm is not read by the plan) */
+            if (x.paletteId != pid) { x.paletteId = pid; x.guardSigValid = 0; }
+        }, env, hgLiveReady, s_r, s_s, beard);
+    if (r != 0) return r;
+    notesOut.insert(notesOut.end(), notes.begin(), notes.end());
+    for (const auto& kv : beard) beardOut.emplace_back(kv.first, kv.second);
+    return 0;
+}
+
 /* A3 RETAINED skinned add-to-graph (OPENGIRL_EOD_SKINRETAIN). The retained sibling
  * of engine_build_skinned_draws_submit: instead of an immediate per-frame submit,
  * route the assembled SDCs into the engine's RETAINED scene-graph skinned lane
@@ -28954,6 +29600,156 @@ RENDERER_API uint32_t engine_build_skinned_draws_add_to_graph(void) {
     const bool shelterHandoffOpen = scene_part_shelter_handoff_open() != 0;
     engine_avatar_hilite_refresh_bias();
     avatarHiliteResolveTargets();
+    /* ═══ [L1] (item 149) the deferred splice. PIN_RENDER; PIN_SEQ unchanged (see the [L1] block at the globals).
+     * PATCH: splice + process only D's units (canonical order, after the prefix, as the full path would reach them);
+     * kept units' guard entries are refreshed below, after the generation prune. FULL: splice everything = today. */
+    const size_t l1PrefixN = g_skinInputs.size();
+    const bool l1Mode = g_l1Deferred;
+    bool l1Patch = false;
+    uint32_t l1Copied = 0;
+    g_l1BodyIdx.clear();
+    if (l1Mode) {
+        g_l1Deferred = false;
+        g_l1InAdd = true;
+        ++g_l1Adds;
+        uint32_t why = 0;
+        if (g_l1AllInval) why |= l1sk::WHY_ALL_INVAL;
+        if (shelterHandoffOpen) why |= l1sk::WHY_HANDOFF;
+        auto live = [](uint32_t av, bool& present, bool& gated, uint32_t& pid) {
+            auto it = g_avatarSkinState.find(av);
+            if (it == g_avatarSkinState.end()) { present = false; gated = true; pid = 0; return; }
+            present = true; gated = it->second.gated != 0; pid = it->second.paletteId;
+        };
+        auto stamp = [](uint32_t av) -> const l1sk::AvStamp* {
+            auto it = g_l1Stamps.find(av); return it == g_l1Stamps.end() ? nullptr : &it->second;
+        };
+        auto retiredF = [](uint64_t h) { return !g_l1Retired.empty() && g_l1Retired.count(h) != 0; };
+        auto invalF = [](uint32_t av) { return g_l1InvAv.count(av) != 0; };
+        auto hiliteF = [](uint32_t av) { return avatarHiliteMatches(av); };
+        const bool hgAv = l1HgAvatarEnabled();
+        l1sk::plan(g_l1S, g_l1CacheS, g_l1SValid, l1PendEntries(), g_l1PendVValid, why, live, stamp, retiredF, invalF, hiliteF,
+                   g_l1Plan, hgAv);
+        g_l1HgNotes.clear(); g_l1HgBeard.clear(); g_l1HgKeptSet.clear();
+        bool hgOldFull = false;   /* [L1-HG] what the crowd-wide rule would have decided (counters only) */
+        if (g_l1Plan.patch && !hgAv) {   /* the crowd-wide rule: an active head-guard plan needs every record: FULL */
+            bool contrib = false;
+            for (size_t i = 0; i < l1PrefixN && !contrib; ++i) contrib = l1UnitContrib(g_skinInputs[i]);
+            for (size_t k = 0; k < g_l1Plan.proc.size() && !contrib; ++k) contrib = l1UnitContrib(skPendAt(g_l1Plan.proc[k]));
+            if (contrib) { g_l1Plan.clear(); g_l1Plan.why = l1sk::WHY_CONTRIB; }
+        } else if (g_l1Plan.patch) {
+            /* [L1-HG] the crowd-wide rule's verdict, by the kinds of contributor it would have seen (counters only). */
+            {
+                uint8_t kinds = 0;
+                for (size_t i = 0; i < l1PrefixN; ++i) kinds |= l1HgOldKind(g_skinInputs[i], false);
+                for (uint32_t k : g_l1Plan.proc) kinds |= l1HgOldKind(skPendAt(k), false);
+                for (uint32_t sIdx : g_l1Plan.keptFromS) kinds |= g_l1CacheS[sIdx].hgKind;   /* cached: no record touched */
+                hgOldFull = kinds != 0;
+                if (hgOldFull) {
+                    g_l1HgOldHidden += (kinds & 1) != 0; g_l1HgOldSys += (kinds & 2) != 0;
+                    g_l1HgOldFactsInert += (kinds & 4) != 0; g_l1HgOldFactsOther += (kinds & 8) != 0;
+                    if (kinds == 4) ++g_l1HgOld0bOnly;
+                }
+            }
+            /* The prefix (Haskell-fed eye/lash, objectLID 0) never feeds the plan; if one ever did, the crowd-wide rule. */
+            bool prefixContrib = false;
+            for (size_t i = 0; i < l1PrefixN && !prefixContrib; ++i) prefixContrib = l1UnitContrib(g_skinInputs[i]);
+            if (prefixContrib) { g_l1Plan.clear(); g_l1Plan.why = l1sk::WHY_CONTRIB; }
+            else {
+                /* Re-check every kept contributor avatar from its own records + live state; demote the changed ones. */
+                bool dup = false;
+                std::unordered_set<uint32_t> demoteAv;
+                if (!g_l1Plan.hgEvalAv.empty()) {
+                    std::unordered_map<uint32_t, std::vector<std::pair<uint32_t, uint32_t>>> unitsOf;
+                    for (uint32_t av : g_l1Plan.hgEvalAv) unitsOf[av];
+                    for (size_t k = 0; k < g_l1Plan.kept.size(); ++k) {
+                        auto it = unitsOf.find(l1PendEntries()[g_l1Plan.kept[k]].av);
+                        if (it != unitsOf.end()) it->second.emplace_back(g_l1Plan.kept[k], g_l1Plan.keptFromS[k]);
+                    }
+                    for (uint32_t av : g_l1Plan.hgEvalAv) {
+                        ++g_l1HgEvalAv;
+                        const int r = l1HgEvalAvatar(av, unitsOf[av], g_l1HgNotes, g_l1HgBeard);
+                        if (r == 0) { ++g_l1HgKeptAv; g_l1HgKeptSet.insert(av); }
+                        else if (r == 1) { ++g_l1HgReplanAv; demoteAv.insert(av); }
+                        else { dup = true; break; }
+                    }
+                }
+                if (!dup) {
+                    l1sk::demote(g_l1Plan, l1PendEntries(), demoteAv);
+                    dup = !hgp::headObjectsUniqueIdx(SkPendView{}, g_l1Plan.proc.data(), g_l1Plan.proc.size());
+                }
+                if (dup) {
+                    ++g_l1HgDup;
+                    g_l1HgNotes.clear(); g_l1HgBeard.clear(); g_l1HgKeptSet.clear();
+                    g_l1Plan.clear(); g_l1Plan.why = l1sk::WHY_HG_DUP;
+                }
+            }
+            if (g_l1Plan.patch) {
+                std::unordered_set<uint32_t> dAv;
+                for (uint32_t k : g_l1Plan.proc) if (l1HgEvalUnit(skPendAt(k))) dAv.insert(skPendAt(k).avatarLID);
+                g_l1HgDAv += dAv.size();
+                if (hgOldFull) ++g_l1HgAvoided;
+            }
+        }
+        /* [L1-ORACLE] sampled: each kept unit's signature as the full path would compute it from the pending record
+         * (re-stamped) must equal its committed guard entry, else the full path would re-add it. A mismatch turns this
+         * frame FULL (self-heal) and is printed. NEGCTL (a dropped generation bump) must make it fire. */
+        if (g_l1Plan.patch && !g_l1Plan.kept.empty() && l1OracleEvery() != 0
+            && (++g_l1OracleTick % l1OracleEvery()) == 0) {
+            ++g_l1OracleRuns;
+            uint64_t mism = 0;
+            for (size_t k = 0; k < g_l1Plan.kept.size(); ++k) {
+                SkinInputRec r = skPendAt(g_l1Plan.kept[k]);
+                auto it = g_avatarSkinState.find(r.avatarLID);
+                if (it != g_avatarSkinState.end() && r.paletteId != it->second.paletteId) {
+                    r.paletteId = it->second.paletteId; r.guardSigValid = 0;
+                }
+                const uint64_t base = (skaddSigCacheEnabled() && r.guardSigValid) ? r.guardSig : skinAddGuardSig(r);
+                const l1sk::UnitCache& uc = g_l1CacheS[g_l1Plan.keptFromS[k]];
+                /* [L1-HG] a kept unit's committed signature carries its head-guard action (headGuardActionSig) */
+                const uint64_t sig = uc.hgAction == HEADGUARD_RAW ? base : headGuardActionSig(base, uc.hgAction, uc.hgFallback);
+                const SkinAddGuardEnt* e = (const SkinAddGuardEnt*)uc.ent;
+                ++g_l1OracleCmp;
+                if (e->sig != sig) ++mism;
+                /* [L1-HG0B] a kept facts-less 0b-inert unit: its live verdicts must still be false */
+                if (l1HgAvatarEnabled() && l1HgFactslessInert(r)) {
+                    ++g_l1Hg0bChecks;
+                    if ((systemBakeSuppressionEnabled() && (headGuardSystemBakeCandidate(r) || headGuardActualMeshHeadPresent(r)))) {
+                        ++g_l1Hg0bMism; ++mism;
+                        printf("[L1-HG0B] MISM frame=%llu av=%u obj=%u: a facts-less unit the rung treats as inert has a live "
+                               "head-guard verdict -> this frame FULL\n", (unsigned long long)g_renderFrameNo, r.avatarLID,
+                               r.objectLID);
+                        fflush(stdout);
+                    }
+                }
+            }
+            if (mism) {
+                g_l1OracleMism += mism;
+                printf("[L1-ORACLE] MISM frame=%llu kept=%zu mism=%llu negctl=%d -> this frame FULL\n",
+                       (unsigned long long)g_renderFrameNo, g_l1Plan.kept.size(), (unsigned long long)mism, l1Negctl() ? 1 : 0);
+                fflush(stdout);
+                g_l1Plan.clear(); g_l1Plan.why = l1sk::WHY_S_INVALID;
+            }
+        }
+        l1Patch = g_l1Plan.patch;
+        if (!l1Patch) { ++g_l1Fulls; for (int b = 0; b < l1sk::WHY_BITS; ++b) if (g_l1Plan.why & (1u << b)) ++g_l1Why[b]; }
+        else if (g_l1Plan.proc.empty()) ++g_l1Skips;
+        else ++g_l1Patches;
+        const bool skrecOn = skrecEnabled();
+        const uint64_t scSpT0 = sceneCopyTsc();   /* [SCENE-COPY] sk.splice, now inside add-to-graph */
+        const size_t nP = skPendN();
+        const size_t nSplice = l1Patch ? g_l1Plan.proc.size() : nP;
+        for (size_t m = 0; m < nSplice; ++m) {
+            const uint32_t k = l1Patch ? g_l1Plan.proc[m] : (uint32_t)m;
+            if (fb1SpliceOne(skPendAt(k), g_l1Retired, skrecOn)) { g_l1BodyIdx.push_back(k); ++l1Copied; }
+        }
+        sceneCopyNote(SC_SK_SPLICE, l1Copied, (skrecOn ? 1u : 2u) * sizeof(SkinInputRec) * (uint64_t)l1Copied,
+                      sceneCopyTsc() - scSpT0);
+        g_fb1SplicedRecs += l1Copied;
+        g_l1Copied += l1Copied;
+        g_l1Retired.clear();
+        if (l1Patch) { g_l1KeptUnits += g_l1Plan.kept.size(); g_l1ProcUnits += g_l1Plan.proc.size(); }
+        K.inputs += l1Copied;
+    }
     ++g_skinAddGuardGen;
     /* Generation prune (backstop for units that stop being built without a
      * removeSkinned — e.g. long out-of-frustum). Every 512 calls, drop entries
@@ -28964,7 +29760,29 @@ RENDERER_API uint32_t engine_build_skinned_draws_add_to_graph(void) {
             else ++it;
         }
     }
+    /* [L1] kept units: the hit the full path would take, in place (after the prune, before any processing). */
+    if (l1Patch)
+        for (uint32_t sIdx : g_l1Plan.keptFromS) {
+            SkinAddGuardEnt* e = (SkinAddGuardEnt*)g_l1CacheS[sIdx].ent;
+            e->gen = g_skinAddGuardGen;
+            out += e->emitCount;
+            ++g_skGuardSkip; ++skHits;
+        }
     HeadGuardPlan headPlan = headGuardBuildPlan();
+    if (l1Patch && systemBakeSuppressionEnabled()) {   /* [L1] the plan's mesh-head notes for kept units */
+        for (size_t k = 0; k < g_l1Plan.kept.size(); ++k) {
+            const l1sk::UnitCache& u = g_l1CacheS[g_l1Plan.keptFromS[k]];
+            if (!u.meshHeadNote) continue;
+            const uint32_t av = l1PendEntries()[g_l1Plan.kept[k]].av;
+            if (!g_l1HgKeptSet.empty() && g_l1HgKeptSet.count(av)) continue;   /* [L1-HG] re-checked: its notes below */
+            scene_part_shelter_note_mesh_head(av, u.objectLID);
+            g_skaddAcc.notesN++;
+        }
+        for (const auto& nt : g_l1HgNotes) {   /* [L1-HG] the notes the re-check of a kept avatar made (live verdicts) */
+            scene_part_shelter_note_mesh_head(nt.first, nt.second);
+            g_skaddAcc.notesN++;
+        }
+    }
     { const double t = db_now_ms(); skPlanMs = t - skT0; K.plan += skPlanMs; }
     std::vector<uint8_t> processed;
     if (headPlan.active) processed.assign(g_skinInputs.size(), 0);
@@ -29037,6 +29855,7 @@ RENDERER_API uint32_t engine_build_skinned_draws_add_to_graph(void) {
         }
         g_skGuardRun++;
         skRuns++;
+        if (!g_l1InAdd) g_l1InvAv.insert(in.avatarLID);   /* [L1] a non-L1 add that runs a unit: S may not keep it */
         const double sk1 = skSplit ? db_now_ms() : 0.0;   /* [SKADD-SPLIT] guard decision done */
         if (skSplit) K.guard += sk1 - sk0;
         uint32_t unitEmits = 0;
@@ -29047,8 +29866,11 @@ RENDERER_API uint32_t engine_build_skinned_draws_add_to_graph(void) {
          * stale-emit-shape fix; mirrors DrawLoopBody.hs:1301). removeRange==0 for
          * eye/lash (each is its own meshId — no range purge). */
         if (headAction != HEADGUARD_RETAIN
-            && in.removeRange > 0 && in.paletteId != 0)
+            && in.removeRange > 0 && in.paletteId != 0) {
+            t_l1OwnPurge = true;   /* [L1] this unit's own purge: its guard erase is not a foreign invalidation */
             Renderer_SceneRemoveSkinnedMeshRange(in.avatarLID, in.meshIdBase, in.removeRange);
+            t_l1OwnPurge = false;
+        }
         const double sk2 = skSplit ? db_now_ms() : 0.0;   /* [SKADD-SPLIT] purge done */
         if (skSplit) { K.purge += sk2 - sk1; skPurgeMs += sk2 - sk1; }
 
@@ -29201,6 +30023,7 @@ RENDERER_API uint32_t engine_build_skinned_draws_add_to_graph(void) {
          * one slower frame). Cap guards against key-churn growth (avatarLID/meshIdBase
          * mutate under re-decode + atlas re-home churn). */
         if (!unresolvedHeadFallback) {
+            if (g_skinAddGuard.size() > 200000) g_l1Foreign = true;   /* [L1] the cap clear frees every cached entry */
             capClearLog(g_skinAddGuard, 200000, "g_skinAddGuard");
             g_skinAddGuard[gkey] = SkinAddGuardEnt{ gsig, unitEmits, g_skinAddGuardGen };
         }
@@ -29214,47 +30037,21 @@ RENDERER_API uint32_t engine_build_skinned_draws_add_to_graph(void) {
     if (headPlan.active) {
         for (size_t onIndex : headPlan.earlyOn) processInput(onIndex);
         const double skR0 = db_now_ms();   /* [SKADD-SPLIT] ready-range queries + beard census */
-        for (size_t offIndex = 0; offIndex < g_skinInputs.size(); ++offIndex) {
-            const uint8_t suppressAction = headPlan.action[offIndex];
-            if (!headGuardSuppresses(suppressAction)) continue;
-            /* M44d system suppression is proved by post-classifier outfit
-             * provenance, not by a replacement draw. M28 actions below keep
-             * their original graph-ready donor proof unchanged. */
-            if (suppressAction == HEADGUARD_SYSTEM_SUPPRESS) continue;
-            const int32_t onIndex = headPlan.pairInput[offIndex];
-            if (onIndex < 0 || static_cast<size_t>(onIndex) >= g_skinInputs.size()) {
-                headPlan.action[offIndex] = HEADGUARD_RETAIN;
-                continue;
-            }
-            const SkinInputRec& on = g_skinInputs[static_cast<size_t>(onIndex)];
-            const uint32_t range = on.removeRange > 0 ? on.removeRange : 1u;
-            const uint32_t expectedDraws = headGuardExpectedDraws(on);
-            if (!Renderer_SceneHasReadySkinnedRange(
-                    on.avatarLID, on.meshIdBase, range, expectedDraws,
-                    on.objectLID ? on.objectLID : on.avatarLID,
-                    static_cast<uint64_t>(g_fallbackMaterial))) {
-                headPlan.action[offIndex] = HEADGUARD_RETAIN;
-            }
-        }
+        hgp::readyDowngrade(headPlan, g_skinInputs.data(), g_skinInputs.size(), hgLiveReady);
         /* The census is scoped by scene_part_shelter_set_beard_state to the
          * active SELF arrival. 1 means current/sheltered outfit provenance
          * suppresses every system row; 2 is the explicit classic fail-open. */
         std::unordered_map<uint32_t, uint32_t> beardState;
-        for (size_t i = 0; i < g_skinInputs.size(); ++i) {
-            if (i >= headPlan.systemBakeCandidate.size()
-                || !headPlan.systemBakeCandidate[i]) continue;
-            const uint32_t av = g_skinInputs[i].avatarLID;
-            const uint32_t state = headPlan.action[i] == HEADGUARD_SYSTEM_SUPPRESS
-                                 ? 1u : 2u;
-            auto it = beardState.find(av);
-            if (it == beardState.end()) beardState.emplace(av, state);
-            else if (state == 2u) it->second = 2u;
-        }
+        hgp::beardStates(headPlan, g_skinInputs.data(), g_skinInputs.size(), beardState);
         for (const auto& kv : beardState)
             scene_part_shelter_set_beard_state(kv.first, kv.second);
         skReadyMs = db_now_ms() - skR0;
         K.ready += skReadyMs;
     }
+    /* [L1-HG] the beard census states of the kept re-checked avatars (the full path sets them in the block above; one
+     * state per avatar, so the order across avatars is not part of the result). */
+    if (l1Patch)
+        for (const auto& b : g_l1HgBeard) scene_part_shelter_set_beard_state(b.first, b.second);
     for (size_t i = 0; i < g_skinInputs.size(); ++i) processInput(i);
     /* [SKADD-SPLIT] call total + worst call (window). */
     {
@@ -29265,7 +30062,68 @@ RENDERER_API uint32_t engine_build_skinned_draws_add_to_graph(void) {
             K.wInputs = (uint32_t)g_skinInputs.size(); K.wHits = skHits; K.wRuns = skRuns; K.wFaces = skFaces;
             K.wPlan = skPlanMs; K.wReady = skReadyMs; K.wAdd = skAddMs; K.wPurge = skPurgeMs;
         }
+        if (g_l1CurOpen) {   /* [L1F] the L1 fields of this frame's row */
+            g_l1Cur.mode = !l1Mode ? 0u : !l1Patch ? 1u : g_l1Plan.proc.empty() ? 2u : 3u;
+            g_l1Cur.dAvL1 = l1Patch ? g_l1Plan.dirtyAvN : 0u;
+            g_l1Cur.keptN = l1Patch ? (uint32_t)g_l1Plan.kept.size() : 0u;
+            if (l1Mode) g_l1Cur.splicedRec = l1Copied;
+        }
+        l1RowEmit(skRuns, skHits, dTot);   /* [L1F] print-only: close this frame's row */
     }
+    /* [L1] what this add committed becomes S: the cache of every P unit (kept units carry theirs; units spliced here
+     * look their guard entry up once), and the live stamp of every avatar of P. A foreign guard erase during this add
+     * leaves S invalid (the next one takes the FULL path); what an add that is not an L1 add does to S: last branch. */
+    if (l1Mode && !g_l1Foreign) {
+        static std::vector<l1sk::UnitCache> s_nc;
+        s_nc.assign(l1PendEntries().size(), l1sk::UnitCache{});
+        if (l1Patch)
+            for (size_t k = 0; k < g_l1Plan.kept.size(); ++k) s_nc[g_l1Plan.kept[k]] = g_l1CacheS[g_l1Plan.keptFromS[k]];
+        for (size_t m = 0; m < g_l1BodyIdx.size(); ++m) {
+            const SkinInputRec& r = g_skinInputs[l1PrefixN + m];
+            auto it = g_skinAddGuard.find(((uint64_t)r.avatarLID << 32) | (uint64_t)r.meshIdBase);
+            l1sk::UnitCache& u = s_nc[g_l1BodyIdx[m]];
+            u.ent = it == g_skinAddGuard.end() ? nullptr : (void*)&it->second;
+            u.objectLID = r.objectLID;
+            u.meshHeadNote = l1UnitMeshHeadNote(r) ? 1 : 0;
+            u.planContrib = (l1HgAvatarEnabled() ? l1HgEvalUnit(r) : l1UnitContribCached(r)) ? 1 : 0;
+            const size_t ii = l1PrefixN + m;   /* [L1-HG] the action + fallback this unit was committed with */
+            u.hgAction = headPlan.active ? headPlan.action[ii] : (uint8_t)HEADGUARD_RAW;
+            u.hgFallback = headPlan.active ? headPlan.fallbackMaterial[ii] : 0;
+            u.hgKind = l1HgOldKind(r, true);
+        }
+        g_l1CacheS.swap(s_nc);
+        if (!g_skPendKept) { g_l1S.swap(g_l1PendV); g_l1SKeptVer = 0; }
+        else if (g_l1SKeptVer != g_skKept.ver) { g_l1S = g_skKept.ent; g_l1SKeptVer = g_skKept.ver; }   /* [SKKEPT] same version = same entries */
+        g_l1SValid = true;
+        g_l1Stamps.clear();
+        uint32_t lastAv = 0; bool haveLast = false;
+        for (const l1sk::VEnt& e : g_l1S) {
+            if (haveLast && e.av == lastAv) continue;
+            lastAv = e.av; haveLast = true;
+            if (g_l1Stamps.count(e.av)) continue;
+            l1sk::AvStamp st;
+            auto it = g_avatarSkinState.find(e.av);
+            if (it != g_avatarSkinState.end()) { st.pid = it->second.paletteId; st.spliced = it->second.gated ? 0 : 1; }
+            g_l1Stamps.emplace(e.av, st);
+        }
+    } else if (l1Mode) {
+        ++g_l1ForeignN;
+        g_l1SValid = false;
+    } else {
+        /* A non-L1 add (no deferral: the first frame, an add whose pending build carried no entries, e.g. the frame
+         * after a draw-cache hit, an inline build). S SURVIVES it: every unit it runs put its avatar in g_l1InvAv
+         * (above), every erase it causes goes through the hooks, and the sets are cleared only by the next L1 add.
+         * Its hits only refresh generations. Bounded: past 512 such adds in a row the generation prune could reach
+         * S's entries, so S is dropped. */
+        ++g_l1NonL1Adds;
+        if (g_l1Foreign) g_l1SValid = false;   /* the size-cap clear in this add: it freed the entries S points at */
+        if (++g_l1NonL1Run > 512u) g_l1SValid = false;
+    }
+    if (l1Mode) {
+        skPendClear(); g_l1PendVValid = false;
+        g_l1InvAv.clear(); g_l1AllInval = false; g_l1NonL1Run = 0;
+    }
+    g_l1Foreign = false; g_l1InAdd = false;
     return out;
 }
 
@@ -29276,8 +30134,7 @@ RENDERER_API uint32_t engine_visual_r9_snapshot_avatar_diag(
     if (!avatarLids || !outWords || wordsPerRecord < 7u) return 0;
     static std::unordered_map<uint32_t, uint32_t> inputCounts;
     inputCounts.clear();
-    inputCounts.reserve(g_skinInputs.size());
-    for (const SkinInputRec& in : g_skinInputs) ++inputCounts[in.avatarLID];
+    skBuildOutEach([&](const SkinInputRec& in) { ++inputCounts[in.avatarLID]; });
 
     for (uint32_t i = 0; i < count; ++i) {
         const uint32_t lid = avatarLids[i];
@@ -29307,9 +30164,11 @@ RENDERER_API uint32_t engine_visual_r9_snapshot_avatar_diag(
 
 RENDERER_API void engine_drawbuilder_skinadd_invalidate_all(void) {
     g_skinAddGuard.clear();
+    g_l1AllInval = true; if (g_l1InAdd) g_l1Foreign = true;   /* [L1] */
 }
 
 RENDERER_API void engine_drawbuilder_skinadd_invalidate_avatar(uint32_t avatarLID) {
+    if (!t_l1OwnPurge) { g_l1InvAv.insert(avatarLID); if (g_l1InAdd) g_l1Foreign = true; }   /* [L1] */
     for (auto it = g_skinAddGuard.begin(); it != g_skinAddGuard.end(); ) {
         if ((uint32_t)(it->first >> 32) == avatarLID) it = g_skinAddGuard.erase(it);
         else ++it;
@@ -29324,8 +30183,12 @@ RENDERER_API void engine_drawbuilder_skinadd_invalidate_range(uint32_t avatarLID
      * can fall inside the range) and this hook fires per RUN unit from
      * add_to_graph's own purge — a full map walk here would be O(units²) on a
      * cold build frame. Fall back to the walk only for oversize ranges. */
+    if (!t_l1OwnPurge) { g_l1InvAv.insert(avatarLID); if (g_l1InAdd) g_l1Foreign = true; }   /* [L1] */
     g_skinAddGuard.erase(((uint64_t)avatarLID << 32) | (uint64_t)meshIdBase);
-    if (count <= 256u) return;
+    if (count <= 256u) {
+        return;
+    }
+    if (t_l1OwnPurge && g_l1InAdd) g_l1Foreign = true;   /* [L1] an oversize own purge walks other keys too */
     for (auto it = g_skinAddGuard.begin(); it != g_skinAddGuard.end(); ) {
         const uint32_t av = (uint32_t)(it->first >> 32);
         const uint32_t mb = (uint32_t)(it->first & 0xFFFFFFFFu);
@@ -29430,6 +30293,7 @@ extern "C" RENDERER_API void engine_skinned_body_splice(
     }
     /* [LOD-CHEAP-MED] publish the body build's cheap-only mesh set at the g_skPending handoff (render thread). */
     lodCheapMedPublish();
+    const auto l1SpT0 = std::chrono::steady_clock::now();   /* [L1F] print-only splice clock */
 
     /* ---- 1. drain the retire set (M-5 / hazard H-B) ---------------------------------- */
     std::unordered_set<uint64_t> retired;
@@ -29441,48 +30305,33 @@ extern "C" RENDERER_API void engine_skinned_body_splice(
     /* ---- 2. splice the pending body build in, re-stamping the live per-avatar fields --- */
     size_t spliced = 0;
     const bool skrecOn = skrecEnabled();
-    const uint64_t scSpT0 = sceneCopyTsc();   /* [SCENE-COPY] sk.splice (loop-timed) */
-    for (const SkinInputRec& src : g_skPending) {
-        /* departed / gated: an avatar gone or held between build and add must NOT be added.
-         * Dropping is one frame of absence; adding is the arrival-explosion class (gated) or
-         * a draw referencing a torn-down avatar (departed). */
-        auto it = g_avatarSkinState.find(src.avatarLID);
-        if (it == g_avatarSkinState.end()) { g_fb1DropDeparted++; continue; }
-        if (it->second.gated != 0)         { g_fb1DropGated++;    continue; }
-        /* retired buffer: the record names geometry that was freed inside the window. */
-        if (!retired.empty() &&
-            (retired.count(src.vb) || retired.count(src.ib))) { g_fb1DropRetired++; continue; }
-
-        /* The re-stamp, one body for both arms and the oracle (counts only when asked). */
-        auto restamp = [&](SkinInputRec& rec, bool count) {
-            memcpy(rec.mm, it->second.rootM44, 64);          /* render-inert, defence in depth */
-            if (rec.paletteId != it->second.paletteId) {     /* ★ IN skinAddGuardSig — required */
-                rec.paletteId = it->second.paletteId;
-                rec.guardSigValid = 0;                       /* SKADD-DELETE D1: sig-relevant field changed => recompute at add */
-                if (count) g_fb1RestampPid++;
-            }
-        };
-        if (skrecOn) {
-            /* SKREC: one copy (push the pending record), then re-stamp in place. */
-            g_skinInputs.push_back(src);
-            restamp(g_skinInputs.back(), true);
-            if (skrecOracle()) {
-                SkinInputRec oldR = src;                      /* the old path, verbatim */
-                restamp(oldR, false);
-                skrecRecCheck(&oldR, &g_skinInputs.back(), sizeof(SkinInputRec));
-            }
-        } else {
-            SkinInputRec rec = src;
-            restamp(rec, true);
-            g_skinInputs.push_back(rec);
-        }
-        spliced++;
+    /* [L1] (item 149) PIN_RENDER: when the pending build carries its L1 entries, the splice is DEFERRED to
+     * add-to-graph, which splices only the avatars whose units changed (l1_skin_patch.h). The retire set drained
+     * above is stashed so the deferred splice drops exactly what this one would have. Same thread, same frame,
+     * nothing in between reads g_skinInputs' body part (the fbTouch block reads g_skBuiltMeshIds). */
+    if (g_l1Deferred) { g_l1Deferred = false; ++g_l1Orphans; }   /* defensive: a deferral whose add never came */
+    if (l1SkPatchEnabled() && g_l1PendVValid && skPendN() != 0 && l1PendEntries().size() == skPendN()) {
+        g_l1Retired.swap(retired);
+        g_l1Deferred = true;
+        spliced = skPendN();   /* logical: nothing is structurally absent */
+    } else {
+        const uint64_t scSpT0 = sceneCopyTsc();   /* [SCENE-COPY] sk.splice (loop-timed) */
+        for (size_t k = 0, n = skPendN(); k < n; ++k)
+            if (fb1SpliceOne(skPendAt(k), retired, skrecOn)) spliced++;
+        sceneCopyNote(SC_SK_SPLICE, spliced, (skrecOn ? 1u : 2u) * sizeof(SkinInputRec) * (uint64_t)spliced,
+                      sceneCopyTsc() - scSpT0);
+        skPendClear();
+        g_fb1SplicedRecs += spliced;
     }
-    sceneCopyNote(SC_SK_SPLICE, spliced, (skrecOn ? 1u : 2u) * sizeof(SkinInputRec) * (uint64_t)spliced,
-                  sceneCopyTsc() - scSpT0);
-    g_skPending.clear();
-    g_fb1SplicedRecs += spliced;
     g_fb1Splices++;
+    if (g_l1PendRowValid) {   /* [L1F] print-only: open this frame's row; add-to-graph closes it */
+        g_l1Cur.b = g_l1PendRow;
+        g_l1Cur.frame = g_renderFrameNo;
+        g_l1Cur.splicedRec = g_l1Deferred ? 0u : (uint32_t)spliced;   /* deferred: add-to-graph counts its copies */
+        g_l1Cur.spliceMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - l1SpT0).count();
+        g_l1CurOpen = true;
+        g_l1PendRowValid = false;
+    }
 
     /* ---- 3. structural-absence fallback ---------------------------------------------- */
     if (doBuild && spliced == 0 && (g_fb1BodyBuilds == 0 || Renderer_EngineThreadDepth() != 2)) {
@@ -29503,6 +30352,15 @@ extern "C" RENDERER_API void engine_skinned_body_splice(
     /* [F7] PIN_RENDER (caller, at arm): the camera this frame's inline build would have read, right here. */
     renderer_get_camera(g_skBodyParams.view, g_skBodyParams.proj, g_skBodyParams.pos);
     g_skBodyParams.armed = doBuild ? 1u : 0u;
+    g_skBodyParams.armCause = g_l1ArmCauseNote;   /* [L1F] print-only */
+    g_l1ArmCauseNote = 0;
+}
+
+/* [L1F] (item 149) print-only: the caller's reason for arming this frame's skinned build, the Haskell
+ * drawCacheFireMask (OpenGirl.hs, bit 0x8000 = OPENGIRL loop-delete off). Called just before engine_skinned_body_splice
+ * on the render thread; carried by g_skBodyParams into the build's [L1F] row. Never read by the build. */
+extern "C" RENDERER_API void engine_l1_note_arm_cause(uint32_t cause) {
+    g_l1ArmCauseNote = cause;
 }
 
 /* M-1: the BODY build. Called from the tail of VulkanEngine::endFrameBody(), after present
@@ -29520,11 +30378,13 @@ extern "C" RENDERER_API double engine_skinned_body_build_tick(void) {
     /* [FB1S-OVL] FREE: per-build gate state. Off the strand (serial arm, inline fallback) the gate stays a no-op. */
     t_ovlPassed = !t_ovlStrand; t_ovlWaitMs = 0.0; t_ovlFrontMs = 0.0; t_ovlT0 = t0;
     t_ovlAbandoned = false;
+    t_l1T0 = t0; t_l1FrontSeen = false; t_l1FrontMs = 0.0;   /* [L1F] print-only front stamp */
     g_skBodyBuildThreadTag.store(fb1ThreadTag(), std::memory_order_relaxed);
     g_skBodyBuildInFlight.store(1, std::memory_order_release);
     /* [FB1S-OVL F3] PIN_ENGINE lane. On the strand this clear runs BEFORE the frame part's outcome is known, and the
      * serial arm's error frame never reaches it. So the strand keeps the old vector aside (O(1) swap, same empty
      * g_skinInputs for the build) and the abandon path below puts it back. Off the strand: the unchanged clear. */
+    g_skKeptOut = false;   /* [SKKEPT] */
     if (t_ovlStrand) { g_skOvlKeep.clear(); g_skOvlKeep.swap(g_skinInputs); }
     else g_skinInputs.clear();
     /* [FB1S-OVL F3 Q6] PIN_ENGINE lane, strand only. Two small copies + one integer per strand build: one map node
@@ -29537,9 +30397,11 @@ extern "C" RENDERER_API double engine_skinned_body_build_tick(void) {
         g_skOvlKeepMatGen = g_skMatLastGen;
     }
     t_skBodyCam = true;    /* [F7] the build reads g_skBodyParams' camera copy, not the caller's live staging */
+    t_l1BodyTick = true;   /* [L1] a body build: its entries may travel with g_skPending */
     engine_build_skinned_draws_own(g_skBodyParams.camX, g_skBodyParams.camY, g_skBodyParams.camZ,
                                    g_skBodyParams.drawDist, g_skBodyParams.myAvatarLocalID,
                                    g_skBodyParams.marginScale, 1);
+    t_l1BodyTick = false;
     t_skBodyCam = false;
     if (t_ovlStrand) g_ovlFrontInFlight.store(0, std::memory_order_release);   /* [F1.1] a build that reached no gate */
     if (t_ovlAbandoned) {
@@ -29548,6 +30410,7 @@ extern "C" RENDERER_API double engine_skinned_body_build_tick(void) {
          * runs): the build still owed, g_skinInputs as the caller's add_to_graph consumed it, no build counted.
          * engine-frame is parked in its join and the caller has not passed its barrier, so this thread owns both. */
         g_skinInputs.clear(); g_skinInputs.swap(g_skOvlKeep);
+        g_skKept.invalidate(skkl::W_ABANDON); g_skKeptOut = false;   /* [SKKEPT] this front emptied its dirty avatars in the store */
         g_skBodyParams.armed = 1;
         /* [F3 Q6] PIN_SEQ(bodyBuildWindow): the next build's G2 decision and L5 pass start from what the serial arm's
          * would. Streaks: the abandoned decision's clean verdicts are not counted. Changed set + cursor: the next L5
@@ -29565,9 +30428,25 @@ extern "C" RENDERER_API double engine_skinned_body_build_tick(void) {
     }
     g_skBodyBuildInFlight.store(0, std::memory_order_release);
     g_fb1BodyBuilds++;
+    if ((g_fb1BodyBuilds % 120) == 0) skKeptPrint();   /* [SKKEPT] */
     /* [FB1S-OVL] the returned ms (bodyBuildMs) is the build's WORK wall in both arms: the gate wait is not build work. */
     const double workMs = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - t0).count() - t_ovlWaitMs;
+    {   /* [L1F] print-only: this build's row. G2 inactive => every avatar rebuilt (dAv = -1). */
+        L1BuildRow& r = g_l1BuildRow;
+        r.cause = g_skBodyParams.armCause;
+        r.outRec = (uint32_t)(g_skKeptOut ? g_skKept.size() : g_skinInputs.size());
+        r.freshRec = r.outRec - (uint32_t)std::min<uint64_t>(g_l1RetAppendN, r.outRec);
+        r.avN = (uint32_t)g_skAvDirty.size();
+        if (g_skG2Active) {
+            uint32_t d = 0;
+            for (const auto& kv : g_skAvDirty) if (kv.second) ++d;
+            r.dirtyAv = (int32_t)d;
+        } else r.dirtyAv = -1;
+        r.frontMs = t_l1FrontSeen ? t_l1FrontMs : workMs;
+        r.backMs = workMs - r.frontMs;
+        g_l1BuildRowFresh = true;
+    }
     if (t_ovlStrand) {
         ++g_ovlBuilds;
         g_ovlFrontCumMs += t_ovlFrontMs; g_ovlWaitCumMs += t_ovlWaitMs; g_ovlBackCumMs += workMs - t_ovlFrontMs;
@@ -29654,6 +30533,40 @@ extern "C" RENDERER_API void engine_skinned_body_print_stats(unsigned long long 
                 (unsigned long long)g_ovlEfBarrier.load(std::memory_order_relaxed),
                 (unsigned long long)g_ovlAbandons,
                 (unsigned long long)g_ovlLatchSkips.load(std::memory_order_relaxed));
+    }
+    /* [L1] cumulative (item 149): adds = deferred (L1) add-to-graph calls; full / skip (D empty) / patch; whyBits =
+     * FULL reasons by l1sk::WHY_* bit (off, sInvalid, pInvalid, allInval, handoff, contrib, hgDup); copied = records the L1 adds
+     * spliced; kept / proc = units kept in place / spliced + processed; foreign = L1 adds a foreign guard erase made
+     * FULL next; nonL1 = adds with no deferral; oracle = sampled kept-unit signature checks (mism must stay 0). */
+    fprintf(stdout, "[L1] frame=%llu on=%d adds=%llu full=%llu skip=%llu patch=%llu whyBits=%llu,%llu,%llu,%llu,%llu,%llu,%llu"
+                    " copied=%llu kept=%llu proc=%llu orphans=%llu foreign=%llu nonL1=%llu oracleRuns=%llu oracleCmp=%llu"
+                    " oracleMism=%llu negctl=%d negSkips=%llu\n",
+            frame, l1SkPatchEnabled() ? 1 : 0, (unsigned long long)g_l1Adds, (unsigned long long)g_l1Fulls,
+            (unsigned long long)g_l1Skips, (unsigned long long)g_l1Patches,
+            (unsigned long long)g_l1Why[0], (unsigned long long)g_l1Why[1], (unsigned long long)g_l1Why[2],
+            (unsigned long long)g_l1Why[3], (unsigned long long)g_l1Why[4], (unsigned long long)g_l1Why[5],
+            (unsigned long long)g_l1Why[6],
+            (unsigned long long)g_l1Copied, (unsigned long long)g_l1KeptUnits, (unsigned long long)g_l1ProcUnits,
+            (unsigned long long)g_l1Orphans, (unsigned long long)g_l1ForeignN, (unsigned long long)g_l1NonL1Adds,
+            (unsigned long long)g_l1OracleRuns, (unsigned long long)g_l1OracleCmp, (unsigned long long)g_l1OracleMism,
+            l1Negctl() ? 1 : 0, (unsigned long long)g_l1NegctlSkips);
+    /* [L1-HG] cumulative (see the counters' block at the globals). Must hold on a live leg: hg0bMism = 0, oracleMism = 0. */
+    fprintf(stdout, "[L1-HG] frame=%llu on=%d evalAv=%llu keptAv=%llu replanAv=%llu dAv=%llu avoided=%llu dup=%llu"
+                    " oldFull: hidden=%llu sys=%llu factsInert=%llu factsOther=%llu factsInertOnly=%llu hg0bChecks=%llu"
+                    " hg0bMism=%llu\n",
+            frame, l1HgAvatarEnabled() ? 1 : 0, (unsigned long long)g_l1HgEvalAv, (unsigned long long)g_l1HgKeptAv,
+            (unsigned long long)g_l1HgReplanAv, (unsigned long long)g_l1HgDAv, (unsigned long long)g_l1HgAvoided,
+            (unsigned long long)g_l1HgDup, (unsigned long long)g_l1HgOldHidden, (unsigned long long)g_l1HgOldSys,
+            (unsigned long long)g_l1HgOldFactsInert, (unsigned long long)g_l1HgOldFactsOther,
+            (unsigned long long)g_l1HgOld0bOnly, (unsigned long long)g_l1Hg0bChecks, (unsigned long long)g_l1Hg0bMism);
+    /* [L1F] cumulative summary (item 149): rows = spliced body builds; zeroDirty = rows whose build had G2 dirty = 0;
+     * bit<k> = rows whose arm cause carried bit 1<<k (Haskell drawCacheFireMask order). Print-only. */
+    if (g_l1RowsCum) {
+        fprintf(stdout, "[L1F-SUM] frame=%llu rows=%llu zeroDirty=%llu bits=", frame,
+                (unsigned long long)g_l1RowsCum, (unsigned long long)g_l1RowsZeroDirtyCum);
+        for (int b = 0; b < 16; ++b)
+            fprintf(stdout, "%s%llu", b ? "," : "", (unsigned long long)g_l1CauseBitCum[b]);
+        fprintf(stdout, "\n");
     }
     fflush(stdout);
 }

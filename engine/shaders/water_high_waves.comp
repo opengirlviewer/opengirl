@@ -1,0 +1,20 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// One tile of moving sea, drawn fresh each frame: a sum of waves that all repeat exactly at the tile's edge.
+// Out: height (m), slope x, slope z, slope squared. The smaller copies then keep BOTH the mean slope and how rough the lost detail was.
+layout(local_size_x = 8, local_size_y = 8) in;
+struct Wave { vec4 mnap; };   // whole waves across the tile x / z, height (m), phase now (rad, moved on by the CPU)
+layout(std430, set = 1, binding = 7) readonly buffer Waves { vec4 head[4]; Wave w[]; } W;   // head[c] = tile size, first wave, wave count, drag
+layout(set = 1, binding = 29, rgba16f) writeonly uniform image2DArray longOut;
+layout(set = 1, binding = 30, rgba16f) writeonly uniform image2D shortOut;
+layout(push_constant) uniform PC { int tile; } pc;
+void main() {
+  int c = pc.tile; vec4 hd = W.head[c]; vec2 p = (vec2(gl_GlobalInvocationID.xy) + 0.5)/(c < 2 ? 128.0 : 256.0); vec3 a = vec3(0.0); float two = 6.28318530718;
+  for (int i = int(hd.y); i < int(hd.y + hd.z); ++i) {
+    vec4 q = W.w[i].mnap; float ph = two*dot(q.xy, p) + q.w; float e = exp(sin(ph) - 1.0), d = e*cos(ph); vec2 k = two*q.xy/hd.x;
+    a += vec3(q.z*(e - 0.4658), q.z*d*k);                     // sharp crests, flat troughs
+    p -= normalize(q.xy)*d*q.z*hd.w/hd.x;                       // each wave drags the ones after it: crests bunch up
+  }
+  vec4 o = vec4(a, dot(a.yz, a.yz)); ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+  if (c < 2) imageStore(longOut, ivec3(at, c), o); else imageStore(shortOut, at, o);
+}

@@ -339,9 +339,9 @@ main = do
      _ <- say "@detach:collars/red=force"
      ds <- reverse <$> readIORef (wDetach w)
      ps <- readIORef (wPaths w)
-     check res "@detach:<point>=force -> the item on that point" (take 1 ds == [[collarItem]])
-     check res "@remattach:<uuid>=force -> that attachment" (take 1 (drop 1 ds) == [[shirtItem]])
-     check res "@detachme=force (child prim) -> its own attachment" (drop 2 ds == [[collarItem]])
+     check res "@detach:<point>=force -> nothing as long as nobody looks for \"nostrip\"" (length ds == 2)
+     check res "@remattach:<uuid>=force -> that attachment" (take 1 ds == [[shirtItem]])
+     check res "@detachme=force (child prim) -> its own attachment" (drop 1 ds == [[collarItem]])
      check res "@detach:<folder>=force still reads an #RLV path" (ps == ["detachpath:collars/red"])
 
   -- ======================= (c) early queue =======================

@@ -21,8 +21,17 @@
  *   descriptors, no command interpreter. The old path (rundll32 through the process library) started no browser
  *   in a real click test and the failure was swallowed. AllowSetForegroundWindow(ASFW_ANY) first: the click came from our window,
  *   so the browser it starts may take the foreground instead of opening behind the viewer.
+ *
+ * int bg_direct_end_register(void)   (2026-12-21, row 92)
+ *   Call once, BEFORE anything else registers exit work (Logq). From then on, a process that has started an installer
+ *   ends itself with TerminateProcess(0) as the LAST step of its normal exit: the RTS shutdown, the log queue's flush
+ *   and every later-registered exit step have run by then (the exit table runs last-registered first). What it skips is
+ *   only Windows' DLL shutdown, where a finished process was twice seen looping forever inside RtlAllocateHeap
+ *   (12-20, 12-21): no window, cannot be ended by taskkill, and Setup would refuse to replace its files.
+ *   Every exit that did not start an installer is unchanged. 0 = registered.
  */
 #include <stdint.h>
+#include <stdio.h>
 #include <wchar.h>
 
 #ifdef _WIN32
@@ -38,6 +47,30 @@ static const wchar_t *base_name(const wchar_t *p)
         if (*q == L'\\' || *q == L'/') b = q + 1;
     return b;
 }
+
+int __cdecl _crt_atexit(void (__cdecl *fn)(void));   /* the process exit table (corecrt_startup.h) */
+
+static volatile LONG g_installer_started = 0;
+
+static DWORD WINAPI bg_flush_c_streams(LPVOID unused)
+{
+    (void)unused;
+    fflush(NULL);
+    return 0;
+}
+
+static void __cdecl bg_direct_end(void)
+{
+    if (!g_installer_started) return;
+    /* Logq has drained its pipes, not the C library's buffers: the last printf lines still sit there. Flush them, but never
+     * wait for it: other threads are alive, and one blocked writing to stdout holds the stream's lock for good. So the
+     * flush runs on a thread of its own and gets 1 s; the end below needs no lock at all. */
+    HANDLE t = CreateThread(NULL, 0, bg_flush_c_streams, NULL, 0, NULL);
+    if (t) WaitForSingleObject(t, 1000);
+    TerminateProcess(GetCurrentProcess(), 0);
+}
+
+int bg_direct_end_register(void) { return _crt_atexit(bg_direct_end); }
 
 int bg_other_instances(void)
 {
@@ -82,6 +115,7 @@ int bg_launch_installer(const wchar_t *path, const wchar_t *params, const wchar_
     if (sei.hProcess) CloseHandle(sei.hProcess);
     if (SUCCEEDED(co)) CoUninitialize();
     if (!ok) { *err = (uint32_t)e; return 1; }
+    InterlockedExchange(&g_installer_started, 1);
     return 0;
 }
 
@@ -107,6 +141,8 @@ int bg_open_url(const wchar_t *url, uint32_t *err, uint32_t *hinst)
 }
 
 #else
+
+int bg_direct_end_register(void) { return 0; }
 
 int bg_other_instances(void) { return -1; }
 

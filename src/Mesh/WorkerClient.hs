@@ -15,6 +15,7 @@ module Mesh.WorkerClient
   , meshWorkerShutdown
   ) where
 
+import Audio.Icy (workerLine)
 import Viewer.LaunchManifest (maskUserPath)
 import Viewer.ReplayProcess (CreateProcess(..), StdStream(..), ProcessHandle,
                        proc, createProcess, waitForProcess,
@@ -247,7 +248,7 @@ readMeshTempFile filepath isRigged vertCount idxCount rangeCount = do
 meshWorkerFetch :: MeshWorkerHandle -> String -> IO ()
 meshWorkerFetch mw uuidStr =
   withMVar (mwLock mw) $ \_ -> do
-    hPutStrLn (mwStdin mw) ("FETCH " ++ uuidStr)
+    hPutStrLn (mwStdin mw) (workerLine ("FETCH " ++ uuidStr))
     hFlush (mwStdin mw)
 
 -- | Send CLEAR command (teleport).
@@ -263,7 +264,7 @@ meshWorkerClear mw =
 meshWorkerSetCap :: MeshWorkerHandle -> String -> IO ()
 meshWorkerSetCap mw cap =
   withMVar (mwLock mw) $ \_ -> do
-    hPutStrLn (mwStdin mw) ("CAP_MESH " ++ cap)
+    hPutStrLn (mwStdin mw) (workerLine ("CAP_MESH " ++ cap))
     hFlush (mwStdin mw)
 
 -- | Shutdown the worker.

@@ -7,25 +7,34 @@
 -- NEG arms live next to their positives: a wrong signer / issuer / OS verdict must refuse, a flipped byte must change
 -- the hash, a file with the right size and hash must still be refused when Windows has not vouched for it (off
 -- Windows: always), a stale click on an id the surface did not draw must do nothing.
+--
+-- --negative-control (item 154 re-cut, 2026-12-21): the same checks, run once per planted broken rule; each must fail
+-- EXACTLY its named checks (expectedFailures) and nothing else, so a check that cannot fail proves nothing:
+--   --neg-gate-never-closes  the date gate's phase is always normal: G3-G8, E3, E10, E12, L6 must fail
+--   --neg-url-accept-all     the URL policy allows every URL: the 12 "U" cases that must be refused fail
+--   --mock-accept-all        a signer judge that accepts everyone: P2-P5, the 16 P6 OS verdicts and R1-R4 must fail
+-- All three as expected = "NEG=FIRED (...)", exit 1. Any other outcome = "NEG-WRONG" lines + "NEG=WRONG (...)", exit 2.
+-- The POS run (no argument) prints exactly what it printed before.
 module Main (main) where
 
 import qualified OpenGirl.Env
 import Control.DeepSeq (force)
 import Control.Exception (IOException, evaluate, try)
-import Control.Monad (forM_, unless, when)
+import Control.Monad (forM, forM_, unless, when)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import Data.Either (isLeft, isRight)
 import Data.IORef
-import Data.List (isInfixOf, isPrefixOf, nub)
+import Data.List (isInfixOf, isPrefixOf, nub, sort)
 import Data.Maybe (isJust, isNothing)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Time.Calendar (addDays, fromGregorian)
 import Data.Word (Word32)
-import System.Directory (createDirectoryIfMissing, getTemporaryDirectory, listDirectory, removeDirectoryRecursive,
-                         removeFile, renameFile)
-import System.Exit (exitFailure, exitSuccess)
+import System.Directory (createDirectory, createDirectoryIfMissing, getTemporaryDirectory, listDirectory,
+                         removeDirectoryRecursive, removeFile, renameFile)
+import System.Environment (getArgs)
+import System.Exit (ExitCode (..), exitFailure, exitSuccess, exitWith)
 import System.FilePath (takeDirectory, (</>))
 import System.IO (IOMode (ReadWriteMode), hFlush, stdout, withBinaryFile)
 import qualified GHC.Exts.Heap as H
@@ -38,22 +47,130 @@ import Viewer.LaunchDisposition (ExistingExit (..), LaunchDisposition (..), Lega
 import Viewer.StrictPublish (atomicWriteIORefForced)
 import Viewer.UITypes (UICmd (..), UIEvent (..))
 
+-- | The POS run, or one planted broken rule (--negative-control runs every NEG mode).
+data NegMode = PosRun | NegGateNeverCloses | NegUrlAcceptAll | MockSignerAcceptAll
+  deriving (Show, Eq)
+
+negModes :: [NegMode]
+negModes = [NegGateNeverCloses, NegUrlAcceptAll, MockSignerAcceptAll]
+
+modeArg :: NegMode -> String
+modeArg m = case m of
+  PosRun -> ""
+  NegGateNeverCloses -> "--neg-gate-never-closes"
+  NegUrlAcceptAll -> "--neg-url-accept-all"
+  MockSignerAcceptAll -> "--mock-accept-all"
+
+-- | The checks (full names) each broken rule must fail, and no others.
+expectedFailures :: NegMode -> [String]
+expectedFailures m = case m of
+  PosRun -> []
+  NegGateNeverCloses ->
+    [ "G3 day 76 notice (14 days left)", "G4 day 89 notice", "G5 day 90 grace (expired)", "G6 day 103 grace (last day)"
+    , "G7 day 104 update-only", "G8 day 400 update-only"
+    , "E3 extension's notice starts 14 days before the new date"
+    , "E10 below oldest_allowed: update-only on day 1"
+    , "E12 an extension does not lift a required update"
+    , "L6 the launch gate agrees with the menu's gate under the same extension" ]
+  NegUrlAcceptAll -> [ "U " ++ name | (name, _, _, False) <- urlCases ]
+  MockSignerAcceptAll ->
+    [ "P2 NEG empty pin refuses everyone", "P3 NEG other signer", "P4 NEG name differs by case", "P5 NEG other issuer" ]
+    ++ [ p6Name revUnknown code | revUnknown <- [False, True], code <- p6Codes ]
+    ++ [ "R1 revocation unreachable + the pin matches = accepted, and says so"
+       , "R2 NEG revocation unreachable + empty pin (the shipped default) = REFUSED"
+       , "R3 NEG revocation unreachable + another subject = REFUSED"
+       , "R4 NEG revocation unreachable + another issuer = REFUSED" ]
+
+-- | A failing check's label on the NEG line: its id ("U" cases keep their case name).
+checkId :: String -> String
+checkId nm = case words nm of
+  ("U" : rest) -> unwords ("U" : rest)
+  (w : _) -> w
+  [] -> nm
+
+-- | URL policy cases: (name, policy, URL, allowed?).
+urlCases :: [(String, UrlPolicy, T.Text, Bool)]
+urlCases =
+        [ ("https", HttpsOnly, "https://updates.example.invalid/beta/manifest.json", True)
+        , ("HTTPS upper", HttpsOnly, "HTTPS://updates.example.invalid/", True)
+        , ("http", HttpsOnly, "http://updates.example.invalid/", False)
+        , ("loopback in prod", HttpsOnly, "http://127.0.0.1:8000/m.json", False)
+        , ("loopback in test", HttpsOrLoopback, "http://127.0.0.1:8000/m.json", True)
+        , ("localhost in test", HttpsOrLoopback, "http://localhost:8000/m.json", True)
+        , ("loopback look-alike", HttpsOrLoopback, "http://127.0.0.1.evil.example/m.json", False)
+        , ("localhost look-alike", HttpsOrLoopback, "http://localhost.evil.example/m.json", False)
+        , ("no host", HttpsOnly, "https:///path", False)
+        , ("empty host", HttpsOnly, "https://", False)
+        , ("space", HttpsOnly, "https://a b.com/", False)
+        , ("backslash", HttpsOnly, "https://a.com\\x", False)
+        , ("quote", HttpsOnly, "https://a.com/\"x", False)
+        , ("non-ascii", HttpsOnly, "https://bábygirl.com/", False)
+        , ("file", HttpsOnly, "file:///C:/x.exe", False)
+        , ("too long", HttpsOnly, "https://a.com/" <> T.replicate 2100 "x", False) ]
+
+-- | The OS verdicts that must refuse even with the pinned names (P6), and each case's check name.
+p6Codes :: [VerifyCode]
+p6Codes = [VerifyUnsigned, VerifyBadDigest, VerifyUntrusted, VerifyExpired, VerifyRevoked, VerifyOther, VerifyUnsupported, VerifyNoSigner]
+
+p6Name :: Bool -> VerifyCode -> String
+p6Name revUnknown code =
+  "P6 NEG OS verdict " ++ show code ++ " (revocation unknown=" ++ show revUnknown ++ ") refuses even with the pinned names"
+
 main :: IO ()
 main = do
   OpenGirl.Env.adoptLegacyEnv  -- [NAME-SCRUB] pre-rename setting names still read (OpenGirl.Env)
-  fails <- newIORef (0 :: Int)
+  args <- getArgs
+  if "--negative-control" `elem` args
+    then do
+      results <- forM negModes $ \m -> do
+        (_, fs) <- runChecks m
+        pure (m, fs)
+      let wrong = [ (m, fs) | (m, fs) <- results, sort fs /= sort (expectedFailures m) ]
+          summary = unwords [ modeArg m ++ "=" ++ show (map checkId fs) | (m, fs) <- results ]
+      if null wrong
+        then putStrLn ("NEG=FIRED (" ++ summary ++ ")") >> exitWith (ExitFailure 1)
+        else do
+          forM_ wrong $ \(m, fs) -> do
+            forM_ [ x | x <- fs, x `notElem` expectedFailures m ] $ \x ->
+              putStrLn ("NEG-WRONG " ++ modeArg m ++ " failed, not expected: " ++ x)
+            forM_ [ x | x <- expectedFailures m, x `notElem` fs ] $ \x ->
+              putStrLn ("NEG-WRONG " ++ modeArg m ++ " expected to fail, held: " ++ x)
+          putStrLn ("NEG=WRONG (" ++ summary ++ ")") >> exitWith (ExitFailure 2)
+    else do
+      (n, fs) <- runChecks PosRun
+      let f = length fs
+      if f == 0
+        then putStrLn ("BETA-GATE SELFTEST PASS (" ++ show n ++ " checks)") >> exitSuccess
+        else putStrLn ("BETA-GATE SELFTEST FAIL (" ++ show f ++ " of " ++ show n ++ ")") >> exitFailure
+
+-- | Every check once under the given mode: (checks run, names that failed, in order). Only the POS run prints the
+-- FAIL / PINGUARD lines.
+runChecks :: NegMode -> IO (Int, [String])
+runChecks mode = do
+  failed <- newIORef ([] :: [String])
   count <- newIORef (0 :: Int)
-  let check name ok = do
+  let loud = mode == PosRun
+      check name ok = do
         modifyIORef' count (+ 1)
         unless ok $ do
-          modifyIORef' fails (+ 1)
-          putStrLn ("FAIL " ++ name)
+          modifyIORef' failed (name :)
+          when loud (putStrLn ("FAIL " ++ name))
         hFlush stdout
       -- [PINGUARD] (AFTER_WED row 42) a gate that holds prints its own line, so a QC log shows G1-G5 one by one.
       gateCheck name ok = do
         check name ok
-        when ok (putStrLn ("PINGUARD PASS " ++ name))
+        when (ok && loud) (putStrLn ("PINGUARD PASS " ++ name))
         hFlush stdout
+      -- The three decisions a NEG mode replaces; the POS run (and every other mode) calls the real ones.
+      gateM dates today bInfo mm = case mode of
+        NegGateNeverCloses -> (gate dates today bInfo mm) { gPhase = PhaseNormal }
+        _ -> gate dates today bInfo mm
+      urlOk pol u = case mode of
+        NegUrlAcceptAll -> True
+        _ -> isAllowedUrl pol u
+      judge p revU code subj iss = case mode of
+        MockSignerAcceptAll -> SignerAccepted
+        _ -> judgeSigner p revU code subj iss
 
   -- ---------------------------------------------------------------- versions
   let v t = maybe (error ("bad version " ++ T.unpack t)) id (parseVersion t)
@@ -96,7 +213,7 @@ main = do
   let bi = buildInfoFromEpoch 1796635800          -- built 2026-12-07
       d0 = biDay bi
       ours = biVersion bi
-      at n = gate BetaDates (addDays n d0) bi Nothing
+      at n = gateM BetaDates (addDays n d0) bi Nothing
       ph n = gPhase (at n)
   check "G1 day 0 normal" (ph 0 == PhaseNormal)
   check "G2 day 75 normal (15 days left)" (ph 75 == PhaseNormal)
@@ -113,7 +230,7 @@ main = do
   -- ---------------------------------------------------------------- manifest validation
   let goodSha = T.replicate 64 "a"
       newestRaw ver = RawNewest (Just ver) (Just "https://updates.example.invalid/beta/OpenGirl-Setup.exe") (Just goodSha)
-                                (Just 123456) (Just "Faster login.") (Just "https://updates.example.invalid/beta/notes")
+                                (Just 123456) (Just "Faster login.") (Just "https://updates.example.invalid/beta/notes") Nothing
       raw = emptyRawManifest { rmSchema = Just 1 }
       ok r = case validateManifest HttpsOnly ours r of
         Right (m, _) -> m
@@ -160,7 +277,7 @@ main = do
   -- ---------------------------------------------------------------- extensions and oldest_allowed in the gate
   let ext ver dayT = RawExtension (Just ver) (Just dayT)
       oursT = renderVersion ours
-      gWith r n = gate BetaDates (addDays n d0) bi (Just (ok r))
+      gWith r n = gateM BetaDates (addDays n d0) bi (Just (ok r))
   let rLonger = raw { rmExtend = [ext oursT "2027-04-06"] }            -- d0 + 120
   check "E1 extension for our version lengthens expiry" (gExpiry (gWith rLonger 0) == fromGregorian 2027 4 6)
   check "E2 day 104 normal again under the extension" (gPhase (gWith rLonger 104) == PhaseNormal)
@@ -209,23 +326,8 @@ main = do
   check "L11 a bad extension date reads as none" (usExtended (parseUpdateState (T.replace "2027-04-06" "2027-02-30" (renderUpdateState (remember ours (fromGregorian 2027 4 6))))) == Nothing)
 
   -- ---------------------------------------------------------------- URL policy
-  forM_ [ ("https", HttpsOnly, "https://updates.example.invalid/beta/manifest.json", True)
-        , ("HTTPS upper", HttpsOnly, "HTTPS://updates.example.invalid/", True)
-        , ("http", HttpsOnly, "http://updates.example.invalid/", False)
-        , ("loopback in prod", HttpsOnly, "http://127.0.0.1:8000/m.json", False)
-        , ("loopback in test", HttpsOrLoopback, "http://127.0.0.1:8000/m.json", True)
-        , ("localhost in test", HttpsOrLoopback, "http://localhost:8000/m.json", True)
-        , ("loopback look-alike", HttpsOrLoopback, "http://127.0.0.1.evil.example/m.json", False)
-        , ("localhost look-alike", HttpsOrLoopback, "http://localhost.evil.example/m.json", False)
-        , ("no host", HttpsOnly, "https:///path", False)
-        , ("empty host", HttpsOnly, "https://", False)
-        , ("space", HttpsOnly, "https://a b.com/", False)
-        , ("backslash", HttpsOnly, "https://a.com\\x", False)
-        , ("quote", HttpsOnly, "https://a.com/\"x", False)
-        , ("non-ascii", HttpsOnly, "https://bábygirl.com/", False)
-        , ("file", HttpsOnly, "file:///C:/x.exe", False)
-        , ("too long", HttpsOnly, "https://a.com/" <> T.replicate 2100 "x", False) ] $ \(name, pol, u, want) ->
-    check ("U " ++ name) (isAllowedUrl pol u == want)
+  forM_ urlCases $ \(name, pol, u, want) ->
+    check ("U " ++ name) (urlOk pol u == want)
 
   -- ---------------------------------------------------------------- surfaces
   let nr = maybe (error "no newest") id (mNewest m3)
@@ -236,29 +338,29 @@ main = do
       gEnd = gate BetaDates (addDays 110 d0) bi (Just m3)
       gReq = gate BetaDates d0 bi (Just (ok raw { rmNewest = Just (newestRaw "2027.1.10"), rmOldestAllowed = Just "2027.1.1" }))
       upd = Updated (v "2026.12.1") "Faster login." (Just "https://updates.example.invalid/beta/notes") False
-      mv g = MenuView g True ProgressIdle Nothing False defaultDownloadPage
+      mv g = MenuView g True ProgressIdle Nothing False defaultDownloadPage False
       stagedP = ProgressStaged (nrVersion nr)
   check "S1 normal, nothing newer: nothing" (surfaceFor (mv g0) == SurfaceNone)
   check "S2 normal, newer, auto on, downloading quietly: nothing" (surfaceFor (mv gN) == SurfaceNone)
   check "S3 normal, newer, auto OFF: new-beta line" (surfaceFor (mv gN) { mvAutoUpdate = False } == SurfaceLine (LineNewBeta (nrVersion nr)))
   check "S4 normal, newer, download failed: new-beta line" (surfaceFor (mv gN) { mvProgress = ProgressFailed "x" } == SurfaceLine (LineNewBeta (nrVersion nr)))
-  check "S5 notice line" (surfaceFor (mv gNotice) == SurfaceLine (LineNotice (addDays 90 d0) False))
-  check "S6 notice line with an update staged" (surfaceFor (mv gNotice) { mvProgress = stagedP } == SurfaceLine (LineNotice (addDays 90 d0) True))
-  check "S7 staged but auto off: not promised" (surfaceFor (mv gNotice) { mvProgress = stagedP, mvAutoUpdate = False } == SurfaceLine (LineNotice (addDays 90 d0) False))
-  check "S8 grace line" (surfaceFor (mv gGrace) == SurfaceLine (LineGrace (addDays 90 d0) (addDays 103 d0) False))
+  check "S5 notice line" (surfaceFor (mv gNotice) == SurfaceLine (LineNotice (addDays 90 d0) NotStaged))
+  check "S6 notice line with an update staged" (surfaceFor (mv gNotice) { mvProgress = stagedP } == SurfaceLine (LineNotice (addDays 90 d0) StagedNextStart))
+  check "S7 staged but auto off: not promised" (surfaceFor (mv gNotice) { mvProgress = stagedP, mvAutoUpdate = False } == SurfaceLine (LineNotice (addDays 90 d0) NotStaged))
+  check "S8 grace line" (surfaceFor (mv gGrace) == SurfaceLine (LineGrace (addDays 90 d0) (addDays 103 d0) NotStaged))
   check "S9 dismiss hides notice" (surfaceFor (mv gNotice) { mvDismissed = True } == SurfaceNone)
   check "S10 dismiss hides grace" (surfaceFor (mv gGrace) { mvDismissed = True } == SurfaceNone)
   check "S11 dismiss does NOT hide update-only" (surfaceFor (mv gEnd) { mvDismissed = True } == SurfaceUpdateOnly (PastGrace (addDays 103 d0)))
   check "S12 required update is update-only" (surfaceFor (mv gReq) == SurfaceUpdateOnly (BelowOldestAllowed (v "2027.1.1")))
   check "S13 just-updated line in normal phase" (surfaceFor (mv g0) { mvJustUpdated = Just upd } == SurfaceLine (LineUpdated (v "2026.12.1") "Faster login." (Just "https://updates.example.invalid/beta/notes")))
-  check "S14 expiry line outranks just-updated" (surfaceFor (mv gNotice) { mvJustUpdated = Just upd } == SurfaceLine (LineNotice (addDays 90 d0) False))
+  check "S14 expiry line outranks just-updated" (surfaceFor (mv gNotice) { mvJustUpdated = Just upd } == SurfaceLine (LineNotice (addDays 90 d0) NotStaged))
   check "S15 only update-only is modal" (surfaceIsModal (surfaceFor (mv gEnd)) && not (surfaceIsModal (surfaceFor (mv gGrace))))
 
   -- ---------------------------------------------------------------- commands and clicks, over a grid of views
   let gates = [g0, gN, gNotice, gGrace, gEnd, gReq]
-      progresses = [ProgressIdle, ProgressFetching 5 10, ProgressFailed "x", stagedP]
-      views = [ MenuView g auto p ju dis defaultDownloadPage
-              | g <- gates, auto <- [True, False], p <- progresses, ju <- [Nothing, Just upd], dis <- [False, True] ]
+      progresses = [ProgressIdle, ProgressFetching 5 10, ProgressFailed "x", ProgressRefused "x", stagedP]
+      views = [ MenuView g auto p ju dis defaultDownloadPage held
+              | g <- gates, auto <- [True, False], p <- progresses, ju <- [Nothing, Just upd], dis <- [False, True], held <- [False, True] ]
       idsOf cs = [ i | c <- cs, i <- case c of
                                        Button i _ -> [i]
                                        TextButton i _ _ _ _ -> [i]
@@ -287,8 +389,12 @@ main = do
     forM_ band $ \i -> do
       let acts = betaActionsFor view [ButtonClicked i]
       check (tag ++ "id " ++ show i ++ " acts iff drawn") (null acts == (i `notElem` idsOf cs))
-    check (tag ++ "install button only when staged with auto on")
-          ((idGateInstall `elem` idsOf cs) == (surfaceIsModal s && mvAutoUpdate view && isStaged (mvProgress view)))
+    check (tag ++ "install button only when staged with auto on, on a line only when held")
+          ((idGateInstall `elem` idsOf cs) == (mvAutoUpdate view && isStaged (mvProgress view) && case s of
+              SurfaceUpdateOnly _ -> True
+              SurfaceLine (LineUpdated _ _ _) -> False
+              SurfaceLine _ -> mvHeld view
+              SurfaceNone -> False))
     check (tag ++ "non-click events ignored") (null (betaActionsFor view [CheckboxToggled idLineLink True, TextChanged idGateQuit]))
   -- specific clicks
   let notice = mv gNotice
@@ -301,6 +407,31 @@ main = do
   check "A6 install only when staged" (null (betaActionsFor (mv gEnd) [ButtonClicked idGateInstall])
                                        && betaActionsFor (mv gEnd) { mvProgress = stagedP } [ButtonClicked idGateInstall] == [ActInstallNow])
   check "A7 install refused with auto off even if staged" (null (betaActionsFor (mv gEnd) { mvProgress = stagedP, mvAutoUpdate = False } [ButtonClicked idGateInstall]))
+  -- a held update (cancelled, or failed twice) keeps its notice and its button
+  let heldV g = (mv g) { mvProgress = stagedP, mvHeld = True }
+      textsOf view = T.concat [ t | ColorText t _ _ _ <- betaMenuCommands 1280 720 view ]
+  check "H1 held, no date to show: the ready line" (surfaceFor (heldV gN) == SurfaceLine (LineReady (nrVersion nr)))
+  check "H2 held, no manifest this launch: still the ready line" (surfaceFor (heldV g0) == SurfaceLine (LineReady (nrVersion nr)))
+  check "H3 staged and not held: nothing to click, it installs by itself" (surfaceFor (heldV gN) { mvHeld = False } == SurfaceNone)
+  check "H4 the button on the ready line installs" (betaActionsFor (heldV gN) [ButtonClicked idGateInstall] == [ActInstallNow])
+  check "H5 held on the notice and grace lines: the button, no link" (and
+    [ betaActionsFor (heldV g) [ButtonClicked idGateInstall] == [ActInstallNow] && null (betaActionsFor (heldV g) [ButtonClicked idLineLink])
+    | g <- [gNotice, gGrace] ])
+  check "H6 held: the line never promises the next start" (not (any (\g -> "next time" `T.isInfixOf` textsOf (heldV g)) [gN, gNotice, gGrace])
+    && "next time" `T.isInfixOf` textsOf (heldV gNotice) { mvHeld = False })
+  check "H7 held with automatic updates off: the link to the page, no button"
+    (surfaceFor (heldV gN) { mvAutoUpdate = False } == SurfaceLine (LineNewBeta (nrVersion nr)))
+  check "H8 dismiss hides the ready line" (surfaceFor (heldV gN) { mvDismissed = True } == SurfaceNone)
+  -- a file that failed its checks (12-23): said in plain words, with or without a manifest this launch
+  let refusedV g = (mv g) { mvProgress = ProgressRefused "zq-why" }
+  check "R10 refused: its own line, newer version known or not" (all (\g -> surfaceFor (refusedV g) == SurfaceLine LineRefused) [g0, gN])
+  check "R11 refused: the text says deleted and nothing installed, never the reason" (let t = textsOf (refusedV g0) in
+    "was deleted" `T.isInfixOf` t && "Nothing was installed" `T.isInfixOf` t && not ("zq-why" `T.isInfixOf` t))
+  check "R12 refused: the link opens the download page, no install button" (betaActionsFor (refusedV g0) [ButtonClicked idLineLink] == [ActOpenUrl defaultDownloadPage]
+    && null (betaActionsFor (refusedV g0) [ButtonClicked idGateInstall]))
+  check "R13 a failed download without a newer version stays quiet" (surfaceFor (mv g0) { mvProgress = ProgressFailed "x" } == SurfaceNone)
+  check "R14 dismiss hides it; an expiry date outranks it" (surfaceFor (refusedV g0) { mvDismissed = True } == SurfaceNone
+    && surfaceFor (refusedV gNotice) == SurfaceLine (LineNotice (addDays 90 d0) NotStaged))
   check "A8 page on update-only" (betaActionsFor (mv gEnd) [ButtonClicked idGatePage] == [ActOpenUrl defaultDownloadPage])
   check "A9 the line's text says the expiry date" (any (\c -> case c of ColorText t _ _ _ -> "expires on 7 March 2027" `T.isInfixOf` t; _ -> False)
                                                   (betaMenuCommands 1280 720 notice))
@@ -361,8 +492,9 @@ main = do
   check "B4 POS plant: B2's reader catches a hard-coded other word" (saysOther [ColorText ("This " <> T.toTitle otherStage <> " expires.") 1 1 1])
 
   -- ---------------------------------------------------------------- state file
-  let st = Staged (v "2027.1.10.12.0") goodSha 123456 "Faster login." (Just "https://updates.example.invalid/beta/notes") 1
+  let st = Staged (v "2027.1.10.12.0") goodSha 123456 "Faster login." (Just "https://updates.example.invalid/beta/notes") 1 True
       full = UpdateState (Just st) (Just upd { upShown = True }) (Just (v "2026.12.20")) (Just (ours, fromGregorian 2027 4 6))
+                         (Just (v "2027.1.10", fromGregorian 2027 1 12))
   check "F1 round trip" (parseUpdateState (renderUpdateState full) == full)
   check "F2 empty round trip" (parseUpdateState (renderUpdateState emptyUpdateState) == emptyUpdateState)
   check "F3 garbage is empty" (parseUpdateState "\0\1\2 not=a=state\nstaged_version=" == emptyUpdateState)
@@ -377,7 +509,7 @@ main = do
 
   -- ---------------------------------------------------------------- download and start decisions
   let newer = nr                                              -- 2027.01.10.12.00 > ours
-      stSame = Staged (nrVersion newer) (nrSha256 newer) (nrSize newer) "" Nothing 0
+      stSame = Staged (nrVersion newer) (nrSha256 newer) (nrSize newer) "" Nothing 0 False
   check "D1 no manifest newest" (decideDownload ours True emptyUpdateState Nothing == NoNewer)
   check "D2 newest not newer" (decideDownload (v "2028.1.1") True emptyUpdateState (Just newer) == NoNewer)
   check "D3 auto off" (decideDownload ours False emptyUpdateState (Just newer) == AutoOff)
@@ -389,9 +521,8 @@ main = do
   check "T1 nothing staged" (decideAtStart ours True False emptyUpdateState == StartNormally)
   check "T2 staged, first start: run installer" (decideAtStart ours True False emptyUpdateState { usStaged = Just stSame } == StartRunInstaller stSame)
   check "T3 staged, one attempt: run again" (decideAtStart ours True False emptyUpdateState { usStaged = Just stSame { stAttempts = 1 } } == StartRunInstaller stSame { stAttempts = 1 })
-  check "T4 two attempts and still older: give up, skip it" (
-    decideAtStart ours True False emptyUpdateState { usStaged = Just stSame { stAttempts = 2 } }
-      == StartGiveUp emptyUpdateState { usSkipped = Just (nrVersion newer) })
+  check "T4 failed twice: held, not started by itself, still downloaded" (
+    decideAtStart ours True False emptyUpdateState { usStaged = Just stSame { stAttempts = 2 } } == StartHeld stSame { stAttempts = 2 })
   check "T5 auto off: the installer waits" (decideAtStart ours False False emptyUpdateState { usStaged = Just stSame } == StartNormally)
   check "T6 we now run it: updated line, staged cleared" (
     decideAtStart (nrVersion newer) True False emptyUpdateState { usStaged = Just stSame { stNotes = "n" } }
@@ -402,16 +533,65 @@ main = do
     decideAtStart ours True True emptyUpdateState { usStaged = Just stSame { stAttempts = 1 } } == StartWaitForOthers stSame { stAttempts = 1 })
   check "T10 another OpenGirl open but we already run it: updated" (case decideAtStart (nrVersion newer) True True emptyUpdateState { usStaged = Just stSame } of
                                                                       StartAfterUpdate _ -> True; _ -> False)
-  check "T11 another OpenGirl open, two attempts spent: still gives up" (case decideAtStart ours True True emptyUpdateState { usStaged = Just stSame { stAttempts = 2 } } of
-                                                                          StartGiveUp _ -> True; _ -> False)
+  check "T11 another OpenGirl open, failed twice: held" (case decideAtStart ours True True emptyUpdateState { usStaged = Just stSame { stAttempts = 2 } } of
+                                                           StartHeld _ -> True; _ -> False)
   check "T8 after update even with auto off" (case decideAtStart (nrVersion newer) False False emptyUpdateState { usStaged = Just stSame } of
                                                  StartAfterUpdate _ -> True; _ -> False)
+
+  -- ---------------------------------------------------------------- how the last launch ended (Envy 2026-12-21)
+  let launchedN n = emptyUpdateState { usStaged = Just stSame { stAttempts = n, stLaunched = True } }
+      after n = emptyUpdateState { usStaged = Just stSame { stAttempts = n, stLaunched = False } }
+      settle w = settleLaunch ours False w (launchedN 0)
+  forM_ [ ("failed", Just "failed\r\n", (after 1, False))
+        , ("installing (Setup died midway)", Just "installing\r\n", (after 1, False))
+        , ("started (Setup died early)", Just "started\r\n", (after 1, False))
+        , ("no file (Setup never got going)", Nothing, (after 1, False))
+        , ("an empty file", Just "", (after 1, False))
+        , ("an unknown word", Just "finished\r\n", (after 1, False))
+        , ("half a word", Just "cancel", (after 1, False))
+        , ("done, but we are still the old version", Just "done\r\n", (after 1, False))
+        , ("cancelled: held at once", Just "cancelled\r\n", (after maxInstallAttempts, False))
+        , ("blocked: not counted, not started again right away", Just "blocked\r\n", (after 0, True)) ] $ \(name, w, want) ->
+    check ("R " ++ name) (settle w == want)
+  check "R Setup still runs: not read yet, not started again" (settleLaunch ours True (Just "installing\r\n") (launchedN 1) == (launchedN 1, True))
+  check "R nothing was launched: an old word is ignored" (settleLaunch ours False (Just "failed\r\n") (after 1) == (after 1, False))
+  check "R we run the new version: nothing counted, whatever the word" (all (\w -> settleLaunch (nrVersion newer) False w (launchedN 1) == (launchedN 1, False))
+                                                                            [Nothing, Just "failed", Just "installing", Just "done"])
+  check "R the launched mark survives the state file" (parseUpdateState (renderUpdateState (launchedN 1)) == launchedN 1
+                                                       && parseUpdateState (renderUpdateState (after 1)) == after 1)
+  -- Whole runs: one element per viewer start, True = that start launched Setup (and so did not open the menu).
+  let runStarts rule word = go (emptyUpdateState { usStaged = Just stSame }) :: [Bool]
+        where go us = let (us1, skipNow) = rule word us
+                      in case decideAtStart ours True False us1 of
+                           StartRunInstaller s | not skipNow -> True : go us1 { usStaged = Just s { stLaunched = True } }
+                           _ -> False : go us1
+      newRule = settleLaunch ours False
+      -- today's 0.7.3 rule: the launch itself counts, whatever happened
+      oldRule _ us = case usStaged us of
+        Just s | stLaunched s -> (us { usStaged = Just s { stAttempts = stAttempts s + 1, stLaunched = False } }, False)
+        _ -> (us, False)
+      -- the rule without the "no word" case: nothing is counted
+      noCountRule _ us = (us { usStaged = fmap (\s -> s { stLaunched = False }) (usStaged us) }, False)
+  check "R run: Setup never gets going: two launches, then the menu opens every time" (take 5 (runStarts newRule Nothing) == [True, True, False, False, False])
+  check "R run: it fails every time: the same" (take 5 (runStarts newRule (Just "failed")) == [True, True, False, False, False])
+  check "R run: one cancel: the menu opens every time after it" (take 4 (runStarts newRule (Just "cancelled")) == [True, False, False, False])
+  check "R run: always blocked: every second start opens the menu" (take 6 (runStarts newRule (Just "blocked")) == [True, False, True, False, True, False])
+  check "R NEG the old rule starts Setup again after a cancel" (take 3 (runStarts oldRule (Just "cancelled")) == [True, True, False])
+  check "R NEG without the no-word case OpenGirl never opens" (and (take 50 (runStarts noCountRule Nothing)))
+  check "R a held update stays 'already staged', a newer one is fetched" (
+    let heldS = after maxInstallAttempts
+        newerStill = newer { nrVersion = v "2027.2.1", nrSha256 = T.replicate 64 "c" }
+    in stagedHeld heldS && not (stagedHeld (after 1))
+       && decideDownload ours True heldS (Just newer) == AlreadyStaged && decideDownload ours True heldS (Just newerStill) == Fetch newerStill)
+  check "R the command line: small window, errors shown, the quoted result file" (
+    installerCommandLine "C:\\Users\\A B\\updates\\setup_result.txt"
+      == "/SILENT /NORESTART /UPDATERESULT=\"C:\\Users\\A B\\updates\\setup_result.txt\"")
 
   -- ---------------------------------------------------------------- signer pin
   let pin = SignerPin ["Envy Example LLC"] "Microsoft ID Verified CS"
       issuer = "Microsoft ID Verified CS EOC CA 01"
       accepted vd = vd == SignerAccepted || vd == SignerAcceptedRevocationUnreachable
-  check "P1 pinned name + issuer accepted" (judgeSigner pin False VerifyOk "Envy Example LLC" issuer == SignerAccepted)
+  check "P1 pinned name + issuer accepted" (judge pin False VerifyOk "Envy Example LLC" issuer == SignerAccepted)
   -- [PINGUARD] an empty pin (the shipped default) must not download: the installer could only be refused afterwards.
   let emptyPin = SignerPin [] "Microsoft ID Verified CS"
       oldAuto settingsYes folderUsable = settingsYes && folderUsable          -- the formula before the guard
@@ -423,22 +603,22 @@ main = do
   gateCheck "G4 a pinned name still downloads" (decideDownload ours (autoUpdateArmed True True pin) emptyUpdateState (Just newer) == Fetch newer)
   gateCheck "G5 NEG a pinned name does not override settings off or an unusable folder"
     (not (autoUpdateArmed False True pin) && not (autoUpdateArmed True False pin))
-  check "P2 NEG empty pin refuses everyone" (not (accepted (judgeSigner (SignerPin [] "Microsoft ID Verified CS") False VerifyOk "Envy Example LLC" issuer)))
-  check "P3 NEG other signer" (not (accepted (judgeSigner pin False VerifyOk "Someone Else LLC" issuer)))
-  check "P4 NEG name differs by case" (not (accepted (judgeSigner pin False VerifyOk "envy example llc" issuer)))
-  check "P5 NEG other issuer" (not (accepted (judgeSigner pin False VerifyOk "Envy Example LLC" "Fake CA Microsoft ID Verified CS")))
+  check "P2 NEG empty pin refuses everyone" (not (accepted (judge (SignerPin [] "Microsoft ID Verified CS") False VerifyOk "Envy Example LLC" issuer)))
+  check "P3 NEG other signer" (not (accepted (judge pin False VerifyOk "Someone Else LLC" issuer)))
+  check "P4 NEG name differs by case" (not (accepted (judge pin False VerifyOk "envy example llc" issuer)))
+  check "P5 NEG other issuer" (not (accepted (judge pin False VerifyOk "Envy Example LLC" "Fake CA Microsoft ID Verified CS")))
   forM_ [False, True] $ \revUnknown ->
-    forM_ [VerifyUnsigned, VerifyBadDigest, VerifyUntrusted, VerifyExpired, VerifyRevoked, VerifyOther, VerifyUnsupported, VerifyNoSigner] $ \code ->
-      check ("P6 NEG OS verdict " ++ show code ++ " (revocation unknown=" ++ show revUnknown ++ ") refuses even with the pinned names")
-            (not (accepted (judgeSigner pin revUnknown code "Envy Example LLC" issuer)))
+    forM_ p6Codes $ \code ->
+      check (p6Name revUnknown code)
+            (not (accepted (judge pin revUnknown code "Envy Example LLC" issuer)))
   -- [ITEM42 F4] revocation unreachable: a soft fail ONLY when the pin matches (pinned name + pinned issuer prefix)
   check "R1 revocation unreachable + the pin matches = accepted, and says so"
-    (judgeSigner pin True VerifyOk "Envy Example LLC" issuer == SignerAcceptedRevocationUnreachable)
+    (judge pin True VerifyOk "Envy Example LLC" issuer == SignerAcceptedRevocationUnreachable)
   check "R2 NEG revocation unreachable + empty pin (the shipped default) = REFUSED"
-    (not (accepted (judgeSigner (SignerPin [] "Microsoft ID Verified CS") True VerifyOk "Envy Example LLC" issuer)))
-  check "R3 NEG revocation unreachable + another subject = REFUSED" (not (accepted (judgeSigner pin True VerifyOk "Someone Else LLC" issuer)))
+    (not (accepted (judge (SignerPin [] "Microsoft ID Verified CS") True VerifyOk "Envy Example LLC" issuer)))
+  check "R3 NEG revocation unreachable + another subject = REFUSED" (not (accepted (judge pin True VerifyOk "Someone Else LLC" issuer)))
   check "R4 NEG revocation unreachable + another issuer = REFUSED"
-    (not (accepted (judgeSigner pin True VerifyOk "Envy Example LLC" "Fake CA Microsoft ID Verified CS")))
+    (not (accepted (judge pin True VerifyOk "Envy Example LLC" "Fake CA Microsoft ID Verified CS")))
   check "P7 codes" (map verifyCodeFromInt [0 .. 9] == [VerifyOk, VerifyUnsigned, VerifyBadDigest, VerifyUntrusted, VerifyExpired, VerifyRevoked, VerifyOther, VerifyUnsupported, VerifyNoSigner, VerifyOther])
 
   -- ---------------------------------------------------------------- SHA-256 (cbits/bg_sha256.c)
@@ -458,7 +638,7 @@ main = do
   check "H6 NEG one flipped byte changes the hash" (hNeg /= h1)
 
   -- ---------------------------------------------------------------- the installer check chain on a real file
-  tmp <- getTemporaryDirectory
+  tmp <- newRunDir
   let path = tmp </> "beta-gate-selftest-installer.bin"
       body = BS.concat (replicate 3000 "not really an installer ")
   BS.writeFile path body
@@ -552,8 +732,8 @@ main = do
   noR <- noCopies
   check "K17 NEG real chain, unsigned: refused at the signature, launch not run, no copy left"
     (either ("signature check:" `T.isPrefixOf`) (const False) rv && not ranR && noR)
-  _ <- tryIO (removeDirectoryRecursive upd)
   removeFile path
+  _ <- tryIO (removeDirectoryRecursive tmp)
 
   -- ---------------------------------------------------------------- [ITEM42 F2] the first Runtime store is forced
   -- BetaUpdate's continueWith steps, verbatim on RtMirror: evaluate the record, deep-force the fields, then
@@ -578,10 +758,8 @@ main = do
   check "HP3 NEG a plain atomicWriteIORef of a lazily built record leaves a thunk (the oracle discriminates)" (negThunks > 0)
 
   n <- readIORef count
-  f <- readIORef fails
-  if f == 0
-    then putStrLn ("BETA-GATE SELFTEST PASS (" ++ show n ++ " checks)") >> exitSuccess
-    else putStrLn ("BETA-GATE SELFTEST FAIL (" ++ show f ++ " of " ++ show n ++ ")") >> exitFailure
+  fs <- readIORef failed
+  pure (n, reverse fs)
   where
     isStaged p = case p of
       ProgressStaged _ -> True
@@ -595,6 +773,22 @@ main = do
 -- lives in Viewer.BetaUpdate, which this light exe cannot link (HTTP client + GUI); the store steps below are the
 -- call site's, verbatim, through the same helper (Viewer.StrictPublish.atomicWriteIORefForced).
 data RtMirror = RtMirror !Progress !(Maybe Manifest) !UpdateState !(Maybe Updated) !FilePath
+
+-- | A new folder under the temp folder, for this run only. Two builds on one box run this program at the same time with
+-- one shared temp folder: with fixed names one run's held installer file made the other fail (12-22, BoxName). createDirectory
+-- fails when the folder exists, so two runs never get the same one. The run removes it at its end.
+newRunDir :: IO FilePath
+newRunDir = do
+  base <- getTemporaryDirectory
+  let go :: Int -> IO FilePath
+      go n = do
+        let dir = base </> ("beta-gate-selftest-" ++ show n)
+        made <- try (createDirectory dir) :: IO (Either IOException ())
+        case made of
+          Right () -> pure dir
+          Left e | n >= 1000 -> ioError e
+                 | otherwise -> go (n + 1)
+  go 1
 
 -- | The pre-F2 shape for the NEG arm: a record built lazily under a lazy Just.
 {-# NOINLINE mkRtLazy #-}

@@ -319,7 +319,7 @@ openCaptureImpl path = do
   -- [CAPTURE] capture-only build: privacy is FORCED on, no env is read (Envy 2026-12-13).
   let privOn = True
   privRef <- Just <$> newIORef Priv.emptyPrivState
-  putStrLn "[NetCap] privacy filter ON (forced in this build, RELEASE deny-by-default): chat/IM text and names dropped, agent ids replaced, other text tokened, hover text empty, unknown datagrams dropped"
+  putStrLn "[NetCap] privacy filter ON (forced in this build, RELEASE deny-by-default): chat/IM text and names dropped, recognised agent ids replaced, most other text tokened, hover text empty, unknown datagrams dropped"
 #endif
   case mSeal of
     Nothing -> pure ()

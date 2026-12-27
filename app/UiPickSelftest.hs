@@ -17,6 +17,7 @@ main = do
  let r=cmdToRaw (ListRow 31100 "Aurora" True)
  check "selected fullwidth wire variant" (crType r==uiButton && crId r==31100 && crF r==(4,0,0,1))
  check "unselected wire state" (crF (cmdToRaw (ListRow 31101 "Aurora" False))==(4,0,0,0))
+ check "list row wire variant" (let b=cmdToRaw (ButtonRow 31102 "Aurora") in crType b==uiButton && crId b==31102 && crF b==(6,0,0,0))
  check "ordinary Button wire unchanged" (crF (cmdToRaw (Button 7 "x"))==(0,0,0,0))
  check "compact Button wire unchanged" (crF (cmdToRaw (ButtonCompact 7 "x"))==(1,0,0,0))
  check "wrap Button wire unchanged" (crF (cmdToRaw (ButtonWrap 7 "x"))==(0,0,0,1))

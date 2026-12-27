@@ -526,7 +526,8 @@ inline void buildGarmentTris(const Job& job, std::vector<V3>& out) {
 //   * MARGIN -- culled indices as a FUNCTION of the owner's slider 6138 across its
 //     whole 0..10 cm band. That is his dial; the finding is which default serves
 //     him, not a constant we pick.
-//   * H2 / NORMALS -- production rays along the RAW DECODED normal from a position
+//   * H2 / NORMALS (out of date since WORNNRM, 2026-12-22: the decode turns the normal
+//     with the position) -- production rays along the RAW DECODED normal from a position
 //     that IS BSM-baked (mesh_decode.cpp:745-746 transforms pos and copies normal
 //     verbatim). If the two frames disagree the ray leaves in the wrong direction:
 //     the sibling of 05905d8a, the LAMP bug where path-cut CAP normals were never
@@ -656,8 +657,9 @@ uint64_t probeCulled(const std::vector<uint8_t>& cov, const std::vector<uint16_t
 // Per-vertex GEOMETRIC normals rebuilt from the body's OWN BSM-baked positions:
 // area-weighted face normals accumulated onto their vertices. In the position
 // frame by construction, which is precisely what the stored normal may not be.
-// The merge already reversed winding iff det3x3(BSM) < 0, so the sign convention
-// matches the stored normals' intended outward direction.
+// The merge keeps the file's winding, which has the outside in front once the BSM is
+// on (mirrored or not), so the sign convention matches the stored normals' intended
+// outward direction.
 void probeGeoNormals(const std::vector<V3>& bpos, const std::vector<uint16_t>& bidx,
                      std::vector<V3>& out) {
     const size_t nv = bpos.size();
@@ -878,7 +880,7 @@ ResultItem processJob(const Job& job) {
     buildGarmentTris(job, gtris);
     if (gtris.empty()) { g_stEmptyGarment.fetch_add(1); return r; }   // nothing to cull
 
-    // 3. body geometry views (pos = BSM-baked, nrm = raw decoded normal).
+    // 3. body geometry views (pos + nrm = with the bind shape [WORNNRM]).
     std::vector<V3> bpos, bnrm;
     bpos.reserve(nv); bnrm.reserve(nv);
     for (size_t i = 0; i < nv; ++i) { bpos.push_back(rigPos(body, i)); bnrm.push_back(rigNrm(body, i)); }

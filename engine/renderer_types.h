@@ -789,7 +789,7 @@ struct SkyParams {
 // Water-arc Phase 1 extension: byte layout matches Haskell Storable
 // `WaterParams` in src/Renderer/Types.hs and SceneUBOData waterParam0..4
 // vec4 slots in vk_context.h. 19 used floats + 1 explicit pad = 80 bytes
-// total (5 vec4). Defaults track FSGW "Sparkling Depths" reference EEP.
+// (5 vec4), then a texture id: 96 bytes. Defaults track FSGW "Sparkling Depths" reference EEP.
 
 struct WaterParams {
     float waterHeight      = 20.0f;
@@ -806,6 +806,7 @@ struct WaterParams {
     float scaleBelow       = 0.15f;
     float underwaterFogMod = 0.0f;
     float _pad             = 0.0f;
+    TexUUID waveTextureId;             // the region's own wave picture (a creator's normal map), zeros = it uses the standard one
 };
 
 // ---- Renderer config ----
