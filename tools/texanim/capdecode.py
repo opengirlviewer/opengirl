@@ -17,7 +17,9 @@ def records(path):
     with open(path, 'rb') as f:
         data = f.read()
     if data[:6] != b'NRPCAP':
-        raise SystemExit('not an NRPCAP file')
+        raise SystemExit('capdecode: %s: not an NRPCAP file' % path)
+    if len(data) < 32:
+        raise SystemExit('capdecode: %s: truncated capture (file header is %d of 32 bytes)' % (path, len(data)))
     off = 32
     while off + 14 <= len(data):
         tag = data[off]
@@ -28,8 +30,11 @@ def records(path):
         h0 = off + 15; p0 = h0 + hlen
         if p0 + 4 > len(data): break
         plen = struct.unpack_from('<I', data, p0)[0]
+        if p0 + 4 + plen > len(data): break
         yield tag, dns, data[h0:p0], data[p0 + 4:p0 + 4 + plen]
         off = p0 + 4 + plen
+    if off != len(data):
+        raise SystemExit('capdecode: %s: truncated capture (record at offset %d runs past the end)' % (path, off))
 
 
 def zerodecode(b):
@@ -263,7 +268,11 @@ def cmd_near(cap, x, y, z, r):
 
 
 if __name__ == '__main__':
+    if len(sys.argv) < 3: sys.exit('usage: capdecode.py <cap> anims | lights | near X Y Z R')
     cap, cmd = sys.argv[1], sys.argv[2]
-    if cmd == 'anims': cmd_anims(cap)
-    elif cmd == 'lights': cmd_lights(cap)
-    elif cmd == 'near': cmd_near(cap, *map(float, sys.argv[3:7]))
+    try:
+        if cmd == 'anims': cmd_anims(cap)
+        elif cmd == 'lights': cmd_lights(cap)
+        elif cmd == 'near': cmd_near(cap, *map(float, sys.argv[3:7]))
+    except OSError as e:
+        sys.exit('capdecode: %s: %s' % (cap, e.strerror or e))

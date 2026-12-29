@@ -29,13 +29,18 @@ START = int(os.environ.get("START_FRAME", "601"))
 
 def load(path):
     rows = []
-    with open(path, newline="", encoding="utf-8", errors="replace") as f:
-        lines = f.read().splitlines()
+    try:
+        with open(path, newline="", encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError as e:
+        sys.exit(f"spike_anatomy: {path}: {e.strerror or e}")
     # skip preamble lines starting with '#'
     i = 0
     while i < len(lines) and lines[i].startswith("#"): i += 1
+    if i >= len(lines): sys.exit(f"spike_anatomy: {path}: empty file (no CSV header line)")
     hdr = lines[i].split(","); width = len(hdr)
     idx = {n: k for k, n in enumerate(hdr)}
+    if "totalMs" not in idx: sys.exit(f"spike_anatomy: {path}: not a perf CSV (no totalMs column in its header)")
     for ln in lines[i+1:]:
         parts = ln.split(",")
         if len(parts) != width: continue          # truncated terminal row etc.
@@ -67,6 +72,7 @@ def analyse(paths, label):
         for r in rows: r.append(os.path.basename(p))
         allrows += rows
     n = len(allrows)
+    if n == 0: sys.exit(f"spike_anatomy: {', '.join(paths)}: no frame rows at or after START_FRAME={START} (cut short?)")
     tot = col(allrows, idx, "totalMs")
     spike = [i for i,t in enumerate(tot) if t > SPIKE]
     normal = [i for i,t in enumerate(tot) if t <= SPIKE]
@@ -187,12 +193,14 @@ def analyse(paths, label):
     for c,a,m,p in rows: print(f"{c:16s} mean {a:7.2f} ({100*a/tm:5.1f}%)  p50 {m:7.2f}  p99 {p:7.1f}")
 
 if __name__ == "__main__":
+    if len(sys.argv) < 2: sys.exit("usage: spike_anatomy.py <label>=<perf csv path or glob> [...]")
     groups = {}
     for arg in sys.argv[1:]:
+        if "=" not in arg: sys.exit(f"spike_anatomy: {arg}: an argument must be <label>=<perf csv path or glob>")
         label, pat = arg.split("=",1)
         groups[label] = sorted(glob.glob(pat))
+        if not groups[label]: sys.exit(f"spike_anatomy: {pat}: no files match (label {label})")
     for label, paths in groups.items():
-        if not paths: print("no files for", label); continue
         analyse(paths, label)
 
 def coincidence(paths, label, lanes=("ffTexMs","protAsmMs","lodReconMs","fbNrBuildMs","reqMeshMs","frustFfiMs","evVisUnionMs","palRehomeMs","gpFenceMs","gcMs")):

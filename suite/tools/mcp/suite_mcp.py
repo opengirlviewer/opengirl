@@ -42,9 +42,14 @@ mcp = MCPServer("opensuite")
 def _gates() -> dict:
     f = STATE / "gates.json"
     try:
-        return json.loads(f.read_text(encoding="utf-8"))
+        d = json.loads(f.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {"gates": {}, "paths": {}}
+        d = {}
+    d = d if isinstance(d, dict) else {}            # valid JSON of the wrong shape counts as no gates, like garbage
+    for k in ("gates", "paths"):
+        if not isinstance(d.get(k), dict):
+            d[k] = {}
+    return d
 
 
 def _start(kind: str, script: str, args: list[str]) -> dict:

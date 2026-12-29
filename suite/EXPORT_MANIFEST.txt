@@ -15,6 +15,7 @@ tools/nrpcap_giants.py -> tools/readers/nrpcap_giants.py
 tools/nrpcap_missing_roots.py -> tools/readers/nrpcap_missing_roots.py
 tools/nrpcap_synth_richer.py -> tools/readers/nrpcap_synth_richer.py
 tools/nrpcap_synth_test.py -> tools/readers/nrpcap_synth_test.py
+tools/readers_badinput_test.py -> tools/readers/readers_badinput_test.py
 tools/texanim/capdecode.py -> tools/readers/texanim/capdecode.py
 tools/texanim/club_split.py -> tools/readers/texanim/club_split.py
 tools/spike_anatomy/spike_anatomy.py -> tools/readers/spike_anatomy/spike_anatomy.py

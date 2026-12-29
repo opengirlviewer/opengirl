@@ -11,12 +11,16 @@
 --   * in a record the filter DROPPED,
 -- unless its (message, block, field) is on the checked-in exceptions table
 -- (tools/recfilter_gate/exceptions.tsv: object / asset / region ids and opaque blobs, one reason
--- per row, optional "unless Field=v" condition). A row that never excuses anything is STALE and
+-- per row, optional "unless Field=v" / "only Field=v" condition). A row that never excuses anything is STALE and
 -- fails the gate too, so the table cannot grow wider than the filter needs.
 --
--- Each message is built three times, with every scalar byte = 0x00, 0x01 and 0x2F, so the two
--- conditional learners are driven both ways: ChatFromSimulator SourceID (an agent id only when
--- SourceType = 1) and ObjectUpdate FullID (an agent id only when PCode = 47).
+-- WHOSE. Every LLUUID field of a written record whose name says Owner, Creator, Group or Buyer must be null (found by the
+-- template's own order in the bytes that are written): not even a stand-in may say whose a place or a thing is. The one that is
+-- left out is the group the recorder has active (AgentDataUpdate ActiveGroupID, a stand-in).
+--
+-- Each message is built four times, with every scalar byte = 0x00, 0x01, 0x02 and 0x2F, so the two
+-- conditional learners are driven both ways: ChatFromSimulator SourceID (a thing's id only when
+-- SourceType = 2) and ObjectUpdate FullID (an agent id only when PCode = 47).
 --
 -- HOW THE PACKETS ARE BUILT. The template is parsed by OUR 'LLMessage.MessageTemplateParser'
 -- (names, numbers, frequencies, Zerocoded, block kinds, field types and sizes). That parser keeps
@@ -52,7 +56,7 @@ import Control.Monad (forM, forM_, unless, when)
 import Data.Bits (shiftR, testBit)
 import Data.Char (isSpace, toUpper)
 import Data.IORef
-import Data.List (foldl', isPrefixOf, sort, nub)
+import Data.List (foldl', isInfixOf, isPrefixOf, sort, nub)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.Map.Strict as Map
@@ -278,7 +282,8 @@ blobHook pl msg blk f inst fill ctr
 -- ============================================================
 
 data Exc = Exc { exMsg :: String, exBlock :: String, exField :: String, exKind :: String
-               , exCond :: Maybe (String, Word8), exReason :: String, exLine :: Int }
+               , exCond :: Maybe (Bool, String, Word8)   -- True: only when the field holds the value; False: unless it does
+               , exReason :: String, exLine :: Int }
 
 parseExceptions :: String -> Either String [Exc]
 parseExceptions s = sequence [ row n l | (n, l) <- zip [1 ..] (lines s), not (blank l) ]
@@ -288,12 +293,15 @@ parseExceptions s = sequence [ row n l | (n, l) <- zip [1 ..] (lines s), not (bl
       [m, b, f, k, c, r] | not (null r) -> do
         cond <- case c of
           "-" -> Right Nothing
-          _ | "unless " `isPrefixOf` c, (fld, '=' : v) <- break (== '=') (drop 7 c), [(x, "")] <- reads v ->
-                Right (Just (fld, fromIntegral (x :: Int)))
+          _ | "unless " `isPrefixOf` c, Just (fld, x) <- equation (drop 7 c) -> Right (Just (False, fld, x))
+            | "only " `isPrefixOf` c, Just (fld, x) <- equation (drop 5 c) -> Right (Just (True, fld, x))
           _ -> Left ("exceptions line " ++ show n ++ ": bad condition " ++ show c)
         if k `elem` excKinds then Right (Exc m b f k cond r n)
           else Left ("exceptions line " ++ show n ++ ": unknown kind " ++ show k)
       _ -> Left ("exceptions line " ++ show n ++ ": want 6 tab-separated columns with a reason")
+    equation t = case break (== '=') t of
+      (fld, '=' : v) | [(x, "")] <- reads v -> Just (fld, fromIntegral (x :: Int))
+      _                                     -> Nothing
     splitTab str = case break (== '\t') str of
       (a, []) -> [a]
       (a, _ : rest) -> a : splitTab rest
@@ -311,7 +319,9 @@ data Result = Result
   { rPlants, rDroppedPlants, rSwaps, rExcused, rKeptRecs, rDroppedRecs, rStandIns, rBuilt :: !Int
   , rViol :: [(String, String, String, PKind, Word8)]
   , rUsed :: Map.Map Int Int
-  , rKeptMsgs :: [String] }
+  , rKeptMsgs :: [String]
+  , rWhose :: !Int           -- fields in written records that say whose something is
+  , rWhoseOpen :: [String] } -- those of them that are not null
 
 survives :: BS.ByteString -> Plant -> Bool
 survives out p = case plKind p of
@@ -330,22 +340,42 @@ decodedView raw
                        else raw
       in if testBit flags 7 then zeroCodeDecode stripped else stripped
 
+-- | The LLUUID fields of a written datagram whose name says whose a place or a thing is, with what stands in them.
+whoseFields :: WMsg -> BS.ByteString -> [(String, BS.ByteString)]
+whoseFields m o = blocks (wmBlocks m) (BS.drop (6 + BS.length (msgNumBytes m)) (decodedView o))
+  where
+    blocks [] _ = []
+    blocks (b : more) r = case wbType b of
+      MBT_VARIABLE | BS.null r -> []
+                   | otherwise -> times b (fromIntegral (BS.head r)) more (BS.drop 1 r)
+      _ -> times b (instances b) more r
+    times :: WBlock -> Int -> [WBlock] -> BS.ByteString -> [(String, BS.ByteString)]
+    times _ 0 more r = blocks more r
+    times b k more r = fields b (wbFields b) r (times b (k - 1) more)
+    fields _ [] r next = next r
+    fields b (f : fs) r next
+      | BS.length r < n = []
+      | otherwise = [ (wmName m ++ "." ++ wbName b ++ "." ++ wfName f, BS.take n r) | wfType f == MVT_LLUUID, saysWhose (wfName f) ]
+                    ++ fields b fs (BS.drop n r) next
+      where n | isVar f   = wfSize f + sum [ fromIntegral (BS.index r i) * 256 ^ i | i <- [0 .. min (wfSize f) (BS.length r) - 1] ]
+              | otherwise = fixedWidth f
+    saysWhose name = any (`isInfixOf` name) ["Owner", "Creator", "Group", "Buyer"]
+
 countStandIns :: BS.ByteString -> Int
 countStandIns b = length [ () | i <- [0 .. BS.length b - 16]
                               , BS.take 10 (BS.drop i b) == BS.pack [0xB9, 0xB9, 0xB9, 0xB9, 0x00, 0x00, 0x40, 0x00, 0x80, 0x00] ]
 
 runGate :: Filter -> Planter -> [WMsg] -> [Exc] -> IO Result
-runGate = runGateWith instances
+runGate = runGateWith [0x00, 0x01, 0x02, 0x2F] instances
 
--- | 'runGate' with the instance count of each block chosen by the caller (the SHAPE arm).
-runGateWith :: (WBlock -> Int) -> Filter -> Planter -> [WMsg] -> [Exc] -> IO Result
-runGateWith instOf flt pl msgs excs = do
+-- | 'runGate' with the fills and the instance count of each block chosen by the caller (the SHAPE arm).
+runGateWith :: [Word8] -> (WBlock -> Int) -> Filter -> Planter -> [WMsg] -> [Exc] -> IO Result
+runGateWith fills instOf flt pl msgs excs = do
   let hook = blobHook
   tmb <- newTemplateMessageBuilder
   ctr <- newIORef 1
-  let fills = [0x00, 0x01, 0x2F]
-      excMap = Map.fromListWith (++) [ ((exMsg e, exBlock e, exField e), [e]) | e <- excs ]
-      r0 = Result 0 0 0 0 0 0 0 0 [] Map.empty []
+  let excMap = Map.fromListWith (++) [ ((exMsg e, exBlock e, exField e), [e]) | e <- excs ]
+      r0 = Result 0 0 0 0 0 0 0 0 [] Map.empty [] 0 []
   foldlM' r0 [ (m, f) | m <- msgs, f <- fills ] $ \r (m, fill) -> do
     (dg, plants0, scal) <- buildMsg tmb pl hook instOf fill ctr m
     let plants = filter isPlant plants0
@@ -360,13 +390,16 @@ runGateWith instOf flt pl msgs excs = do
               | otherwise =
                   let condHolds e = case exCond e of
                         Nothing -> True
-                        Just (fld, v) -> Map.lookup fld (Map.findWithDefault Map.empty (plBlock p, plInst p) scal) /= Just v
+                        Just (only, fld, v) -> (Map.lookup fld (Map.findWithDefault Map.empty (plBlock p, plInst p) scal) == Just v) == only
                       hit = [ e | e <- Map.findWithDefault [] (plMsg p, plBlock p, plField p) excMap, condHolds e ]
                   in case hit of
                        (e : _) -> acc { rExcused = rExcused acc + 1, rUsed = Map.insertWith (+) (exLine e) 1 (rUsed acc) }
                        [] -> acc { rViol = (plMsg p, plBlock p, plField p, plKind p, fill) : rViol acc }
             r2 = foldl' step r1 plants
+            whose = whoseFields m o
         pure r2 { rKeptRecs = rKeptRecs r2 + 1, rStandIns = rStandIns r2 + countStandIns (decodedView o)
+                , rWhose = rWhose r2 + length whose
+                , rWhoseOpen = [ n | (n, v) <- whose, BS.any (/= 0) v, n /= "AgentDataUpdate.AgentData.ActiveGroupID" ] ++ rWhoseOpen r2
                 , rKeptMsgs = wmName m : rKeptMsgs r2 }
   where
     foldlM' z xs f = go z xs
@@ -381,21 +414,21 @@ runGateWith instOf flt pl msgs excs = do
 -- | The main run gives every Variable block 2 entries and builds every block. A real IM carries
 -- 0..n MetaData entries or stops before EstateBlock / MetaData; a real ScriptQuestion may stop
 -- before Experience. (message, block, Just n = that Variable block with n entries | Nothing = that
--- block and every later one left out).
-shapeCases :: [(String, String, Maybe Int)]
+-- block and every later one left out), and the fills: kinds of instant messages and questions that are written.
+shapeCases :: [(String, String, Maybe Int, [Word8])]
 shapeCases =
-  [ ("ImprovedInstantMessage", "MetaData", Just 0)
-  , ("ImprovedInstantMessage", "MetaData", Just 1)
-  , ("ImprovedInstantMessage", "MetaData", Nothing)
-  , ("ImprovedInstantMessage", "EstateBlock", Nothing)
-  , ("ScriptQuestion", "Experience", Nothing) ]
+  [ ("ImprovedInstantMessage", "MetaData", Just 0, [0x00, 0x03, 0x29])
+  , ("ImprovedInstantMessage", "MetaData", Just 1, [0x00, 0x03, 0x29])
+  , ("ImprovedInstantMessage", "MetaData", Nothing, [0x00, 0x03, 0x29])
+  , ("ImprovedInstantMessage", "EstateBlock", Nothing, [0x00, 0x03, 0x29])
+  , ("ScriptQuestion", "Experience", Nothing, [0x04, 0x10, 0x2F]) ]
 
 -- | Each case (3 fills) must be KEPT in every record and leave no unexcused plant, with the witness
 -- plants > 0 and swaps > 0. A case naming no template message / block fails (no vacuous pass).
 -- loud = print one line per case (the real arm); the mocks print one summary line.
 runShapes :: Bool -> String -> Filter -> [WMsg] -> [Exc] -> IO Bool
 runShapes loud arm flt msgs excs = do
-  oks <- forM shapeCases $ \(mn, bn, shape) -> do
+  oks <- forM shapeCases $ \(mn, bn, shape, fills) -> do
     let label = arm ++ " " ++ mn ++ " " ++ bn ++ " " ++ maybe "absent" (\n -> 'x' : show n) shape
         found = [ m | m <- msgs, wmName m == mn
                     , any (\b -> wbName b == bn && (shape == Nothing || wbType b == MBT_VARIABLE)) (wmBlocks m) ]
@@ -404,7 +437,7 @@ runShapes loud arm flt msgs excs = do
         let (m', instOf) = case shape of
               Nothing -> (m { wmBlocks = takeWhile ((/= bn) . wbName) (wmBlocks m) }, instances)
               Just n  -> (m, \b -> if wbName b == bn then n else instances b)
-        r <- runGateWith instOf flt realPlanter [m'] excs
+        r <- runGateWith fills instOf flt realPlanter [m'] excs
         let viols = nub [ (b, c) | (_, b, c, _, _) <- rViol r ]
             ok = rBuilt r > 0 && rKeptRecs r == rBuilt r && rDroppedRecs r == 0
                  && rPlants r > 0 && rSwaps r > 0 && null viols
@@ -453,13 +486,16 @@ report arm msgs excs r = do
       viols = nub [ (a, b, c, k) | (a, b, c, k, _) <- viol ]
       hyg = hygiene msgs excs r
       kept = nub (rKeptMsgs r)
-      witness = rPlants r > 0 && rSwaps r > 0 && rDroppedRecs r > 0 && rKeptRecs r > 0 && rStandIns r > 0
-      pass = null viols && null hyg && witness
+      open = nub (sort (rWhoseOpen r))
+      witness = rPlants r > 0 && rSwaps r > 0 && rDroppedRecs r > 0 && rKeptRecs r > 0 && rStandIns r > 0 && rWhose r > 0
+      pass = null viols && null hyg && null open && witness
   putStrLn (arm ++ ": built=" ++ show (rBuilt r) ++ " kept=" ++ show (rKeptRecs r) ++ " (" ++ show (length kept)
             ++ " messages) dropped=" ++ show (rDroppedRecs r) ++ " plants=" ++ show (rPlants r)
             ++ " swaps=" ++ show (rSwaps r) ++ " droppedPlants=" ++ show (rDroppedPlants r)
             ++ " excused=" ++ show (rExcused r) ++ " standIns=" ++ show (rStandIns r)
-            ++ " violations=" ++ show (length viols) ++ " staleOrBadRows=" ++ show (length hyg))
+            ++ " violations=" ++ show (length viols) ++ " staleOrBadRows=" ++ show (length hyg)
+            ++ " whose=" ++ show (rWhose r) ++ " notNull=" ++ show (length open))
+  forM_ (take 40 open) (putStrLn . ("  WHOSE " ++))
   forM_ (take 60 viols) $ \(a, b, c, k) ->
     putStrLn ("  LEAK " ++ a ++ " / " ++ b ++ " / " ++ c ++ " (" ++ (if k == PUuid then "LLUUID" else "Variable")
               ++ ", fills " ++ show (sort (nub [ f | (a', b', c', _, f) <- viol, (a', b', c') == (a, b, c) ])) ++ ")")
@@ -472,7 +508,7 @@ report arm msgs excs r = do
                                                 | k <- excKinds, any ((== k) . exKind) usedRows ])
     forM_ [ e | e <- usedRows, "DOUBTFUL" `isPrefixOf` exReason e ] $ \e ->
       putStrLn ("  doubtful row used: " ++ exMsg e ++ " / " ++ exBlock e ++ " / " ++ exField e ++ " (" ++ exKind e ++ ")")
-  unless witness $ putStrLn "  WITNESS MISSING: need plants > 0, swaps > 0, dropped records > 0, kept records > 0, stand-ins > 0"
+  unless witness $ putStrLn "  WITNESS MISSING: need plants, swaps, dropped records, kept records, stand-ins and whose fields > 0"
   putStrLn (arm ++ ": " ++ (if pass then "PASS" else "FAIL"))
   hFlush stdout
   pure pass

@@ -12,10 +12,15 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import nrpcap_avatar_audit as A
 
+def records(path):
+    """iter_capture, but a missing, unreadable or malformed capture ends the run with one line naming it."""
+    try: yield from A.iter_capture(Path(path))
+    except (A.AuditError, OSError) as e: sys.exit(f"nrpcap_missing_roots: {path}: {e.strerror if isinstance(e, OSError) and e.strerror else e}")
+
 def main(path):
     known_at = {}; req_at = {}; parents = collections.Counter(); parents_first = {}; frame = 0
     n_full = n_comp = n_req = 0
-    for kind, meta, payload in A.iter_capture(Path(path)):
+    for kind, meta, payload in records(path):
         if kind == 'FRAME':
             frame = meta['frame']; continue
         if kind == 'UDP_SEND':
@@ -64,4 +69,5 @@ def main(path):
         print("  worst missing roots (lid: children, first-ref frame):", [(p, parents[p], parents_first[p]) for p in top])
 
 if __name__ == '__main__':
+    if len(sys.argv) < 2: sys.exit("usage: nrpcap_missing_roots.py <capture.nrpcap>")
     main(sys.argv[1])

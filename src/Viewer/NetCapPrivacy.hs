@@ -25,7 +25,7 @@
 -- (counted in 'psBodiesCleared') -- the viewer's own LLSD parser is this one, so it could not
 -- have used that body either.
 --
--- LIMITS (stated, not hidden; see archive/2026-12/_DUET69_NETCAP_PRIVACY_FINDINGS_2026-12-13.md):
+-- LIMITS of the internal filter (stated, not hidden; see archive/2026-12/_DUET69_NETCAP_PRIVACY_FINDINGS_2026-12-13.md):
 --   * Only known carriers are redacted. Free text elsewhere (object names, hover text, notecards,
 --     group names, inventory names, JSON bodies) is NOT inspected.
 --   * Record-time cannot look ahead: a UUID that first appears in an unknown field, before any
@@ -35,28 +35,34 @@
 --
 -- RELEASE (Duet item 77): the @*Release@ filters belong to the shippable recorder and DENY BY
 -- DEFAULT. The internal filters above are unchanged by them.
---   * UDP ('filterUdpRelease'): a message is written only if it has a layout or is on
---     'releaseNoLayoutAllow', and is not on 'releaseUdpDropTypes'; anything else is dropped. Kept
+--   * UDP ('filterUdpRelease'): a message is written only if it stands in 'releaseLayoutFor' or 'layoutFor'
+--     and is not on 'releaseUdpDropTypes', and never what is behind its last field; anything else is dropped. Kept
 --     text becomes a stable per-capture token @txt#N@ (same text, same token, UDP and LLSD alike;
 --     no hash of the text is written), hover text becomes empty, ObjectUpdateCompressed blobs are parsed and rewritten or dropped.
 --     An ObjectUpdate NameValue is an ALLOWLIST: FirstName / LastName / DisplayName -> stand-ins,
---     Title empty, AttachItemID kept, any other line removed (2026-12-19, 'releaseNameValueKeep').
+--     Title empty, the item of AttachItemID a stand-in, any other line removed ('rewriteNameValue').
 --   * Event queue ('filterEqgReleaseM'): an ALLOW-LIST by event name ('releaseEqgAllowNames' = the events
 --     the viewer's dispatcher acts on, plus the child-region record names); any other event is DROPPED,
---     its ids learned first (2026-12-20). 'releaseEqgDropNames' stay dropped even if listed.
+--     nothing in it is learned. 'releaseEqgDropNames' stay dropped even if listed.
 --   * LLSD ('filterEqgRelease', and LLSD HTTP bodies): every string / URI value becomes its token
 --     unless its key is on 'releaseLlsdKeepKeys' (capability names, routing, material overrides)
---     or is a name / text / id key (rewritten as above), or the value is empty or a UUID.
+--     or is a name / text / id key (rewritten as above), or the value is empty.
 --   * HTTP bodies ('filterHttpBodyRelease'): LLSD -> the walk above; an asset content type ->
 --     written EMPTY ('psAssetsStripped'); anything else -> written EMPTY ('psBodiesCleared').
---   * OWN-INVENTORY ASSET IDS ([ASSET-ID] 2026-12-21): in the LLSD walk a UUID under a
---     'releaseAssetIdKeys' key (inventory @asset_id@, BulkUpdateInventory @AssetID@, @new_asset@) is
+--   * OWN-INVENTORY ASSET IDS ([ASSET-ID]): in the LLSD walk a UUID under a
+--     'releaseAssetIdKeys' key (inventory @asset_id@ / @shadow_id@ / @thumbnail_id@, BulkUpdateInventory @AssetID@, @new_asset@) is
 --     ZEROED, except a link's (its target item id); a request URL's @landmark_id=@ value is tokened
 --     ('filterHttpUrlRelease'). Asset ids of what the world draws or plays (UDP object / avatar /
 --     sound / animation traffic, texture / mesh / material URLs, the recorder's own HUDs) are kept.
---   Release limits: bytes past a layout's last field pass through; URL query strings other than
---   'releaseUrlTokenParams', LLSD map keys and LLSD binaries are not tokened; dropped no-layout sends
---   are inert in replay.
+--   * KEEP BY LIST ([KEEP-LIST]). In event and web bodies an id, a binary, a date or a field name is written as it
+--     is only when a list below names it, each entry with its reason: 'releaseKeepIds', 'releaseKeepBinaries',
+--     'releaseFieldNames', 'releaseKeepWords'. Any other id is swapped for a stand-in where it stands ('placeId'), any
+--     other binary is emptied, any other name becomes a token, any other date 0. Request addresses: 'filterHttpUrlRelease'.
+--   * ACCESS LINKS: the id after @/cap/@ opens one of the session's services. It is learned where an address is written
+--     ('filterHttpUrlRelease'), so it is a stand-in in every record and a replay still finds the answer to an address. A link
+--     in a text that is not written as an address teaches nothing.
+--   Release limits: numbers and booleans are kept, so are the times of the records; what our own viewer sends and the release
+--   drops does not matter to a replay.
 --
 -- EXTRA HEADER (both flavours): byte 5 counts extra-header bytes after the message number. They
 -- are skipped before the layout is read, and the datagram is written WITHOUT them (byte 5 = 0;
@@ -70,6 +76,7 @@ module Viewer.NetCapPrivacy
     PrivState
   , emptyPrivState
   , psDropped, psRedacted, psBodiesCleared, psLearned
+  , otherDaysLine
   , privacyOnFromEnvValue
     -- * Stand-ins
   , standInBytes, isStandIn, standInIndexOf, lookupStandIn
@@ -82,10 +89,12 @@ module Viewer.NetCapPrivacy
   , filterHttpBody
     -- * Release recorder (Duet item 77): deny by default, kept text -> stable tokens
   , filterUdpRelease
+  , filterUdpReleaseOn, Way(..)
   , filterEqgRelease
   , filterEqgReleaseM
   , filterHttpBodyRelease
-  , releaseNoLayoutAllow
+  , releaseLayoutFor
+  , F(..), Blk(..)
   , releaseLlsdKeepKeys
   , releaseGroupIdKeys
   , releaseEqgDropNames
@@ -99,6 +108,14 @@ module Viewer.NetCapPrivacy
   , filterEqgReleaseWith
   , filterHttpBodyReleaseWith
   , psAssetIdsZeroed
+    -- * [KEEP-LIST] what stays as it is in a release recording, and why
+  , ReleaseRules(..), releaseRules
+  , releaseKeepIds, releaseKeepBinaries, releaseFieldNames, releaseKeepWords
+  , releaseInventoryIds, releaseStartNs
+  , lookIds, learnLooks, assetNameOut
+  , releaseUrlKeys, releaseHosts, releasePathWords, releaseUrlIdParams, releaseCtypes
+  , filterHttpUrlReleaseWith
+  , filterCtypeRelease
     -- * Child-region records (both flavours)
   , childRecordNames
   , filterChildRecordWith
@@ -111,24 +128,31 @@ module Viewer.NetCapPrivacy
 
 import Control.Monad (foldM, guard)
 import Data.Bits (testBit, shiftR, (.&.))
-import Data.Char (toLower, isHexDigit, isUpper)
-import Data.List (foldl', isPrefixOf)
+import Data.Char (toLower, isDigit, isHexDigit, isUpper)
+import Data.List (foldl', intercalate, isPrefixOf, isSuffixOf)
 import Data.Maybe (fromMaybe, isJust, mapMaybe)
 import Data.Word (Word8, Word16, Word32, Word64)
+import GHC.Float (castFloatToWord32, castWord32ToFloat)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Unsafe as BSU
 import qualified Data.ByteString.Builder as B
 import qualified Data.ByteString.Lazy as LBS
+import qualified Data.IntMap.Strict as IntMap
 import qualified Data.IntSet as IntSet
 import qualified Data.Map.Strict as Map
+import qualified Data.Set as Set
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.Encoding.Error as TEE
 import qualified Data.Vector as V
 
-import LLCommon.LLSD (LLSD(..))
-import LLCommon.UUID (LLUUID(..))
+import qualified Codec.Compression.Zlib as Zlib
+
+import LLCommon.LLSD (LLSD(..), LLDate(..))
+import LLCommon.UUID (LLUUID(..), imgDefault, imgDefaultAvatar, imgInvisible, imgTransparent, imgWhite, imgUseBakedHead, imgUseBakedUpper
+                     , imgUseBakedLower, imgUseBakedEyes, imgUseBakedSkirt, imgUseBakedHair, imgUseBakedLeftArm, imgUseBakedLeftLeg
+                     , imgUseBakedAux1, imgUseBakedAux2, imgUseBakedAux3)
 import qualified LLCommon.LLSDSerialize as LLSDS
 import LLMessage.ZeroCoding (zeroCodeEncode)
 import LLMessage.PacketHeader (decodeAfterAcks, extraHeaderLen)
@@ -149,10 +173,15 @@ data PrivState = PrivState
   , psNextTok       :: !Int
   , psAssetsStripped :: !Int  -- RELEASE only: asset HTTP bodies written empty
   , psAssetIdsZeroed :: !Int  -- RELEASE only: own-inventory asset ids zeroed ([ASSET-ID] 12-21)
+  , psPlaced        :: !(Map.Map BS.ByteString Int)  -- RELEASE only: ids swapped where they stand and nowhere else ('placeId')
+  , psClockBase     :: !(Maybe Integer)  -- RELEASE only: what is taken off a region's clock ('clockOut')
+  , psOtherDays     :: !IntSet.IntSet  -- RELEASE only: lengths of a place's day, in seconds, that are not four hours ('otherDaysLine')
+  , psChannels      :: !(Map.Map BS.ByteString Int)  -- RELEASE only: chat channels and their numbers ('channelOut')
+  , psNumbers       :: !(Map.Map Way Numbers)  -- RELEASE only: the packet numbers, each way of a connection for itself ('numbered')
   }
 
 emptyPrivState :: PrivState
-emptyPrivState = PrivState Map.empty Map.empty IntSet.empty 1 0 0 0 Map.empty 1 0 0
+emptyPrivState = PrivState Map.empty Map.empty IntSet.empty 1 0 0 0 Map.empty 1 0 0 Map.empty Nothing IntSet.empty Map.empty Map.empty
 
 -- | Number of distinct text values replaced by a token (release filters only; 0 internally).
 psTokensIssued :: PrivState -> Int
@@ -256,16 +285,60 @@ learn b st
       -- fixed-id parser, the TLearnAt offsets, LLSD ids). Kept as a Map key as-is, it would
       -- pin that whole buffer for the rest of the capture (the 10-27 heap-creep class).
       -- One 16-byte copy per NEW id only; lookups keep using slices.
-      let k  = psNext st
+      -- An id that 'placeId' met first keeps its number.
+      let (k, next) = case Map.lookup b (psPlaced st) of
+            Just j  -> (j, psNext st)
+            Nothing -> (psNext st, psNext st + 1)
           b' = BS.copy b
       in st { psIds   = Map.insert b' k (psIds st)
             , psTexts = Map.insert (uuidTextLower b') k (psTexts st)
             , psPfx   = IntSet.insert (pfx2 b' 0) (psPfx st)
-            , psNext  = k + 1
+            , psNext  = next
             }
 
 learnText :: BS.ByteString -> PrivState -> PrivState
 learnText t st = maybe st (`learn` st) (uuidFromText t)
+
+-- | RELEASE [KEEP-LIST]: the stand-in for an id that no list names, put where the id stands and nowhere else. It takes its
+-- number from the same row as the learned ids, and 'learn' keeps the number if the id is learned later.
+placeId :: BS.ByteString -> PrivState -> (PrivState, BS.ByteString)
+placeId b st
+  | BS.length b /= 16 || BS.all (== 0) b || isStandIn b = (st, b)
+  | Just k <- Map.lookup b (psIds st)    = (st, standInBytes k)
+  | Just k <- Map.lookup b (psPlaced st) = (st, standInBytes k)
+  | otherwise = let k = psNext st
+                in (st { psPlaced = Map.insert (BS.copy b) k (psPlaced st), psNext = k + 1 }, standInBytes k)
+
+-- | The ids in a TextureEntry: the picture of every face, then those of single faces, each behind the mask of its faces, up
+-- to a zero byte. The pictures that everybody has are left out. Nothing = it ends in the middle of an id.
+lookIds :: BS.ByteString -> Maybe [BS.ByteString]
+lookIds te
+  | BS.null te        = Just []
+  | BS.length te < 16 = Nothing
+  | otherwise         = filter (`Set.notMember` commonPictures) . (BS.take 16 te :) <$> faces (BS.drop 16 te)
+  where
+    faces b
+      | BS.null b || BS.head b == 0 = Just []
+      | BS.length r < 16            = Nothing
+      | otherwise                   = (BS.take 16 r :) <$> faces (BS.drop 16 r)
+      where r = BS.drop 1 (BS.dropWhile (>= 0x80) b)   -- seven bits of the mask in a byte; the last one has no high bit
+
+-- | Pictures that belong to no avatar: the default ones, the white and the invisible one, and the placeholders by which a worn
+-- body asks for the wearer's own skin.
+commonPictures :: Set.Set BS.ByteString
+commonPictures = Set.fromList [ b | LLUUID b <-
+  [ imgDefault, imgDefaultAvatar, imgInvisible, imgTransparent, imgWhite, imgUseBakedHead, imgUseBakedUpper, imgUseBakedLower
+  , imgUseBakedEyes, imgUseBakedSkirt, imgUseBakedHair, imgUseBakedLeftArm, imgUseBakedLeftLeg, imgUseBakedAux1, imgUseBakedAux2
+  , imgUseBakedAux3 ] ]
+
+-- | RELEASE: the ids (as text) of pictures of avatars' looks: each gets its stand-in.
+learnLooks :: [String] -> PrivState -> PrivState
+learnLooks us st = foldl' (\s u -> maybe s (one s) (uuidFromText (BS8.pack u))) st us
+  where one s b = if Set.member b commonPictures then s else learn b s
+
+-- | RELEASE: the name of an asset in the files beside the capture: the stand-in of its id if the capture has one.
+assetNameOut :: PrivState -> String -> String
+assetNameOut st u = maybe u (BS8.unpack . uuidTextLower . standInBytes) (Map.lookup (BS8.pack (map toLower u)) (psTexts st))
 
 pfx2 :: BS.ByteString -> Int -> Int
 pfx2 bs i = fromIntegral (BSU.unsafeIndex bs i) * 256 + fromIntegral (BSU.unsafeIndex bs (i + 1))
@@ -377,6 +450,11 @@ joinUdp p body =
       enc = if testBit (upFlags p) 7 then zeroCodeEncode pkt else pkt
   in enc <> upAckTail p
 
+-- | RELEASE: the acknowledgements behind a message are numbers that only the two ends needed: taken off, with their flag.
+withoutAcks :: UdpParts -> UdpParts
+withoutAcks p = p { upFlags = upFlags p .&. 0xEF, upAckTail = BS.empty
+                  , upHeader = maybe BS.empty (\(b, r) -> BS.cons (b .&. 0xEF) r) (BS.uncons (upHeader p)) }
+
 data MsgNum = High !Int | Medium !Int | Low !Int
   deriving (Eq, Ord, Show)
 
@@ -399,13 +477,22 @@ decodeMsgNum b
 -- Message layouts (field order from our own decoders, see each comment)
 -- ============================================================
 
-data F = FU8 | FFix !Int | FId !IdRole | FV1 !TxtRole | FV2 !TxtRole
+-- FZero: fixed bytes no replay needs; the release filter writes zeros, the internal one keeps them ([KEEP-LIST]).
+-- FClock: a region's clock, 8 bytes; the release filter takes whole days off it ('clockOut').
+-- FSun: where the region's sun stands and how it moves, 28 bytes; the release filter rounds it ('sunOut').
+-- FChan: a chat channel, 4 bytes; the release filter gives it a small number ('channelOut').
+-- FMask: a number of 4 bytes, the low byte first; the release filter keeps only the named bits of it.
+data F = FU8 | FFix !Int | FZero !Int | FMask !Word32 | FClock | FSun | FChan | FId !IdRole | FV1 !TxtRole | FV2 !TxtRole
 -- | IdLearnRel: learned by the RELEASE filters only (a group id). [GROUP-ID] 2026-12-19 (lane-SUITE; Envy's
 -- 23:3x ruling on the privacy paper, change #1): a group id resolves publicly to a group name, so a
 -- recording that keeps them shows whose groups were around (and, in AgentGroupDataUpdate, the recorder's
 -- own memberships). The internal filter keeps them as before (fleet recordings unchanged; it is also
 -- the selftest's NEG = the pre-fix path).
-data IdRole = IdLearn | IdLearnIfU8 !Int !Word8 | IdLearnRel
+-- | IdPlace: RELEASE: an id no replay looks up gets a stand-in where it stands ('placeId'); the internal filter keeps it.
+-- | IdNull: RELEASE: whose a place or a thing is. Anybody who goes there can read that, so it is written as null, and it is not
+-- learned either: a number that is given out but never written would tell where it was given out.
+-- | IdLearnUnlessU8: learned unless the other field holds this value.
+data IdRole = IdLearn | IdLearnIfU8 !Int !Word8 | IdLearnUnlessU8 !Int !Word8 | IdLearnRel | IdPlace | IdNull
 data TxtRole
   = TKeep
   | TBlank                 -- chat / IM / free text -> empty
@@ -419,6 +506,17 @@ data TxtRole
   | TText                  -- person-writable text the internal filter keeps (release: stable token)
   | THover                 -- ObjectUpdate hover text (release: empty; a token would draw over prims)
   | TObjBlob               -- ObjectUpdateCompressed data blob (release: parsed + rewritten, or dropped)
+  -- [KEEP-LIST] The internal filter keeps these four as they are.
+  | TSmall                 -- bytes that hold a small number, a tree's kind (release: more than 8 of them are emptied)
+  | TParticles !Int        -- a particle block, and the field with the object's own id (release: 'particlesOut')
+  | TExtra                 -- an object's extra parameters (release: 'extraParamsOut')
+  | TUrl                   -- an address (release: by the rules of a request's address)
+  | TOverride              -- the materials of drawn faces as LLSD text (release: 'overrideOut')
+  -- [KEEP-LIST] 2026-12-25: the TextureEntry of an avatar: the pictures of its look get stand-ins ('lookIds'). In the release
+  -- layouts only.
+  | TLook                  -- always an avatar's
+  | TLookIfU8 !Int !Word8  -- an avatar's when the other field holds this value
+  | TLookTerse !Int        -- an avatar's when the other field, a terse update's data, says so; its own size stands in front
 data Ref = Same !Int | Abs !Int !Int   -- field in the same instance / (block, field) of the block's first instance
 data Blk = One [F] | Many [F]
 
@@ -436,6 +534,11 @@ isSensitiveRoleIn mode r = case r of
   TText      -> mode == Release
   THover     -> mode == Release
   TObjBlob   -> mode == Release
+  TSmall       -> False
+  TParticles _ -> False
+  TExtra       -> False
+  TUrl         -> False
+  TOverride    -> False
   _          -> True
 
 layoutSensitiveIn :: Mode -> [Blk] -> Bool
@@ -457,6 +560,20 @@ gidL = FId IdLearnRel
 fix16 :: F
 fix16 = FFix 16
 
+-- | An id no replay looks up: a stand-in where it stands (release).
+plcL :: F
+plcL = FId IdPlace
+
+-- | The owner, creator, last owner or group of land or of a thing: null (release).
+nulL :: F
+nulL = FId IdNull
+
+-- | The flags of a thing: only "it can be touched" (0x80) and "one can walk through it" (0x400) stay, the two our viewer reads: a
+-- click the first, the camera the second (engine/scene_object_manager.cpp, SL_FLAGS_PHANTOM). The others say, among much else,
+-- whether the thing is the recorder's and what they may do with it.
+objFlags :: F
+objFlags = FMask 0x480
+
 layoutFor :: MsgNum -> Maybe [Blk]
 layoutFor mn = case mn of
   -- ChatFromSimulator: FromName V1, SourceID, OwnerID, SourceType, ChatType, Audible, Position, Message V2
@@ -465,7 +582,7 @@ layoutFor mn = case mn of
   -- session runs. Every kept message that carries it LEARNS it (idL), so it is swapped for a stand-in
   -- wherever it occurs, in every record (sealG2b: clear in 1705 AgentUpdate sends). Both modes.
   -- ChatFromViewer: AgentData{AgentID, SessionID}, ChatData{Message V2, Type, Channel}
-  Low 80  -> Just [One [idL, idL], One [FV2 TBlank, FU8, FFix 4]]
+  Low 80  -> Just [One [idL, idL], One [FV2 TBlank, FU8, FChan]]
   -- ImprovedInstantMessage (both directions): AgentData{AgentID, SessionID}, MessageBlock{FromGroup,
   -- ToAgentID, ParentEstateID, RegionID, Position, Offline, Dialog, ID, Timestamp, FromAgentName V1,
   -- Message V2, BinaryBucket V2}. ID is learned too: a person-to-person session id is the XOR of the two
@@ -474,9 +591,9 @@ layoutFor mn = case mn of
   -- The metadata blob is opaque to the template, so it is EMPTIED (it was written as is). MetaData is a
   -- Variable block: a count byte, then 0..n entries; an absent EstateBlock / MetaData still parses.
   Low 254 -> Just [ One [idL, idL]
-                  , One [FU8, idL, FFix 4, fix16, FFix 12, FU8, FU8, idL, FFix 4
+                  , One [FU8, idL, FZero 4, FZero 16, FZero 12, FU8, FU8, idL, FZero 4   -- estate, region and place of the sender; the date
                         , FV1 (TFull (Abs 0 0)), FV2 TBlank, FV2 TBlank]
-                  , One [FFix 4]
+                  , One [FZero 4]
                   , Many [FV2 TBlank] ]
   -- UUIDNameRequest / UUIDNameReply
   Low 235 -> Just [Many [idL]]
@@ -490,11 +607,11 @@ layoutFor mn = case mn of
   Low 171 -> Just [ One [idL, idL]
                   , One [fix16, fix16, idL, FV2 TBlank, FV1 TBlank, FV1 TText, FV1 TBlank, FV1 TText, FFix 4] ]
   -- AvatarPickerRequest {AgentID, SessionID, QueryID} / AvatarPickerReply (the typed search text is a name)
-  Low 26  -> Just [One [idL, idL, fix16], One [FV1 TBlank]]
-  Low 28  -> Just [One [idL, fix16], Many [idL, FV1 (TFirst (Same 0)), FV1 (TLast (Same 0))]]
+  Low 26  -> Just [One [idL, idL, plcL], One [FV1 TBlank]]
+  Low 28  -> Just [One [idL, plcL], Many [idL, FV1 (TFirst (Same 0)), FV1 (TLast (Same 0))]]
   -- DirFindQuery (typed people search) / DirPeopleReply (PeopleProtocol.decodePeopleReply)
-  Low 31  -> Just [One [idL, idL], One [fix16, FV1 TBlank, FFix 4, FFix 4]]   -- AgentData{AgentID, SessionID}
-  Low 36  -> Just [ One [idL], One [fix16]
+  Low 31  -> Just [One [idL, idL], One [plcL, FV1 TBlank, FFix 4, FFix 4]]   -- AgentData{AgentID, SessionID}
+  Low 36  -> Just [ One [idL], One [plcL]
                   , Many [idL, FV1 (TFirst (Same 0)), FV1 (TLast (Same 0)), FV1 TText, FU8, FFix 4] ]
   -- GroupMembersReply: AgentID, {GroupID, RequestID, MemberCount}, [AgentID, Contribution, OnlineStatus V1,
   -- AgentPowers, Title V1, IsOwner]. [GROUP-ID M1] release DROPS it ('releaseUdpDropTypes'); its GroupID is
@@ -502,7 +619,7 @@ layoutFor mn = case mn of
   Low 367 -> Just [One [idL], One [gidL, fix16, FFix 4], Many [idL, FFix 4, FV1 TText, FFix 8, FV1 TBlank, FU8]]
   -- ScriptDialog: {ObjectID, FirstName, LastName, ObjectName, Message V2, ChatChannel, ImageID},
   -- [ButtonLabel], [OwnerID]
-  Low 190 -> Just [ One [fix16, FV1 (TFirst (Abs 2 0)), FV1 (TLast (Abs 2 0)), FV1 TText, FV2 TBlank, FFix 4, fix16]
+  Low 190 -> Just [ One [fix16, FV1 (TFirst (Abs 2 0)), FV1 (TLast (Abs 2 0)), FV1 TText, FV2 TBlank, FChan, plcL]
                   , Many [FV1 TText], Many [idL] ]
   -- LoadURL (ScriptPrompts.parseLoadURL): ObjectName, ObjectID, OwnerID, OwnerIsGroup, Message, URL
   Low 194 -> Just [One [FV1 TText, fix16, idL, FU8, FV1 TBlank, FV1 TText]]
@@ -510,40 +627,40 @@ layoutFor mn = case mn of
   -- Experience{ExperienceID}. [DUET-153 row 4] 2026-12-20 (lane-SUITE; Envy GO): the experience id is
   -- LEARNED (swapped everywhere): replay needs nothing from it, and its public page names the owner, a
   -- person or a group. An absent Experience block still parses.
-  Low 188 -> Just [One [fix16, fix16, FV1 TText, FV1 TNameFixed, FFix 4], One [idL]]
+  Low 188 -> Just [One [fix16, plcL, FV1 TText, FV1 TNameFixed, FFix 4], One [idL]]
   -- GroupNoticesListReply: {AgentID, GroupID}, [NoticeID, Timestamp, FromName V2, Subject V2, HasAttachment, AssetType]
   -- [GROUP-ID M1] release DROPS it ('releaseUdpDropTypes'); GroupID gidL, learned before the drop.
   Low 59  -> Just [One [idL, gidL], Many [fix16, FFix 4, FV2 TNameFixed, FV2 TBlank, FU8, FU8]]
   -- Online / OfflineNotification: [AgentID]
   Low 322 -> Just [Many [idL]]
   Low 323 -> Just [Many [idL]]
-  -- Learn-only messages (no text): failure to parse never drops these.
+  -- Learn-only messages (no text), only the start of each, for the internal filter: failure to parse never drops these.
+  -- The release filter has them whole ('releaseLayoutFor').
   Low 250 -> Just [One [idL, idL]]            -- AgentMovementComplete: AgentData{AgentID, SessionID}
-  Low 249 -> Just [One [idL, idL]]            -- CompleteAgentMovement (send): AgentID, SessionID, CircuitCode
-  Low 3   -> Just [One [FFix 4, idL, idL]]    -- UseCircuitCode (send): Code, SessionID, ID
+  Low 249 -> Just [One [idL, idL, FZero 4]]   -- CompleteAgentMovement (send): AgentID, SessionID, CircuitCode
+  Low 3   -> Just [One [FZero 4, idL, idL]]   -- UseCircuitCode (send): Code, SessionID, ID
   Low 158 -> Just [One [idL]]                 -- AvatarAppearance: Sender.ID first
   High 20 -> Just [One [idL]]                 -- AvatarAnimation: Sender.ID first
   High 4  -> Just [One [idL, idL]]            -- AgentUpdate (send): AgentID, SessionID
-  -- [TP-AGENTID] 2026-12-20 (lane-SUITE; Duet item 147 Lean model counterexamples, Envy GO): these two had no
-  -- layout (they were on 'releaseNoLayoutAllow'), so their AgentID (the recorder's own) was written clear
-  -- unless an EARLIER record had taught it. Learn-only, both modes: the AgentID is learned and swapped, the rest
-  -- stays raw (TeleportFinish's seed capability URL included: replay needs it). A payload too short for the
-  -- AgentID does not parse: Release drops it (FAIL-CLOSED R4).
+  -- [TP-AGENTID] 2026-12-20 (lane-SUITE; Duet item 147, Envy GO): both start with the recorder's own AgentID.
   Low 69  -> Just [One [idL]]                 -- TeleportFinish: Info{AgentID, LocationID, SimIP, SimPort, ...}
   Low 64  -> Just [One [idL]]                 -- TeleportLocal: Info{AgentID, LocationID, Position, LookAt, ...}
-  -- [SESSION-ID] these two had no layout (they were on 'releaseNoLayoutAllow'); both start with
-  -- AgentData{AgentID, SessionID}. RegionHandshakeReply (send): + RegionInfo{Flags}. LogoutReply:
-  -- + [InventoryData{ItemID}].
+  -- [SESSION-ID] both start with AgentData{AgentID, SessionID}. RegionHandshakeReply (send): + RegionInfo{Flags}.
+  -- LogoutReply: + [InventoryData{ItemID}].
   Low 149 -> Just [One [idL, idL], One [FFix 4]]
-  Low 253 -> Just [One [idL, idL], Many [fix16]]
+  Low 253 -> Just [One [idL, idL], Many [plcL]]
+  -- The traffic of a piece of land (About Land). ParcelDwellRequest (send): AgentData{AgentID, SessionID}, Data{LocalID, ParcelID}.
+  -- ParcelDwellReply: AgentData{AgentID}, Data{LocalID, ParcelID, Dwell}. Release DROPS both ('releaseUdpDropTypes').
+  Low 218 -> Just [One [idL, idL], One [FFix 4, plcL]]
+  Low 219 -> Just [One [idL], One [FFix 4, plcL, FFix 4]]
   -- CoarseLocationUpdate: [X,Y,Z], {You, Prey}, [AgentID]
   Medium 6  -> Just [Many [FU8, FU8, FU8], One [FFix 4], Many [idL]]
   -- ObjectPropertiesFamily: RequestFlags, ObjectID, OwnerID, GroupID, 5 masks, OwnershipCost, SaleType,
   -- SalePrice, Category, LastOwnerID, Name, Description
   Medium 10 -> Just [One [FFix 4, fix16, idL, gidL, FFix 20, FFix 4, FU8, FFix 4, FFix 4, idL, FV1 TText, FV1 TText]]
   -- ObjectProperties (template order; not decoded by the viewer, learn-only)
-  Medium 9  -> Just [Many [ fix16, idL, idL, gidL, FFix 8, FFix 20, FFix 4, FU8, FFix 4, FU8, FU8, FU8, FFix 4
-                          , FFix 2, fix16, fix16, fix16, idL, FV1 TText, FV1 TText, FV1 TText, FV1 TText, FV1 TKeep ]]
+  Medium 9  -> Just [Many [ fix16, idL, idL, gidL, FZero 8, FFix 20, FFix 4, FU8, FFix 4, FU8, FU8, FU8, FFix 4
+                          , FFix 2, plcL, plcL, plcL, idL, FV1 TText, FV1 TText, FV1 TText, FV1 TText, FV1 TSmall ]]
   -- AttachedSound: SoundID, ObjectID, OwnerID, Gain, Flags
   Medium 13 -> Just [One [fix16, fix16, idL, FFix 4, FU8]]
   -- SoundTrigger: SoundID, OwnerID, ...
@@ -552,17 +669,118 @@ layoutFor mn = case mn of
   -- NameValue; every prim carries OwnerID.
   High 12 -> Just [ One [FFix 8, FFix 2]
                   , Many [ FFix 4, FU8, FId (IdLearnIfU8 4 47), FFix 4, FU8, FU8, FU8, FFix 12, FV1 TKeep
-                         , FFix 4, FFix 4, FFix 23, FV2 TKeep, FV1 TKeep, FV2 (TNameValue (Same 2)), FV2 TKeep
-                         , FV1 THover, FFix 4, FV1 TText, FV1 TKeep, FV1 TKeep
+                         , FFix 4, FFix 4, FFix 23, FV2 TKeep, FV1 TKeep, FV2 (TNameValue (Same 2)), FV2 TSmall
+                         , FV1 THover, FFix 4, FV1 TText, FV1 (TParticles 2), FV1 TExtra
                          , fix16, idL, FFix 4, FU8, FFix 4, FU8, FFix 12, FFix 12 ] ]
   -- ObjectUpdateCompressed: blob carries OwnerID at bytes 68..83
   High 13 -> Just [One [FFix 8, FFix 2], Many [FFix 4, FV2 TObjBlob]]
-  -- RegionHandshake, PARTIAL (learn-only): RegionInfo{RegionFlags, SimAccess, SimName V1, SimOwner, ...};
-  -- the bytes past SimOwner are the raw tail, kept as they are. SimOwner is the estate owner, a PERSON
-  -- on a private estate. [RELEASE-FILTER B2] 2026-12-19 (DEVTOOLS RELFILTER_REVIEW_a48e659c5): it had
-  -- no layout, so it was never learned and stayed clear unless another message taught it. Both modes.
+  -- RegionHandshake as the internal filter reads it: RegionInfo{RegionFlags, SimAccess, SimName V1, SimOwner} and the rest as
+  -- it is; the release has all of its fields in 'releaseLayoutFor'. SimOwner, the estate owner, is a PERSON on a private
+  -- estate, so both learn it.
   Low 148 -> Just [One [FFix 4, FU8, FV1 TKeep, idL]]
   _ -> Nothing
+
+-- | [KEEP-LIST] RELEASE: the messages that 'layoutFor' knows in part or not at all, with all of their fields and why they stay
+-- (field order from the public message template). The release writes a message only if it stands here or in 'layoutFor',
+-- and nothing that comes behind its last field.
+releaseLayoutFor :: MsgNum -> Maybe [Blk]
+releaseLayoutFor mn = case mn of
+  -- The counting of packets: StartPingCheck (without the oldest number that waits), CompletePingCheck, PacketAck.
+  High 1     -> Just [One [FU8, FZero 4]]
+  High 2     -> Just [One [FU8]]
+  Low 0xFFFB -> Just [Many [FFix 4]]
+  -- AgentUpdate (send): how the recorder stood and looked, how far, and the keys held: the picture is drawn from there.
+  High 4     -> Just [One [idL, idL, FFix 82]]
+  -- LayerData: ground, wind and clouds as packed heights.
+  High 11    -> Just [One [FU8], One [FV2 TKeep]]
+  -- ObjectUpdateCached, KillObject: the region's own numbers for its objects.
+  High 14    -> Just [One [FFix 8, FFix 2], Many [FFix 4, FFix 4, objFlags]]
+  High 16    -> Just [Many [FFix 4]]
+  -- ImprovedTerseObjectUpdate: number, place and speed of an object, then the pictures on it (an avatar's: stand-ins).
+  High 15    -> Just [One [FFix 8, FFix 2], Many [FV1 TKeep, FV2 (TLookTerse 0)]]
+  -- AvatarAnimation: who, the animations (drawn from their assets), the objects that play them; its events are emptied.
+  High 20    -> Just [One [idL], Many [fix16, FFix 4], Many [fix16], Many [FV1 TBlank]]
+  -- AvatarSitResponse: the seat, an object of the scene, with its place and camera.
+  High 21    -> Just [One [fix16], One [FU8, FFix 48, FU8]]
+  -- SoundTrigger: the sound, region, place and loudness. What makes it, and what that hangs on, can be a person: stand-ins.
+  High 29    -> Just [One [fix16, nulL, plcL, plcL, FFix 8, FFix 12, FFix 4]]
+  -- ObjectAnimation: an object of the scene and its animations.
+  High 30    -> Just [One [fix16], Many [fix16, FFix 4]]
+  -- GenericStreamingMessage: 'filterUdpIn' lets method 0x4175 through: the materials of drawn faces, numbers and picture ids.
+  High 31    -> Just [One [FFix 2], One [FV2 TOverride]]
+  -- AttachedSoundGainChange: an object of the scene and a loudness.
+  Medium 14  -> Just [One [fix16, FFix 4]]
+  -- TeleportLocal: place and look. TeleportFinish: the new region's place and server, its access link as a request's address.
+  -- TeleportStart. The flags say how the recorder came (from home, by a friend's offer), the LocationID may say "home": zeros.
+  Low 64     -> Just [One [idL, FZero 4, FFix 12, FFix 12, FZero 4]]
+  Low 69     -> Just [One [idL, FZero 4, FFix 4, FFix 2, FFix 8, FV2 TUrl, FU8, FZero 4]]
+  Low 73     -> Just [One [FZero 4]]
+  -- SimStats: where the region is, its flags and its counters. The number of its process is not needed.
+  Low 140    -> Just [One [FFix 16], Many [FFix 4, FFix 4], One [FZero 4], Many [FFix 8]]
+  -- RegionHandshake: the region's name is a stand-in (an island can be named after a person). Its flags, id, water and ground (heights, and the pictures of the ground). Its owner is
+  -- null, and so is the byte that says whether the recorder manages the estate. The words about the machine it runs on are emptied.
+  Low 148    -> Just [ One [FFix 4, FU8, FV1 TText, nulL, FZero 1, FFix 4, FFix 4, fix16, FFix 128, FFix 32]
+                     , One [fix16], One [FFix 4, FFix 4, FV1 TBlank, FV1 TBlank, FV1 TBlank], Many [FFix 8, FFix 8] ]
+  -- SimulatorViewerTimeMessage: the region's clock and sun: where its day stands, not which day it is.
+  Low 150    -> Just [One [FClock, FFix 8, FSun]]
+  -- DisableSimulator: no fields.
+  Low 152    -> Just []
+  -- AvatarAppearance: who; the pictures of the baked look (stand-ins), the sliders, height, the objects worn. The mark of a trial
+  -- account and the version number of the outfit are not needed.
+  Low 158    -> Just [ One [idL, FZero 1], One [FV2 TLook], Many [FU8], Many [FU8, FZero 4, FFix 4], Many [FFix 12]
+                     , Many [plcL, FU8] ]
+  -- AgentMovementComplete: place, look and region; the date and the words about the server are not needed.
+  Low 250    -> Just [One [idL, idL], One [FFix 12, FFix 12, FFix 8, FZero 4], One [FV2 TBlank]]
+  -- ChatFromSimulator, of the kinds in 'releaseChatTypes'. The speaker's id stays when it is a thing's (2), any other one is a
+  -- stand-in.
+  Low 139    -> Just [One [FV1 (TChatFrom 1 3), FId (IdLearnUnlessU8 3 2), nulL, FU8, FU8, FU8, FFix 12, FV2 TBlank]]
+  -- AgentDataUpdate: who, and the group that is active. What it lets the recorder do and its name (a place can have the same
+  -- name) are not needed.
+  Low 387    -> Just [One [idL, FV1 (TFirst (Same 0)), FV1 (TLast (Same 0)), FV1 TBlank, gidL, FZero 8, FV1 TBlank]]
+  -- DirPeopleReply: the group's name is emptied.
+  Low 36     -> Just [ One [idL], One [plcL], Many [idL, FV1 (TFirst (Same 0)), FV1 (TLast (Same 0)), FV1 TBlank, FU8, FFix 4] ]
+  -- ScriptDialog, LoadURL: the thing that asks; its owner's name is a fixed word, and nothing says what kind of owner it is.
+  Low 190    -> Just [ One [fix16, FV1 TNameFixed, FV1 TBlank, FV1 TText, FV2 TBlank, FChan, plcL], Many [FV1 TText], Many [nulL] ]
+  Low 194    -> Just [One [FV1 TText, fix16, nulL, FZero 1, FV1 TBlank, FV1 TText]]
+  -- ScriptQuestion: the questions that a thing can ask of anybody stay; money, links and the rest are asked only of its owner. One
+  -- that asks only those is not written ('writtenKind').
+  Low 188    -> Just [One [fix16, plcL, FV1 TText, FV1 TNameFixed, FMask releaseQuestions], One [idL]]
+  -- ObjectPropertiesFamily, ObjectProperties, AttachedSound, ObjectUpdate, ObjectUpdateCompressed: as in 'layoutFor', without whose
+  -- the thing is (the compressed one: 'rewriteObjBlob') and without the ids it has in somebody's inventory.
+  Medium 10  -> Just [One [FFix 4, fix16, nulL, nulL, FFix 20, FFix 4, FU8, FFix 4, FFix 4, nulL, FV1 TText, FV1 TText]]
+  Medium 9   -> Just [Many [ fix16, nulL, nulL, nulL, FZero 8, FFix 20, FFix 4, FU8, FFix 4, FU8, FU8, FU8, FFix 4
+                           , FFix 2, nulL, nulL, nulL, nulL, FV1 TText, FV1 TText, FV1 TText, FV1 TText, FV1 TSmall ]]
+  Medium 13  -> Just [One [fix16, fix16, nulL, FFix 4, FU8]]
+  High 12    -> Just [ One [FFix 8, FFix 2]
+                     , Many [ FFix 4, FU8, FId (IdLearnIfU8 4 47), FFix 4, FU8, FU8, FU8, FFix 12, FV1 TKeep
+                            , FFix 4, objFlags, FFix 23, FV2 (TLookIfU8 4 47), FV1 TKeep, FV2 (TNameValue (Same 2)), FV2 TSmall
+                            , FV1 THover, FFix 4, FV1 TText, FV1 (TParticles 2), FV1 TExtra
+                            , fix16, nulL, FFix 4, FU8, FFix 4, FU8, FFix 12, FFix 12 ] ]
+  High 13    -> Just [One [FFix 8, FFix 2], Many [objFlags, FV2 TObjBlob]]
+  _          -> layoutFor mn
+
+-- | RELEASE: the kinds of chat and of instant messages that are written; their words are emptied anyway. Chat: what everybody near
+-- hears (whisper, say, shout) and the signs of typing; a line that only a thing's owner or only the recorder heard says something
+-- about them. Instant messages: of persons and groups; one of a thing has its owner as the sender.
+releaseChatTypes, releaseImDialogs :: [Word8]
+releaseChatTypes = [0, 1, 2, 4, 5]
+releaseImDialogs = [0, 3, 4, 5, 6, 13, 14, 15, 16, 17, 18, 20, 22, 23, 24, 26, 32, 38, 39, 40, 41, 42]
+
+-- | RELEASE: what a thing may ask of anybody who stands before it. A question in which nothing of this is left is not written: nobody
+-- asks for nothing, so its zero would say that the thing is the recorder's.
+releaseQuestions :: Word32
+releaseQuestions = 0x9C34
+
+-- | A number of 4 bytes, the low byte first, without the bits that the mask does not have.
+masked :: Word32 -> BS.ByteString -> BS.ByteString
+masked m b = BS.pack (zipWith (.&.) (BS.unpack b) [fromIntegral (m `shiftR` k) | k <- [0, 8, 16, 24]])
+
+writtenKind :: MsgNum -> [PBlk] -> Bool
+writtenKind mn pbs = case (mn, pbs) of
+  (Low 139, PBlk _ [vs] : _)     | Just (VU8 k) <- atIx 4 vs -> k `elem` releaseChatTypes
+  (Low 254, _ : PBlk _ [vs] : _) | Just (VU8 k) <- atIx 6 vs -> k `elem` releaseImDialogs
+  (Low 188, PBlk _ [vs] : _)     | Just (VFix q) <- atIx 4 vs -> BS.any (/= 0) (masked releaseQuestions q)
+  _ -> mn `notElem` [Low 139, Low 254, Low 188]
 
 -- ============================================================
 -- Generic block parser / serializer
@@ -614,6 +832,11 @@ parseLayout blks0 inp0 = goB blks0 inp0 []
           in case f of
             FU8      -> if need 1  then go more (BS.drop 1 r) (VU8 (BS.index r 0) : acc) else short
             FFix k   -> if need k  then go more (BS.drop k r) (VFix (BS.take k r) : acc) else short
+            FZero k  -> if need k  then go more (BS.drop k r) (VFix (BS.take k r) : acc) else short
+            FMask _  -> if need 4  then go more (BS.drop 4 r) (VFix (BS.take 4 r) : acc) else short
+            FClock   -> if need 8  then go more (BS.drop 8 r) (VFix (BS.take 8 r) : acc) else short
+            FSun     -> if need 28 then go more (BS.drop 28 r) (VFix (BS.take 28 r) : acc) else short
+            FChan    -> if need 4  then go more (BS.drop 4 r) (VFix (BS.take 4 r) : acc) else short
             FId _    -> if need 16 then go more (BS.drop 16 r) (VFix (BS.take 16 r) : acc) else short
             FV1 _    -> if need 1 then let l = fromIntegral (BS.index r 0)
                                        in if need (1 + l) then go more (BS.drop (1 + l) r) (VVar1 (BS.take l (BS.drop 1 r)) : acc) else Nothing
@@ -657,8 +880,18 @@ learnParsed mode blks pbs st0 = foldl' blkL st0 (zip blks pbs)
       (FId (IdLearnIfU8 j w), VFix b) | Just (VU8 w') <- atIx j vs, w' == w -> learn b st
       (FV1 (TLearnAt off), VVar1 b) | BS.length b >= off + 16 -> learn (BS.take 16 (BS.drop off b)) st
       (FV2 (TLearnAt off), VVar2 b) | BS.length b >= off + 16 -> learn (BS.take 16 (BS.drop off b)) st
-      (FV2 TObjBlob, VVar2 b) | BS.length b >= 84 -> learn (BS.take 16 (BS.drop 68 b)) st   -- = TLearnAt 68
+      (FId (IdLearnUnlessU8 j w), VFix b) | Just (VU8 w') <- atIx j vs, w' /= w -> learn b st
+      (FV2 TObjBlob, VVar2 b) | mode == Internal, BS.length b >= 84 -> learn (BS.take 16 (BS.drop 68 b)) st   -- = TLearnAt 68
+      (FV2 r, VVar2 b) | mode == Release, Just (Just ids) <- lookOf r vs b -> foldl' (flip learn) st ids
       _ -> st
+
+-- | The ids of an avatar's look in this field ('lookIds'); Nothing = the field holds no avatar's look.
+lookOf :: TxtRole -> [Val] -> BS.ByteString -> Maybe (Maybe [BS.ByteString])
+lookOf r vs b = case r of
+  TLook -> Just (lookIds b)
+  TLookIfU8 j w | Just (VU8 w') <- atIx j vs, w' == w -> Just (lookIds b)
+  TLookTerse j | Just (VVar1 d) <- atIx j vs, BS.length d > 5, BS.index d 5 /= 0 -> Just (lookIds (BS.drop 4 b))
+  _ -> Nothing
 
 -- | Rewrite text fields. Returns the new blocks and how many values changed.
 rewriteParsed :: PrivState -> [Blk] -> [PBlk] -> ([PBlk], Int)
@@ -693,12 +926,20 @@ rewriteParsedIn mode st0 blks pbs = do
     fieldR vs s f v = case f of
       FV1 r -> onVar VVar1 r vs s v
       FV2 r -> onVar VVar2 r vs s v
+      FZero _ | mode == Release, VFix b <- v -> Just (s, VFix (BS.replicate (BS.length b) 0))
+      FClock  | mode == Release, VFix b <- v -> let (s', b') = clockOut s b in Just (s', VFix b')
+      FSun    | mode == Release, VFix b <- v -> Just (s, VFix (sunOut b))
+      FChan   | mode == Release, VFix b <- v -> let (s', b') = channelOut s b in Just (s', VFix b')
+      FId IdPlace | mode == Release, VFix b <- v -> let (s', b') = placeId b s in Just (s', VFix b')
+      FId IdNull  | mode == Release, VFix b <- v -> Just (s, VFix (BS.replicate (BS.length b) 0))
+      FMask m     | mode == Release, VFix b <- v -> Just (s, VFix (masked m b))
       _     -> Just (s, v)
     onVar mk r vs s v =
       let orig = valBytes v
           idxOf mb = mb >>= \b -> if BS.all (== 0) b then Nothing else idIndex s b
           same x = Just (s, x)
           name t = same (mk (nameVar orig t))
+          look = same (if rel && lookOf r vs orig == Just Nothing then mk BS.empty else v)   -- 'subst' puts the stand-ins in
           rel = mode == Release
       in case r of
         TKeep      -> same v
@@ -709,6 +950,19 @@ rewriteParsedIn mode st0 blks pbs = do
                  | otherwise -> same v
         TObjBlob | rel       -> fmap (fmap mk) (rewriteObjBlob s orig)
                  | otherwise -> same v
+        TSmall   | rel && BS.length orig > 8 -> same (mk BS.empty)
+                 | otherwise -> same v
+        TParticles j | rel       -> let (s', b) = particlesOut (fromMaybe BS.empty (resolve vs (Same j))) s orig in Just (s', mk b)
+                     | otherwise -> same v
+        TExtra   | rel       -> same (mk (maybe BS.empty fst (extraParamsOut orig)))
+                 | otherwise -> same v
+        TUrl     | rel       -> let (s', u) = urlVar s orig in Just (s', mk u)
+                 | otherwise -> same v
+        TOverride | rel       -> fmap (fmap mk) (overrideOut s orig)
+                  | otherwise -> same v
+        TLook        -> look
+        TLookIfU8 {} -> look
+        TLookTerse _ -> look
         TBlank     -> same (mk (blankVar orig))
         TFirst ref -> name (standInFirst (idxOf (resolve vs ref)))
         TLast ref  -> name (standInLast  (idxOf (resolve vs ref)))
@@ -717,7 +971,112 @@ rewriteParsedIn mode st0 blks pbs = do
         TChatFrom si ti ->
           let isAgent = case atIx ti vs of { Just (VU8 1) -> True; _ -> False }
           in if isAgent then name (standInFull (idxOf (resolve vs (Same si)))) else name "Object"
-        TNameValue ref -> same (mk (rewriteNameValue mode (idxOf (resolve vs ref)) orig))
+        TNameValue ref -> let (s', nv) = rewriteNameValue mode s (idxOf (resolve vs ref)) orig in Just (s', mk nv)
+
+-- | RELEASE: a region's clock, in millionths of a second. The sky takes its place in the day from it, so whole days of four
+-- hours, the usual length, are taken off: the sun stands where it stood. The place in the four hours stays, so together with the
+-- day in the file's header six times of that day are possible, each to the minute. The first value lands on the nearest whole
+-- minute (at most 30 seconds of the day away); the later ones keep their distance from it. A value from another clock starts
+-- anew.
+clockOut :: PrivState -> BS.ByteString -> (PrivState, BS.ByteString)
+clockOut st b = (st { psClockBase = Just base }, BS.pack [ fromIntegral (out `shiftR` (8 * i)) | i <- [0 .. 7] ])
+  where
+    now, day, minute, first :: Integer
+    now    = BS.foldr (\x a -> a * 256 + fromIntegral x) 0 b
+    day    = 4 * 3600 * 1000000
+    minute = 60 * 1000000
+    first  = (now `mod` day + minute `div` 2) `div` minute * minute
+    (base, out) = case psClockBase st of
+      Just o | now >= o, now - o < 28 * day -> (o, now - o)
+             | now < o, o - now <= day      -> (o, now - o + day)
+      _                                     -> (now - first, first)
+
+-- | RELEASE: a chat channel: each gets the next small number, the same in every message, and keeps its sign. 0, the open
+-- chat, stays.
+channelOut :: PrivState -> BS.ByteString -> (PrivState, BS.ByteString)
+channelOut st b
+  | BS.all (== 0) b = (st, b)
+  | otherwise       = (st { psChannels = known }, BS.pack [ fromIntegral (out `shiftR` (8 * i)) | i <- [0 .. 3] ])
+  where
+    next  = Map.size (psChannels st) + 1
+    known = Map.insertWith (\_ old -> old) (BS.copy b) next (psChannels st)
+    k     = Map.findWithDefault next b known
+    out   = if BS.last b >= 0x80 then negate k else k
+
+-- | RELEASE: the sun of the same message: its direction and its angle (four floats) to a 64th, half a degree at most, as they
+-- would tell the second of the day too. Nothing reads how fast it moves: zeros.
+sunOut :: BS.ByteString -> BS.ByteString
+sunOut b = BS.concat [ float (BS.take 4 (BS.drop (4 * i) b)) | i <- [0 .. 3] ] <> BS.replicate 12 0
+  where
+    float x = let w = castFloatToWord32 (coarse (castWord32ToFloat (BS.foldr (\y a -> a * 256 + fromIntegral y) 0 x)))
+              in BS.pack [ fromIntegral (w `shiftR` (8 * i)) | i <- [0 .. 3] ]
+    coarse r | abs r < 64 = fromIntegral (round (r * 64) :: Int) / 64
+             | otherwise  = 0
+
+-- | RELEASE: the start of a recording, to the day. The records count from the exact start, which the file does not tell.
+releaseStartNs :: Word64 -> Word64
+releaseStartNs ns = ns - ns `mod` (24 * 3600 * 1000000000)
+
+-- | RELEASE: the materials of drawn faces (GenericStreamingMessage, method 0x4175), LLSD text: walked like a web body and
+-- written anew, without a header, as the region writes it. Anything that is not a map drops the record.
+overrideOut :: PrivState -> BS.ByteString -> Maybe (PrivState, BS.ByteString)
+overrideOut st b = case LLSDS.deserializeNotation b of
+  Right v@(LLSDMap _) ->
+    let (st', v', _) = cleanLLSD releaseRules webBody hereTop st v
+        s = LLSDS.serializeNotation v'
+    in Just (st', if "<?" `BS.isPrefixOf` s then BS.drop 1 (BS8.dropWhile (/= '\n') s) else s)
+  _ -> Nothing
+
+-- | RELEASE: a particle block. The target of the stream can be a person whom no other record names: it stays when it is null or
+-- the object's own id, any other one is a stand-in. The block has two forms, 86 bytes ("LLMessage.PackedParticle86") or
+-- with its two sizes ('sizedParticles'); anything else is emptied.
+particlesOut :: BS.ByteString -> PrivState -> BS.ByteString -> (PrivState, BS.ByteString)
+particlesOut own st b
+  | BS.null b                              = (st, b)
+  | BS.length b == 86                      = targetAt 52
+  | sizedParticles b == Just (BS.length b) = targetAt 56
+  | otherwise                              = (st, BS.empty)
+  where
+    targetAt o =
+      let target    = BS.take 16 (BS.drop o b)
+          (st', t)  = placeId target st
+      in if target == own then (st, b) else (st', BS.concat [BS.take o b, t, BS.drop (o + 16) b])
+
+-- | How long the particle block at the front is, in the form with sizes: 68, the 68 bytes of the source, n, the n of a particle.
+sizedParticles :: BS.ByteString -> Maybe Int
+sizedParticles b = do
+  guard (BS.length b >= 76 && rdW32 b 0 == 68)
+  let n = 76 + fromIntegral (rdW32 b 72)
+  guard (BS.length b >= n)
+  pure n
+
+-- | RELEASE: the extra parameters of an object, a count and then (type 2, size 4, data) each, and what stands behind them. The
+-- types on the list are shape, light and material: sizes, colours and the ids of pictures and meshes. The data of any other type
+-- becomes zeros. 'Nothing' = it doesn't parse.
+extraParamsOut :: BS.ByteString -> Maybe (BS.ByteString, BS.ByteString)
+extraParamsOut b0 = do
+  (n, r0) <- BS.uncons b0
+  let go :: Int -> BS.ByteString -> [BS.ByteString] -> Maybe (BS.ByteString, BS.ByteString)
+      go 0 r acc = Just (BS.concat (reverse acc), r)
+      go k r acc = do
+        guard (BS.length r >= 6)
+        let size = fromIntegral (rdW32 r 2) :: Int
+            body = BS.take size (BS.drop 6 r)
+        guard (BS.length body == size)
+        go (k - 1) (BS.drop (6 + size) r)
+           ((if rdW16 r 0 `elem` releaseExtraParams then body else BS.replicate size 0) : BS.take 6 r : acc)
+  go (fromIntegral n) r0 [BS.singleton n]
+
+-- | [KEEP-LIST] RELEASE: flexible, light, sculpt, light picture, mesh, animated mesh, render material, reflection probe.
+releaseExtraParams :: [Int]
+releaseExtraParams = [0x10, 0x20, 0x30, 0x40, 0x60, 0x70, 0x80, 0x90]
+
+-- | RELEASE: an address in a message, by the rules of a request's address; the NUL at its end stays.
+urlVar :: PrivState -> BS.ByteString -> (PrivState, BS.ByteString)
+urlVar st b
+  | BS.null u = (st, b)
+  | otherwise = let (st', u') = filterHttpUrlRelease st (BS8.unpack u) in (st', BS8.pack u' <> BS.take 1 nul)
+  where (u, nul) = BS.break (== 0) b
 
 -- | RELEASE: a text value -> its stable per-capture token @txt#N@, keeping the NUL convention.
 -- The same text gets the same token for the whole capture (UDP and LLSD share the table), so
@@ -741,11 +1100,14 @@ tokenText k = "txt#" ++ show k
 -- | RELEASE: rewrite one ObjectUpdateCompressed data blob. Offsets follow OUR decoder,
 -- Viewer.UdpCircuit.parseCompressedBlob (master 66a563b03 :3615-3791): 84 fixed bytes (FullID ..
 -- OwnerID; PCode at 20, SpecialCode flags at 64), then by flag bit: 7 AngularVelocity 12, 5 ParentID
--- 4, 1 tree byte else 0 ScratchPad Var1, 2 Text NUL-string + TextColor 4, 9 MediaURL NUL-string,
+-- 4, 1 tree byte else 0 ScratchPad (size 4, length 4, data; the length counts, as in Linden's viewer),
+-- 2 Text NUL-string + TextColor 4, 9 MediaURL NUL-string,
 -- 3 particles 86, ExtraParams (count, then [type 2, size 4, data]), 4 Sound 25, 8 NameValue
--- NUL-string, then the binary tail (path 16 + profile 7 + TextureEntry U32-length ...) unchanged.
+-- NUL-string, then path 16 + profile 7, TextureEntry (size 4), 6 texture animation (size 4), 10 particles with their
+-- sizes. Nothing behind that is written.
 -- Hover text -> empty, MediaURL -> token, NameValue -> stand-in names ('rewriteNameValue'; an
--- avatar's FullID is learned first, as the full ObjectUpdate does). STRICTER than the decoder:
+-- avatar's FullID is learned first, as the full ObjectUpdate does), a ScratchPad -> empty at any length,
+-- particles and extra parameters by 'particlesOut' and 'extraParamsOut'. STRICTER than the decoder:
 -- anything that does not fit is Nothing, and the record is dropped (fail closed).
 rewriteObjBlob :: PrivState -> BS.ByteString -> Maybe (PrivState, BS.ByteString)
 rewriteObjBlob st0 b = do
@@ -756,7 +1118,7 @@ rewriteObjBlob st0 b = do
       st1    = if BS.index b 20 == 47 then learn fullId st0 else st0
   off1 <- fixedIf (bit 7) 12 84
   off2 <- fixedIf (bit 5) 4 off1
-  off3 <- if bit 1 then fixedIf True 1 off2 else if bit 0 then var1 off2 else pure off2
+  off3 <- if bit 1 then fixedIf True 1 off2 else if bit 0 then fixedIf True 4 off2 >>= sized else pure off2
   (textOut, off4) <-
     if bit 2 then do e <- nulEnd off3
                      guard (len >= e + 4)
@@ -768,35 +1130,37 @@ rewriteObjBlob st0 b = do
                      pure (s', t, e)
              else pure (st1, BS.empty, off4)
   off6 <- fixedIf (bit 3) 86 off5
-  guard (len > off6)
-  off7 <- extraParams (off6 + 1) (fromIntegral (BS.index b off6) :: Int)
+  let (st3, ptOut) = particlesOut fullId st2 (slice off5 (off6 - off5))
+  (exOut, behind) <- extraParamsOut (BS.drop off6 b)
+  let off7 = len - BS.length behind
   off8 <- fixedIf (bit 4) 25 off7
-  (nvOut, off9) <-
+  (st4, nvOut, off9) <-
     if bit 8 then do e <- nulEnd off8
-                     let ix = if BS.all (== 0) fullId then Nothing else idIndex st2 fullId
-                     pure (rewriteNameValue Release ix (slice off8 (e - off8)), e)
-             else pure (BS.empty, off8)
+                     let ix = if BS.all (== 0) fullId then Nothing else idIndex st3 fullId
+                         (s', nv) = rewriteNameValue Release st3 ix (slice off8 (e - off8))
+                     pure (s', nv, e)
+             else pure (st3, BS.empty, off8)
   guard (len >= off9 + 27)
-  let teLen = fromIntegral (u32At (off9 + 23)) :: Int
-  guard (len >= off9 + 27 + teLen)
-  pure (st2, BS.concat [ BS.take off3 b, textOut, urlOut, slice off5 (off8 - off5), nvOut, BS.drop off9 b ])
+  off10 <- sized (off9 + 23)
+  looks <- if BS.index b 20 == 47 then lookIds (slice (off9 + 27) (off10 - off9 - 27)) else pure []
+  off11 <- if bit 6 then sized off10 else pure off10
+  (st5, ptNew) <- if bit 10 then fmap (particlesOut fullId st4 . slice off11) (sizedParticles (BS.drop off11 b))
+                            else pure (st4, BS.empty)
+  let padOut | bit 0 && not (bit 1) = BS.replicate 8 0            -- size 0, length 0
+             | otherwise            = slice off2 (off3 - off2)    -- the tree byte, or nothing
+  pure ( foldl' (flip learn) st5 looks
+       , BS.concat [ BS.take 68 b, BS.replicate 16 0, slice 84 (off2 - 84)   -- whose it is: null
+                   , padOut, textOut, urlOut, ptOut, exOut, slice off7 (off8 - off7), nvOut
+                   , slice off9 (off11 - off9), ptNew ] )
   where
     len = BS.length b
     slice o n = BS.take n (BS.drop o b)
     u32At :: Int -> Word32
     u32At o = foldr (\i a -> a * 256 + fromIntegral (BS.index b (o + i))) 0 [0 .. 3]
     fixedIf c n o = if c then guard (len >= o + n) >> pure (o + n) else pure o
-    var1 o = do guard (len > o)
-                let n = fromIntegral (BS.index b o) :: Int
-                guard (len >= o + 1 + n)
-                pure (o + 1 + n)
     nulEnd o = fmap (\i -> o + i + 1) (BS.elemIndex 0 (BS.drop o b))
-    extraParams o n
-      | n <= 0    = pure o
-      | otherwise = do guard (len >= o + 6)
-                       let sz = fromIntegral (u32At (o + 2)) :: Int
-                       guard (len >= o + 6 + sz)
-                       extraParams (o + 6 + sz) (n - 1)
+    sized o = do guard (len >= o + 4)          -- the end of a field with its size in front
+                 fixedIf True (4 + fromIntegral (u32At o)) o
 
 -- | Empty a text field, keeping a NUL terminator if the original had one.
 blankVar :: BS.ByteString -> BS.ByteString
@@ -816,20 +1180,22 @@ nameVar orig s
 -- FirstName / LastName get the stand-in, DisplayName the full stand-in, Title is emptied; every other
 -- line is untouched. A FirstName / LastName / DisplayName / Title line too short to have a value is
 -- rewritten whole (fail closed).
--- [G4] 2026-12-19 (lane-SUITE, sealG2 real recording): the sim sends @DisplayName STRING RW DS <name>@
--- ahead of FirstName / LastName on every avatar; it was passing through clear.
--- [RELEASE-FILTER] 2026-12-19 (DEVTOOLS G4_REVIEW_00a581cde L1): in RELEASE mode the NameValue is
--- an ALLOWLIST. A line whose key is not one of the four above and not on 'releaseNameValueKeep' is
+-- [G4] The sim sends @DisplayName STRING RW DS <name>@ ahead of FirstName / LastName on every avatar.
+-- [RELEASE-FILTER] In RELEASE mode the NameValue is
+-- an ALLOWLIST. A line whose key is not one of the four above and not a well-formed AttachItemID is
 -- REMOVED whole (key and value), so a key the sim adds later cannot carry a name through. Empty
 -- lines stay. The internal mode keeps the denylist above (fleet recordings unchanged).
-rewriteNameValue :: Mode -> Maybe Int -> BS.ByteString -> BS.ByteString
-rewriteNameValue mode mk orig =
+-- AttachItemID names the own inventory item an attachment belongs to, one person's thing: in the release it is the stand-in
+-- that the item has in every other place ('placeId'), so a replay still finds what is worn.
+rewriteNameValue :: Mode -> PrivState -> Maybe Int -> BS.ByteString -> (PrivState, BS.ByteString)
+rewriteNameValue mode st0 mk orig =
   let (core, nuls) = BS.spanEnd (== 0) orig
       ls = BS8.split '\n' core
-      ls' = mapMaybe line ls
-  in if ls' == ls then orig else BS8.intercalate "\n" ls' <> nuls
+      (st1, back) = foldl' (\(s, acc) l -> let (s', ml) = line s l in (s', maybe acc (: acc) ml)) (st0, []) ls
+      ls' = reverse back
+  in (st1, if ls' == ls then orig else BS8.intercalate "\n" ls' <> nuls)
   where
-    line l =
+    line s l =
       let key = BS8.takeWhile (/= ' ') l
           newVal = case key of
             "FirstName"   -> Just (standInFirst mk)
@@ -839,18 +1205,15 @@ rewriteNameValue mode mk orig =
             _           -> Nothing
       in case newVal of
            Nothing
-             | mode == Release && not (BS.null l) && key `notElem` releaseNameValueKeep -> Nothing
-             | otherwise -> Just l
+             | mode == Release, [k@"AttachItemID", _, _, _, item] <- BS8.split ' ' l, Just b <- uuidFromText item ->
+                 let (s', b') = placeId b s in (s', Just (k <> " STRING RW SV " <> uuidTextLower b'))
+             | mode == Release && not (BS.null l) -> (s, Nothing)
+             | otherwise -> (s, Just l)
            Just nv ->
              let parts = BS8.split ' ' l
-             in Just $ if length parts >= 5
+             in (,) s $ Just $ if length parts >= 5
                   then BS8.unwords (take 4 parts) <> " " <> BS8.pack nv
                   else key <> " STRING RW SV " <> BS8.pack nv
-
--- | RELEASE: NameValue keys kept as they are. AttachItemID (an inventory item id, not a person)
--- is the only link replay has between an attachment prim and its item (UdpCircuit.parseAttachItemID).
-releaseNameValueKeep :: [BS.ByteString]
-releaseNameValueKeep = ["AttachItemID"]
 
 -- ============================================================
 -- UDP filter
@@ -860,84 +1223,133 @@ releaseNameValueKeep = ["AttachItemID"]
 filterUdp :: PrivState -> BS.ByteString -> (PrivState, Maybe BS.ByteString)
 filterUdp = filterUdpIn Internal
 
--- | RELEASE recorder (Duet item 77): DENY BY DEFAULT. A datagram is written only when its message
--- has a layout (then filtered with the release roles: kept text -> tokens, hover text -> empty,
--- ObjectUpdateCompressed blobs parsed and rewritten, any parse failure of a text-bearing layout ->
--- drop) or is on 'releaseNoLayoutAllow' (text-free messages replay needs; ids still substituted).
--- Everything else -- no layout, undecodable message number -- is DROPPED (psDropped).
+-- | RELEASE recorder (Duet item 77): DENY BY DEFAULT. A datagram is written only when its message stands in 'releaseLayoutFor'
+-- or 'layoutFor', by the release roles of its fields (text -> token, hover text -> empty, compressed object blobs
+-- rewritten), and without anything behind its last field. Anything else -- another message, an undecodable number, a
+-- datagram that doesn't parse -- is DROPPED (psDropped).
 filterUdpRelease :: PrivState -> BS.ByteString -> (PrivState, Maybe BS.ByteString)
 filterUdpRelease = filterUdpIn Release
 
--- | Release: messages with NO layout that are still written (ids substituted). Each is text-free
--- per the public message template and is either dispatched by our viewer (UdpCircuit
--- dispatchMessage, master 66a563b03 :936-1050) and needed by replay, or is our own send (High 2
--- CompletePingCheck, Low 149 RegionHandshakeReply; sends are inert in replay). High 31
--- GenericStreamingMessage carries material override parameters. (Low 148 RegionHandshake left this
--- list for its partial layout, B2 12-19; Low 149 RegionHandshakeReply and Low 253 LogoutReply left it
--- for layouts that learn the SessionID, 12-19 late; Low 69 TeleportFinish and Low 64 TeleportLocal
--- left it for learn-only layouts that learn their AgentID, TP-AGENTID 12-20.)
-releaseNoLayoutAllow :: [MsgNum]
-releaseNoLayoutAllow =
-  [ High 1, High 2, High 11, High 14, High 15, High 16, High 21, High 30, High 31
-  , Medium 14
-  , Low 73, Low 140, Low 150, Low 152, Low 0xFFFB ]
+-- | RELEASE, as the recorder calls it: the filter, then the packet numbers. In another region the viewer's own numbers begin again (at 3,
+-- the two before it are the login's and do not come here), and the region's too: then the old ones of both ways are forgotten, whether
+-- this datagram is written or not.
+filterUdpReleaseOn :: Way -> PrivState -> BS.ByteString -> (PrivState, Maybe BS.ByteString)
+filterUdpReleaseOn way@(Way out over) st raw = case filterUdpRelease st0 raw of
+    (st', Just pkt) -> numbered way pkt st'
+    nothing         -> nothing
+  where
+    (old, again) = numberOf raw
+    highest = case Map.lookup way (psNumbers st) of { Just (Numbers _ known) | Just (k, _) <- IntMap.lookupMax known -> k; _ -> 0 }
+    begins  = out && BS.null over && not again && (old < 4 || old + 64 < highest)
+    forget (Way _ o) n@(Numbers next _) = if BS.null o then Numbers next IntMap.empty else n
+    st0     = if begins then st { psNumbers = Map.mapWithKey forget (psNumbers st) } else st
+
+-- | The number of a datagram, and whether it is marked as sent again.
+numberOf :: BS.ByteString -> (Int, Bool)
+numberOf pkt = (BS.foldl' (\n b -> n * 256 + fromIntegral b) 0 (BS.take 4 (BS.drop 1 pkt)), BS.any (`testBit` 5) (BS.take 1 pkt))
+
+-- | Which way a datagram goes (True: from the recorder's viewer) and over which connection: "" to the region they are in, else a
+-- neighbour's record without its action and payload.
+data Way = Way !Bool !BS.ByteString deriving (Eq, Ord, Show)
+
+-- | The next number of one way of a connection, and the new numbers of its last datagrams by the old ones.
+data Numbers = Numbers !Word32 !(IntMap.IntMap Word32)
+
+-- | RELEASE: each way of a connection counts what is written of it, so no number shows where a datagram was left out, nor where one was
+-- lost that evening. One that is sent again keeps the number it has. Acknowledgements name the new numbers; a PacketAck that names only
+-- datagrams that are not written is not written either.
+numbered :: Way -> BS.ByteString -> PrivState -> (PrivState, Maybe BS.ByteString)
+numbered way@(Way out over) pkt st = case acks of
+    Just (_, PBlk _ []) -> (st { psDropped = psDropped st + 1 }, Nothing)
+    Just (p, named)     -> written (joinUdp p (BS.take 4 (upBody p) <> serLayout [named] BS.empty))
+    Nothing             -> written pkt
+  where
+    given w = Map.findWithDefault (Numbers 1 IntMap.empty) w (psNumbers st)
+    Numbers next known = given way
+    Numbers _ theirs   = given (Way (not out) over)
+    (old, again) = numberOf pkt
+    -- A neighbour's things take only what is newer than what they have ('Viewer.ChildObjectState'): a datagram of a neighbour that
+    -- comes late gets the number of the next one above it.
+    new = case IntMap.lookupGE old known of
+      Just (k, n) | if out || BS.null over then again && k == old else k - old < 5000 -> n
+      _ -> next
+    bytes = LBS.toStrict . B.toLazyByteString
+    written q =
+      let later = IntMap.insert old new known
+          kept  = if new .&. 1023 == 0 then IntMap.filter (\n -> n + 5000 > new) later else later   -- the last five thousand stay
+      in ( st { psNumbers = Map.insert way (Numbers (max next (new + 1)) kept) (psNumbers st) }
+         , Just (BS.take 1 q <> bytes (B.word32BE new) <> BS.drop 5 q) )
+    acks = do
+      guard (BS.pack [255, 255, 255, 251] `BS.isPrefixOf` BS.drop 6 pkt)
+      p <- splitUdp pkt
+      (PBlk many rows : _, _) <- parseLayout [Many [FFix 4]] (BS.drop 4 (upBody p))
+      let le b = BS.foldr (\x n -> n * 256 + fromIntegral x) 0 b :: Int
+      Just (p, PBlk many [ [VFix (bytes (B.word32LE n))] | [VFix b] <- rows, Just n <- [IntMap.lookup (le b) theirs] ])
 
 -- | [GROUP-ID M1] 2026-12-20 (lane-SUITE; DEVTOOLS review M1, Envy: DROP, deny is the safer default).
 -- Messages that HAVE a layout but the release writer drops anyway: a group's member list (Low 367
 -- GroupMembersReply: other people's agent ids) and its notices list (Low 59 GroupNoticesListReply).
 -- The viewer reads them only to fill the Groups panel (UdpCircuit.hs dispatch, Low 367 / Low 59);
--- replay needs neither. When the layout parses, its ids (GroupID gidL, member AgentIDs) are LEARNED
--- first, so they are swapped wherever else they occur; the record is dropped whether it parses or not.
+-- replay needs neither.
 -- [PROFILE-IMAGES] 2026-12-20 (lane-SUITE; Fable privacy audit R2, Envy GO 08:4x): + Low 171
 -- AvatarPropertiesReply. Its ImageID / FLImageID (a person's profile photo and "first life" photo) are
 -- fix16, kept as received, and anyone can fetch a texture by id. The viewer reads it only for the profile
--- panel; replay needs none. AgentID / AvatarID / PartnerID are learned before the drop.
+-- panel; replay needs none.
+-- + Low 235 / 236 UUIDNameRequest / UUIDNameReply: the viewer asks for the names of owners of land and things when it meets
+-- them; in a replay a person's name is made from the stand-in itself ('Viewer.NameLookup.standInName').
+-- + Low 218 / 219 ParcelDwellRequest / ParcelDwellReply: which land the recorder looked at and how much traffic it has; only
+-- About Land shows it, no picture needs it.
+-- A record that is not written teaches nothing ('filterUdpIn'), nor does a link in a text that is not written as an address
+-- ('filterHttpUrlRelease'): the numbers of the stand-ins stand in the file in order, none missing.
 releaseUdpDropTypes :: [MsgNum]
-releaseUdpDropTypes = [Low 367, Low 59, Low 171]
+releaseUdpDropTypes = [Low 367, Low 59, Low 171, Low 235, Low 236, Low 218, Low 219]
 
 filterUdpIn :: Mode -> PrivState -> BS.ByteString -> (PrivState, Maybe BS.ByteString)
 filterUdpIn mode st raw = case splitUdp raw of
-  Nothing -> (st, Just raw)   -- runt: header bytes only, nothing to carry
+  Nothing | mode == Release -> dropIt st   -- a runt: header bytes only, nothing to carry
+          | otherwise       -> (st, Just raw)
   -- Byte 5 runs past the datagram: the receiver drops it. Release: drop (deny by default).
   -- Internal: ids substituted, nothing parsed (as for an undecodable message number).
   Just parts | Nothing <- upExtra parts ->
     if mode == Release then dropIt st else finish st parts (upBody parts) (upBody parts)
-  Just parts ->
-    let body = upBody parts
+  Just parts0 ->
+    let parts = if mode == Release then withoutAcks parts0 else parts0
+        body = upBody parts
     in case decodeMsgNum body of
       Nothing
         | mode == Release -> dropIt st
         | otherwise       -> finish st parts body body
       Just (mn, w)
-        | mode == Release && mn `elem` releaseUdpDropTypes ->
-            dropIt (case layoutFor mn of
-                      Just blks | Just (pbs, _) <- parseLayout blks (BS.drop w body) -> learnParsed mode blks pbs st
-                      _ -> st)
-      Just (mn, w) -> case layoutFor mn of
+        | mode == Release && mn `elem` releaseUdpDropTypes -> dropIt st
+        -- GenericStreamingMessage: only the material override (Method U16 LE = 0x4175) is known to carry no words.
+        | mode == Release && mn == High 31 && BS.take 2 (BS.drop w body) /= BS.pack [0x75, 0x41] -> dropIt st
+      Just (mn, w) -> case (if mode == Release then releaseLayoutFor mn else layoutFor mn) of
         Nothing
-          | mode == Release && mn `notElem` releaseNoLayoutAllow -> dropIt st
-          | otherwise -> finish st parts body body
+          | mode == Release -> dropIt st
+          | otherwise       -> finish st parts body body
         Just blks ->
           let payload = BS.drop w body
           in case parseLayout blks payload of
-            -- [FAIL-CLOSED] 2026-12-20 (lane-SUITE; Fable privacy audit R4, Envy GO 08:4x): in Release a layout
-            -- that does not parse is DROPPED whatever its roles. A learn-only layout (CoarseLocationUpdate, ...)
-            -- used to be written RAW, so ids it should have taught stayed clear. Internal: unchanged.
+            -- [FAIL-CLOSED] In Release a message that does not parse by its layout is DROPPED whatever its roles.
             Nothing
               | mode == Release || layoutSensitiveIn mode blks -> dropIt st
               | otherwise                                      -> finish st parts body body
+            Just (pbs, _) | mode == Release, not (writtenKind mn pbs) -> dropIt st
             Just (pbs, tl) ->
               let st1 = learnParsed mode blks pbs st
               in case rewriteParsedIn mode st1 blks pbs of
                    Nothing -> dropIt st1
                    Just (st2, pbs', nred) ->
-                     let body1 = if nred == 0 then body else BS.take w body <> serLayout pbs' tl
+                     let rest  = if mode == Release then BS.empty else tl
+                         body1 = if nred == 0 && BS.length rest == BS.length tl then body
+                                 else BS.take w body <> serLayout pbs' rest
                      in finish st2 { psRedacted = psRedacted st2 + nred } parts body body1
   where
-    dropIt s = (s { psDropped = psDropped s + 1 }, Nothing)
+    dropIt s = let s' = if mode == Release then st else s   -- release: a record that is not written teaches nothing
+               in (s' { psDropped = psDropped s' + 1 }, Nothing)
     finish st' parts body0 body1 =
       let body2 = subst st' body1
-      in if body2 == body0 && not (upExtraTaken parts) then (st', Just raw) else (st', Just (joinUdp parts body2))
+      in if mode /= Release && body2 == body0 && not (upExtraTaken parts) then (st', Just raw) else (st', Just (joinUdp parts body2))
 
 -- ============================================================
 -- LLSD filter (event queue bodies, LLSD HTTP bodies)
@@ -949,7 +1361,8 @@ lowerKey = map toLower
 -- | Keys whose value is an agent (or an agent-derived session) id.
 idKeys :: [String]
 idKeys =
-  [ "agent_id", "agentid", "avatar_id", "avatarid", "from_id", "fromid", "from_agent_id", "fromagentid"
+  [ "agent_id", "agentid", "agent-id"   -- EstablishAgentCommunication spells it with a hyphen
+  , "avatar_id", "avatarid", "from_id", "fromid", "from_agent_id", "fromagentid"
   , "to_id", "toid", "to_agent_id", "toagentid", "owner_id", "ownerid", "creator_id", "creatorid"
   , "last_owner_id", "lastownerid", "sender_id", "senderid", "partner_id", "partnerid", "buddy_id"
   , "session_id", "sessionid", "agent_ids", "ids", "agents"
@@ -1087,52 +1500,310 @@ releaseKeptChild lk x =
   where isStr (LLSDString _) = True
         isStr _              = False
 
--- | RELEASE: replace every string / URI value with its capture token, except under a kept key
--- (a map child is kept when 'releaseKeptChild' says so; array elements inherit), an empty
--- value, or a value that parses as a UUID (ids are substituted, not tokened). Returns the
--- number of values tokened. Map keys and binaries are not tokened (stated limit; agent ids as
--- map keys are learned by 'idKeyedMaps' and swapped by 'rewriteLLSD').
--- [ASSET-ID] 2026-12-21: the first argument is the asset-key list (the writer: 'releaseAssetIdKeys').
--- Under one of those keys every UUID is ZEROED instead ('zeroAssetIds'), unless the map is an inventory
--- LINK ('isInvLink'). The count includes the zeroed values, so a body whose only change is a zeroed id is
--- re-serialized, not kept byte-for-byte.
-tokenLLSD :: [String] -> Bool -> PrivState -> LLSD -> (PrivState, LLSD, Int)
-tokenLLSD aks kept st v = case v of
+-- | [KEEP-LIST] What the release walk is told. The writer always uses 'releaseRules'; the selftest's NEG
+-- runs switch one part off.
+data ReleaseRules = ReleaseRules
+  { rrAssetKeys :: [String]   -- keys whose ids are zeroed ('releaseAssetIdKeys')
+  , rrKeepOnly  :: !Bool      -- ids, binaries, dates, field names and address parts stay only when a list names them
+  }
+
+releaseRules :: ReleaseRules
+releaseRules = ReleaseRules releaseAssetIdKeys True
+
+-- | The place an LLSD value stands in: an event name, or one of these two.
+webBody, materialBlock :: String
+webBody       = "(web)"
+materialBlock = "(materials)"   -- the opened @Zipped@ block of a RenderMaterials request or answer
+
+-- | [KEEP-LIST] RELEASE: the ids that stay as they are: place, keys (lower-cased), why a replay needs them. An id
+-- under any other key is a stand-in. (Persons, groups, sessions and access links are learned and swapped before this list
+-- is asked; own-inventory asset ids are zeroed.)
+releaseKeepIds :: [(String, [String], String)]
+releaseKeepIds =
+  [ (webBody, ["region_id"], "the region an environment answer belongs to")
+  , (webBody, ["bloom_id", "cloud_id", "halo_id", "moon_id", "rainbow_id", "sun_id"], "pictures of the sky")
+  , (webBody, ["normal_map", "transparent_texture"], "pictures of the water")
+  , (webBody, ["tex"], "pictures of a drawn face (material override)")
+  , ("ObjectAnimation", ["sender", "id", "animid"], "the object that moves and the animation it plays")
+  , (materialBlock, ["(top)", "id", "normmap", "specmap"], "materials of drawn faces and their pictures")
+  ]
+
+-- | [KEEP-LIST] RELEASE: the names of own items and folders. The names stay; the ids are one person's and the same in every
+-- recording, so they are stand-ins, one for an item in all places: the tree holds, and what is worn is found by its item.
+releaseInventoryIds :: [String]
+releaseInventoryIds = words "item_id linked_id folder_id parent_id category_id itemid folderid parentid"
+
+-- | [KEEP-LIST] RELEASE: field names whose number is a date: written as 0.
+releaseTimeNames :: [String]
+releaseTimeNames = ["created_at"]
+
+-- | RELEASE: field names whose number says something about the recorder: how much of a piece of land is theirs, how they came;
+-- and what kind of owner a piece of land has.
+-- Written as 0.
+releaseOwnNumbers :: [String]
+releaseOwnNumbers = words "selfcount othercount publiccount teleportflags isgroupowned"
+
+-- | RELEASE: field names under which stands whose a thing or a piece of land is. Written as null, and not learned.
+releaseOwnerKeys :: [String]
+releaseOwnerKeys = words "owner_id ownerid creator_id creatorid last_owner_id lastownerid group_id groupid authbuyerid auth_buyer_id"
+
+-- | RELEASE: the owners out of an event or a web body, before anything in it is learned. An owner's name is left out with its field:
+-- beside a name the id of the thing would be taken for a person's.
+hideOwners :: LLSD -> LLSD
+hideOwners v = case v of
+  LLSDMap m   -> LLSDMap (Map.mapWithKey field (Map.filterWithKey (\k _ -> lowerKey k `notElem` ["owner_name", "ownername"]) m))
+  LLSDArray a -> LLSDArray (V.map hideOwners a)
+  _           -> v
+  where
+    field k x
+      | lowerKey k `elem` releaseOwnerKeys = none x
+      | otherwise = hideOwners x
+    none x = case x of
+      LLSDUUID _  -> LLSDUUID (LLUUID (BS.replicate 16 0))
+      LLSDArray a -> LLSDArray (V.map none a)
+      LLSDString s | Just _ <- uuidFromText (BS8.pack s) -> LLSDString "00000000-0000-0000-0000-000000000000"
+      _           -> hideOwners x
+
+keepIdSet :: Set.Set (String, String)
+keepIdSet = Set.fromList [ (p, k) | (p, ks, _) <- releaseKeepIds, k <- ks ]
+
+-- | [KEEP-LIST] RELEASE: binaries longer than 8 bytes that stay (up to 8 bytes is a number: flags, a region handle).
+releaseKeepBinaries :: [(String, String, String)]
+releaseKeepBinaries =
+  [ ("ParcelProperties", "bitmap", "the outline of a parcel")
+  , ("__OpenGirlChildRegionV1", "payload", "a neighbour's datagram or event, filtered before this ('filterChildRecordWith')")
+  , ("__BabygirlChildRegionV1", "payload", "the same under the old name")
+  ]
+
+-- | [KEEP-LIST] RELEASE: keys whose text is one word out of a closed set; any other text under them is a token.
+releaseKeepWords :: Map.Map String [String]
+releaseKeepWords = Map.fromList
+  [ ("type",       ["sky", "water", "day", "daycycle"])
+  , ("action",     ["open", "close", "recv", "sent", "eqg"])
+  , ("method",     ["GLTFMaterialOverride"])
+  , ("transition", ["ENTER", "LEAVE"])
+  , ("simaccess",  ["PG", "M", "A", "Mature", "Adult", "General", "Moderate"])
+  ]
+
+-- | [KEEP-LIST] RELEASE: keys whose text is an address of one of the session's services: the capability names our viewer
+-- asks for (see 'releaseLlsdKeepKeys') and the two spellings of a region's seed. The address goes through
+-- 'filterHttpUrlRelease'.
+releaseUrlKeys :: Set.Set String
+releaseUrlKeys = Set.fromList (map lowerKey (takeWhile (/= "sim-ip-and-port") releaseLlsdKeepKeys))
+                 `Set.union` Set.fromList ["seed-capability", "seedcapability"]
+
+-- | [KEEP-LIST] RELEASE: maps whose keys are words people wrote (the frames of a day). Always tokens; 'key_name', which points
+-- at a frame, becomes the same token, so the join stays.
+releaseNamedMaps :: [String]
+releaseNamedMaps = ["frames"]
+
+-- | [KEEP-LIST] RELEASE: the field names that are written as they are (lower-cased). A name off this list becomes a token.
+releaseFieldNames :: Set.Set String
+releaseFieldNames = Set.unions
+  [ releaseUrlKeys
+  , Set.fromList (map lowerKey (releaseLlsdKeepKeys ++ idKeys ++ map fst nameKeys ++ textKeys ++ releaseAssetIdKeys ++ releaseGroupIdKeys))
+  , Set.fromList [ k | (_, ks, _) <- releaseKeepIds, k <- ks ]
+  , Set.fromList (releaseInventoryIds ++ releaseTimeNames)
+  , Set.fromList [ k | (_, k, _) <- releaseKeepBinaries ]
+  , Map.keysSet releaseKeepWords
+  , Set.fromList (words releaseOtherNames)
+  ]
+
+-- | Field names with nothing to keep under them but numbers, tokens and further maps: what the grid sends and our readers
+-- read (census of our own recordings).
+releaseOtherNames :: String
+releaseOtherNames = unwords
+  [ "__opengirlunreadnumbers aabbmax aabbmin agent_updates agentgroupdataupdate alertinfo alphamaskcutoff ambient"
+  , "animationlist animsequenceid anyavsounds area auto-scale auto_scale base_mask bloom_id blue_density blue_horizon"
+  , "blur_multiplier blurmultiplier body build bulkupdateinventory category chatterboxinvitation"
+  , "chatterboxsessionagentlistupdates chatterboxsessioneventreply chatterboxsessionstartreply close closed"
+  , "cloud_color cloud_id cloud_scale cloud_shadow created_at crossedregion"
+  , "damage datagram-decode day_cycle day_hash day_length day_offset daycycle default density_multiplier desc"
+  , "description diffusealphamode distance_multiplier enablesimulator env_version envintensity environment epoch eqg"
+  , "error establishagentcommunication event events everyone_mask extraparams fail flags fly folderdata folders"
+  , "frames fresnel_offset fresnel_scale fresneloffset fresnelscale gamma generation genericmessage glow group_mask"
+  , "groupavsounds groupdata groupname groupprims halo_id handle handoff haze_density haze_horizon home inf info"
+  , "instantmessage integer inv_type ip is_default isgroupowned item_id itemdata items key key_keyframe l1"
+  , "landing_type landingtype landmarks largegenericmessage legacy_haze lightnorm linked_id liverez local_id localid"
+  , "logout lookat mask material max_y media_desc media_height media_id media_loop media_type media_url media_width"
+  , "mediaautoscale mediadata mediadesc mediaheight mediaid medialoop mediatype mediaurl mediawidth message-apply"
+  , "message-decode message_params moon_brightness moon_id moon_rotation moon_scale music_url musicurl nan"
+  , "next_owner_mask no none normal_map normal_map_wave1 normal_map_wave2 normal_scale normmap normoffsetx"
+  , "normoffsety normrepeatx normrepeaty normrotation normscale not-open obscure_media obscure_music obscuremedia"
+  , "obscuremusic off ok on open othercount otherprims own owner_mask ownerprims parcel_flags parcel_id parceldata"
+  , "parcelenvironmentblock parcelextendedflags parcelflags parceloverlay parent_id pass_hours pass_price passhours"
+  , "passprice permissions port position publiccount push rainbow_id real reason recv region region_id regiondata"
+  , "regionhandle regionsizex regionsizey requestresult return rez run sale_info sale_price sale_type saleprice"
+  , "scale_above scale_below scaleabove scalebelow script seeavs selectedprims selfcount sent sequenceid simip"
+  , "simport simulatorinfo simwidetotalprims sky skysettings snapselection snapshot_id snapshotid socket-connect"
+  , "socket-open speccolor specexp specmap specoffsetx specoffsety specrepeatx specrepeaty specrotation stand"
+  , "star_brightness start stop success sun_id sun_rotation sun_scale sunlight_color task teleportfailed"
+  , "teleportfinish teleportflags teleportlocal temp_session_id terminal totalprims touch touch-start touch-stop"
+  , "track_altitudes tracks transient underwater_fog_mod underwaterfogmod unknown unpack use-circuit user_location"
+  , "user_look_at userlocation userlookat uuid wait water water_fog_color water_fog_density"
+  , "water_fog_density_exponent waterfogcolor waterfogdensity watersettings wave1_direction wave1dir wave2_direction"
+  , "wave2dir wear yes zipped"
+  , "ti o s r"   -- where a picture lies on a face with a material (GenericStreamingMessage)
+  ]
+
+-- | What may stay where the walk stands (the elements of an array inherit it).
+data Here = Here
+  { hText  :: !TextRule
+  , hId    :: !Bool   -- ids
+  , hBin   :: !Bool   -- binaries
+  , hNames :: !Bool   -- the keys of this map are words people wrote
+  , hNums  :: !Bool   -- numbers
+  , hOwn   :: !Bool   -- in a record of an own item or folder: its words get tokens of their own, so an item and a thing in the
+                      -- world with the same name don't show the same token; its version number is 0
+  }
+
+data TextRule = TextStays | TextAddress | TextWord ![String] | TextHostPort | TextToken
+
+hereTop :: Here
+hereTop = Here TextToken False False False False False
+
+hereFor :: ReleaseRules -> String -> String -> LLSD -> Here
+hereFor rr place lk x = Here
+  { hText  = textRule
+  , hId    = Set.member (place, lk) keepIdSet
+  , hBin   = or [ p == place && k == lk | (p, k, _) <- releaseKeepBinaries ]
+  , hNames = lk `elem` releaseNamedMaps
+  , hNums  = not (rrKeepOnly rr) || (lk `notElem` releaseTimeNames && lk `notElem` releaseOwnNumbers)
+  , hOwn   = False }
+  where
+    textRule
+      | not (rrKeepOnly rr) = if releaseKeptChild lk x then TextStays else TextToken
+      | isStr x && (lk `elem` map fst nameKeys || lk `elem` textKeys) = TextStays   -- 'rewriteLLSD' has put a stand-in there
+      | Set.member lk releaseUrlKeys = TextAddress
+      | lk == "sim-ip-and-port" = TextHostPort
+      | Just ws <- Map.lookup lk releaseKeepWords = TextWord ws
+      | otherwise = TextToken
+    isStr (LLSDString _) = True
+    isStr _              = False
+
+-- | RELEASE: the walk over an event or web body after names, chat and learned ids were rewritten ('rewriteLLSD').
+-- Every text becomes its capture token unless its key keeps it; [KEEP-LIST] an id, a binary, a date and a field name stay only
+-- when a list names them. Returns the number of values changed.
+-- [ASSET-ID] 2026-12-21: under 'rrAssetKeys' every UUID is ZEROED instead ('zeroAssetIds'), unless the map is an inventory
+-- LINK ('isInvLink').
+tokenLLSD :: ReleaseRules -> String -> Here -> PrivState -> LLSD -> (PrivState, LLSD, Int)
+tokenLLSD rr place here st v = case v of
   LLSDMap m ->
     let link = isInvLink m
+        own  = hOwn here || any ((`elem` releaseInventoryIds) . lowerKey) (Map.keys m)
         step (s, acc, n) (k, x) =
           let lk = lowerKey k
-              (s', x', n') | lk `elem` aks && not link = zeroAssetIds aks s x
-                           | otherwise = tokenLLSD aks (releaseKeptChild lk x) s x
-          in (s', Map.insert k x' acc, n + n')
+              (s0, k', nk) = fieldName s k lk
+              (s1, x', nx)
+                | lk `elem` rrAssetKeys rr && not (link && lk `elem` linkTargetKeys) = zeroAssetIds rr place s0 x
+                | rrKeepOnly rr, lk == "zipped", LLSDBinary z <- x = zippedBlock rr s0 z
+                | otherwise = let h = hereFor rr place lk x   -- nothing reads a number whose name is a stand-in
+                              in tokenLLSD rr place h { hNums = hNums h && nk == 0 && not (own && lk == "version"), hOwn = own } s0 x
+          in (if lk == "day_length" then noteDay x s1 else s1, Map.insert k' x' acc, n + nk + nx)
         (st', m', cnt) = foldl' step (st, Map.empty, 0) (Map.toList m)
     in (st', LLSDMap m', cnt)
   LLSDArray a ->
-    let step (s, acc, n) x = let (s', x', n') = tokenLLSD aks kept s x in (s', x' : acc, n + n')
+    let step (s, acc, n) x = let (s', x', n') = tokenLLSD rr place here s x in (s', x' : acc, n + n')
         (st', xs, cnt) = V.foldl' step (st, [], 0) a
     in (st', LLSDArray (V.fromList (reverse xs)), cnt)
-  LLSDString s -> tokStr LLSDString s
-  LLSDURI s    -> tokStr LLSDURI s
-  _            -> (st, v, 0)
+  LLSDString s -> text LLSDString s
+  LLSDURI s    -> text LLSDURI s
+  LLSDUUID (LLUUID b)
+    | rrKeepOnly rr, not (hId here), (st', b') <- placeId b st, b' /= b -> (st', LLSDUUID (LLUUID b'), 1)
+  LLSDBinary b
+    | rrKeepOnly rr, BS.length b > 8 || not (BS.null b || hNums here), not (hBin here), not (hId here && BS.length b == 16)
+        -> (st, LLSDBinary BS.empty, 1)
+  LLSDInteger i | rrKeepOnly rr, i /= 0, not (hNums here) -> (st, LLSDInteger 0, 1)
+  LLSDReal r    | rrKeepOnly rr, r /= 0, not (hNums here) -> (st, LLSDReal 0, 1)
+  LLSDBool True | rrKeepOnly rr, not (hNums here) -> (st, LLSDBool False, 1)
+  LLSDDate (LLDate d)
+    | rrKeepOnly rr, d /= 0 -> (st, LLSDDate (LLDate 0), 1)
+  _ -> (st, v, 0)
   where
-    tokStr mk s
-      | kept || null s || isJust (uuidFromText (BS8.pack s)) = (st, v, 0)
-      | otherwise = let (st', t) = tokenOf st (TE.encodeUtf8 (T.pack s)) in (st', mk t, 1)
+    fieldName s k lk
+      | not (rrKeepOnly rr) || null k = (s, k, 0 :: Int)
+      | Just b <- uuidFromText (BS8.pack k) =
+          if place == materialBlock && hId here then (s, k, 0)   -- the materials of drawn faces, listed by their ids
+            else let (s', b') = placeId b s in if b' == b then (s, k, 0) else (s', BS8.unpack (uuidTextLower b'), 1)
+      | not (hNames here) && Set.member lk releaseFieldNames = (s, k, 0)
+      | otherwise = let (s', t) = tokenOf s (TE.encodeUtf8 (T.pack k)) in (s', t, 1)
+    text mk s
+      | null s = same
+      | Just b <- uuidFromText (BS8.pack s) =
+          if not (rrKeepOnly rr) || hId here then same
+            else let (st', b') = placeId b st in if b' == b then same else (st', mk (BS8.unpack (uuidTextLower b')), 1)
+      | otherwise = case hText here of
+          TextStays -> same
+          TextWord ws | s `elem` ws -> same
+          TextHostPort | all (\c -> isDigit c || c `elem` (".:" :: String)) s -> same
+          TextAddress | "http://" `isPrefixOf` s || "https://" `isPrefixOf` s ->
+            let (st', s') = filterHttpUrlRelease st s in (st', mk s', if s' == s then 0 else 1)
+          _ -> let (st', t) = tokenOf st ((if hOwn here then "\0own" else BS.empty) <> TE.encodeUtf8 (T.pack s)) in (st', mk t, 1)
+      where same = (st, v, 0)
 
--- | [ASSET-ID] 2026-12-21 (lane-SUITE; Envy GO 12-21 08:5x). RELEASE: LLSD keys (lower-cased) whose value
+-- | RELEASE: a place's day that is not four hours long is noted: 'clockOut' takes days of four hours off, so the sun of this
+-- place stands elsewhere in a replay.
+noteDay :: LLSD -> PrivState -> PrivState
+noteDay x st = case x of
+  LLSDInteger i -> add (fromIntegral i)
+  LLSDReal r    -> add (round r)
+  _             -> st
+  where add n | n == 14400 = st
+              | otherwise  = st { psOtherDays = IntSet.insert n (psOtherDays st) }
+
+-- | What the recorder says about it when it closes the file; 'Nothing' when every day was four hours long.
+otherDaysLine :: PrivState -> Maybe String
+otherDaysLine st
+  | IntSet.null (psOtherDays st) = Nothing
+  | otherwise = Just ("day_length=" ++ intercalate "," (map show (IntSet.toList (psOtherDays st)))
+                      ++ " seconds in this recording: a replay shows the sun of such a place elsewhere than it stood")
+
+-- | [KEEP-LIST] The @Zipped@ block of a RenderMaterials request or answer: opened (at most 16 MB), walked like any other body,
+-- and packed again, as the viewer packs its own requests. A block that does not open drops the record (the writer catches
+-- the error), one that does not parse is emptied.
+zippedBlock :: ReleaseRules -> PrivState -> BS.ByteString -> (PrivState, LLSD, Int)
+zippedBlock rr st z
+  | BS.null z = (st, LLSDBinary z, 0)
+  | otherwise = case LLSDS.deserialize (if headed then raw else LLSDS.binaryHeader <> raw) of
+      Left _   -> (st, LLSDBinary BS.empty, 1)
+      Right v0 ->
+        let (st', v', n) = cleanLLSD rr materialBlock (hereFor rr materialBlock "(top)" v0) st v0
+        in (st', LLSDBinary (pack v'), n)
+  where
+    raw    = LBS.toStrict (LBS.take (16 * 1024 * 1024) (Zlib.decompress (LBS.fromStrict z)))
+    headed = "<?" `BS.isPrefixOf` raw
+    pack v' = let s = LLSDS.serializeBinary v'
+              in LBS.toStrict (Zlib.compress (LBS.fromStrict (if headed then s else BS.drop (BS.length LLSDS.binaryHeader) s)))
+
+-- | RELEASE: what every body goes through, a web answer, an opened block, a material override: learn its ids, put the
+-- stand-ins for names and chat in, then the walk.
+cleanLLSD :: ReleaseRules -> String -> Here -> PrivState -> LLSD -> (PrivState, LLSD, Int)
+cleanLLSD rr place here st v0 =
+  let v = if rrKeepOnly rr then hideOwners v0 else v0
+      st1 = learnLLSD v (learnGroupIdsLLSD v st)   -- [GROUP-ID] inventory permissions group_id
+      (v1, n)      = rewriteLLSD st1 v
+      (st2, v2, k) = tokenLLSD rr place here st1 v1
+  in (st2, v2, n + k)
+
+-- | [ASSET-ID] RELEASE: LLSD keys (lower-cased) whose value
 -- is an OWN-INVENTORY ASSET id: the inventory caps' @asset_id@ (FetchInventoryDescendents2 / FetchInventory2
 -- / FetchLibDescendents2 / InventoryAPIv3 items and their thumbnails), the allow-listed EQ
 -- BulkUpdateInventory's @AssetID@, and an upload / save reply's @new_asset@ (NewFileAgentInventory,
--- UpdateMaterialAgentInventory ...). Anyone can fetch an asset by its id, so an inventory listing that keeps
--- them hands out the recorder's whole inventory: notecards, landmarks, wearables, unworn textures. The
+-- UpdateMaterialAgentInventory ...). What a person owns doesn't belong into a recording. The
 -- value is ZEROED (null UUID, same LLSD form), not swapped for a stand-in: replay never fetches by it.
+-- @shadow_id@ is the asset id of an item without full rights, in another form. @thumbnail_id@ is the picture of an item or a
+-- folder (the flat form of the @thumbnail@ map).
 -- Not in the internal filter (fleet recordings unchanged).
 releaseAssetIdKeys :: [String]
-releaseAssetIdKeys = ["asset_id", "assetid", "new_asset"]
+releaseAssetIdKeys = ["asset_id", "assetid", "new_asset", "shadow_id", "thumbnail_id"]
+
+-- | The keys under which a LINK names its target item ('isInvLink'); only these are not zeroed for a link.
+linkTargetKeys :: [String]
+linkTargetKeys = ["asset_id", "assetid"]
 
 -- | [ASSET-ID] An inventory LINK (asset type 24 = link, 25 = folder link; key @type@ / @Type@) points at
 -- its target ITEM through @asset_id@ (Viewer.Inventory, Viewer.AttachmentRez): an inventory item id, not
--- an asset, and the same body writes every item's @item_id@ clear. Kept, so replay still resolves links
+-- an asset. It is not zeroed: it gets the stand-in the item has, so replay still resolves links
 -- (the outfit's links name what is worn). A type that is absent or not an integer is not a link
 -- (fail closed: the id is zeroed).
 isInvLink :: Map.Map String LLSD -> Bool
@@ -1141,33 +1812,34 @@ isInvLink m = or [ t == 24 || t == 25 | (k, LLSDInteger t) <- Map.toList m, lowe
 -- | [ASSET-ID] Zero every UUID in a value under an asset key: an 'LLSDUUID' and a string that parses as a
 -- UUID (either case) become the null UUID in the same form; an array is walked; anything else takes the
 -- normal token walk (a non-UUID string is tokened). An id that is already null counts as no change.
-zeroAssetIds :: [String] -> PrivState -> LLSD -> (PrivState, LLSD, Int)
-zeroAssetIds aks st x = case x of
+zeroAssetIds :: ReleaseRules -> String -> PrivState -> LLSD -> (PrivState, LLSD, Int)
+zeroAssetIds rr place st x = case x of
   LLSDUUID (LLUUID b)
     | b /= nullId -> (bump st, LLSDUUID (LLUUID nullId), 1)
   LLSDString s
     | Just b <- uuidFromText (BS8.pack s), b /= nullId -> (bump st, LLSDString nullText, 1)
   LLSDArray a ->
-    let step (s, acc, n) y = let (s', y', n') = zeroAssetIds aks s y in (s', y' : acc, n + n')
+    let step (s, acc, n) y = let (s', y', n') = zeroAssetIds rr place s y in (s', y' : acc, n + n')
         (st', ys, cnt) = V.foldl' step (st, [], 0) a
     in (st', LLSDArray (V.fromList (reverse ys)), cnt)
-  _ -> tokenLLSD aks False st x
+  _ -> tokenLLSD rr place hereTop st x
   where
     nullId   = BS.replicate 16 0
     nullText = "00000000-0000-0000-0000-000000000000"
     bump s   = s { psAssetIdsZeroed = psAssetIdsZeroed s + 1 }
 
--- | RELEASE: filter one event-queue event body (learn, rewrite names / text, then tokens).
+-- | RELEASE: filter one event-queue event body (learn, rewrite names / text, then the walk).
 filterEqgRelease :: PrivState -> String -> LLSD -> (PrivState, LLSD)
-filterEqgRelease = filterEqgReleaseWith releaseAssetIdKeys
+filterEqgRelease = filterEqgReleaseWith releaseRules
 
--- | [ASSET-ID] 'filterEqgRelease' with the asset-key list as an argument. The writer always uses
--- 'releaseAssetIdKeys'; capture-release-selftest passes [] for its strip-off NEG (the same walk, no zeroing).
-filterEqgReleaseWith :: [String] -> PrivState -> String -> LLSD -> (PrivState, LLSD)
-filterEqgReleaseWith aks st _msgName v =
-  let st1 = learnLLSD v (learnGroupIdsLLSD v st)
+-- | 'filterEqgRelease' with the rules as an argument. The writer always uses 'releaseRules'; capture-release-selftest
+-- switches one part off for its NEG runs.
+filterEqgReleaseWith :: ReleaseRules -> PrivState -> String -> LLSD -> (PrivState, LLSD)
+filterEqgReleaseWith rr st msgName v0 =
+  let v = if rrKeepOnly rr then hideOwners v0 else v0
+      st1 = learnLLSD v (learnGroupIdsLLSD v st)
       (v1, n) = rewriteLLSD st1 v
-      (st2, v2, k) = tokenLLSD aks False st1 v1
+      (st2, v2, k) = tokenLLSD rr msgName hereTop st1 v1
   in (st2 { psRedacted = psRedacted st2 + n + k }, v2)
 
 -- | [GROUP-ID] 2026-12-19 (lane-SUITE; Envy's 23:3x ruling, change #1). RELEASE: LLSD keys (lower-cased)
@@ -1216,12 +1888,11 @@ releaseEqgAllowNames =
   ]
 
 -- | RELEASE writer form of 'filterEqgRelease': Nothing = drop the event. An event is kept only if it is
--- on 'releaseEqgAllowNames' and not on 'releaseEqgDropNames'. A dropped event's ids are still LEARNED
--- first, so the same ids are swapped wherever else they occur.
+-- on 'releaseEqgAllowNames' and not on 'releaseEqgDropNames'. A dropped event teaches nothing.
 filterEqgReleaseM :: PrivState -> String -> LLSD -> (PrivState, Maybe LLSD)
 filterEqgReleaseM st msgName v
   | msgName `elem` releaseEqgDropNames || msgName `notElem` releaseEqgAllowNames
-              = (learnLLSD v (learnGroupIdsLLSD v st), Nothing)
+              = (st, Nothing)
   | otherwise = let (st', v') = filterEqgRelease st msgName v in (st', Just v')
 
 -- ============================================================
@@ -1244,10 +1915,10 @@ childRecordNames = ["__OpenGirlChildRegionV1", "__BabygirlChildRegionV1"]
 -- before the record's own EQ filtering. "recv" / "sent": the UDP filter; its drop drops the whole record
 -- (deny by default inside child records too). "eqg": the envelope's body through the EQ filter under the
 -- envelope's message name; an envelope that does not parse or has another shape drops the record.
--- "open" / "close": unchanged (no payload). Any other action or shape drops the record (fail closed).
+-- An event of a neighbour is never a neighbour's record again. "open" / "close": written with an empty payload (they have none). Any other action or shape drops the record (fail closed).
 -- A record with another name is returned unchanged.
 filterChildRecordWith
-  :: (PrivState -> BS.ByteString -> (PrivState, Maybe BS.ByteString))
+  :: (Way -> PrivState -> BS.ByteString -> (PrivState, Maybe BS.ByteString))
   -> (PrivState -> String -> LLSD -> (PrivState, Maybe LLSD))   -- Nothing = drop ([GROUP-ID] 12-19)
   -> PrivState -> String -> LLSD -> (PrivState, Maybe LLSD)
 filterChildRecordWith fUdp fEqg st name v
@@ -1256,18 +1927,20 @@ filterChildRecordWith fUdp fEqg st name v
   , Just (LLSDString act) <- Map.lookup "action" m
   , Just (LLSDBinary pay) <- Map.lookup "payload" m
   = let withPayload p = Just (LLSDMap (Map.insert "payload" (LLSDBinary p) m))
-    in if act `elem` ["open", "close"] then (st, Just v)
+        over = LLSDS.serializeBinary (LLSDMap (Map.delete "action" (Map.delete "payload" m)))
+        gone = st { psNumbers = Map.filterWithKey (\(Way _ o) _ -> o /= over) (psNumbers st) }
+    in if act `elem` ["open", "close"] then (if act == "close" then gone else st, withPayload BS.empty)
        else if act `elem` ["recv", "sent"] then
-         case fUdp st pay of
+         case fUdp (Way (act == "sent") over) st pay of
            (st', Just p') -> (st', withPayload p')
            (st', Nothing) -> (st', Nothing)
        else if act == "eqg" then
          case LLSDS.deserialize pay of
            Right (LLSDMap env)
-             | Just (LLSDString msg) <- Map.lookup "message" env
+             | Just (LLSDString msg) <- Map.lookup "message" env, msg `notElem` childRecordNames
              , Just body <- Map.lookup "body" env ->
                  case fEqg st msg body of
-                   (st', Just body') -> (st', withPayload (LLSDS.serializeBinary (LLSDMap (Map.insert "body" body' env))))
+                   (st', Just body') -> (st', withPayload (LLSDS.serializeBinary (LLSDMap (Map.fromList [("message", LLSDString msg), ("body", body')]))))
                    (st', Nothing)    -> (st', Nothing)   -- the event filter dropped it: drop the record
            _ -> (st, Nothing)
        else (st, Nothing)
@@ -1286,34 +1959,106 @@ filterHttpUrl st url =
       b'  = substText st1 b
   in (st1, if b' == b then url else BS8.unpack b')
 
--- | [ASSET-ID] 2026-12-21 (lane-SUITE; Envy GO 12-21 08:5x). RELEASE: 'filterHttpUrl', then the value of
--- each 'releaseUrlTokenParams' query parameter becomes its capture token (same table as kept text; the
--- @#@ is written @%23@ so the URL stays a URL). A landmark is fetched by its ASSET id
--- (Viewer.LandmarkAsset @?landmark_id=@), which is own-inventory content: the inventory bodies zero it
--- ('releaseAssetIdKeys'), the request URL tokens it. Every other @?<kind>_id=@ our viewer issues
--- (texture, mesh, animatn, sound, asset, material) names an asset the world drew, played or rendered, and
--- is kept: replay finds a recorded response by its URL.
+-- | RELEASE: a request address. 'filterHttpUrl' first (ids it names are learned and swapped), then every part stays only
+-- when a list names it ([KEEP-LIST]):
+--   * the id after @/cap/@ is learned = a stand-in, the same one in the seed answer, so a replay finds the answer; it gets
+--     its number here, where it is written, and nowhere before. What is no web address is one token and teaches nothing;
+--   * host: Linden's ('releaseHosts'), else a token; path: 'releasePathWords' or at most 4 digits, else a token; an id in
+--     the path is a stand-in; the picture at the end of a bake address is learned, unless everybody has it;
+--   * query: an id stays under 'releaseUrlIdParams' (what the world drew or played), else a stand-in; an empty value and a
+--     short number stay, any other text is a token.
+-- [ASSET-ID] 2026-12-21: the value of a 'releaseUrlTokenParams' parameter is a token (the @#@ is written @%23@ so the address
+-- stays one): a landmark is fetched by its ASSET id (Viewer.LandmarkAsset @?landmark_id=@), which is own-inventory
+-- content. A replay finds a recorded response by its address.
 filterHttpUrlRelease :: PrivState -> String -> (PrivState, String)
-filterHttpUrlRelease st url =
-  let (st1, url1) = filterHttpUrl st url
-      (path, query) = break (== '?') url1
-  in if null query then (st1, url1) else
-       let (st2, kvs) = foldl' tokKv (st1, []) (splitAmp (drop 1 query))
-       in (st2, path ++ "?" ++ joinAmp (reverse kvs))
+filterHttpUrlRelease = filterHttpUrlReleaseWith True
+
+-- | The argument: False = only the query tokens (the selftest's NEG).
+filterHttpUrlReleaseWith :: Bool -> PrivState -> String -> (PrivState, String)
+filterHttpUrlReleaseWith keepOnly st0 url
+  | keepOnly, not (any (`isPrefixOf` url) ["http://", "https://"]) = urlToken st0 url
+  | otherwise =
+      let (st1, url1) = filterHttpUrl st0 url
+          (path, query) = break (== '?') url1
+          (st2, path') = if keepOnly then address st1 path else (st1, path)
+      in if null query then (st2, path') else
+           let (st3, kvs) = foldl' tokKv (st2, []) (splitOn '&' (drop 1 query))
+           in (st3, path' ++ "?" ++ intercalate "&" (reverse kvs))
   where
+    address s p = case splitOn '/' p of
+      (sch : "" : host : segs) | sch `elem` ["http:", "https:"] ->
+        let (s1, h)    = hostOf s host
+            (s2, back) = foldl' segment (s1, []) segs
+        in (s2, intercalate "/" (sch : "" : h : reverse back))
+      _ -> urlToken s p
+    hostOf s h
+      | any (`isSuffixOf` map toLower (takeWhile (/= ':') h)) releaseHosts = (s, h)
+      | otherwise = urlToken s h
+    segment (s, back) g
+      | length g <= 4 && all isDigit g || map toLower g `elem` releasePathWords = (s, g : back)
+      | Just b <- uuidFromText (BS8.pack g) =
+          let link     = map (map toLower) (take 1 back) == ["cap"]   -- it opens a service: a stand-in in every record
+              look     = bakePicture back                             -- and so is a picture of an avatar's look
+              (s', b') | look && Set.member b commonPictures = (s, b)
+                       | otherwise = placeId b (if link || look then learn b s else s)
+          in (s', (if b' == b then g else BS8.unpack (uuidTextLower b')) : back)
+      | otherwise = let (s', t) = urlToken s g in (s', t : back)
+    bakePicture (_ : agent : "texture" : _) = maybe False isStandIn (uuidFromText (BS8.pack agent))
+    bakePicture _                           = False
     tokKv (s, acc) kv =
       let (k, v) = break (== '=') kv
           val = drop 1 v
-      in if map toLower k `elem` releaseUrlTokenParams && not (null val)
-           then let (s', t) = tokenOf s (BS8.pack (map toLower val))
-                in (s', (k ++ "=" ++ concatMap (\c -> if c == '#' then "%23" else [c]) t) : acc)
-           else (s, kv : acc)
-    splitAmp s = case break (== '&') s of
+          lk  = map toLower k
+          (sk, k') | not keepOnly || null k || lk `elem` releaseUrlNames = (s, k)
+                   | otherwise = urlToken s k
+          put (s', t) = (s', (k' ++ "=" ++ t) : acc)
+          number = case val of { '-' : ds -> ds; _ -> val }
+      in if null val then (sk, (k' ++ v) : acc)
+         else if lk `elem` releaseUrlTokenParams then put (urlToken sk (map toLower val))
+         else if not keepOnly || lk `elem` releaseUrlIdParams && isJust (uuidFromText (BS8.pack val)) then (sk, (k' ++ v) : acc)
+         else case uuidFromText (BS8.pack val) of
+           Just b -> put (let (s', b') = placeId b sk in (s', if b' == b then val else BS8.unpack (uuidTextLower b')))
+           Nothing | all isDigit number && length number `elem` [1 .. 6] -> (sk, (k' ++ v) : acc)
+                   | otherwise -> put (urlToken sk val)
+    urlToken s t = let (s', k) = tokenOf s (BS8.pack t) in (s', concatMap (\c -> if c == '#' then "%23" else [c]) k)
+    splitOn c s = case break (== c) s of
       (a, [])       -> [a]
-      (a, _ : rest) -> a : splitAmp rest
-    joinAmp []       = ""
-    joinAmp [x]      = x
-    joinAmp (x : xs) = x ++ "&" ++ joinAmp xs
+      (a, _ : rest) -> a : splitOn c rest
+
+-- | [KEEP-LIST] RELEASE: the ends of the host names that stay: Linden's own, and the reserved name of the selftests.
+releaseHosts :: [String]
+releaseHosts = [".lindenlab.com", ".secondlife.com", ".secondlife.io", ".invalid"]
+
+-- | [KEEP-LIST] RELEASE: words of an address path that stay (lower-cased): Linden's services and the parts of a baked avatar.
+releasePathWords :: [String]
+releasePathWords = words "cap texture category children links head eyes hair upper lower skirt leftarm leftleg aux1 aux2 aux3"
+
+-- | [KEEP-LIST] RELEASE: query parameters whose id stays: an asset the world drew or played.
+releaseUrlIdParams :: [String]
+releaseUrlIdParams = ["texture_id", "mesh_id", "animatn_id", "sound_id", "material_id", "asset_id"]
+
+-- | [KEEP-LIST] RELEASE: the names of query parameters that stay: the two lists of ids and names, the other kinds of assets,
+-- and the numbers of an environment request.
+releaseUrlNames :: [String]
+releaseUrlNames = releaseUrlIdParams ++ releaseUrlTokenParams ++ words
+  "landmark_id notecard_id lsltext_id object_id gesture_id bodypart_id clothing_id callcard_id settings_id parcelid trackno"
+
+-- | [KEEP-LIST] RELEASE: the content types of an answer that stay (without their parameters). Any other one that names LLSD is
+-- written as @application/llsd+xml@, the rest as @application/octet-stream@.
+releaseCtypes :: [BS.ByteString]
+releaseCtypes =
+  [ "application/llsd+xml", "application/llsd+binary", "application/llsd+notation", "application/xml", "application/json"
+  , "application/octet-stream", "application/vnd.ll.mesh", "application/vnd.ll.animation", "application/x-j2c", "image/x-j2c"
+  , "image/jpeg", "image/png", "audio/x-wav", "audio/ogg", "text/html", "text/plain", "text/xml" ]
+
+-- | RELEASE: the content type as it is written.
+filterCtypeRelease :: BS.ByteString -> BS.ByteString
+filterCtypeRelease ct
+  | BS.null ct = ct
+  | mt `elem` releaseCtypes = mt
+  | "llsd" `BS.isInfixOf` BS8.map toLower ct = "application/llsd+xml"
+  | otherwise = "application/octet-stream"
+  where mt = BS8.map toLower (fst (BS8.spanEnd (== ' ') (BS8.takeWhile (/= ';') ct)))
 
 -- | [ASSET-ID] RELEASE: URL query parameters (lower-cased) whose value 'filterHttpUrlRelease' tokens.
 releaseUrlTokenParams :: [String]
@@ -1359,28 +2104,23 @@ filterHttpBody st ctype body = case httpBodyClass ctype body of
   BodyAsset -> (st, body)
   BodyOther -> (st, subst st body)
 
--- | RELEASE: filter an HTTP body, DENY BY DEFAULT. LLSD -> learn, rewrite, tokens (exact bytes
--- with ids swapped when nothing else changed); an LLSD-looking body that will not parse, and any
+-- | RELEASE: filter an HTTP body, DENY BY DEFAULT. LLSD -> learn, rewrite, tokens, written
+-- anew in the format it came in ('cleanLLSD', 'reserLike'); an LLSD-looking body that will not parse, and any
 -- body that is neither LLSD nor an asset -> EMPTY (psBodiesCleared); an asset body (texture, mesh,
 -- sound, animation) -> EMPTY (psAssetsStripped): the release capture carries no asset bytes.
 filterHttpBodyRelease :: PrivState -> BS.ByteString -> BS.ByteString -> (PrivState, BS.ByteString)
-filterHttpBodyRelease = filterHttpBodyReleaseWith releaseAssetIdKeys
+filterHttpBodyRelease = filterHttpBodyReleaseWith releaseRules
 
--- | [ASSET-ID] 'filterHttpBodyRelease' with the asset-key list as an argument (as 'filterEqgReleaseWith').
-filterHttpBodyReleaseWith :: [String] -> PrivState -> BS.ByteString -> BS.ByteString -> (PrivState, BS.ByteString)
-filterHttpBodyReleaseWith aks st ctype body = case httpBodyClass ctype body of
+-- | 'filterHttpBodyRelease' with the rules as an argument (as 'filterEqgReleaseWith').
+filterHttpBodyReleaseWith :: ReleaseRules -> PrivState -> BS.ByteString -> BS.ByteString -> (PrivState, BS.ByteString)
+filterHttpBodyReleaseWith rr st ctype body = case httpBodyClass ctype body of
   BodyEmpty -> (st, body)
   BodyLLSD ->
       case LLSDS.deserialize body of
         Left _ -> (st { psBodiesCleared = psBodiesCleared st + 1 }, BS.empty)
         Right v ->
-          let st1 = learnLLSD v (learnGroupIdsLLSD v st)   -- [GROUP-ID] inventory permissions group_id
-              (v1, n) = rewriteLLSD st1 v
-              (st2, v2, k) = tokenLLSD aks False st1 v1
-              st3 = st2 { psRedacted = psRedacted st2 + n + k }
-          in if n + k == 0
-               then (st3, subst st3 body)
-               else (st3, reserLike body v2)
+          let (st1, v1, n) = cleanLLSD rr webBody hereTop st v
+          in (st1 { psRedacted = psRedacted st1 + n }, reserLike body v1)   -- never the body itself: the reader skips words
   BodyAsset -> (st { psAssetsStripped = psAssetsStripped st + 1 }, BS.empty)
   BodyOther -> (st { psBodiesCleared = psBodiesCleared st + 1 }, BS.empty)
 

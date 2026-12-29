@@ -3,7 +3,7 @@
 # same one-word venue name. The recorder is read only at process start, so this is always a fresh launch of OpenGirl. The person logs in themselves at OpenGirl's login screen; nothing here types,
 # stores or reads a password, and no login is ever automated. Privacy filtering is ON by default in the viewer
 # (OPENGIRL_NETCAP_PRIVACY=0 would turn it off; this script never sets it).
-# Output: <suiteRoot>\captures\<venue>_<yyyyMMdd_HHmm>.nrpcap. When the recording ends, OpenGirl writes the asset bundle
+# Output: <suiteRoot>\captures\<venue>_<yyyyMMdd>_<n>.nrpcap. When the recording ends, OpenGirl writes the asset bundle
 # <same>.nrpcap.assets\ beside it (needed for an offline replay).
 # Extra environment: tools\record_env.json (the kit's START_LOC and OPENGIRL_CACHE_CAP_GB), kept as data so it follows
 # the official record kit. Gate (menu): live only when opengirl.lock says the pinned runtime carries the recorder.
@@ -41,6 +41,15 @@ function Get-ExeFlavor([string]$path) {
   if ($text.IndexOf('[NetCap] seal: bodies_sealed=', [StringComparison]::Ordinal) -ge 0) { return 'capture' }
   return 'user'
 }
+function Get-RecordingPath([string]$dir, [string]$venue, [string]$day) {
+  # The name says the place, the day (of Greenwich, as in the file itself) and which recording of that day it is, no time of day. A number that any file of a
+  # recording has is taken.
+  for ($n = 1; ; $n++) {
+    $path = Join-Path $dir ($venue + '_' + $day + '_' + $n + '.nrpcap')
+    $taken = @('', '.idx', '.meshfetch.jsonl', '.rendermaterials.jsonl', '.assets' | Where-Object { Test-Path -LiteralPath ($path + $_) })
+    if ($taken.Count -eq 0) { return $path }   # counted: the first ending is empty, and an empty text alone reads as "nothing"
+  }
+}
 . (Join-Path $PSScriptRoot 'opengirl_env.ps1')   # [NAME-SCRUB] pre-rename setting names still read
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -75,10 +84,9 @@ if (-not $Venue) {
   }
 }
 if ($Venue -notmatch '^[A-Za-z0-9-]{1,32}$') { Write-Output 'Please use one word: letters, digits or a dash, up to 32 characters.'; Stop-Here 3 }
-$cap = Join-Path $capDir ($Venue + '_' + (Get-Date -Format 'yyyyMMdd_HHmm') + '.nrpcap')
 $ans = Confirm-AtPc ("OpenGirl is about to open on this screen with its recorder on (venue: " + $Venue + ").`n`n" +
-  "You log in yourself, and the session is recorded on this PC (chat, IMs and names filtered out; textures and meshes sealed to this Windows user).`n`n" +
-  "It also shows where you were, can hold IDs of people and groups, and holds your session's access links: share it only after you log out, and only with someone you trust.`n`n" +
+  "You log in yourself, and the session is recorded on this PC (chat and IMs emptied; names, the IDs of people and the session's access links replaced by stand-ins; textures and meshes sealed to this Windows user).`n`n" +
+  "A recording can show who was there. Names are replaced, but people can still be recognized by their clothes, their skin and the shape of their body. Treat it like a photo of the people around you: keep it for yourself and do not post it. It also shows where and on which day it was made.`n`n" +
   "Press Yes only if you are at this PC and you asked for this recording.")
 if ($ans -ne 6) { Write-Output '[record] Not started: nobody confirmed at the PC (the box on its screen was answered No, or not answered in 2 minutes).'; Stop-Here 5 }
 
@@ -93,6 +101,7 @@ if (Test-Path -LiteralPath $envFile) {
   }
 }
 
+$cap = Get-RecordingPath $capDir $Venue ([DateTime]::UtcNow.ToString('yyyyMMdd', [Globalization.CultureInfo]::InvariantCulture))
 $all = @{ OPENGIRL_NETCAPTURE_PATH = $cap }
 foreach ($k in $extra.Keys) { $all[$k] = $extra[$k] }
 $saved = @{}

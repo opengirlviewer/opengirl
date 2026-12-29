@@ -96,7 +96,7 @@ $exeDir = Split-Path -Parent (Resolve-Path -LiteralPath $Exe).Path
 $missing = @()
 if (-not (Test-Path -LiteralPath (Join-Path $exeDir 'sl-engine-dll.dll'))) { $missing += 'sl-engine-dll.dll' }
 if (-not @(Get-ChildItem -LiteralPath (Join-Path $exeDir 'shaders') -Filter '*.spv' -File -ErrorAction SilentlyContinue).Count) { $missing += 'shaders\*.spv' }
-if ($missing.Count) { Say ('REFUSED: ' + $exeDir + ' lacks ' + ($missing -join ', ') + ' (run run.bat once: it stages the runtime beside the exe)'); Stop-Here 3 }
+if ($missing.Count) { Say ('REFUSED: ' + $exeDir + ' lacks ' + ($missing -join ', ') + ' (in a source clone run tools\stage_runtime.ps1, or run.bat: they put these beside the exe)'); Stop-Here 3 }
 
 $launcher = Join-Path $PSScriptRoot 'u10_replay_job_launcher.ps1'
 if (-not (Test-Path -LiteralPath $launcher)) { Say ('REFUSED: missing ' + $launcher); Stop-Here 3 }

@@ -14,7 +14,7 @@ filled-in GitHub form that the person reads, finishes and submits themselves, si
    at the files its "Where to start" names in their checkout.
 2. With `bug` or `feature`, or when they want to report something: ask for a one-line title, then run
    `python tools\github_issues.py new --kind <bug|feature> --title "<title>"`. It fills in the build id (their
-   checkout, else the pinned build) and their newest receipt id (`runs\...\receipt.json`) if there is one. Show the
+   checkout, else the pinned build). Show the
    link and what it filled in, then open it with `--open` only after they say yes.
 3. Tell them not to attach a log to the report: the page is public, and logs can contain names and IDs of people who
    were near them. They can email the log zip to support@opengirlviewer.com instead.

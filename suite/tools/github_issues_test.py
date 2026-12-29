@@ -33,35 +33,31 @@ u = gi.issues_url("o", "r", ["open-problem", "good-first"], 30)
 q = urllib.parse.parse_qs(urllib.parse.urlsplit(u).query)
 check("api url labels+state", q["labels"] == ["open-problem,good-first"] and q["state"] == ["open"]
       and u.startswith("https://api.github.com/repos/o/r/issues?"))
-nu = gi.new_issue_url("o", "r", "bug", "T x&y", {"build-id": "abcdef123", "receipt-id": "0123456789abcdef"})
+nu = gi.new_issue_url("o", "r", "bug", "T x&y", {"build-id": "abcdef123", "area": "x"})
 nq = urllib.parse.parse_qs(urllib.parse.urlsplit(nu).query)
 check("new url fields", nq == {"template": ["bug_report.yml"], "title": ["T x&y"],
-                              "build-id": ["abcdef123"], "receipt-id": ["0123456789abcdef"]})
-fu = gi.new_issue_url("o", "r", "feature", "", {"build-id": "abcdef1", "receipt-id": "0123456789abcdef"})
-check("feature form drops receipt-id (field not in form)", "receipt-id" not in fu)
+                              "build-id": ["abcdef123"]})
+check("a field the tool does not prefill is dropped", "area" not in nq)
 
 # Every prefilled field exists in its issue form (keeps the tool and .github/ in step).
+# An installed Suite has no .github/ beside it (it is not a checkout): say so instead of crashing.
 tmpl_dir = Path(__file__).resolve().parents[2] / ".github" / "ISSUE_TEMPLATE"
-for kind, fname in gi.TEMPLATES.items():
+if not tmpl_dir.is_dir():
+    print(f"SKIP form field checks: no {tmpl_dir} (an installed Suite, not a checkout)")
+for kind, fname in (gi.TEMPLATES.items() if tmpl_dir.is_dir() else []):
     text = (tmpl_dir / fname).read_text(encoding="utf-8")
     ids = {l.split("id:", 1)[1].strip() for l in text.splitlines() if l.strip().startswith("id:")}
     check(f"form {fname} has fields {gi.FORM_FIELDS[kind]}", set(gi.FORM_FIELDS[kind]) <= ids)
 
-# receipt + build id discovery in a temp Suite folder
+# build id discovery in a temp Suite folder
 with tempfile.TemporaryDirectory() as d:
     root = Path(d)
-    check("no receipt -> ''", gi.latest_receipt_id(root) == "")
-    p = root / "runs" / "tests" / "a"; p.mkdir(parents=True)
-    (p / "receipt.json").write_text(json.dumps({"id": "ab" * 32}))
-    check("latest receipt id is 16 hex", gi.latest_receipt_id(root) == ("ab" * 8))
-    (p / "receipt.json").write_text(json.dumps({"id": "not hex!"}))
-    check("bad receipt id refused", gi.latest_receipt_id(root) == "")
     check("lock sha used when no checkout", gi.auto_build_id(root, {"sha": "1234567890abcdef1234"}) == "123456789")
     check("placeholder sha refused", gi.auto_build_id(root, {"sha": "0" * 40}) == "")
     # CLI: no repo -> 2; new prints a link and sends nothing
     check("cli no repo -> 2", gi.main(["--suite-root", d, "new"]) == 2)
     (root / "opengirl.lock").write_text(json.dumps({"repo": "https://github.com/o/r.git", "sha": "fedcba987654"}))
-    check("cli new -> 0", gi.main(["--suite-root", d, "new", "--receipt-id", ""]) == 0)
+    check("cli new -> 0", gi.main(["--suite-root", d, "new"]) == 0)
     check("cli bad build id -> 2", gi.main(["--suite-root", d, "new", "--build-id", "zz"]) == 2)
 
 # The checkout comes from .suite/gates.json paths.workspaceRoot (start.ps1 writes it; a Suite inside an OpenGirl clone).

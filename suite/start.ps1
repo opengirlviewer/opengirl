@@ -31,7 +31,6 @@ $ErrorActionPreference = 'Stop'
 # a server on the same PC, without it 0.3 s. Expand-Archive has the same bar.
 $ProgressPreference = 'SilentlyContinue'
 $root = $PSScriptRoot
-. (Join-Path $root 'tools\find_claude.ps1')   # Resolve-Claude, for the claude_on_path gate
 # Write-Host, not Write-Output: Say inside a function must never join its return value ($rt = Ensure-Runtime would turn
 # a failed download into a truthy array, and $null = Ensure-Venv swallowed every line it said).
 function Say([string]$m) { Write-Host ('[suite] ' + $m) }
@@ -46,12 +45,20 @@ function Show-Stop([string]$m) {
   } else { try { [void](Read-Host 'Press Enter to close this window') } catch { } }
 }
 $state = Join-Path $root '.suite'; New-Item -ItemType Directory -Force -Path $state | Out-Null
+$installed = Test-Path -LiteralPath (Join-Path $root 'installed.json')
+# Setup writes setup-not-finished.txt before its first change and deletes it when it is done. Its uninstall list has content
+# only when everything was copied: then the Suite is whole, and the file is just one that Setup could not delete. This test
+# comes before anything that needs another file of the Suite: tools\ is the last folder Setup copies.
+if ($installed -and (Test-Path -LiteralPath (Join-Path $root 'setup-not-finished.txt')) -and
+    -not @(Get-ChildItem -LiteralPath $root -Filter 'unins000.dat' -File | Where-Object { $_.Length -gt 0 }).Count) {
+  Show-Stop ('OpenSuite Setup is still running, or it was stopped before it was done. Wait for it, or run OpenSuite Setup again over this folder: ' + $root); exit 3
+}
+. (Join-Path $root 'tools\find_claude.ps1')   # Resolve-Claude, for the claude_on_path gate
 $lockFile = Join-Path $root 'opengirl.lock'
 # [NAME-SCRUB 2026-12-16] a Suite set up before the project rename has the lock under its old name: still read it.
 if (-not (Test-Path -LiteralPath $lockFile) -and (Test-Path -LiteralPath (Join-Path $root 'babygirl.lock'))) { $lockFile = Join-Path $root 'babygirl.lock' }
 if (-not (Test-Path -LiteralPath $lockFile)) { Show-Stop 'FAIL: opengirl.lock is missing. A Suite release and a clone of the OpenGirl repo both come with one beside start.ps1: restore it (in a clone: git checkout -- suite/opengirl.lock). opengirl.lock.example only shows its shape (see AGENTS.md, Start here)'; exit 3 }
 try { $lock = Get-Content -Raw -LiteralPath $lockFile | ConvertFrom-Json } catch { Show-Stop ('FAIL: opengirl.lock is not valid JSON: ' + $_.Exception.Message); exit 3 }
-$installed = Test-Path -LiteralPath (Join-Path $root 'installed.json')
 $runtime = Join-Path $root 'runtime'
 $exeName = 'opengirl.exe'   # the ONE place that names the viewer's exe file
 $runtimeExe = Join-Path $runtime $exeName
@@ -122,16 +129,20 @@ function Complete-Swap {
   Remove-Item -Recurse -Force -LiteralPath $old
 }
 
-function Ensure-Runtime {
-  if ($installed -or ((Test-Runtime) -and -not (Test-Path -LiteralPath (Join-Path $root 'runtime.old')))) { return (Update-Runtime) }
-  $turn = $null
-  for ($i = 0; -not $turn; $i++) {
-    try { $turn = [IO.File]::Open((Join-Path $state 'start.lock'), 'OpenOrCreate', 'ReadWrite', 'None') } catch {
-      if ($i -eq 0) { Say 'another start of this Suite is setting up its OpenGirl; waiting for it' }
-      if ($i -ge 600) { Say 'FAIL: the other start did not finish in 10 minutes'; return $false }
+# $null after 10 minutes. The caller closes it.
+function Get-Turn {
+  for ($i = 0; ; $i++) {
+    try { return [IO.File]::Open((Join-Path $state 'start.lock'), 'OpenOrCreate', 'ReadWrite', 'None') } catch {
+      if ($i -eq 0) { Say 'another start of this Suite is still setting it up; waiting for it' }
+      if ($i -ge 600) { Say 'FAIL: the other start did not finish in 10 minutes'; return $null }
       Start-Sleep -Seconds 1
     }
   }
+}
+function Ensure-Runtime {
+  if ($installed -or ((Test-Runtime) -and -not (Test-Path -LiteralPath (Join-Path $root 'runtime.old')))) { return (Update-Runtime) }
+  $turn = Get-Turn
+  if (-not $turn) { return $false }
   try { return (Update-Runtime) } finally { $turn.Close() }
 }
 function Update-Runtime {
@@ -188,13 +199,30 @@ function Update-Runtime {
 function Ensure-Workspace {
   if (Test-Path -LiteralPath (Join-Path $work 'opengirlH.cabal')) { return $true }
   if ($installed) { return $false }   # "Set up for development" (a later menu step) makes the checkout; start never does
-  if (Test-Path -LiteralPath $work) { Say 'opengirl\ exists but is not an OpenGirl checkout; left as it is'; return $false }
+  if (Test-Path -LiteralPath $work) { Say 'opengirl\ exists but is not an OpenGirl checkout: left as it is. Rename or delete it, then start the Suite again to get the source'; return $false }
   if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Say 'git is not installed: install Git for Windows (https://git-scm.com/download/win), then run Suite.bat again'; return $false }
-  Say ('cloning OpenGirl ' + $lock.tag + ' into opengirl\ ...')
-  $ea = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-  # --single-branch: the pinned tag's history only, not every branch of the source repo.
-  try { & git clone --single-branch --branch $lock.tag $lock.repo $work 2>&1 | Out-Host } finally { $ErrorActionPreference = $ea }
-  return ($LASTEXITCODE -eq 0)
+  $turn = Get-Turn   # two clones at once would delete each other's opengirl.part
+  if (-not $turn) { return $false }
+  try { return (Get-Source) } finally { $turn.Close() }
+}
+function Get-Source {
+  if (Test-Path -LiteralPath $work) { return (Test-Path -LiteralPath (Join-Path $work 'opengirlH.cabal')) }   # the start we waited for made it
+  # Into opengirl.part first: a window closed halfway would else leave an opengirl\ that no later start repairs. A clone that
+  # is whole gets a note with its tag inside .git: when only the rename failed, the next start does not download it again.
+  $part = $work + '.part'
+  $whole = Join-Path $part '.git\suite_clone_whole'
+  if (-not ((Test-Path -LiteralPath $whole) -and "$(Get-Content -LiteralPath $whole -TotalCount 1)".Trim() -eq [string]$lock.tag)) {
+    if (Test-Path -LiteralPath $part) {
+      try { Remove-Item -LiteralPath $part -Recurse -Force } catch { Say ('opengirl.part, left by a start that was stopped, could not be deleted: ' + $_.Exception.Message + ' Close the program that uses it and start the Suite again'); return $false }
+    }
+    Say ('cloning OpenGirl ' + $lock.tag + ' into opengirl\ ...')
+    $ea = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    # --single-branch: the pinned tag's history only, not every branch of the source repo.
+    try { & git clone --single-branch --branch $lock.tag $lock.repo $part 2>&1 | Out-Host; $rc = $LASTEXITCODE } finally { $ErrorActionPreference = $ea }
+    if ($rc -ne 0) { return $false }
+    Set-Content -LiteralPath $whole -Value $lock.tag -Encoding ascii -ErrorAction SilentlyContinue
+  }
+  try { Rename-Folder $part (Split-Path -Leaf $work); return $true } catch { Say ('could not rename opengirl.part to opengirl: ' + $_.Exception.Message + ' Close the program that uses it and start the Suite again'); return $false }
 }
 
 # Developer mode: copy the files EXPORT_MANIFEST.txt names ("<path in the checkout> -> <path in the Suite>") from the
@@ -319,8 +347,7 @@ $null = Ensure-Workspace
 Sync-Manifest
 $null = Ensure-Venv
 $g = Write-Gates
-Say ('gates (' + $g.mode + '): ' + (Format-Gates $g))
-if ($NoLaunch) { exit 0 }
+if ($NoLaunch) { Say ('gates (' + $g.mode + '): ' + (Format-Gates $g)); exit 0 }   # a person needs none of this (.suite\gates.json has it)
 
 # The console menu: the same rows and gates as the window. It asks for a number, so a caller that said neither -Text nor
 # -Hold does not get it.

@@ -6,7 +6,7 @@ body:
     attributes:
       value: |
         Thanks for reporting. A report someone can act on has a build id and steps that make it happen.
-        OpenSuite's "Open problems and reports" command fills in the build id and your newest receipt id for you.
+        OpenSuite's "Open problems and reports" command fills in the build id for you.
         **Please don't attach logs here: this page is public.** Logs can contain names and IDs of people near you.
         Email them to support@opengirlviewer.com instead. In the Start menu, OpenGirl > "Send OpenGirl logs" makes a
         zip for that on your Desktop. Never paste a password, token or key.
@@ -18,12 +18,6 @@ body:
       placeholder: "d59908c11"
     validations:
       required: true
-  - type: input
-    id: receipt-id
-    attributes:
-      label: Receipt id (optional)
-      description: The id from a Run tests or Replay receipt (receipt.json) that shows the problem, if you have one.
-      placeholder: "6c8021ce9e8e18ac"
   - type: dropdown
     id: area
     attributes:
@@ -58,4 +52,4 @@ body:
     id: hardware
     attributes:
       label: Hardware
-      description: GPU and driver, CPU, Windows version (or Wine version on Linux). A receipt id covers this.
+      description: GPU and driver, CPU, Windows version (or Wine version on Linux).

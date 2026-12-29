@@ -3,6 +3,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # the sibling o
 import nrpcap_avatar_audit as A
 from pathlib import Path
 from collections import defaultdict
+if len(sys.argv) < 2: sys.exit("usage: nrpcap_giants.py <capture.nrpcap> [loginX loginY loginZ]")
 cap = Path(sys.argv[1]); LOGIN=(float(sys.argv[2]), float(sys.argv[3]), float(sys.argv[4])) if len(sys.argv)>4 else (89.0,197.0,1561.0)
 objs = {}   # local_id -> dict
 frame=0
@@ -37,8 +38,12 @@ def compressed_blocks(payload, frame):
         if special&0x80: o+=12
         parent=A.u32(blob,o) if special&0x20 else 0
         rec(lid,uuid,pcode,parent,scale,pos,'compressed',frame)
+def records(cap):
+    """iter_capture, but a missing, unreadable or malformed capture ends the run with one line naming it."""
+    try: yield from A.iter_capture(cap)
+    except (A.AuditError, OSError) as e: sys.exit(f"nrpcap_giants: {cap}: {e.strerror if isinstance(e, OSError) and e.strerror else e}")
 n_full=n_comp=0
-for kind, meta, payload in A.iter_capture(cap):
+for kind, meta, payload in records(cap):
     if kind=='FRAME': frame=meta['frame']; continue
     if kind!='UDP_RECV': continue
     try: name, body = A.decode_packet(payload)

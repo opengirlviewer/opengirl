@@ -20,6 +20,10 @@
 
 namespace UiSuite {
 
+// The number of a picture (rendererTextureToImGuiId) is its texture handle, not a descriptor set (ui_pictures.h): this turns
+// it into the set to draw with, 0 = draw no picture this frame. renderer_c_api.cpp sets it; the small tests have no engine.
+inline uint64_t (*PictureSet)(uint64_t) = nullptr;
+
 enum SuiteOp { Begin, End, Plate, Ink, InkPop, Button, Tile, CardIcon, Switch, Mark, ThemePicker, Persona,
                Caption, Toast, More, OpCount };
 
@@ -398,6 +402,7 @@ struct Kit {
      if (*p < '0' || *p > '9') { tex = 0; break; }
      tex = tex * 10 + unsigned(*p - '0');
     }
+    tex = tex && PictureSet ? PictureSet(tex) : 0;
     if (tex) {
      const float inset = (1 - 1 / 1.065f) * .5f;   // picture scaled 1.065: ~3% cropped at each edge
      dl->AddImageRounded(ImTextureRef(ImTextureID(tex)), a, b, ImVec2(inset, inset), ImVec2(1 - inset, 1 - inset),

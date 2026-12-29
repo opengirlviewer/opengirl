@@ -87,6 +87,7 @@ import           Viewer.ReplayAssets     ( AssetClass(..), assetClassTag
                                          , classifyAssetUrl, getBundleDir
                                          , getManifestPath, bundleHas
                                          , storeBundleAsset )
+import qualified Viewer.NetworkCapture   as NetCap
 import qualified Viewer.NetworkReplay    as NetReplay
 #endif
 
@@ -183,6 +184,7 @@ data VacuumInputs = VacuumInputs
     -- @?texture_id=@ CDN form returns 403 for every bake uuid tried. So a bake
     -- cannot be vacuumed from a uuid list the way every other class can; the
     -- triple has to be carried from the scene.
+  , viLooks      :: ![String]   -- ^ every picture that was on an avatar in this session: named by its stand-in
   , viGetTexCap  :: !String   -- ^ GetTexture cap base (no trailing @\/@)
   , viGetMeshCap :: !String   -- ^ GetMesh2 cap base
   , viAssetCap   :: !String   -- ^ ViewerAsset cap base (animations)
@@ -193,7 +195,7 @@ data VacuumInputs = VacuumInputs
   } deriving (Show)
 
 emptyVacuumInputs :: VacuumInputs
-emptyVacuumInputs = VacuumInputs [] [] [] [] [] "" "" "" ""
+emptyVacuumInputs = VacuumInputs [] [] [] [] [] [] "" "" "" ""
 
 #ifndef BG_CAPTURE
 {-# INLINE runAssetVacuum #-}
@@ -253,7 +255,10 @@ runAssetVacuumBody inputs = do
       let capItems  = capturedItems capUrls
           caps      = resolveCaps inputs capUrls
           liveItems = runtimeItems caps inputs
-          items     = dedupe (dropBakeShadows (capItems ++ liveItems))
+          items0    = dedupe (dropBakeShadows (capItems ++ liveItems))
+      -- From here on 'wiUuid' is the name in the list and in the bundle; 'wiUrl' keeps the address for the fetch.
+      nameOf <- NetCap.captureAssetNames (viLooks inputs ++ [ wiUuid w | w <- items0, wiClass w == ACBake ])
+      let items = [ w { wiUuid = nameOf (wiUuid w) } | w <- items0 ]
       putStrLn $ "[VACUUM] bundle=" ++ dir
       putStrLn $ "[VACUUM] enumerated " ++ show (length items) ++ " assets ("
               ++ show (length capItems) ++ " from capture HTTP records, "

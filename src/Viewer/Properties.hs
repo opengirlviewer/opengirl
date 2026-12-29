@@ -3177,6 +3177,8 @@ viewerProperties = do
     , qc "groupNameReply_negctl_noLengthByte" prop_groupNameReply_negctl_noLengthByte
     , qc "claimLookups_once"             prop_claimLookups_once
     , qc "claimLookups_negctl_ignoresSent" prop_claimLookups_negctl_ignoresSent
+    , qc "nearbyNames_replayOnly"        prop_nearbyNames_replayOnly
+    , qc "nearbyNames_negctl_always"     prop_nearbyNames_negctl_always
     , qc "partyLabel_chain"              prop_partyLabel_chain
     , qc "partyLabel_negctl_uuidOverName" prop_partyLabel_negctl_uuidOverName
     -- Display-text sweep: detail views keep every byte; list previews cut by bytes on a whole char
@@ -5632,6 +5634,29 @@ prop_claimLookups_once = nlClaimOnce NL.claimLookups
 -- | NEGCTL: a claim that ignores the sent set (asks every time the parcel data lands) must FAIL.
 prop_claimLookups_negctl_ignoresSent :: Property
 prop_claimLookups_negctl_ignoresSent = expectFailure (nlClaimOnce (\k _ ws -> NL.claimLookups k Set.empty ws))
+
+-- | People nearby without a name: in a live session all of them are asked for and nobody gets a name from us, whatever the id looks
+-- like. In a replay an id of a shared recording (a number behind ten fixed bytes) has the name with that number, and only the
+-- others are asked for.
+nlNearby :: (Bool -> [LLUUID] -> ([LLUUID], [(LLUUID, (String, String))])) -> Property
+nlNearby split =
+  forAll (listOf1 (oneof [Left <$> choose (0, 99999 :: Int), Right <$> genNlUuid])) $ \people ->
+    let ident p = case p of
+          Left n  -> LLUUID (BS.pack ([0xB9, 0xB9, 0xB9, 0xB9, 0, 0, 0x40, 0, 0x80, 0, 0, 0, 0]
+                                      ++ [ fromIntegral (n `div` 256 ^ k) | k <- [2, 1, 0 :: Int] ]))
+          Right u -> u
+        ids    = map ident people
+        name n = ("Avatar", 'P' : drop (length (show n)) "0000" ++ show n)
+    in conjoin
+         [ counterexample "live" (split False ids === (ids, []))
+         , counterexample "replay" (split True ids === ([ u | Right u <- people ], [ (ident p, name n) | p@(Left n) <- people ])) ]
+
+prop_nearbyNames_replayOnly :: Property
+prop_nearbyNames_replayOnly = nlNearby NL.nearbyNames
+
+-- | NEGCTL: names made in a live session too must FAIL.
+prop_nearbyNames_negctl_always :: Property
+prop_nearbyNames_negctl_always = expectFailure (nlNearby (\_ people -> NL.nearbyNames True people))
 
 -- | The Owner/Group text chain: a known name wins, else the UUID; group-owned = the group's
 -- label + " (group)"; no data = "(unknown)"; the null group = "(none)". The UUID rides along.

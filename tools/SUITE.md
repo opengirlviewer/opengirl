@@ -81,6 +81,9 @@ The OpenSuite record build identifies itself to Second Life as OpenGirlDev.
 **GPU capture readers** (RenderDoc 1.44, inside `qrenderdoc --python`)
 - [renderdoc/](renderdoc/README.md) — headless extraction of bound textures, descriptors and material bytes per draw.
 
+**All Python checks at once** (any OS): `python suite/tools/run_suite_checks.py` runs every `*_test.py` under
+`suite/tools/` plus the shipped reader tests and prints one PASS/FAIL row per file (exit 0 = all pass).
+
 ## Perf CSV basics
 - Turn it on with `OPENGIRL_PERF_LOG=1`; the viewer writes one CSV per run into its
   working folder.
@@ -89,15 +92,23 @@ The OpenSuite record build identifies itself to Second Life as OpenGirlDev.
 - The first ~600 frames are load-in; the tools skip them by default.
 
 ## Captures are private
-A `.nrpcap` records the session's traffic. A privacy filter is on by default: chat and
-instant-message text are emptied, and names and the avatar ids it recognises become
-stand-ins (`OPENGIRL_NETCAP_PRIVACY=0` turns it off; the recorder prints which one it
-used). It can miss an id. The filter does not look at free text elsewhere (object names,
-hover text, notecards, group and inventory names), and a capture still holds region and
-parcel data, server addresses, and the session's access links: share a capture only
-after that session has logged out, and only with someone you trust. A `.rdc` holds full textures from the frame. **Do not share a capture you
-did not make, and do not share yours without checking it first.** The readers here do
-not print chat; an unfiltered file contains it.
+**A recording can show who was there.** Names are replaced, but people can still be recognized by their
+clothes, their skin and the shape of their body. Treat it like a photo of the people around you: keep it
+for yourself and do not post it. **Do not share a capture you did not make, either.**
+[RECORDINGS.md](../suite/RECORDINGS.md) says what a recording shows and what is left out.
+
+A `.nrpcap` records the session's traffic. The recorder prints which privacy filter it used:
+- **The OpenSuite record build** has the full filter, and nothing turns it off. It writes only what is
+  on its list. Chat, instant messages and hover text are emptied. Names, the IDs of people and groups,
+  the IDs of the pictures on an avatar's body, the names of objects, parcels and regions, and the
+  session's access links become stand-ins. Whose the land and the objects are is left out.
+- **A development build** has a smaller filter, on by default (`OPENGIRL_NETCAP_PRIVACY=0` turns it
+  off). It empties chat and instant messages and replaces names and avatar ids. It does not look at free
+  text elsewhere (object names, hover text, notecards, group and inventory names), and the file holds
+  region and parcel data, server addresses and the session's access links.
+
+A `.rdc` holds full textures from the frame: keep it for yourself, too. The readers here do not print
+chat; an unfiltered file contains it.
 
 ## Not in this suite
 Tools that compare OpenGirl against another viewer are deliberately left out of this

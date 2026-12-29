@@ -19,6 +19,8 @@ module Viewer.NameLookup
   , PartyLabel(..)
   , ownerLabel
   , groupLabel
+  , standInName
+  , nearbyNames
   ) where
 
 import qualified Data.ByteString as BS
@@ -26,7 +28,7 @@ import Data.ByteString (ByteString)
 import qualified Data.Set as Set
 import Data.Set (Set)
 import Data.Bits (shiftR)
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isNothing)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -93,6 +95,24 @@ claimLookups known = go []
       | isNull u || known k u || Set.member key sent = go acc sent ws
       | otherwise = go (w : acc) (Set.insert key sent) ws
       where key = lookupKey k u
+
+-- | The name of a person in a shared recording. An id there is a number behind ten fixed bytes, and the names in the recording are
+-- made of that number; this is the same name. Any other id has none.
+{-# INLINE standInName #-}
+standInName :: LLUUID -> Maybe (String, String)
+standInName (LLUUID b)
+  | BS.length b == 16, BS.take 10 b == BS.pack [0xB9, 0xB9, 0xB9, 0xB9, 0, 0, 0x40, 0, 0x80, 0] =
+      let n = show (BS.foldl' (\a x -> a * 256 + toInteger x) 0 (BS.drop 10 b))
+      in Just ("Avatar", 'P' : drop (length n) "0000" ++ n)
+  | otherwise = Nothing
+
+-- | Of the people nearby whose name is not known: whom to ask the server about, and who has a name without asking. That can only
+-- be while a recording is replayed (True); in a live session everybody is asked for.
+{-# INLINE nearbyNames #-}
+nearbyNames :: Bool -> [LLUUID] -> ([LLUUID], [(LLUUID, (String, String))])
+nearbyNames replaying unknown
+  | replaying = ([ u | u <- unknown, isNothing (standInName u) ], [ (u, n) | u <- unknown, Just n <- [standInName u] ])
+  | otherwise = (unknown, [])
 
 -- | The parties a parcel names: its owner (a group when group-owned) and its group.
 {-# INLINE parcelLookups #-}

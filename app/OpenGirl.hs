@@ -7535,6 +7535,13 @@ mainBody = do
             -- Cached distMap + avatar scans (expensive O(n) full-scene, throttled to dirty/periodic)
             cachedDistMapRef       <- newIORef (Map.empty :: Map.Map LLUUID Float)
             cachedAvatarsRef       <- newIORef ([] :: [SceneObject])
+            -- The pictures of avatars' looks, for the whole session like 'recordVacuumTextures': the files beside a recording
+            -- name them by the stand-ins of the recording ('NetCap.captureAssetNames').
+            vacuumLookSetRef <- newIORef (Set.empty :: Set.Set LLUUID)
+            let recordVacuumLooks = when trackVacuumCensus $ do
+                  avsHere <- readIORef cachedAvatarsRef
+                  modifyIORef' vacuumLookSetRef $ Set.union $ Set.fromList
+                    [ u | av <- avsHere, (idx, _) <- bakedRegions, u : _ <- [drop idx (soTextureIDs av)], not (isNull u) ]
             cachedBakedUUIDsRef    <- newIORef (Set.empty :: Set.Set LLUUID)
             cachedAvatarMeshSetRef <- newIORef (Set.empty :: Set.Set LLUUID)
             -- Phase B priority classes (2026-06-11): avatar+attachment texture
@@ -9653,6 +9660,8 @@ mainBody = do
             -- cache/scene union but lives outside frameLoop so it remains
             -- callable after the .nrpcap has been flushed and closed.
             let collectRecordingEndVacuumInputs fc = do
+                  recordVacuumLooks
+                  looksSeen   <- readIORef vacuumLookSetRef
                   texRefd     <- readIORef incrTexSetRef
                   texSession  <- maybe (pure Set.empty) readIORef vacuumTextureSetRef
                   meshRefd    <- readIORef incrMeshSetRef
@@ -9696,6 +9705,7 @@ mainBody = do
                     , Vacuum.viGetMeshCap = gmc
                     , Vacuum.viAssetCap   = vac
                     , Vacuum.viAppearanceUrl = appearanceUrl
+                    , Vacuum.viLooks      = map uuidToString (Set.toList looksSeen)
                     }
 
             -- Splash handover bookkeeping. Launch and teleport both close only
@@ -16040,6 +16050,7 @@ mainBody = do
                         -- Mesh cache: preserved (slow CDN download, UUID content-addressed).
                         texBeforeTeleport <- readIORef incrTexSetRef
                         recordVacuumTextures texBeforeTeleport
+                        recordVacuumLooks
                         _ <- clearTextureCache texCache
                         queueMatCacheDestroy matCacheRef
                         queueMatCacheDestroy uuidMatCacheRef
@@ -17895,6 +17906,7 @@ mainBody = do
                           -- the request set is deliberately current-scene scoped.
                           texBeforeSwap <- readIORef incrTexSetRef
                           recordVacuumTextures (Set.union texBeforeSwap (csTex accPost))
+                          recordVacuumLooks
                           writeIORef incrTexSetRef (csTex accPost)
                           writeIORef incrMeshSetRef (csMesh accPost)
                           writeIORef incrMatSetRef (csMat accPost)

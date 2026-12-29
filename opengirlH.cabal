@@ -3577,6 +3577,7 @@ executable netcap-privacy-selftest
     extra-libraries: crypt32
   build-depends:
     base >= 4.14 && < 5,
+    zlib >= 0.6,
     aeson >= 2.0,
     base64-bytestring >= 1.0,
     binary >= 0.8,
@@ -3635,6 +3636,7 @@ executable capture-release-selftest
   -- netcap-privacy-selftest); the a48e659c5 capture pin failed this target on the hidden packages.
   build-depends:
     base >= 4.14 && < 5,
+    zlib >= 0.6,
     aeson >= 2.0,
     base64-bytestring >= 1.0,
     binary >= 0.8,
@@ -3651,6 +3653,71 @@ executable capture-release-selftest
     uuid >= 1.3,
     vector >= 0.12,
     QuickCheck >= 2.14
+  default-language: Haskell2010
+  default-extensions: PatternSynonyms
+  ghc-options:      -Wall -O1 -cpp -threaded
+  cpp-options:      -DBG_CAPTURE
+  if !flag(capture) && !flag(dev-tools)
+    buildable: False
+
+-- 2026-12-25: every file of a release recording (the recording, its index, its two side files, the list and the folder of assets,
+-- fetched from a small web server on 127.0.0.1) is searched for the pictures of avatars' looks: names and contents, bytes and text.
+-- Run: capture-files-selftest (exit 0 = PASS) | capture-files-selftest --neg (exit 1)
+executable capture-files-selftest
+  main-is:          CaptureFilesSelftest.hs
+  hs-source-dirs:   app, src
+  c-sources:        app/replay_seal_selftest_stubs.c
+  other-modules:    NetCapSynth
+                    LLCommon.LLSD
+                    LLCommon.LLSDSerialize
+                    LLCommon.OffHeapGauge
+                    LLCommon.UUID
+                    LLMessage.Circuit
+                    LLMessage.Host
+                    LLMessage.PacketHeader
+                    LLMessage.ZeroCoding
+                    Viewer.AssetUrlClass
+                    Viewer.AssetVacuum
+                    Viewer.CaptureSeal
+                    Viewer.DevRoot
+                    Viewer.Dpapi
+                    Viewer.LaunchManifest
+                    Viewer.MaterialReplay
+                    Viewer.NetCapPrivacy
+                    Viewer.NetworkCapture
+                    Viewer.NetworkReplay
+                    Viewer.ReplayAssets
+                    Viewer.ReplayCounts
+                    Viewer.ReplayEgressPolicy
+                    Viewer.ReplayHttpClient
+                    Viewer.ReplaySealGuard
+                    Viewer.SafeFile
+  if os(windows)
+    extra-libraries: crypt32
+  build-depends:
+    base >= 4.14 && < 5,
+    aeson >= 2.0,
+    base64-bytestring >= 1.0,
+    binary >= 0.8,
+    bytestring >= 0.10,
+    containers >= 0.6,
+    crypton,
+    deepseq >= 1.4,
+    directory >= 1.3,
+    filepath,
+    http-client >= 0.7,
+    http-client-tls >= 0.3,
+    http-types >= 0.12,
+    network >= 3.1,
+    pureMD5 >= 2.1,
+    QuickCheck >= 2.14,
+    ram,
+    stm >= 2.5,
+    text >= 1.2,
+    time >= 1.9,
+    uuid >= 1.3,
+    vector >= 0.12,
+    zlib >= 0.6
   default-language: Haskell2010
   default-extensions: PatternSynonyms
   ghc-options:      -Wall -O1 -cpp -threaded
@@ -3680,6 +3747,7 @@ executable recfilter-gate-selftest
                     LLMessage.TemplateMessageBuilder
   build-depends:
     base >= 4.14 && < 5,
+    zlib >= 0.6,
     base64-bytestring >= 1.0,
     binary >= 0.8,
     bytestring >= 0.10,
@@ -3713,6 +3781,7 @@ executable packet-header-selftest
                     LLMessage.Host
   build-depends:
     base >= 4.14 && < 5,
+    zlib >= 0.6,
     base64-bytestring >= 1.0,
     binary >= 0.8,
     bytestring >= 0.10,

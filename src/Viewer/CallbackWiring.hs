@@ -57,7 +57,7 @@ import Viewer.UdpCircuit
 import Viewer.ParcelMusic (installParcelMusic)
 import Viewer.LaunchManifest (maskAvatarId, maskFreeText, maskGroupId, redactStreamUrl)
 import Viewer.ParcelMusicCore (ParcelGeneral(..))
-import Viewer.NameLookup (LookupKind(..))
+import Viewer.NameLookup (LookupKind(..), nearbyNames)
 import Viewer.SceneTypes
 import Viewer.SceneFFI (sceneUpdateGLTFOverride, sceneGetObject, cToSceneObject)
 import Viewer.Skeleton (lookupJointIndex)
@@ -685,8 +685,12 @@ wireCallbacks ctx = do
     -- Request display names for any UUIDs not in the name cache
     nameCache <- readIORef (gsNameCache guiState)
     let unknown = filter (\u -> not (Map.member (uuidToString u) nameCache) && not (isNull u)) agentIds
-    unless (null unknown) $
-      sendUUIDNameRequest udpCfg unknown
+    -- In a replay nobody answers. The people of a shared recording have a name without asking.
+    replaying <- if null unknown then pure False else NetReplay.isReplayActive
+    let (asked, named) = nearbyNames replaying unknown
+    forM_ named $ \(u, (firstName, lastName)) -> wireNameReply guiState (uuidToString u) firstName lastName
+    unless (null asked) $
+      sendUUIDNameRequest udpCfg asked
   writeIORef (ucOnNameReply udpCfg) $ \agentId firstName lastName ->
     wireNameReply guiState (uuidToString agentId) firstName lastName
   writeIORef (ucOnGroupNameReply udpCfg) $ \groupId name ->

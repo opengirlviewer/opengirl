@@ -111,6 +111,9 @@ static_assert(sizeof(LightData_C) == sizeof(LightData) && sizeof(LightData) == 7
 
 /* ---- Focused window tracking for Ctrl+W ---- */
 static uint32_t g_focused_window_id = 0;
+
+// OpenSuite's figure card looks its picture up as UI_DRAW_IMAGE does.
+static const bool g_suitePictureSet = (UiSuite::PictureSet = Renderer_UiPictureSet, true);
 // [IMPORT] ImGui frame number of the last frame the first-launch import window ("##hs_import") was
 // submitted; far in the past = never. Read at the login chooser's Begin (UI_BEGIN_WINDOW).
 static int g_import_window_frame = -1000;

@@ -6069,14 +6069,18 @@ renderRecBadge userS winW topY = do
   -- [SEAL] fail closed: no seal key for this Windows user = no recording at all (SEAL_SPEC r2 section 2)
   keyBlocked <- NetCap.captureKeyBlocked
   sealOn <- maybe False (const True) <$> NetCap.captureSealKey
-  let boxW = 330 * userS
-      boxH = 30 * userS
+  -- 2026-12-25 (lane-DEVTOOLS, THEME found it): the box keeps its dark colour in every look, so its words must not be
+  -- remapped by the look (CaliGirl / CottageGirl made them dark on dark red). The words get their own place in the box:
+  -- the look's window padding pushed them over its lower edge.
+  let boxW = 370 * userS
+      boxH = 32 * userS
       badgeWindow (fr, fg, fb) label =
         [ SetWindowPosAlways (winW - boxW - 8 * userS) (topY + 6 * userS)
         , SetWindowSizeAlways boxW boxH
         , PanelSpec.panelWindowCommand "RecBadge"
         , DrawRectFilled 0 0 boxW boxH fr fg fb
-        , ColorText label 1.0 0.9 0.9
+        , SetCursorPos (12 * userS) (7 * userS)
+        , ColorTextAtomicExact label 1.0 0.9 0.9
         , EndWindow
         ]
   pure $ case badge of

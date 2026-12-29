@@ -45,7 +45,7 @@ normal player build from opengirlviewer.com.
 Four buttons run their scripts directly, because they need no planning: **Run OpenGirl development build** (and Run my
 build), **Record**, **Replay** and **Run tests**. Every other button opens **Claude Code** in the terminal at the bottom of the Suite and
 runs one ready-made Suite command there, so you see each step it takes and can stop it. This page is what each command
-means. The commands live in `.claude/skills/<name>/`. The eight that only read (the capture, frame-timing, selftest,
+means. The commands live in `.claude/skills/<name>/`. The nine that only read (the capture, frame-timing, selftest,
 RenderDoc and checker commands) Claude may also start by itself when you ask for that kind of work, for example from
 your phone. The four that change your checkout or push (Connect your fork, Pull, New branch, Push and open a pull
 request) are marked `disable-model-invocation: true`: they run only when you press the button or type the name. The
@@ -109,9 +109,13 @@ connect, and how, is on Anthropic's page below.
   before writing it (AES-256-GCM-SIV), and every file in the `.assets` folder, with a key that Windows protects for the
   Windows user who recorded it (DPAPI, kept in `%LOCALAPPDATA%\OpenGirl\capture_seal.key`, or `%LOCALAPPDATA%\Babygirl\`
   on an install from before the rename). On that machine, for that user, the recording replays complete. The rest of
-  the recording (what happened, where, which objects and asset IDs, any ID of a person or a group the filter missed, and
-  the session's access links) is not encrypted: share a capture only after that session has logged out, and only with
-  someone you trust.
+  the recording (what happened, where, on which day, which objects and asset IDs) is not encrypted. Names, the IDs of
+  people and of the pictures on an avatar's body (skin, tattoos, painted-on clothes), and the session's access links
+  are replaced by stand-ins in it.
+- **A recording can show who was there.** Names are replaced, but people can still be recognized by their clothes,
+  their skin and the shape of their body. Treat it like a photo of the people around you: keep it for yourself and do
+  not post it. An AI that works here never posts, uploads or sends a recording, and does not suggest it.
+  `RECORDINGS.md` in this folder says what a recording shows and what is left out.
 - **The record build signs in as OpenGirlDev.** That is the name it gives Second Life at login; the normal OpenGirl
   viewer signs in as OpenGirl.
 - **Only the record build seals.** A recording made with the development build is not sealed at all, so the Suite's
@@ -120,9 +124,10 @@ connect, and how, is on Anthropic's page below.
   (movement, objects, the sequence of events) still replays, but every sealed asset counts as missing; the replay's
   last line says how many. Fetching those assets again from the grid is a later feature, not in this release.
 - **What it protects, and what it does not:** copying a recording to another computer does not hand over the asset
-  files; it does list their IDs, and most can be downloaded from Second Life by ID. Anyone, or any program, running as
-  your Windows user, and administrators of this PC, can open the sealed files. It protects the asset files at rest; it
-  is not DRM, and it does not detect tampering. The privacy filter (chat, IMs, names) runs on top of it.
+  files; it does list their IDs, and most can be downloaded from Second Life by ID (not the pictures on an avatar's
+  body: stand-ins are listed for them). Anyone, or any program, running as your Windows user, and administrators of
+  this PC, can open the sealed files. It protects the asset files at rest; it is not DRM, and it does not detect
+  tampering. The privacy filter (chat, IMs, names) runs on top of it.
 - **In the OpenSuite record build, no key means no recording.** If Windows cannot open or create the key, OpenGirl
   records nothing at all (the badge reads "Recording unavailable (key store)"); it never records assets in the clear
   instead.
@@ -147,7 +152,7 @@ connect, and how, is on Anthropic's page below.
 | Pull | `/pull-latest` | fetches the latest OpenGirl, tells you what changed, and merges only if your tree is clean | `git` |
 | New branch | `/new-branch` | asks what the change is, then makes a branch for it | `git` |
 | Push and open a pull request | `/push-pr` | shows the diff, runs the tests, then pushes to your fork and opens a pull request, after you say yes | `git`, `gh` |
-| Open problems and reports | `/open-problems` | lists the issues labelled open-problem (or good-first) from GitHub's public list, no login; for a report, fills in GitHub's bug or idea form with your build id and newest receipt id and opens it for **you** to check, attach a log and submit. It never posts | `tools\github_issues.py` |
+| Open problems and reports | `/open-problems` | lists the issues labelled open-problem (or good-first) from GitHub's public list, no login; for a report, fills in GitHub's bug or idea form with your build id and opens it for **you** to check and submit (no log there: that page is public). It never posts | `tools\github_issues.py` |
 
 **First time?** With no recording yet, press **Make a test capture**, then **Replay a capture**: no login needed.
 

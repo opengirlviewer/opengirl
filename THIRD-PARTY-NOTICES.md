@@ -302,6 +302,23 @@ The full text of that license is in `licenses/LGPL-2.1.txt`.
 
 ---
 
+## Second Life viewer: the ScratchPad of a compressed object update (Linden Research, Inc.)
+
+`rewriteObjBlob` in `src/Viewer/NetCapPrivacy.hs` (the recording filter) finds the end of the
+ScratchPad field. The rule (a size, then the data
+with its own length in front, and the second number counts) is the one of `processUpdateMessage` in
+`indra/newview/llviewerobject.cpp` and of `unpackBinaryData` in `indra/llmessage/lldatapacker.cpp` of the Second Life
+viewer (https://github.com/secondlife/viewer, commit 6ecec6386d172cf074d7b5ee7cf7ce41a4f3f7d7), written anew in Haskell.
+
+```
+llviewerobject.cpp, lldatapacker.cpp: Copyright (C) 2010, Linden Research, Inc.
+Licensed under the GNU Lesser General Public License, version 2.1.
+```
+
+The full text of that license is in `licenses/LGPL-2.1.txt`.
+
+---
+
 ## GHC runtime system and Haskell libraries
 
 `opengirl.exe` and `dj-broadcast-worker.exe` are written in Haskell and built with GHC 9.12.2, in its

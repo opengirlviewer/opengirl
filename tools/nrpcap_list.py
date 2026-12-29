@@ -51,8 +51,12 @@ SEAL_SALTED_LAYOUT = 0x04
 SEALED_CTYPE_PARAM = "; x-bg-sealed=1"
 
 
+_CAPTURE = None   # the file being read, named in every error line
+
+
 def fail(msg, code=1):
-    print(f"nrpcap_list: {msg}", file=sys.stderr)
+    where = f"{_CAPTURE}: " if _CAPTURE else ""
+    print(f"nrpcap_list: {where}{msg}", file=sys.stderr)
     sys.exit(code)
 
 
@@ -263,8 +267,10 @@ def main():
     mode.add_argument("--records", action="store_true", help="one line per record")
     mode.add_argument("--idx", action="store_true", help="print sidecar .idx contents")
     args = p.parse_args()
+    global _CAPTURE
+    _CAPTURE = args.path
     if not Path(args.path).exists():
-        fail(f"file not found: {args.path}", code=2)
+        fail("file not found", code=2)
     try:
         if args.records:
             cmd_records(args)

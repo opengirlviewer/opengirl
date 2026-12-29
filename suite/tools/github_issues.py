@@ -3,11 +3,11 @@
 
 Stdlib only. Reads the public GitHub REST API with no token, and never posts anything: "new" only builds the
 link to GitHub's own new-issue form, filled in, and (with --open) opens it in the browser. The person reads the
-form, attaches their log zip and presses Submit themselves, signed in as themselves.
+form and presses Submit themselves, signed in as themselves. No log goes there: that page is public.
 
   python tools/github_issues.py list [--label open-problem] [--label good-first] [--limit 30]
   python tools/github_issues.py new  [--kind bug|feature|open-problem] [--title T]
-                                     [--build-id auto|<sha>] [--receipt-id latest|<id>] [--open]
+                                     [--build-id auto|<sha>] [--open]
 
 The repository comes from opengirl.lock ("repo"), or --repo https://github.com/OWNER/NAME.
 Exit codes: 0 ok, 2 bad arguments or no repo, 3 GitHub could not be read (offline, rate limit, private repo).
@@ -28,12 +28,11 @@ API = "https://api.github.com"
 TEMPLATES = {"bug": "bug_report.yml", "feature": "feature_request.yml", "open-problem": "open_problem.yml"}
 # The fields each issue form has (the ids in .github/ISSUE_TEMPLATE/*.yml). Only these are prefilled.
 FORM_FIELDS = {
-    "bug": ("build-id", "receipt-id"),
+    "bug": ("build-id",),
     "feature": ("build-id",),
-    "open-problem": ("build-id", "receipt-id"),
+    "open-problem": ("build-id",),
 }
 SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
-RECEIPT_RE = re.compile(r"^[0-9a-f]{16,64}$")
 MAX_URL = 8000  # GitHub refuses very long new-issue links; we stay well under.
 
 
@@ -153,25 +152,6 @@ def auto_build_id(root: Path, lock: dict) -> str:
     return sha[:9] if SHA_RE.match(sha) and set(sha) != {"0"} else ""
 
 
-def latest_receipt_id(root: Path) -> str:
-    """The id (first 16 hex) of the newest runs/**/receipt.json (a result receipt, once the Suite writes them), or ''."""
-    best = None
-    for p in (root / "runs").glob("**/receipt.json"):
-        try:
-            t = p.stat().st_mtime
-        except OSError:
-            continue
-        if best is None or t > best[0]:
-            best = (t, p)
-    if best is None:
-        return ""
-    try:
-        rid = str(json.loads(best[1].read_text(encoding="utf-8")).get("id", ""))
-    except (OSError, ValueError):
-        return ""
-    return rid[:16] if RECEIPT_RE.match(rid) else ""
-
-
 def resolve_repo(a, lock) -> tuple[str, str] | None:
     return parse_repo(a.repo) if a.repo else parse_repo(str(lock.get("repo", "")))
 
@@ -189,7 +169,6 @@ def main(argv=None) -> int:
     pn.add_argument("--kind", choices=sorted(TEMPLATES), default="bug")
     pn.add_argument("--title", default="")
     pn.add_argument("--build-id", default="auto", help="auto, a commit sha, or '' for none")
-    pn.add_argument("--receipt-id", default="latest", help="latest, a receipt id, or '' for none")
     pn.add_argument("--open", action="store_true", help="open the link in the default browser")
     a = ap.parse_args(argv)
 
@@ -219,21 +198,18 @@ def main(argv=None) -> int:
         return 0
 
     build = auto_build_id(root, lock) if a.build_id == "auto" else a.build_id.strip()
-    receipt = latest_receipt_id(root) if a.receipt_id == "latest" else a.receipt_id.strip()
     if build and not SHA_RE.match(build):
         print("--build-id must be a commit sha (7-40 hex).", file=sys.stderr)
         return 2
-    if receipt and not RECEIPT_RE.match(receipt):
-        print("--receipt-id must be a receipt id (16+ hex).", file=sys.stderr)
-        return 2
     try:
-        url = new_issue_url(owner, name, a.kind, a.title, {"build-id": build, "receipt-id": receipt})
+        url = new_issue_url(owner, name, a.kind, a.title, {"build-id": build})
     except ValueError as e:
         print(str(e), file=sys.stderr)
         return 2
     print(url)
-    print(f"Filled in: build id {build or '(none)'}, receipt id {receipt or '(none)'}. "
-          "Nothing was sent; you check the form, attach a log zip and press Submit yourself.")
+    print(f"Filled in: build id {build or '(none)'}. "
+          "Nothing was sent; you check the form and press Submit yourself. "
+          "Please don't attach a log there, the page is public.")
     if a.open:
         import webbrowser
         webbrowser.open(url)

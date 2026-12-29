@@ -13,10 +13,6 @@ body:
       label: Seen on build
     validations:
       required: true
-  - type: input
-    id: receipt-id
-    attributes:
-      label: Receipt id that shows it (optional)
   - type: textarea
     id: problem
     attributes:
@@ -34,7 +30,7 @@ body:
     id: done
     attributes:
       label: What "fixed" means
-      description: The check that must pass (a test, a counter, a receipt that must MATCH).
+      description: The check that must pass (a test, a counter, a replay that must MATCH).
     validations:
       required: true
   - type: textarea

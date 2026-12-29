@@ -41,6 +41,8 @@ module Viewer.NetworkCapture
   , captureRenderMaterialsRequest
     -- * Independent mesh-fetch request ledger
   , captureMeshFetchEvent
+    -- * The files written beside a recording
+  , captureAssetNames
     -- * HTTP method tag
   , httpMethodTag
   ) where
@@ -76,7 +78,6 @@ import qualified Data.ByteString.Builder as B
 import qualified Data.ByteString.Lazy as LBS
 import qualified Data.Aeson as Aeson
 import System.Environment (lookupEnv)
-import System.FilePath (takeFileName)
 import System.IO
   ( Handle, IOMode(WriteMode), openBinaryFile, hClose, hFlush
   , hSetBuffering, BufferMode(..), stdout
@@ -319,7 +320,7 @@ openCaptureImpl path = do
   -- [CAPTURE] capture-only build: privacy is FORCED on, no env is read (Envy 2026-12-13).
   let privOn = True
   privRef <- Just <$> newIORef Priv.emptyPrivState
-  putStrLn "[NetCap] privacy filter ON (forced in this build, RELEASE deny-by-default): chat/IM text and names dropped, recognised agent ids replaced, most other text tokened, hover text empty, unknown datagrams dropped"
+  putStrLn "[NetCap] privacy filter ON (forced in this build): messages, fields, ids and words are written as they are only when a list names them; chat, IM text and hover text empty, names and other ids replaced by stand-ins, other text by tokens, unlisted messages dropped"
 #endif
   case mSeal of
     Nothing -> pure ()
@@ -330,7 +331,7 @@ openCaptureImpl path = do
   let hdr = LBS.toStrict $ B.toLazyByteString $ mconcat
         [ B.byteString magic                          -- 8
         , B.word32LE formatVersion                    -- 4
-        , B.word64LE startNs                          -- 8
+        , B.word64LE (writerStartNs startNs)          -- 8
         , B.word32LE 0                                -- 4 (CircuitFlags=0)
         , B.word8 (if privOn then 1 else 0)           -- reserved[0]: 1 = privacy-filtered (v1); replay ignores it
           -- [SEAL] bytes 25-31: seal flags (bit0 bodies, bit1 bundle), key fingerprint (4), 0, 0;
@@ -361,10 +362,9 @@ openCaptureImpl path = do
   LBS.hPutStr hMesh $ Aeson.encode (Aeson.object
     [ "record_type" Aeson..= ("mesh_fetch_ledger_header" :: String)
     , "schema" Aeson..= ("opengirl-mesh-fetch-ledger-v1" :: String)
-    -- [SIDECAR-PATH] 2026-12-20 (lane-SUITE; Fable privacy audit L1, Envy GO 08:4x): the capture's FILE NAME
-    -- only. The full path named the folder, and a Suite under C:\Users\<name>\ put the Windows account
-    -- name in clear beside every recording. Only reader: tools/nrpcap_avatar_audit.py (record_type + schema).
-    , "capture" Aeson..= takeFileName path
+    -- [SIDECAR-PATH] A fixed word: no file of a recording has its own name or its folder's in it.
+    -- Only reader: tools/nrpcap_avatar_audit.py (record_type + schema).
+    , "capture" Aeson..= ("recording" :: String)
     ]) <> "\n"
   hFlush hMesh
   pure $ CaptureState
@@ -402,6 +402,7 @@ closeCaptureSingleton = modifyMVar_ captureSingleton $ \cur -> case cur of
   Nothing -> pure Nothing
   Just s  -> do
     writeIORef captureBadgeRef Nothing
+    writeIORef closedPrivacyRef (csPrivacy s)
     _ <- try (mask_ $ do
       hFlush (csHandle s)
       hClose (csHandle s)
@@ -425,6 +426,7 @@ closeCaptureSingleton = modifyMVar_ captureSingleton $ \cur -> case cur of
         putStrLn $ "[NetCap] privacy: udp_dropped_types="
                 ++ (if Map.null dts then "none"
                     else unwords [ k ++ "=" ++ show n | (k, n) <- Map.toList dts ])
+        mapM_ (putStrLn . ("[NetCap] privacy: " ++)) (Priv.otherDaysLine st)
     case csSeal s of
       Nothing -> pure ()
       Just _ -> do
@@ -433,6 +435,21 @@ closeCaptureSingleton = modifyMVar_ captureSingleton $ \cur -> case cur of
     putStrLn $ "[NetCap] Closed: " ++ csCapturePath s
     hFlush stdout
     pure Nothing
+
+-- | The filter's table of the recording that was closed last ('captureAssetNames').
+{-# NOINLINE closedPrivacyRef #-}
+closedPrivacyRef :: IORef (Maybe (IORef Priv.PrivState))
+closedPrivacyRef = unsafePerformIO (newIORef Nothing)
+
+-- | The names of assets in the files that are written when a recording has ended (the list and the folder beside it): the
+-- stand-ins of the recording itself. The argument: the pictures of avatars' looks; each of them gets one. A development build
+-- keeps every name.
+captureAssetNames :: [String] -> IO (String -> String)
+captureAssetNames looks = do
+  mRef <- readIORef closedPrivacyRef
+  case mRef of
+    Nothing  -> pure (snd (writerAssetNames looks Priv.emptyPrivState))
+    Just ref -> atomicModifyIORef' ref (writerAssetNames looks)
 
 -- | Cheap check (read one MVar) — useful for callers that want to skip
 -- expensive pre-capture work (e.g., LLSD re-serialization) when capture
@@ -526,7 +543,7 @@ forceBS b = BS.length b `seq` ()
 --   * dev flavour (fleet / dev-tools recordings): the INTERNAL filters, unchanged.
 -- Proof: capture-release-selftest (compiled -DBG_CAPTURE only) writes the same planted input
 -- through this writer and through the internal filters.
-writerFilterUdp :: Priv.PrivState -> BS.ByteString -> (Priv.PrivState, Maybe BS.ByteString)
+writerFilterUdp :: Priv.Way -> Priv.PrivState -> BS.ByteString -> (Priv.PrivState, Maybe BS.ByteString)
 -- writerFilterEqg: Nothing = drop the event ([GROUP-ID] 12-19 / [EQ-ALLOW] 12-20: the release flavour
 -- keeps only 'Priv.releaseEqgAllowNames' minus 'Priv.releaseEqgDropNames'; the internal flavour never
 -- drops an event).
@@ -534,19 +551,30 @@ writerFilterEqg :: Priv.PrivState -> String -> LLSD.LLSD -> (Priv.PrivState, May
 writerFilterHttpBody :: Priv.PrivState -> BS.ByteString -> BS.ByteString -> (Priv.PrivState, BS.ByteString)
 -- writerFilterHttpUrl: [ASSET-ID] 12-21 the release flavour also tokens a landmark_id= value (own inventory).
 writerFilterHttpUrl :: Priv.PrivState -> String -> (Priv.PrivState, String)
+-- writerFilterCtype: the release flavour writes a content type only as its list has it ('Priv.releaseCtypes').
+writerFilterCtype :: BS.ByteString -> BS.ByteString
+-- writerStartNs: the release flavour writes the day of the start only ('Priv.releaseStartNs').
+writerStartNs :: Word64 -> Word64
 writerFilterSet :: String
+writerAssetNames :: [String] -> Priv.PrivState -> (Priv.PrivState, String -> String)
 #ifdef BG_DEV_TOOLS
-writerFilterUdp      = Priv.filterUdp
+writerFilterUdp _    = Priv.filterUdp
 writerFilterEqg st n b = fmap Just (Priv.filterEqg st n b)
 writerFilterHttpBody = Priv.filterHttpBody
 writerFilterHttpUrl  = Priv.filterHttpUrl
+writerFilterCtype    = id
+writerStartNs        = id
 writerFilterSet      = "internal"
+writerAssetNames _ st = (st, id)
 #else
-writerFilterUdp      = Priv.filterUdpRelease
+writerFilterUdp      = Priv.filterUdpReleaseOn
 writerFilterEqg      = Priv.filterEqgReleaseM
 writerFilterHttpBody = Priv.filterHttpBodyRelease
 writerFilterHttpUrl  = Priv.filterHttpUrlRelease
+writerFilterCtype    = Priv.filterCtypeRelease
+writerStartNs        = Priv.releaseStartNs
 writerFilterSet      = "release"
+writerAssetNames looks st = let st' = Priv.learnLooks looks st in (st', Priv.assetNameOut st')
 #endif
 
 -- | [CHILD-REGION] 2026-12-19 (lane-SUITE; Envy GO 23:1x): one EQ record through this flavour's
@@ -657,7 +685,7 @@ captureUdp tag selectSeq pkt = do
   case m of
     Nothing -> pure ()
     Just s  -> withWriteM s $ do
-      mPkt <- join <$> privStep s (Just pkt) (maybe () forceBS) (\st -> writerFilterUdp st pkt)
+      mPkt <- join <$> privStep s (Just pkt) (maybe () forceBS) (\st -> writerFilterUdp (Priv.Way (tag == tagUdpSend) BS.empty) st pkt)
       case mPkt of
         Nothing -> do             -- dropped by the privacy filter (fail closed)
           noteDroppedUdp s pkt
@@ -842,11 +870,11 @@ captureHttpResp reqId status ctype body
               -- an asset response's body = nonce || ct || tag and its content type gains
               -- "; x-bg-sealed=1". The record layout is unchanged.
               (ctype', body') <- case mKey of
-                Nothing -> pure (ctype, body0)
+                Nothing -> pure (writerFilterCtype ctype, body0)
                 Just k -> do
                   sealed <- CS.sealHttpBody k reqId status body0
                   atomicModifyIORef' (csSealCount s) (\(n, b) -> ((n + 1, b + BS.length body0), ()))
-                  pure (CS.markSealedCtype ctype, sealed)
+                  pure (CS.markSealedCtype (writerFilterCtype ctype), sealed)
               seqN <- nextSeq (csSeqHttpResp s)
               d    <- deltaNs (csStartNs s)
               let hdrBs = LBS.toStrict $ B.toLazyByteString $ mconcat
@@ -978,4 +1006,8 @@ captureRenderMaterialsRequest _ _ _ _ = pure 0
 {-# INLINE captureMeshFetchEvent #-}
 captureMeshFetchEvent :: String -> String -> Word64 -> Int -> Int -> String -> Int -> IO ()
 captureMeshFetchEvent _ _ _ _ _ _ _ = pure ()
+
+{-# INLINE captureAssetNames #-}
+captureAssetNames :: [String] -> IO (String -> String)
+captureAssetNames _ = pure id
 #endif

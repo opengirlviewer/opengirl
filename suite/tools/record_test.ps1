@@ -6,6 +6,7 @@
 #   POS  record build      -> exit 3 at the VENUE check, so it got past the build check (proves the check can tell)
 #   MECH a copy of record.ps1 with the build check taken out must FAIL the development-build case (proves the NEG
 #        cases see the check itself, not some other refusal)
+#   POS  the name of a recording: place, day and number, no time of day; a number that one of its files has is not used again
 # The three exes are small stand-ins with the markers record.ps1 reads. -DevExe / -CaptureExe / -UserExe add the same
 # three cases for real exes (each is read once, about 175 MB). The POS case needs the temp drive to have the 20 GB a
 # recording needs (record.ps1 checks free space before the venue name).
@@ -71,6 +72,20 @@ try {
   $r = Invoke-Case $mock $exes.dev
   $mechOk = $mockOk -and -not (Test-Case 'dev' $r)
   Report $mechOk ('MECH no-check mock fails the dev case' + $(if (-not $mockOk) { ' (check line not found: test is stale)' } else { '' })) $r
+  # The name: the function is taken out of record.ps1 and asked three times in a folder of its own.
+  $fn = [Management.Automation.Language.Parser]::ParseFile($real, [ref]$null, [ref]$null).Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'Get-RecordingPath' }, $true)
+  $names = @()
+  if ($fn) {
+    . ([ScriptBlock]::Create($fn.Extent.Text))
+    $dir = Join-Path $scratch 'captures [1]'
+    [void][IO.Directory]::CreateDirectory($dir)
+    foreach ($left in @('club_20260102_1.nrpcap', 'club_20260102_2.nrpcap.idx', '')) {
+      $names += Split-Path -Leaf (Get-RecordingPath $dir 'club' '20260102')
+      if ($left) { [IO.File]::WriteAllText((Join-Path $dir $left), 'x') }
+    }
+  }
+  $used = $src.Contains('$cap = Get-RecordingPath $capDir $Venue ([DateTime]::UtcNow.ToString(''yyyyMMdd'', [Globalization.CultureInfo]::InvariantCulture))')
+  Report ($used -and ($names -join ' ') -eq 'club_20260102_1.nrpcap club_20260102_2.nrpcap club_20260102_3.nrpcap') 'POS the name of a recording has no time of day' @{ Rc = 0; Out = ($names -join ' ') }
 } finally {
   # Delete only the folder this run made: under the temp folder, with this test's own name.
   $tmpRoot = [IO.Path]::GetTempPath().TrimEnd('\')

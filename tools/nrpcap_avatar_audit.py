@@ -1072,16 +1072,21 @@ def main() -> int:
             load_mesh_fetch_ledger(args.mesh_fetch_ledger)
             if args.mesh_fetch_ledger else None
         )
-        result = audit(
-            args.capture,
-            targets,
-            args.checkpoint,
-            population_total,
-            checkpoint_rows,
-            ledger_events,
-        )
+        try:
+            result = audit(
+                args.capture,
+                targets,
+                args.checkpoint,
+                population_total,
+                checkpoint_rows,
+                ledger_events,
+            )
+        except AuditError as exc:   # name the capture: the message alone says only what is wrong
+            raise AuditError(f"{args.capture}: {exc}") from exc
     except (AuditError, OSError, json.JSONDecodeError) as exc:
-        print(f"nrpcap_avatar_audit: {exc}", file=sys.stderr)
+        # str(OSError) doubles the backslashes of a Windows path; print the name as it is
+        named = isinstance(exc, OSError) and exc.filename and exc.strerror
+        print(f"nrpcap_avatar_audit: {f'{exc.filename}: {exc.strerror}' if named else exc}", file=sys.stderr)
         return 1
     encoded = json.dumps(result, indent=2, sort_keys=True)
     if args.json_path:
